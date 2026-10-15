@@ -9,4 +9,10 @@ Preserved locally in `recovery/`:
 - `session-parts.jsonl`: recovered session records.
 - `source-history/`: 304 successful edit diffs and file read records associated with the missing project.
 
-Source restoration is not yet complete. Reconstruct the original source from the recorded reads and successful diffs, validate against later reads, and compile before claiming recovery. Keep the installed device app intact during recovery.
+`Sources/main.m` has been reconstructed from the session's successful edits and read records. It is a recovery candidate, not byte-for-byte verified against the missing original. Manual `SBIconView` creation, tinting, and `addSubview` injection are removed from the active scene path; the target goes through FakeFS `IconState` -> local application-info provider -> `SBHIconRepository` -> `SBIconModel` -> stock Dock list. Device logs before the restart confirmed this generated an `SBIconView` for the Sileo `SBHApplicationIcon`, but its native `SBIconImageView.image` remained nil.
+
+The first post-recovery build found ordinary reconstruction errors (duplicate delegate/domain-hook blocks, missing forward declaration, one missing model variable, a stale `_t0` name, and the generated MIG request-union spelling). Those are now corrected in the persistent source. Xcode 27.1 also stalled during project discovery in `NSFileCoordinator`/CoreDevice; the project file itself passes `plutil -lint`, and XcodeGen regenerates it. A build of a local temp copy is running; do not claim a successful build until that run completes.
+
+Recovery continuation: `Sources/main.m` has been reconstructed in the persistent project from the OpenCode session records. The active Dock path no longer constructs/tints/adds an `SBIconView`; it inserts the repository's `SBHApplicationIcon` into the dock model and relies on SpringBoard's `SBIconListView` provider. Latest pre-restart device observations showed the correct Sileo app identity and an automatically positioned `SBIconView`, but the native `SBIconImageView.image` was nil. Source recovery is imperfect until the copy builds; the app bundle, object, session DB, and replay diffs remain in `recovery/`.
+
+Keep `recovery/` private; it includes a large OpenCode database backup, session data, built app, and object file. Keep the installed device app intact during recovery.

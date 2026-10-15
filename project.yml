@@ -1,0 +1,27 @@
+name: SBHost
+options:
+  bundleIdPrefix: com.test
+  createIntermediateGroups: true
+targets:
+  SBHost:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: Sources
+        excludes:
+          - "mach_excServer.c"
+          - "fishhook.c"
+      - path: Resources/SileoPayload
+        type: folder
+        buildPhase: resources
+    scheme:
+      configVariants: []
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.test.sbhost
+        INFOPLIST_FILE: AppInfo.plist
+        OTHER_LDFLAGS: "-Wl,-export_dynamic -Wl,-u,_MSHookFunction -Wl,-u,_MSHookMessageEx -Wl,-u,_MSFindSymbol -Wl,-u,_MSGetImageByName"
+        TARGETED_DEVICE_FAMILY: "1"
+        CODE_SIGN_ENTITLEMENTS: entitlements.plist
+        ENABLE_DEBUG_DYLIB: NO

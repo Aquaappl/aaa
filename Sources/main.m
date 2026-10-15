@@ -1,0 +1,3780 @@
+#define _XOPEN_SOURCE 700
+// main.m - SBHost: launch the REAL SpringBoard as an app (iOS 27 simulator port)
+#import <UIKit/UIKit.h>
+#import <Foundation/Foundation.h>
+#import <objc/runtime.h>
+#import <objc/message.h>
+#include <dlfcn.h>
+#include <stdio.h>
+#include <stdarg.h>
+#include <signal.h>
+#include <pthread.h>
+#include <ucontext.h>
+#include <setjmp.h>
+#include <mach/mach.h>
+#include <execinfo.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <mach-o/dyld.h>
+#include <libkern/OSCacheControl.h>
+#include <sys/sysctl.h>
+#include <sys/stat.h>
+#include <sys/mount.h>
+#include <dirent.h>
+#include "fishhook.c"
+
+typedef int (*SBSystemAppMain_t)(int, char**, char**);
+
+
+// last-resort: survive deliberate traps (bs_set_crash_log_message + brk) inside SB init
+static sigjmp_buf g_trap;
+static volatile int g_in_sb = 0;
+static void trap_handler(int sig, siginfo_t* info, void* uap) {
+    // skip the deliberate `brk` (advance PC by 4) so the fatal does not abort SB init
+    ucontext_t* uc = (ucontext_t*)uap;
+    if (uc) { uc->uc_mcontext->__ss.__pc += 4; }
+}
+
+static void WW(const char* msg) {
+    size_t n = strlen(msg);
+    write(2, msg, n);
+    static int fd = -1;
+    if (fd < 0) {
+        char p[512]; const char* t = getenv("TMPDIR"); if (!t) t = "/tmp";
+        snprintf(p, sizeof(p), "%s/sbhost.log", t);
+        fd = open(p, O_WRONLY|O_CREAT|O_APPEND, 0644);
+    }
+    if (fd >= 0) write(fd, msg, n);
+}
+static void sbh_log_main_pc(void);
+static void sbh_apply_debug_state(void);
+static int g_hook_count;
+static double g_t0 = 0;
+static const char* g_cs_lo;
+static const char* g_cs_hi;
+
+__attribute__((constructor)) static void sbh_cstr_range(void) {
+    Dl_info di; memset(&di, 0, sizeof(di));
+    if (!dladdr((const void*)&sbh_cstr_range, &di) || !di.dli_fbase) return;
+    const struct mach_header_64* mh = (const struct mach_header_64*)di.dli_fbase;
+    const uint8_t* p = (const uint8_t*)(mh + 1);
+    uint64_t textva = 0;
+    for (uint32_t i = 0; i < mh->ncmds; i++) {
+        const struct load_command* lc = (const struct load_command*)p;
+        if (lc->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64* sc = (const struct segment_command_64*)lc;
+            if (!strcmp(sc->segname, "__TEXT")) textva = sc->vmaddr;
+        }
+        p += lc->cmdsize;
+    }
+    p = (const uint8_t*)(mh + 1);
+    for (uint32_t i = 0; i < mh->ncmds; i++) {
+        const struct load_command* lc = (const struct load_command*)p;
+        if (lc->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64* sc = (const struct segment_command_64*)lc;
+            const struct section_64* sec = (const struct section_64*)(sc + 1);
+            for (uint32_t j = 0; j < sc->nsects; j++, sec++) {
+                if (!strcmp(sec->sectname, "__cstring")) {
+                    g_cs_lo = (const char*)(uintptr_t)((uintptr_t)di.dli_fbase + (sec->addr - textva));
+                    g_cs_hi = g_cs_lo + sec->size;
+                }
+            }
+        }
+        p += lc->cmdsize;
+    }
+}
+
+static void CLOG(const char* fmt, ...) {
+    char line[768];
+    uintptr_t fp = (uintptr_t)fmt;
+    if (fmt && g_cs_lo && (const char*)fp >= g_cs_lo && (const char*)fp < g_cs_hi) {
+        va_list ap; va_start(ap, fmt);
+        int n = vsnprintf(line, sizeof(line), fmt, ap);
+        va_end(ap);
+        if (n < 0 || n >= (int)sizeof(line)) line[sizeof(line)-1] = 0;
+    } else {
+        snprintf(line, sizeof(line), "fmt=%p", (void*)fmt);
+    }
+    write(2, line, strlen(line)); write(2, "\n", 1);
+    static int fd = -1;
+    if (fd < 0) {
+        char p[512]; const char* t = getenv("TMPDIR"); if (!t) t = "/tmp";
+        snprintf(p, sizeof(p), "%s/sbhost.log", t);
+        fd = open(p, O_WRONLY|O_CREAT|O_APPEND, 0644);
+    }
+    if (fd >= 0) { write(fd, line, strlen(line)); write(fd, "\n", 1); }
+}
+static void LOG(NSString* fmt, ...) {
+    /* pure C: safe to call very early and from odd contexts (no NSString formatting, no NSLog) */
+    char buf[1024];
+    va_list ap; va_start(ap, fmt);
+    /* avoid objc_msgSend entirely: read the C string out of __CFConstantString
+       { isa, flags, char *ptr, NSUInteger length } -- all call sites pass @"literal" */
+    const char* cfmt = "";
+    if (fmt) {
+        const uintptr_t* w = (const uintptr_t*)(__bridge const void*)fmt;
+        cfmt = w && w[2] ? (const char*)w[2] : "";
+    }
+    vsnprintf(buf, sizeof(buf), cfmt ? cfmt : "", ap);
+    va_end(ap);
+    write(2, "[SBHOST] ", 9); write(2, buf, strlen(buf)); write(2, "\n", 1);
+    static int fd = -1;
+    if (fd < 0) {
+        char p[512];
+        const char* tmp = getenv("TMPDIR"); if (!tmp) tmp = "/tmp";
+        snprintf(p, sizeof(p), "%s/sbhost.log", tmp);
+        fd = open(p, O_WRONLY|O_CREAT|O_APPEND, 0644);
+    }
+    if (fd >= 0) { write(fd, buf, strlen(buf)); write(fd, "\n", 1); }
+}
+
+// ---------- ignore NSAssert ----------
+@interface IgnoredAssertionHandler : NSAssertionHandler @end
+@implementation IgnoredAssertionHandler
+// Truly do nothing: any formatting/logging here runs while an assertion is being raised
+// during startup and was itself crashing in objc_storeStrong.
+- (void)handleFailureInFunction:(NSString*)fn file:(NSString*)f lineNumber:(NSInteger)l description:(NSString*)fmt, ... { }
+- (void)handleFailureInMethod:(SEL)s object:(id)o file:(NSString*)f lineNumber:(NSInteger)l description:(NSString*)fmt, ... { }
+@end
+static void installIgnoredAssertions(void) {
+    [NSThread currentThread].threadDictionary[NSAssertionHandlerKey] = [IgnoredAssertionHandler new];
+}
+
+// ---------- SpringBoardTS-style stubs ----------
+static IMP o_shell_init, o_sb_bulletin, o_sb_backlight, o_alert_stop, o_sleep_reg, o_defer_set, o_poster_fetch, o_touch_connect, o_sb_sceneconfig;
+static id  h_shell_init(id s, SEL c, id cfg) {
+    if (!getenv("SBHOST_SHELLNIL") && o_shell_init) {
+        id r = ((id(*)(id,SEL,id))o_shell_init)(s, c, cfg);
+        CLOG("[stub] BKSSystemShellService initWithConfigurator (real) -> %p", r);
+        return r;
+    }
+    CLOG("[stub] BKSSystemShellService initWithConfigurator (nil)");
+    return nil;
+}
+static void h_sb_bulletin(id s, SEL c) { CLOG("[stub] SpringBoard _startBulletinBoardServer"); }
+static void h_sb_backlight(id s, SEL c) { CLOG("[stub] SpringBoard _prepareBacklightServices"); }
+static void h_alert_stop(id s, SEL c) { }
+static void h_sleep_reg(id s, SEL c, id q, id d) { }
+static void h_defer_set(id s, SEL c, id d) { }
+static id  h_poster_fetch(id s, SEL c, id w) { return nil; }
+static IMP o_poster_updateCfg, o_poster_wallCfg, o_poster_wallCfg2;
+static id  h_poster_updateCfg(id s, SEL c, id cfg) { CLOG("[stub] PBUIPosterViewController updateConfiguration: ignored"); return nil; }
+static id  h_poster_wallCfg(id s, SEL c, id cfg, id anim) { CLOG("[stub] PBUIPoster* updateConfiguration: ignored"); return nil; }
+static void h_touch_connect(id s, SEL c) { }
+
+// SpringBoard's own workspace creations that require publishing a mach service we
+// cannot own in-app (no publish entitlement) -> skip them entirely.
+static IMP o_ai_ws;
+static id h_ai_ws(id s, SEL c) {
+    if (getenv("SBHOST_AIREAL") && o_ai_ws) {
+        CLOG("[ai] calling real _createAssistantIslandWorkspace");
+        id r = ((id(*)(id,SEL))o_ai_ws)(s,c);
+        CLOG("[ai] real -> %p", r);
+        return r;
+    }
+    CLOG("[stub] SpringBoard _createAssistantIslandWorkspace -> nil");
+    return nil;
+}
+
+// SB's window-scene delegate builds a backlight/display-link stack that asserts unless the
+// process owns a real CADisplay. Returning the *receiver* keeps the object non-nil (so the
+// downstream nil-checks pass) while skipping the initialisation that requires a real display.
+static id h_displink_init(id s, SEL c, id display, id backlight) { CLOG("[stub] SBDisplayLinkController initWithCADisplay:backlight: -> self"); return s; }
+static id h_lifttowake_init(id s, SEL c, id bc) { CLOG("[stub] SBLiftToWakeController initWithBacklightController: -> self"); return s; }
+
+// BacklightServicesHost singleton asserts when SB touches it before it was initialised
+// (it expects to be the backlight host of the device). Hand back a plain allocated instance.
+static id h_blsh_shared(id s, SEL c) { CLOG("[stub] +[BLSHService sharedService] -> alloc"); return [s alloc]; }
+
+// Does SB's presentation-binder indirect-access machinery receive our app window scene?
+static IMP o_mgr_didconnect;
+static void h_mgr_didconnect(id s, SEL c, id ws) {
+    NSString* b = @"(n/a)";
+    if ([ws isKindOfClass:[UIWindowScene class]]) {
+        UIWindowScene* w = (UIWindowScene*)ws;
+        b = [NSString stringWithFormat:@"coord=%p statusBar=%p", NSStringFromCGRect(w.coordinateSpace.bounds), NSStringFromCGRect(w.statusBarManager.statusBarFrame)];
+        CLOG("[mgr] windowSceneDidConnect: %p %p", ws, b);
+    } else {
+        CLOG("[mgr] windowSceneDidConnect: %p", ws);
+    }
+    if (o_mgr_didconnect) ((void(*)(id,SEL,id))o_mgr_didconnect)(s,c,ws);
+    CLOG("[mgr] after connect ws=%p", ws);
+}
+static IMP o_mgr_binderForScene;
+static id h_mgr_binderForScene(id s, SEL c, id scene) {
+    id r = o_mgr_binderForScene ? ((id(*)(id,SEL,id))o_mgr_binderForScene)(s,c,scene) : nil;
+    CLOG("[mgr] currentPresentationBinderForScene:%p -> %p", scene, r);
+    return r;
+}
+
+// geometry of the window scene SB creates for the presentation binder
+static IMP o_pb_create;
+static id h_pb_create(id s, SEL c, id scene, id role) {
+    id ws = o_pb_create ? ((id(*)(id,SEL,id,id))o_pb_create)(s,c,scene,role) : nil;
+    NSString* b = @"(n/a)";
+    if ([ws isKindOfClass:[UIWindowScene class]]) b = NSStringFromCGRect(((UIWindowScene*)ws).coordinateSpace.bounds);
+    CLOG("[pb] createBinderWindowScene scene=%p role=%p -> ws=%p bounds=%p", scene, role, ws, b);
+    return ws;
+}
+static IMP o_pb_wsForScene;
+static id h_pb_wsForScene(id s, SEL c, id scene) {
+    id r = o_pb_wsForScene ? ((id(*)(id,SEL,id))o_pb_wsForScene)(s,c,scene) : nil;
+    NSString* b = @"(n/a)";
+    if ([r isKindOfClass:[UIWindowScene class]]) b = NSStringFromCGRect(((UIWindowScene*)r).coordinateSpace.bounds);
+    CLOG("[pb] binderWindowSceneForScene:%p -> %p bounds=%p", scene, r, b);
+    return r;
+}
+
+// diagnostic: what geometry does SB see when it configures its display scene?
+static IMP o_display_configure;
+static void h_display_configure(id s, SEL c, id wsc, id ctx) {
+    CLOG("[disp] BEFORE screen=%p windows=%lu", NSStringFromCGRect([[UIScreen mainScreen] bounds]), (unsigned long)[[UIApplication sharedApplication] windows].count);
+    if (o_display_configure) ((void(*)(id,SEL,id,id))o_display_configure)(s,c,wsc,ctx);
+    CGRect cb = CGRectZero;
+    if ([wsc isKindOfClass:[UIWindowScene class]]) cb = ((UIWindowScene*)wsc).coordinateSpace.bounds;
+    CLOG("[disp] AFTER  wsc=%p coordSpace=%p windows=%lu", wsc, NSStringFromCGRect(cb), (unsigned long)[[UIApplication sharedApplication] windows].count);
+}
+
+// Global: any attempt to publish our own mach service (BSServiceConnectionListener)
+// cannot succeed in-app (no publish entitlement / namespace owned by the real daemon).
+// Returning nil is safe: callers only store/activate/invalidate the listener, and
+// messaging nil is a no-op.
+static IMP o_listenerWithConfig;
+static id h_listenerWithConfig(id s, SEL c, id cfg) {
+    if (!getenv("SBHOST_LISTEN_RAW")) { return nil; }  // default: suppress (keeps scene path alive)
+    @try {
+        return o_listenerWithConfig ? ((id(*)(id,SEL,id))o_listenerWithConfig)(s,c,cfg) : nil;
+    } @catch (NSException* e) {
+        CLOG("[listen] suppressed exception: %p", e.reason);
+        return nil;
+    } @catch (...) {
+        CLOG("[listen] suppressed unknown exception");
+        return nil;
+    }
+}
+static id h_listenerWithMgr(id s, SEL c, id mgr, id cfg, id h) { CLOG("[stub] +[BSServiceConnectionListener _listenerWithManager:...] -> nil"); return nil; }
+
+// scene config: 2nd app-role scene -> SBLCSceneDelegate
+// scene config: app-role scene -> SBLCSceneDelegate (declared below)
+static id h_sb_sceneconfig(id s, SEL c, id app, id session, id opts) {
+    NSString* role = nil;
+    if ([session respondsToSelector:sel_registerName("role")]) role = ((id(*)(id,SEL))objc_msgSend)(session, sel_registerName("role"));
+    NSString* pid = nil;
+    if ([session respondsToSelector:sel_registerName("persistentIdentifier")]) pid = ((id(*)(id,SEL))objc_msgSend)(session, sel_registerName("persistentIdentifier"));
+    id cfgName = nil;
+    if ([session respondsToSelector:sel_registerName("configurationName")]) cfgName = ((id(*)(id,SEL))objc_msgSend)(session, sel_registerName("configurationName"));
+    CLOG("[hook] session role=%p pid=%p name=%p class=%p", role, pid, cfgName, NSStringFromClass([session class]));
+    for (NSString* sn in @[@"sceneManagerForSession:", @"_sceneManagerForSession:", @"sceneManagerForSession"]) {
+        SEL sl = NSSelectorFromString(sn);
+        if ([s respondsToSelector:sl]) {
+            id mgr = ((id(*)(id,SEL,id))objc_msgSend)(s, sl, session);
+            CLOG("[hook]   %p -> %p", sn, mgr);
+        } else CLOG("[hook]   %p : NO", sn);
+    }
+    // SB's -application:configurationForConnectingSceneSession:options: asserts
+    // ("a session we don't know about") and then executes brk #0 for any session whose
+    // persistent identifier is not one SB itself created. Hand those a harmless config so
+    // SB's own scenes (SB-main / SB-systemAperture*) still run the real SpringBoard path.
+    BOOL known = [pid isEqualToString:@"SB-main"]
+              || [pid isEqualToString:@"SB-systemAperture"]
+              || [pid isEqualToString:@"SB-systemApertureCurtain"];
+    if (!known) {
+        UISceneConfiguration* c2 = [[UISceneConfiguration alloc] initWithName:@"SBHostScene"
+                                                                  sessionRole:role ?: @"UIWindowSceneSessionRoleApplication"];
+        c2.delegateClass = NSClassFromString(@"SBLCSceneDelegate");
+        CLOG("[hook] UNKNOWN session pid=%p role=%p -> safe config (SBLCSceneDelegate)", pid, role);
+        return c2;
+    }
+    id cfg = nil;
+    if (getenv("SBHOST_HIJACK") && [role isEqualToString:@"UIWindowSceneSessionRoleApplication"]) {
+        UISceneConfiguration* c2 = [[UISceneConfiguration alloc] initWithName:@"SBHostScene" sessionRole:role];
+        c2.delegateClass = NSClassFromString(@"SBLCSceneDelegate");
+        CLOG("[hook] role=%p -> OUR SBLCSceneDelegate", role);
+        return c2;
+    }
+    cfg = o_sb_sceneconfig ? ((id(*)(id,SEL,id,id,id))o_sb_sceneconfig)(s,c,app,session,opts) : nil;
+    CLOG("[hook] SpringBoard configurationForConnectingSceneSession role=%p -> %p (delegate=%p)", role, cfg,
+        cfg ? ((id(*)(id,SEL))objc_msgSend)(cfg, sel_registerName("delegateClass")) : nil);
+    return cfg;
+}
+
+
+// brute-force method finder: scans class + metaclass + categories via method lists
+static Method findMethodAnywhere(Class cls, const char* selname) {
+    SEL sel = sel_registerName(selname);
+    for (Class c = cls; c; c = class_getSuperclass(c)) {
+        Method m = class_getInstanceMethod(c, sel);
+        if (m) return m;
+        unsigned int n = 0; Method* ml = class_copyMethodList(c, &n);
+        for (unsigned int i = 0; i < n; i++) if (method_getName(ml[i]) == sel) { Method r = ml[i]; free(ml); return r; }
+        if (ml) free(ml);
+        Class mc = object_getClass(c);
+        ml = class_copyMethodList(mc, &n);
+        for (unsigned int i = 0; i < n; i++) if (method_getName(ml[i]) == sel) { Method r = ml[i]; free(ml); return r; }
+        if (ml) free(ml);
+    }
+    return NULL;
+}
+static void swizzleAny(Class cls, const char* sel, IMP imp, IMP* out) {
+    if (!cls) { CLOG("[swa] no class for %s", sel); return; }
+    Method m = findMethodAnywhere(cls, sel);
+    if (m) { if (out) *out = method_getImplementation(m); method_setImplementation(m, imp); CLOG("[swa] %s ok", sel); }
+    else CLOG("[swa] STILL NO method %s", sel);
+}
+static void sbh_dump_methods(Class cls, const char* label) {
+    if (!cls) { CLOG("[dm] %s NULL", label); return; }
+    CLOG("[dm] %s = %p", label, (__bridge void*)cls);
+    unsigned int n = 0;
+    Method* ml = class_copyMethodList(cls, &n);
+    for (unsigned int i = 0; i < n; i++) CLOG("[dm]   -%s", sel_getName(method_getName(ml[i])));
+    if (ml) free(ml);
+    Class mc = object_getClass(cls);
+    ml = class_copyMethodList(mc, &n);
+    for (unsigned int i = 0; i < n; i++) CLOG("[dm]   +%s", sel_getName(method_getName(ml[i])));
+    if (ml) free(ml);
+}
+static void swizzleCls(Class cls, const char* sel, IMP imp, IMP* out) {
+    if (!cls) { CLOG("[swzc] class missing for %s", sel); return; }
+    Method m = class_getClassMethod(cls, sel_registerName(sel));
+    if (m) { if (out) *out = method_getImplementation(m); method_setImplementation(m, imp); CLOG("[swzc] %s ok", sel); }
+    else CLOG("[swzc] NO method %s", sel);
+}
+static void swizzle(Class cls, const char* sel, IMP imp, IMP* out) {
+    { char b[160]; int n = snprintf(b, sizeof(b), "[swz] try %s cls=%p\n", sel, (__bridge void*)cls); write(2, b, n); }
+    if (!cls) { CLOG("[swz] class missing for %s", sel); return; }
+    Method m = class_getInstanceMethod(cls, sel_registerName(sel));
+    if (m) { if (out) *out = method_getImplementation(m); method_setImplementation(m, imp); CLOG("[swz] %s ok", sel); }
+    else CLOG("[swz] NO method %s", sel);
+}
+
+// CoverSheet (lock screen) computes a NaN frame in -[CSProminentUISpacerViewController
+// _updatePreferredContentSize] when built from -[SBCoverSheetPresentationManager
+// loadViewsIfNeeded] before the sheet has any geometry (real device builds it later).
+static void h_cs_loadviews(id s, SEL c) { CLOG("[stub] SBCoverSheetPresentationManager loadViewsIfNeeded (skipped)"); }
+// Global NaN guard. SB's icon/folder layout divides by a container that is still zero-sized
+// while the Home Screen is being built inside our host scene, producing NaN frames. Rather than
+// hunting every producer, refuse to apply a non-finite geometry to a view/layer (it would throw
+// CALayerInvalidGeometry and abort the whole process otherwise).
+static BOOL finite_rect(CGRect r) {
+    return isfinite(r.origin.x) && isfinite(r.origin.y) && isfinite(r.size.width) && isfinite(r.size.height);
+}
+static BOOL finite_point(CGPoint p) { return isfinite(p.x) && isfinite(p.y); }
+static IMP o_uv_setFrame, o_uv_setCenter, o_cl_setPosition, o_cl_setFrame, o_uv_setBounds, o_cl_setBounds;
+static void h_uv_setFrame(id s, SEL c, CGRect r) {
+    if (!finite_rect(r)) { CLOG("[nan] drop -[UIView setFrame:%p] on %p", NSStringFromCGRect(r), [s class]); return; }
+    ((void(*)(id,SEL,CGRect))o_uv_setFrame)(s,c,r);
+}
+static void h_uv_setCenter(id s, SEL c, CGPoint p) {
+    if (!finite_point(p)) { CLOG("[nan] drop -[UIView setCenter:%p] on %p", NSStringFromCGPoint(p), [s class]); return; }
+    ((void(*)(id,SEL,CGPoint))o_uv_setCenter)(s,c,p);
+}
+static void h_cl_setPosition(id s, SEL c, CGPoint p) {
+    if (!finite_point(p)) { return; }
+    ((void(*)(id,SEL,CGPoint))o_cl_setPosition)(s,c,p);
+}
+static void h_cl_setFrame(id s, SEL c, CGRect r) {
+    if (!finite_rect(r)) { return; }
+    ((void(*)(id,SEL,CGRect))o_cl_setFrame)(s,c,r);
+}
+static void h_uv_setBounds(id s, SEL c, CGRect r) {
+    if (!finite_rect(r)) { CLOG("[nan] drop -[UIView setBounds:%p] on %p", NSStringFromCGRect(r), [s class]); return; }
+    ((void(*)(id,SEL,CGRect))o_uv_setBounds)(s,c,r);
+}
+static void h_cl_setBounds(id s, SEL c, CGRect r) {
+    if (!finite_rect(r)) { return; }
+    ((void(*)(id,SEL,CGRect))o_cl_setBounds)(s,c,r);
+}
+
+// -[__NSSetM addObject:] throws when SB hands it a nil element while assembling the Home Screen
+// display-layout element (a sub-element it could not create in a hosted app). Ignore the nil.
+static IMP o_setm_add, o_cfset_add;
+static void h_setm_add(id s, SEL c, id o) {
+    if (!o) { CLOG("[nilguard] drop addObject:nil on %p", [s class]); return; }
+    ((void(*)(id,SEL,id))o_setm_add)(s,c,o);
+}
+static void h_cfset_add(id s, SEL c, id o) {
+    if (!o) { CLOG("[nilguard] drop (CFSet) addObject:nil on %p", [s class]); return; }
+    ((void(*)(id,SEL,id))o_cfset_add)(s,c,o);
+}
+
+
+// dump the entitlements actually granted to this process
+typedef struct __SecTask* SecTaskRef;
+extern SecTaskRef SecTaskCreateFromSelf(CFAllocatorRef allocator);
+extern CFTypeRef SecTaskCopyValueForEntitlement(SecTaskRef task, CFStringRef entitlement, CFErrorRef* error);
+static void dump_entitlements(void) {
+    SecTaskRef t = SecTaskCreateFromSelf(kCFAllocatorDefault);
+    if (!t) { CLOG("[ent] no task"); return; }
+    NSArray* keys = @[@"platform-application", @"com.apple.private.security.no-sandbox",
+                      @"com.apple.private.security.storage.AppDataContainers",
+                      @"com.apple.backboard.client", @"com.apple.springboard-ui.client",
+                      @"com.apple.frontboard.launchapplications",
+                      @"com.apple.runningboard.assertions.frontboard",
+                      @"com.apple.security.exception.mach-register.global-name",
+                      @"com.apple.security.exception.mach-lookup.global-name",
+                      @"get-task-allow", @"task_for_pid-allow",
+                      @"com.apple.private.security.container-manager"];
+    int have = 0;
+    for (NSString* k in keys) {
+        CFTypeRef v = SecTaskCopyValueForEntitlement(t, (__bridge CFStringRef)k, NULL);
+        if (v) { have++; CLOG("[ent] HAVE %p = %p", k, v); CFRelease(v); }
+        else CLOG("[ent] MISS %p", k);
+    }
+    CLOG("[ent] present %d / %lu", have, (unsigned long)keys.count);
+}
+static void capture_layer_to(CALayer* l, NSString* fname) {
+    if (!l) { CLOG("[cap] nil layer for %p", fname); return; }
+    CGSize sz = l.bounds.size;
+    if (sz.width < 1 || sz.height < 1) { CLOG("[cap] bad size %p for %p", NSStringFromCGSize(sz), fname); return; }
+    UIGraphicsBeginImageContextWithOptions(sz, NO, 1.0);
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (ctx) [l renderInContext:ctx];
+    UIImage* img = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    NSData* png = img ? UIImagePNGRepresentation(img) : nil;
+    NSString* p = [NSTemporaryDirectory() stringByAppendingPathComponent:fname];
+    BOOL ok = [png writeToFile:p atomically:YES];
+    CLOG("[cap] wrote %p ok=%d bytes=%lu", p, ok, (unsigned long)png.length);
+}
+static void capture_window_layer(UIWindow* w) {
+    CALayer* l = w.layer;
+    CGSize sz = l.bounds.size;
+    if (sz.width < 1 || sz.height < 1) { CLOG("[cap] bad size %p", NSStringFromCGSize(sz)); return; }
+    UIGraphicsBeginImageContextWithOptions(sz, NO, 1.0);
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (ctx) { [l renderInContext:ctx]; }
+    UIImage* img = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    NSData* png = img ? UIImagePNGRepresentation(img) : nil;
+    NSString* p = [NSTemporaryDirectory() stringByAppendingPathComponent:@"sbcap.png"];
+    BOOL ok = [png writeToFile:p atomically:YES];
+    CLOG("[cap] wrote %p ok=%d bytes=%lu sublayers=%lu", p, ok, (unsigned long)png.length, (unsigned long)l.sublayers.count);
+}
+
+static void dump_windows(void) {
+    UIApplication* app = [UIApplication sharedApplication];
+    CLOG("[win] scenes=%lu windows=%lu", (unsigned long)app.connectedScenes.count, (unsigned long)app.windows.count);
+    for (UIWindow* w in app.windows) {
+        CLOG("[win]  win lvl=%.1f frame=%p hidden=%d cls=%p rootVC=%p", w.windowLevel, NSStringFromCGRect(w.frame), w.hidden, [w class], [w rootViewController]);
+    }
+    for (UIScene* s in app.connectedScenes) {
+        if (![s isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene* ws = (UIWindowScene*)s;
+        CLOG("[win] scene %p coord=%p windows=%lu key=%d", [ws.session persistentIdentifier], NSStringFromCGRect(ws.coordinateSpace.bounds), (unsigned long)ws.windows.count, ws.keyWindow != nil);
+        for (UIWindow* w in ws.windows) {
+            CLOG("[win]   scWin lvl=%.1f frame=%p cls=%p rootVC=%p", w.windowLevel, NSStringFromCGRect(w.frame), [w class], [w rootViewController]);
+        }
+    }
+}
+
+// ---------- scene / window timeline ----------
+static UIWindow* g_homeWin = nil;
+static UIWindow* g_ownWin = nil;
+static UIWindow* g_anyWin = nil;
+static IMP o_connectScene, o_sceneDisconnect, o_sceneInvalidate, o_winKey, o_winSetHidden;
+static id h_connectScene(id s, SEL c, id fbs, id ctx) {
+    CLOG("[tl] _connectUISceneFromFBSScene fbsscene=%p ctx=%p", fbs, ctx);
+    id r = o_connectScene ? ((id(*)(id,SEL,id,id))o_connectScene)(s,c,fbs,ctx) : nil;
+    CLOG("[tl]   -> scene=%p", r);
+    return r;
+}
+static void h_sceneDisconnect(id s, SEL c, id scene) {
+    CLOG("[tl] sceneDidDisconnect: %p", scene);
+    if (o_sceneDisconnect) ((void(*)(id,SEL,id))o_sceneDisconnect)(s,c,scene);
+    CLOG("[tl]   didDisconnect done");
+}
+static IMP o_setAct, o_sceneDidAct;
+static void h_setAct(id s, SEL c, long st) {
+    CLOG("[st] _setActivationState:%ld on %p", st, s);
+    if (o_setAct) ((void(*)(id,SEL,long))o_setAct)(s,c,st);
+}
+static void h_sceneDidAct(id s, SEL c, BOOL act) {
+    CLOG("[st] _sceneDidActivate:%d on %p", act, s);
+    if (o_sceneDidAct) ((void(*)(id,SEL,BOOL))o_sceneDidAct)(s,c,act);
+}
+static void h_sceneInvalidate(id s, SEL c) {
+    CLOG("[tl] UIScene _invalidate: %p", s);
+    if (o_sceneInvalidate) ((void(*)(id,SEL))o_sceneInvalidate)(s,c);
+}
+static void h_winKey(id s, SEL c) {
+    CLOG("[tl] UIWindow makeKeyAndVisible: %p frame=%p level=%.1f hidden=%d", s, NSStringFromCGRect(((UIWindow*)s).frame), ((UIWindow*)s).windowLevel, ((UIWindow*)s).hidden);
+    if (strstr(class_getName([s class]), "HomeScreen") && !g_homeWin) { g_homeWin = s; CLOG("[tl] captured HomeScreen window %p", s); }
+    if (o_winKey) ((void(*)(id,SEL))o_winKey)(s,c);
+}
+static void h_winSetHidden(id s, SEL c, BOOL h) {
+    CLOG("[tl] UIWindow setHidden:%d on %p frame=%p level=%.1f cls=%s", h, s, NSStringFromCGRect(((UIWindow*)s).frame), ((UIWindow*)s).windowLevel, class_getName([s class]));
+    if (!h && !g_anyWin) {
+        UIWindow* w = (UIWindow*)s;
+        CGRect f = w.frame;
+        if (f.size.width > 100 && f.size.height > 100) { g_anyWin = w; CLOG("[anywin] first visible full-screen window: %p cls=%s", w, class_getName([w class])); }
+    }
+    if (o_winSetHidden) ((void(*)(id,SEL,BOOL))o_winSetHidden)(s,c,h);
+}
+
+// sample UIApplication state from a dedicated pthread (the main thread is busy inside SB init,
+// so main-queue timers never fire; a plain pthread is guaranteed to run)
+void dump_threads_pc(void);
+static void sbh_dump_images(void);
+
+static void* sbh_watcher_thread(void* arg) {
+    (void)arg;
+    for (int i = 0; i < 40; i++) {
+        usleep(1000 * 1000);
+        @autoreleasepool {
+            if (g_hook_count) sbh_apply_debug_state();   // arm HW breakpoints on NEW threads too
+            if (getenv("SBHOST_IMG")) sbh_dump_images();
+            {
+                UIApplication* a = [UIApplication sharedApplication];
+                CLOG("[st] t=%d state=%ld scenes=%lu windows=%lu own=%p home=%p",
+                     i, (long)a.applicationState,
+                     (unsigned long)a.connectedScenes.count,
+                     (unsigned long)a.windows.count, g_ownWin, g_homeWin);
+            }
+            if (i == 6 || i == 9) { dump_threads_pc(); }
+            if (getenv("SBHOST_FORCE") && (i == 4 || i == 8)) {
+                UIApplication* app = [UIApplication sharedApplication];
+                CLOG("[force] t=%d state=%ld scenes=%lu windows=%lu", i, (long)app.applicationState, (unsigned long)app.connectedScenes.count, (unsigned long)app.windows.count);
+                SEL s1 = NSSelectorFromString(@"_compellApplicationLaunchToCompleteUnconditionally");
+                if ([app respondsToSelector:s1]) { CLOG("[force] compell..."); @try { ((void(*)(id,SEL))objc_msgSend)(app, s1); } @catch (NSException* e) { CLOG("[force] compell threw %p", e.reason); } }
+                SEL s2 = NSSelectorFromString(@"_initiateLaunchActionsBackgrounded:firstActivation:");
+                if ([app respondsToSelector:s2]) { CLOG("[force] initiateLaunchActions"); @try { ((void(*)(id,SEL,BOOL,BOOL))objc_msgSend)(app, s2, NO, YES); } @catch (NSException* e) { CLOG("[force] initiate threw %p", e.reason); } }
+                CLOG("[force] after: state=%ld scenes=%lu windows=%lu", (long)app.applicationState, (unsigned long)app.connectedScenes.count, (unsigned long)app.windows.count);
+            }
+            if (getenv("SBHOST_DUMP")) { dump_windows(); }
+            if (g_ownWin) {
+                CLOG("[rw] t=%d hidden=%d alpha=%.2f scene=%p act=%ld layerHidden=%d super=%p", i, g_ownWin.hidden, g_ownWin.alpha, g_ownWin.windowScene, (long)(g_ownWin.windowScene?g_ownWin.windowScene.activationState:-9), g_ownWin.layer.hidden, g_ownWin.superview);
+            }
+            UIWindow* w = g_homeWin;
+            if (w) {
+                UIScene* sc = w.windowScene;
+                CLOG("[hw] win=%p hidden=%d alpha=%.2f frame=%p scene=%p act=%ld layerHidden=%d", w, w.hidden, w.alpha, NSStringFromCGRect(w.frame), sc, (long)(sc ? sc.activationState : -1), w.layer.hidden);
+            } else CLOG("[hw] no captured HomeScreen window yet");
+            static int capped = 0;
+            if (w && capped < 3) { capped++; capture_window_layer(w); }
+            if (g_anyWin && g_anyWin.layer) { static int ac = 0; if (ac < 3) { ac++; capture_layer_to(g_anyWin.layer, @"anywin.png"); } }
+            if (g_homeWin && g_homeWin.layer) { static int hc = 0; if (hc < 3) { hc++; capture_layer_to(g_homeWin.layer, @"homewin.png"); } }
+            { static int lg = 0; if (!lg) { lg = 1;
+                Class lsw = NSClassFromString(@"LSApplicationWorkspace");
+                id wsp = lsw ? ((id(*)(id,SEL))objc_msgSend)(lsw, sel_registerName("defaultWorkspace")) : nil;
+                id apps = wsp ? ((id(*)(id,SEL))objc_msgSend)(wsp, sel_registerName("allInstalledApplications")) : nil;
+                CLOG("[ls2] LSApplicationWorkspace=%p appCount=%lu ownWin=%p", wsp, (unsigned long)[apps count], g_ownWin);
+            } }
+            UIWindow* ow = g_ownWin;
+            if (ow) {
+                static int n = 0; n++;
+                CLOG("[own2] t=%d hidden=%d alpha=%.2f frame=%p scene=%p superview=%p layerSuper=%p windows=%lu", n, ow.hidden, ow.alpha, NSStringFromCGRect(ow.frame), ow.windowScene, ow.superview, ow.layer.superlayer, (unsigned long)[[UIApplication sharedApplication] windows].count);
+                if (ow.layer) {
+                    CGSize sz = ow.layer.bounds.size;
+                    if (sz.width > 1 && sz.height > 1) {
+                        UIGraphicsBeginImageContextWithOptions(sz, NO, 1.0);
+                        CGContextRef c2 = UIGraphicsGetCurrentContext();
+                        if (c2) [ow.layer renderInContext:c2];
+                        UIImage* i2 = UIGraphicsGetImageFromCurrentImageContext();
+                        UIGraphicsEndImageContext();
+                        NSData* d2 = i2 ? UIImagePNGRepresentation(i2) : nil;
+                        NSString* p2 = [NSTemporaryDirectory() stringByAppendingPathComponent:@"owncap.png"];
+                        [d2 writeToFile:p2 atomically:YES];
+                    }
+                }
+            }
+            if (w && w.windowScene) {
+                static int dumped = 0;
+                if (dumped < 2) {
+                    dumped++;
+                    UIScene* scn = w.windowScene;
+                    for (NSString* k in @[@"_settings", @"_sceneSettings", @"_uiSettings"]) {
+                        if ([scn respondsToSelector:NSSelectorFromString(k)]) {
+                            id st = ((id(*)(id,SEL))objc_msgSend)(scn, NSSelectorFromString(k));
+                            CLOG("[stg] %p -> %p (class=%p)", k, st, [st class]);
+                            Class sc2 = [st class];
+                            unsigned int n2 = 0; Method* ml2 = class_copyMethodList(sc2, &n2);
+                            for (unsigned i = 0; i < n2; i++) {
+                                const char* nm = sel_getName(method_getName(ml2[i]));
+                                if (strstr(nm,"oreground")||strstr(nm,"evel")||strstr(nm,"ttach")) CLOG("[stg]   -%s", nm);
+                            }
+                            free(ml2);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return NULL;
+}
+static void start_state_watcher(void) {
+    pthread_t th;
+    if (pthread_create(&th, NULL, sbh_watcher_thread, NULL) == 0) pthread_detach(th);
+    CLOG("[win] watcher thread started (unconditional)");
+}
+
+
+static IMP o_gate;
+static void h_gate(id s, SEL c) {
+    CLOG("[gate] completeStartupAfterAllEmbeddedScenesConnect ENTER %p", s);
+    if (o_gate) ((void(*)(id,SEL))o_gate)(s,c);
+    CLOG("[gate] completeStartupAfterAllEmbeddedScenesConnect EXIT");
+}
+
+static IMP o_fbs_updateSettings;
+static void h_fbs_updateSettings(id s, SEL c, id settings) {
+    CLOG("[fbs] FBSScene updateSettings: %p -> %p", s, settings);
+    if (o_fbs_updateSettings) ((void(*)(id,SEL,id))o_fbs_updateSettings)(s,c,settings);
+}
+static IMP o_fbs_updaterDidUpdate;
+static void h_fbs_updaterDidUpdate(id s, SEL c, id updater, id settings, id diff, id ctx, id completion) {
+    CLOG("[fbs] updater:didUpdateSettings: scene=%p settings=%p", s, settings);
+    if (o_fbs_updaterDidUpdate) ((void(*)(id,SEL,id,id,id,id,id))o_fbs_updaterDidUpdate)(s,c,updater,settings,diff,ctx,completion);
+}
+
+static IMP o_actFromSettings;
+static long h_actFromSettings(id cls, SEL c, id settings) {
+    long orig = o_actFromSettings ? ((long(*)(id,SEL,id))o_actFromSettings)(cls,c,settings) : -99;
+    static int n = 0;
+    if (n++ < 12) CLOG("[actf] _activationStateFromSceneSettings -> orig=%ld FORCING 2 (settings=%p)", orig, settings);
+    return 2; // UISceneActivationStateForegroundActive
+}
+
+static IMP o_daemonAct, o_initLaunch;
+static void h_daemonAct(id s, SEL c, id scene, id completion) {
+    CLOG("[daemon] _handleDaemonApplicationActivationWithScene: %p completion=%p", scene, completion);
+    if (o_daemonAct) ((void(*)(id,SEL,id,id))o_daemonAct)(s,c,scene,completion);
+}
+static void h_initLaunch(id s, SEL c, BOOL bg, BOOL first) {
+    CLOG("[daemon] _initiateLaunchActionsBackgrounded:%d firstActivation:%d", bg, first);
+    if (o_initLaunch) ((void(*)(id,SEL,BOOL,BOOL))o_initLaunch)(s,c,bg,first);
+}
+static void h_appDidBecomeActive(id s, SEL c) {
+    UIApplication* app = (UIApplication*)s;
+    CLOG("[daemon] applicationDidBecomeActive scenes=%lu windows=%lu state=%ld", (unsigned long)app.connectedScenes.count, (unsigned long)app.windows.count, (long)app.applicationState);
+}
+static void h_appWillEnterFg(id s, SEL c) { CLOG("[daemon] applicationWillEnterForeground"); }
+
+// Diagnostic only: return PCs do not establish cold-function entry points.
+static void* imageBaseNamed(const char* name);
+static void* imageBaseNamed(const char* name);
+static void patchRetAt(void* base, uintptr_t off, const char* what);
+
+static void patch_cold_blocks(void) {
+    void* base = imageBaseNamed("SpringBoard.framework/SpringBoard");
+    if (!base) { CLOG("[cold] no SpringBoard base"); return; }
+    CLOG("[cold] SpringBoard base = %p", base);
+    patchRetAt(base, 0x9254e8, "SB+0x9254e8 (crash site)");
+    patchRetAt(base, 0x9254c4, "SB+0x9254c4 (crash frame 3)");
+}
+static IMP o_focus_devcap;
+static void h_focus_devcap(id s, SEL c) { return; }   // skip game-controller HID observer
+static IMP o_focus_gc;
+static id h_focus_gc_init(id s, SEL c) { return nil; } // never register the HID manager
+static IMP o_keyhid;
+static void h_keyhid(id s, SEL c, id ev) { return; }
+static IMP o_present_alert;
+static id h_present_alert(id s, SEL c, id item, id presenter, BOOL animated) {
+    CLOG("[stub] SBAlertItemsController _presentAlertItem:... ignored");
+    return nil;
+}
+static IMP o_shortcut_svc;
+static id h_shortcut_svc(id s, SEL c, id a, id b, id d, id e, id f) { CLOG("[stub] SBApplicationShortcutService init -> self"); return s; }
+static IMP o_voice_ctl;
+static id h_voice_ctl(id s, SEL c, id cm, id pa, id tm, id tpm, id ws) {
+    CLOG("[stub] SBVoiceControlController initWithConferenceManager:... -> self");
+    return s; // satisfy the non-nil assertions; skip the init
+}
+static IMP o_sb_dfl;
+static void h_sb_dfl(id s, SEL c, id app, id opts) {
+    CLOG("[dfl] SpringBoard applicationDidFinishLaunching ENTER");
+    if (getenv("SBHOST_DFL_ASYNC")) {
+        // run the (blocking) SB startup off the main thread and return immediately so
+        // UIApplicationMain can proceed to its run loop and complete the launch
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            CLOG("[dfl] async: calling original");
+            if (o_sb_dfl) ((void(*)(id,SEL,id,id))o_sb_dfl)(s,c,app,opts);
+            CLOG("[dfl] async: original returned");
+        });
+        CLOG("[dfl] returned immediately (async mode)");
+        return;
+    }
+    if (o_sb_dfl) ((void(*)(id,SEL,id,id))o_sb_dfl)(s,c,app,opts);
+    CLOG("[dfl] SpringBoard applicationDidFinishLaunching EXIT");
+}
+static IMP o_ui_main_run;
+static void h_ui_init_delegates(id s, SEL c, id actions, id scene, id payload, id fromProc) {
+    CLOG("[dfl] _callInitializationDelegates ENTER");
+    if (o_ui_main_run) ((void(*)(id,SEL,id,id,id,id))o_ui_main_run)(s,c,actions,scene,payload,fromProc);
+    CLOG("[dfl] _callInitializationDelegates EXIT");
+}
+
+static void dump_sel_like(const char* cls, const char* needle) {
+    Class c = NSClassFromString([NSString stringWithUTF8String:cls]);
+    if (!c) { CLOG("[sel] %s MISSING", cls); return; }
+    unsigned int n=0;
+    Method* ml = class_copyMethodList(c,&n);
+    for (unsigned i=0;i<n;i++) { const char* nm = sel_getName(method_getName(ml[i])); if (strstr(nm, needle)) CLOG("[sel] -[%s %s]", cls, nm); }
+    free(ml);
+    ml = class_copyMethodList(object_getClass(c),&n);
+    for (unsigned i=0;i<n;i++) { const char* nm = sel_getName(method_getName(ml[i])); if (strstr(nm, needle)) CLOG("[sel] +[%s %s]", cls, nm); }
+    free(ml);
+}
+
+
+// resolve addr -> "image+0xoff" using the dyld image list (dladdr is redacted for cache images)
+static void sbh_img_of(uintptr_t addr, char* out, size_t n) {
+    uint32_t cnt = _dyld_image_count();
+    for (uint32_t i = 0; i < cnt; i++) {
+        const struct mach_header_64* mh = (const struct mach_header_64*)_dyld_get_image_header(i);
+        if (!mh) continue;
+        intptr_t sld = _dyld_get_image_vmaddr_slide(i);
+        uint64_t lo = 0, sz = 0;
+        const uint8_t* p = (const uint8_t*)(mh + 1);
+        for (uint32_t k = 0; k < mh->ncmds; k++) {
+            const struct load_command* lc = (const struct load_command*)p;
+            if (lc->cmd == LC_SEGMENT_64) {
+                const struct segment_command_64* sc = (const struct segment_command_64*)lc;
+                if (!strcmp(sc->segname, "__TEXT")) { lo = sc->vmaddr + sld; sz = sc->vmsize; }
+            }
+            p += lc->cmdsize;
+        }
+        if (lo && sz && addr >= lo && addr < lo + sz) {
+            const char* nm = _dyld_get_image_name(i);
+            const char* b = nm ? strrchr(nm, '/') : NULL; b = b ? b + 1 : nm;
+            snprintf(out, n, "%s+0x%llx", b ? b : "?", (unsigned long long)(addr - lo));
+            return;
+        }
+    }
+    snprintf(out, n, "0x%llx", (unsigned long long)addr);
+}
+
+// follow a `bl` into the stub and then through the GOT to the real callee
+static void sbh_probe_call(uintptr_t pc) {
+    if (pc < 0x100000000ULL) return;
+    uint32_t insn = *(volatile uint32_t*)pc;
+    if ((insn & 0xFC000000u) != 0x94000000u) return;        // not a BL
+    int32_t imm = (int32_t)(insn & 0x03FFFFFFu);
+    if (imm & 0x02000000) imm |= 0xFC000000;                // sign extend 26-bit
+    uintptr_t stub = pc + ((intptr_t)imm << 2);
+    uint32_t s0 = *(volatile uint32_t*)stub, s1 = *(volatile uint32_t*)(stub+4);
+    uintptr_t slot = 0;
+    if ((s0 & 0x9F000000u) == 0x90000000u) {                // adrp xN, page
+        uint32_t rd = s0 & 0x1F;
+        int64_t ihi = (s0 >> 5) & 0x7FFFF, ilo = (s0 >> 29) & 3;
+        int64_t pimm = (ihi << 2) | ilo; if (pimm & (1<<20)) pimm -= (1<<21);
+        uintptr_t page = ((stub & ~0xFFFULL) + (pimm << 12));
+        if ((s1 & 0xFFC00000u) == 0xF9400000u && (s1 & 0x1F) == rd) {   // ldr xN,[xN,#imm]
+            uintptr_t off = ((s1 >> 10) & 0xFFF) * 8;
+            slot = page + off;
+        }
+    }
+    char b1[128], b2[128];
+    sbh_img_of(stub, b1, sizeof(b1));
+    CLOG("[call] pc=%s -> stub=%s slot=%p", ({char t[128]; sbh_img_of(pc,t,sizeof(t)); t;}), b1, (void*)slot);
+    if (slot && slot > 0x100000000ULL) {
+        uintptr_t real = *(volatile uintptr_t*)slot;
+        sbh_img_of(real, b2, sizeof(b2));
+        CLOG("[call]     real=%s", b2);
+    }
+}
+
+
+
+static void sbh_dump_images(void) {
+    uint32_t n = _dyld_image_count();
+    { char b[64]; int k=snprintf(b,sizeof(b),"[img] count=%u\n",n); write(2,b,k); }
+    for (uint32_t i = 0; i < n; i++) {
+        const char* nm = _dyld_get_image_name(i);
+        const char* b = nm ? strrchr(nm, '/') : NULL; b = b ? b + 1 : nm;
+        const struct mach_header* mh = _dyld_get_image_header(i);
+        uint64_t lo=(uint64_t)mh, hi=0;
+        const uint8_t* p=(const uint8_t*)(mh+1);
+        for (uint32_t k=0;k<mh->ncmds;k++){
+            const struct load_command* lc=(const struct load_command*)p;
+            if (lc->cmd==LC_SEGMENT_64){ const struct segment_command_64* sc=(const struct segment_command_64*)lc;
+                uint64_t a=sc->vmaddr+(uintptr_t)_dyld_get_image_vmaddr_slide(i), e=a+sc->vmsize; if(e>hi) hi=e; }
+            p+=lc->cmdsize;
+        }
+        char out[220]; int k2 = snprintf(out, sizeof(out), "[img] %-28s base=%#llx end=%#llx\n", b ? b : "?", lo, hi);
+        write(2, out, k2); WW(out);
+    }
+}
+
+static void sbh_log_main_pc(void) {
+    thread_act_array_t ths = NULL; mach_msg_type_number_t cnt = 0;
+    if (task_threads(mach_task_self(), &ths, &cnt) != KERN_SUCCESS || cnt == 0) return;
+    arm_thread_state64_t st; mach_msg_type_number_t c = ARM_THREAD_STATE64_COUNT;
+    if (thread_get_state(ths[0], ARM_THREAD_STATE64, (thread_state_t)&st, &c) != KERN_SUCCESS) return;
+    {
+        char out[224]; int n = snprintf(out, sizeof(out),
+            "[mbt] pc=%#llx sp=%#llx fp=%#llx lr=%#llx\n",
+            (unsigned long long)st.__pc, (unsigned long long)st.__sp,
+            (unsigned long long)st.__fp, (unsigned long long)st.__lr);
+        write(2, out, n); WW(out);
+    }
+    uint64_t fp = (uint64_t)st.__fp;
+    for (int i = 0; i < 24; i++) {
+        if (fp < 0x100000000ULL || (fp & 7)) break;
+        uint64_t* p = (uint64_t*)(uintptr_t)fp;
+        uint64_t nfp = p[0], ret = p[1];
+        if (ret) {
+            char b[128]; sbh_img_of((uintptr_t)ret, b, sizeof(b));
+            char o2[192]; int k = snprintf(o2, sizeof(o2), "[mbt]  #%d ret=%#llx %s\n",
+                                            i, (unsigned long long)ret, b);
+            write(2, o2, k); WW(o2);
+        }
+        if (nfp <= fp) break;
+        fp = nfp;
+    }
+}
+
+// dump every thread's PC + nearest symbol, so we can see where the main thread is stuck
+void dump_threads_pc(void) {
+    thread_act_array_t threads = NULL; mach_msg_type_number_t count = 0;
+    if (task_threads(mach_task_self(), &threads, &count) != KERN_SUCCESS) { CLOG("[mt] task_threads failed"); return; }
+    CLOG("[mt] threads=%u", count);
+    for (unsigned i = 0; i < count; i++) {
+        arm_thread_state64_t st; mach_msg_type_number_t c = ARM_THREAD_STATE64_COUNT;
+        if (thread_get_state(threads[i], ARM_THREAD_STATE64, (thread_state_t)&st, &c) != KERN_SUCCESS) continue;
+        uint64_t pc = st.__pc; uint64_t lr = st.__lr;
+        Dl_info a; Dl_info b;
+#define SBH_IMG(di) (di.dli_fname ? ({ const char* q = strrchr(di.dli_fname,'/'); q ? q+1 : di.dli_fname; }) : "?")
+#define SBH_OFF(di, addr) ((unsigned long long)(di.dli_fbase ? (uintptr_t)(addr)-(uintptr_t)di.dli_fbase : 0))
+        (void)a; (void)b;
+        char b1[128], b2[128];
+        sbh_img_of((uintptr_t)pc, b1, sizeof(b1));
+        sbh_img_of((uintptr_t)lr, b2, sizeof(b2));
+        CLOG("[mt] #%u pc=%s  lr=%s", i, b1, b2);
+        if (i == 0) sbh_probe_call((uintptr_t)pc);
+        if (strstr(b1, "SBHost") || strstr(b1, "mach_msg")) { /* still dump */ }
+        // walk the frame-pointer chain to reconstruct this thread's stack
+        uint64_t fp = st.__fp;
+        for (int k = 0; k < 28 && fp > 0x100000000ULL && fp < 0x8000000000ULL; k++) {
+            uint64_t* fr = (uint64_t*)fp;
+            uint64_t ret = fr[1], next = fr[0];
+            Dl_info d2;
+            (void)d2;
+            char b3[128]; sbh_img_of((uintptr_t)ret, b3, sizeof(b3));
+            CLOG("[mt]    [%d] %s", k, b3);
+            if (next <= fp + 16) break;
+            fp = next;
+        }
+    }
+    vm_deallocate(mach_task_self(), (vm_address_t)threads, count * sizeof(thread_t));
+}
+
+static void dump_classes_like(const char* needle) {
+    WW("[mark] T (domain begin)\n");
+    int n = objc_getClassList(NULL, 0);
+    WW("[mark] U (got class list count)\n");
+    if (n <= 0) return;
+    Class* cs = (Class*)malloc(sizeof(Class) * n);
+    objc_getClassList(cs, n);
+    for (int i = 0; i < n; i++) {
+        const char* nm = class_getName(cs[i]);
+        if (nm && strstr(nm, needle)) CLOG("[clsdump] %s", nm);
+    }
+    free(cs);
+}
+
+// log the throw-site stack of any uncaught NSException
+static void sbh_uncaught_handler(NSException* e) {
+    NSString* lines = [[e callStackSymbols] componentsJoinedByString:@"\n      "];
+    CLOG("[uncaught] %p: %p\n      %p", [e name], [e reason], lines);
+}
+static void install_uncaught_handler(void) {
+    NSSetUncaughtExceptionHandler(&sbh_uncaught_handler);
+}
+
+// iOS 27 root-window / presentation-binder discovery
+static void dump_class(const char* name) {
+    Class c = NSClassFromString([NSString stringWithUTF8String:name]);
+    if (!c) { CLOG("[dump] %s MISSING", name); return; }
+    Class sc = class_getSuperclass(c);
+    CLOG("[dump] === %s  (super=%s) ===", name, sc ? class_getName(sc) : "(nil)");
+    unsigned int n = 0;
+    Method* ml = class_copyMethodList(c, &n);
+    for (unsigned int i = 0; i < n; i++) CLOG("[dump]   -%s", sel_getName(method_getName(ml[i])));
+    free(ml);
+    ml = class_copyMethodList(object_getClass(c), &n);
+    for (unsigned int i = 0; i < n; i++) CLOG("[dump]   +%s", sel_getName(method_getName(ml[i])));
+    free(ml);
+    unsigned int ic = 0;
+    Ivar* iv = class_copyIvarList(c, &ic);
+    for (unsigned int i = 0; i < ic; i++) CLOG("[dump]   ivar %s : %s", ivar_getName(iv[i]), ivar_getTypeEncoding(iv[i]));
+    free(iv);
+}
+static void dump_who_has(const char* selname) {
+    int n = objc_getClassList(NULL, 0);
+    if (n <= 0) return;
+    Class* cs = (Class*)malloc(sizeof(Class) * n);
+    objc_getClassList(cs, n);
+    SEL sel = sel_registerName(selname);
+    for (int i = 0; i < n; i++) {
+        unsigned int m = 0;
+        Method* ml = class_copyMethodList(cs[i], &m);
+        for (unsigned int j = 0; j < m; j++) {
+            if (method_getName(ml[j]) == sel) CLOG("[who] -%s -> %s", selname, class_getName(cs[i]));
+        }
+        free(ml);
+        ml = class_copyMethodList(object_getClass(cs[i]), &m);
+        for (unsigned int j = 0; j < m; j++) {
+            if (method_getName(ml[j]) == sel) CLOG("[who] +%s -> %s", selname, class_getName(cs[i]));
+        }
+        free(ml);
+    }
+    free(cs);
+}
+
+// ---------- SBLCSceneDelegate: bind SB root window to our scene ----------
+static void sblc_bind(UIWindowScene* ws) {
+    if (!ws) return;
+    Class cls = NSClassFromString(@"SBMainDisplayRootWindowScenePresentationBinder");
+    if (!cls) { CLOG("[lc] no binder class"); dump_classes_like("PresentationBinder"); dump_classes_like("RootWindow"); return; }
+    id binder = ((id(*)(id,SEL))objc_msgSend)(cls, sel_registerName("sharedInstance"));
+    id rw = binder ? ((id(*)(id,SEL))objc_msgSend)(binder, sel_registerName("rootWindow")) : nil;
+    CGRect sb = [[UIScreen mainScreen] bounds];
+    CGFloat sc = [[UIScreen mainScreen] scale];
+    if (!(sc > 0)) sc = 3.0;
+    CGRect cb = ws.coordinateSpace.bounds;
+    CGRect f = (cb.size.width > 1 && cb.size.height > 1) ? cb : sb;
+    CLOG("[lc] bind binder=%p rootWindow=%p coordSpace=%p screen=%p scale=%f -> frame=%p", binder, rw, NSStringFromCGRect(cb), NSStringFromCGRect(sb), sc, NSStringFromCGRect(f));
+    if (!rw) return;
+    ((void(*)(id,SEL,id))objc_msgSend)(rw, sel_registerName("setWindowScene:"), ws);
+    ((void(*)(id,SEL,CGAffineTransform))objc_msgSend)(rw, sel_registerName("setTransform:"), CGAffineTransformMakeScale(1.0/sc, 1.0/sc));
+    ((void(*)(id,SEL,CGRect))objc_msgSend)(rw, sel_registerName("setFrame:"), f);
+    CLOG("[lc] bound SB rootWindow to our scene");
+}
+
+@interface SBLCSceneDelegate : UIResponder <UIWindowSceneDelegate> @end
+@implementation SBLCSceneDelegate
+- (void)scene:(UIScene*)scene willConnectToSession:(UISceneSession*)session options:(UISceneConnectionOptions*)opts {
+    CLOG("[lc] scene willConnect: %p", scene);
+    UIWindowScene* ws = (UIWindowScene*)scene;
+    if (getenv("SBHOST_MINIMAL")) {
+        UIWindow* w = [[UIWindow alloc] initWithWindowScene:ws];
+        w.frame = ws.coordinateSpace.bounds;
+        w.backgroundColor = nil;
+        [w makeKeyAndVisible];
+        CLOG("[min] made window %p frame=%p scene=%p act=%ld", w, NSStringFromCGRect(w.frame), ws, (long)ws.activationState);
+        return;
+    }
+    UIWindow* own = [[UIWindow alloc] initWithWindowScene:ws];
+    if (!g_ownWin) g_ownWin = own;
+    own.frame = ws.coordinateSpace.bounds;
+    own.backgroundColor = nil;
+    own.rootViewController = [UIViewController new];
+    [own makeKeyAndVisible];
+    CLOG("[own] made window %p frame=%p act=%ld", own, NSStringFromCGRect(own.frame), (long)ws.activationState);
+    for (int i = 1; i <= 8; i++) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(i * 0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            CLOG("[own] t=%d act=%ld hidden=%d winScene=%p", i, (long)ws.activationState, own.hidden, own.windowScene);
+        });
+    }
+    sblc_bind(ws);
+    // bind SB's own windows to our (active, composited) scene as soon as they exist
+    for (int i = 1; i <= 20; i++) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(i * 0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (g_homeWin) {
+                if (g_homeWin.windowScene != ws) {
+                    [g_homeWin setWindowScene:ws];
+                    CLOG("[bind] moved SB HomeScreen window to our scene");
+                }
+                g_homeWin.hidden = NO;
+                [g_homeWin makeKeyAndVisible];
+            }
+            sblc_bind(ws);
+        });
+    }
+}
+@end
+
+
+// ---------- control experiment: SB-free minimal app ----------
+@interface SBHAppDelegate : UIResponder <UIApplicationDelegate> @end
+@implementation SBHAppDelegate
+- (BOOL)application:(UIApplication*)app didFinishLaunchingWithOptions:(NSDictionary*)opts {
+    CLOG("[min] didFinishLaunching; scenes=%lu windows=%lu", (unsigned long)app.connectedScenes.count, (unsigned long)app.windows.count);
+    return YES;
+}
+- (void)applicationDidBecomeActive:(UIApplication*)app { CLOG("[min] didBecomeActive; scenes=%lu windows=%lu", (unsigned long)app.connectedScenes.count, (unsigned long)app.windows.count); }
+- (UISceneConfiguration*)application:(UIApplication*)app configurationForConnectingSceneSession:(UISceneSession*)s options:(UISceneConnectionOptions*)o {
+    UISceneConfiguration* c = [[UISceneConfiguration alloc] initWithName:@"min" sessionRole:s.role];
+    c.delegateClass = NSClassFromString(@"SBLCSceneDelegate");
+    CLOG("[min] configurationForConnectingSceneSession role=%p -> SBLCSceneDelegate", s.role);
+    return c;
+}
+@end
+
+// ---------- domain hook: satisfy com.apple.frontboard.system-service ----------
+static IMP o_domainForIdentifier;
+static id h_domainForIdentifier(id s, SEL c, id ident) {
+    id r = o_domainForIdentifier ? ((id(*)(id,SEL,id))o_domainForIdentifier)(s,c,ident) : nil;
+    CLOG("[domain] %p -> %p", ident, r);
+    if (!r) {
+        // synthesize a domain specification object so SB can proceed
+        Class spec = NSClassFromString(@"BSServiceDomainSpecification");
+        if (spec) { r = [spec new]; CLOG("[domain] synthesized %p", r); }
+    }
+    return r;
+}
+static void hookDomainForIdentifier(void) {
+    /* direct hook instead of scanning every class (the full scan crashes on iOS 27) */
+    const char* names[] = { "FBWorkspaceDomain", "FBSceneWorkspace", "FBWorkspace", NULL };
+    for (int i = 0; names[i]; i++) {
+        Class c = NSClassFromString([NSString stringWithUTF8String:names[i]]);
+        if (c) swizzleAny(c, "domainForIdentifier:", (IMP)h_domainForIdentifier, &o_domainForIdentifier);
+    }
+    WW("[domain] done\n");
+}
+
+
+// avoid fatal when the frontboard system-service endpoint is owned by the real daemon
+static IMP o_injectEndpoint;
+static void h_injectEndpoint(id s, SEL c) { CLOG("[stub] FBWorkspaceDomain injectEndpointToFBSWorkspace (skipped)"); }
+
+// iOS 27 device API: BSServiceConnectionEndpoint class-method factories.
+// IMPORTANT: do NOT return nil. +[_endpointForDomain:service:instance:] consumes the results of
+// these factories; nil makes it read garbage and SIGSEGV in Foundation. Call through instead.
+static IMP o_ep_service;
+static id h_ep_service(id s, SEL c, id name, BOOL oneshot, id svc, id inst) {
+    id r = o_ep_service ? ((id(*)(id,SEL,id,BOOL,id,id))o_ep_service)(s, c, name, oneshot, svc, inst) : nil;
+    CLOG("[ep] endpointForServiceName name=%p svc=%p -> %p", name, svc, r);
+    return r;
+}
+static IMP o_ep_mach;
+static id h_ep_mach(id s, SEL c, id mach, id svc, id inst) {
+    id r = o_ep_mach ? ((id(*)(id,SEL,id,id,id))o_ep_mach)(s, c, mach, svc, inst) : nil;
+    CLOG("[ep] endpointForMachName mach=%p svc=%p -> %p", mach, svc, r);
+    return r;
+}
+static IMP o_ep_sysmach;
+static id h_ep_sysmach(id s, SEL c, id mach, id svc, id inst) {
+    id r = o_ep_sysmach ? ((id(*)(id,SEL,id,id,id))o_ep_sysmach)(s, c, mach, svc, inst) : nil;
+    CLOG("[ep] endpointForSystemMachName mach=%p svc=%p -> %p", mach, svc, r);
+    return r;
+}
+static IMP o_wd_listen;
+static void h_wd_listen(id s, SEL c) {
+    CLOG("[ep] FBWorkspaceDomain startWorkspaceDomainListener -> calling through");
+    if (o_wd_listen) ((void(*)(id,SEL))o_wd_listen)(s, c);
+}
+static IMP o_ep_init;
+static id h_ep_init(id s, SEL c) {
+    // -[BSServiceConnectionEndpoint init] runs into a brk #0 assertion (BoardServices +0x614a4).
+    CLOG("[ep2] BSServiceConnectionEndpoint -init -> self (assert skipped)");
+    return s;
+}
+static IMP o_dstore;
+static IMP o_assert_acq, o_assert_acq2;
+static BOOL h_assert_acq(id s, SEL c, NSError** e) {
+    CLOG("[rbs] RBSAssertion -acquireWithError: -> YES (skipped)");
+    return YES;
+}
+static BOOL h_assert_acq2(id s, SEL c) {
+    CLOG("[rbs] RBSAssertion -acquire -> YES (skipped)");
+    return YES;
+}
+static id h_dstore(id cls, SEL c, id ident) {
+    // +[FBSApplicationDataStore storeForApplicationIdentity:] falls into its .cold assertion
+    // (FrontBoardServices +0x83a90) during workspace setup in our sandbox.
+    CLOG("[st2] FBSApplicationDataStore storeForApplicationIdentity: %p -> nil", ident);
+    if (o_dstore) { id r = ((id(*)(id,SEL,id))o_dstore)(cls, c, ident); if (r) return r; }
+    return nil;
+}
+static IMP o_wsc;
+static id h_wsc(id s, SEL c, id ep, id q, id cq, id ws) {
+    // -[FBSWorkspaceScenesClient initWithEndpoint:queue:calloutQueue:workspace:] asserts
+    // (FrontBoardServices +0x142fc -> .cold) because the frontboard system-service endpoint is
+    // not reachable from our sandbox. Skip the initialiser.
+    CLOG("[wsc] FBSWorkspaceScenesClient init endpoint=%p -> skip init", ep);
+    return s;
+}
+
+// BSServiceConnectionEndpoint: never fatal — synthesize an endpoint when the real daemon owns the service
+static IMP o_endpointForDSI;
+static id h_endpointForDSI(id cls, SEL c, id domain, id service, id instance) {
+    if (getenv("SBHOST_EPNIL")) { CLOG("[ep] _endpointForDomain -> nil (SBHOST_EPNIL)"); return nil; }
+    Class ec = NSClassFromString(@"BSServiceConnectionEndpoint");
+    id r = [[ec alloc] init];
+    CLOG("[ep] domain=%p service=%p instance=%p -> synthesized %p", domain, service, instance, r);
+    return r;
+}
+
+
+// inline code patch (works for Swift / non-ObjC functions): overwrite with `ret`
+static int sbh_code_patch_allowed(void) {
+#if TARGET_OS_SIMULATOR
+    return 1;
+#else
+    /* device: allowed only while a debugger is attached (CS_DEBUGGED); otherwise the kernel
+       kills us with CODESIGNING/Invalid Page. Opt out with SBHOST_NOPATCH=1. */
+    return getenv("SBHOST_NOPATCH") ? 0 : 1;
+#endif
+}
+static void* imageBaseNamed(const char* name) {
+    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+        const char* n = _dyld_get_image_name(i);
+        if (n && strstr(n, name)) return (void*)_dyld_get_image_header(i);
+    }
+    return NULL;
+}
+static void patchRetAt(void* base, uintptr_t off, const char* what) {    if (!sbh_code_patch_allowed()) { CLOG("[patch] %s skipped (device)", what); return; } if (!base) { CLOG("[patch] no base for %s", what); return; }
+    void* addr = (char*)base + off;
+    kern_return_t kr = vm_protect(mach_task_self(), (vm_address_t)addr, 4, false, VM_PROT_READ|VM_PROT_WRITE|VM_PROT_COPY);
+    if (kr != KERN_SUCCESS) { CLOG("[patch] vm_protect fail %d for %s", kr, what); return; }
+    *(uint32_t*)addr = 0xD65F03C0u; // ret
+    sys_icache_invalidate(addr, 4);
+    vm_protect(mach_task_self(), (vm_address_t)addr, 4, false, VM_PROT_READ|VM_PROT_EXECUTE);
+    uint32_t back = *(volatile uint32_t*)addr;
+    CLOG("[patch] %s patched (ret) @ %p readback=0x%08x %s", what, addr, back, back==0xD65F03C0u?"OK":"FAILED");
+}
+// return nil:  mov x0, #0 ; ret
+static void patchReturnNilAt(void* base, uintptr_t off, const char* what) {
+    if (!sbh_code_patch_allowed()) { CLOG("[patch] %s skipped (device)", what); return; }
+    if (!base) { CLOG("[patch] no base for %s", what); return; }
+    void* addr = (char*)base + off;
+    kern_return_t kr = vm_protect(mach_task_self(), (vm_address_t)addr, 8, false, VM_PROT_READ|VM_PROT_WRITE|VM_PROT_COPY);
+    if (kr != KERN_SUCCESS) { CLOG("[patch] vm_protect fail %d for %s", kr, what); return; }
+    ((uint32_t*)addr)[0] = 0xD2800000u; // mov x0, #0
+    ((uint32_t*)addr)[1] = 0xD65F03C0u; // ret
+    sys_icache_invalidate(addr, 8);
+    vm_protect(mach_task_self(), (vm_address_t)addr, 8, false, VM_PROT_READ|VM_PROT_EXECUTE);
+    uint32_t b0 = ((volatile uint32_t*)addr)[0];
+    CLOG("[patch] %s -> nil @ %p readback=0x%08x %s", what, addr, b0, b0==0xD2800000u?"OK":"FAILED");
+}
+
+// ---------- main: be SpringBoard ----------
+
+// ---- C-function hooks in the same style substrate/ellekit use: an absolute jump ----
+// (we never call the original for these, so no trampoline is required)
+static uint32_t a64_patch[4];
+
+
+static void a64_write_jump(void* at, void* dest) {
+    uint32_t code[4];
+    code[0] = 0x58000048u;          // ldr x8, #8
+    code[1] = 0xD61F0100u;          // br  x8
+    memcpy(&code[2], &dest, 8);
+    memcpy(at, code, 16);
+    sys_icache_invalidate(at, 16);
+}
+
+static int a64_is_pcrel(uint32_t in) {
+    if ((in & 0x9F000000u) == 0x90000000u) return 1;   // adrp
+    if ((in & 0x9F000000u) == 0x10000000u) return 1;   // adr
+    if ((in & 0x7C000000u) == 0x14000000u) return 1;   // b / bl
+    if ((in & 0x7E000000u) == 0x34000000u) return 1;   // cbz / cbnz
+    if ((in & 0x7E000000u) == 0x36000000u) return 1;   // tbz / tbnz
+    if ((in & 0xFF000000u) == 0x58000000u) return 1;   // ldr literal
+    if ((in & 0x3B000000u) == 0x18000000u) return 1;   // literal
+    return 0;
+}
+
+#define SBH_TRAMPS 24
+static const char* g_tramp_name[SBH_TRAMPS];
+static void*       g_tramp_addr[SBH_TRAMPS];
+static int         g_tramp_n = 0;
+
+static void* trampFor(const char* name) {
+    for (int i = 0; i < g_tramp_n; i++) if (!strcmp(g_tramp_name[i], name)) return g_tramp_addr[i];
+    return NULL;
+}
+
+static void* hookCFunc(const char* name, void* replacement) {
+    if (!sbh_code_patch_allowed()) { WW("[hook] skipped\n"); return NULL; }
+    void* target = dlsym(RTLD_DEFAULT, name);
+    if (!target) { WW("[hook] dlsym miss\n"); return NULL; }
+    kern_return_t kr = vm_protect(mach_task_self(), (vm_address_t)target, 16, false,
+                                  VM_PROT_READ|VM_PROT_WRITE|VM_PROT_COPY);
+    if (kr != KERN_SUCCESS) { WW("[hook] vm_protect FAIL\n"); return NULL; }
+    memcpy(a64_patch, target, 16);
+    a64_write_jump(target, replacement);
+    uint32_t rb = ((volatile uint32_t*)target)[0];
+    {
+        char msg[160]; int n = 0;
+        const char* p = "[hook] ok rb=";
+        while (*p) msg[n++] = *p++;
+        for (int sh = 28; sh >= 0; sh -= 4) msg[n++] = "0123456789abcdef"[(rb >> sh) & 0xF];
+        msg[n++] = '\n'; msg[n] = 0;
+        WW(msg);
+    }
+    return target;
+}
+
+// Same hook, but also build a trampoline so the replacement can call the original.
+static void* hookCFuncTramp(const char* name, void* replacement) {
+    void* target = hookCFunc(name, replacement);   // saves the original 16 bytes in a64_patch
+    if (!target) return NULL;
+    uint32_t saved[4]; memcpy(saved, a64_patch, 16);
+    for (int i = 0; i < 4; i++) {
+        if (a64_is_pcrel(saved[i])) {
+            WW("[hook] pcrel; trampoline skipped\n");
+            return NULL;
+        }
+    }
+    vm_address_t page = 0;
+    kern_return_t k1 = vm_allocate(mach_task_self(), &page, 0x4000, VM_FLAGS_ANYWHERE);
+    if (k1 != KERN_SUCCESS || !page) { WW("[hook] vm_allocate FAIL\n"); return NULL; }
+    memcpy((void*)page, saved, 16);
+    void* cont = (void*)((uintptr_t)target + 16);
+    a64_write_jump((void*)(page + 16), cont);
+    kern_return_t k2 = vm_protect(mach_task_self(), page, 0x4000, false,
+                                  VM_PROT_READ|VM_PROT_EXECUTE);
+    if (k2 != KERN_SUCCESS) { WW("[hook] vm_protect exec FAIL\n"); return NULL; }
+    sys_icache_invalidate((void*)page, 32);
+    if (g_tramp_n < SBH_TRAMPS) {
+        g_tramp_name[g_tramp_n] = strdup(name);
+        g_tramp_addr[g_tramp_n] = (void*)page;
+        g_tramp_n++;
+        WW("[hook] trampoline ok\n");
+    }
+    return (void*)page;
+}
+@interface SBHFakeTask : NSObject
+@end
+@implementation SBHFakeTask
+- (BOOL)hasEntitlement:(id)e {
+    if (![e isKindOfClass:[NSString class]]) return NO;
+    return [e isEqualToString:@"platform-application"] || [e isEqualToString:@"get-task-allow"];
+}
+- (id)copyValueForEntitlement:(id)e {
+    if (![e isKindOfClass:[NSString class]]) return nil;
+    if ([e isEqualToString:@"platform-application"] || [e isEqualToString:@"get-task-allow"]) return @YES;
+    return nil;
+}
+- (id)valueForEntitlement:(id)e { return [self copyValueForEntitlement:e]; }
+- (id)entitlements { return @{@"platform-application": @YES, @"get-task-allow": @YES}; }
+- (BOOL)hasEntitlement:(id)e value:(id*)out {
+    id v = [self copyValueForEntitlement:e]; if (out) *out = v; return v != nil;
+}
+@end
+static id g_fakeTask;
+static id sbh_BSSecTask_current(id self, SEL _cmd) {
+    if (!g_fakeTask) g_fakeTask = [SBHFakeTask new];
+    return g_fakeTask;
+}
+static void install_bssec_fake(void) {
+    Class c = NSClassFromString(@"BSSecTask");
+    if (!c) { CLOG("[swz] BSSecTask missing"); return; }
+    swizzleCls(c, "secTaskForCurrentProcess", (IMP)sbh_BSSecTask_current, NULL);
+    swizzleCls(c, "taskForCurrentProcess", (IMP)sbh_BSSecTask_current, NULL);
+}
+static sigjmp_buf g_skip_abort;
+static void sbh_abort_jumper(int sig, siginfo_t* si, void* uc) { siglongjmp(g_skip_abort, 1); }
+// Patch SpringBoard's SBStaticInitializer the moment the image is mapped (before its
+// initializers run).  Works because CS_DEBUGGED lets us touch our own pages.
+
+extern kern_return_t mach_vm_allocate(vm_map_t, mach_vm_address_t*, mach_vm_size_t, int);
+extern kern_return_t mach_vm_remap(vm_map_t, mach_vm_address_t*, mach_vm_size_t, mach_vm_offset_t, int,
+                                   vm_map_t, mach_vm_address_t, boolean_t, vm_prot_t*, vm_prot_t*, vm_inherit_t);
+
+
+// ---------------------------------------------------------------------------
+// JIT-less hooking: hardware breakpoint + exception port.
+// No page is ever modified, so the kernel's page protection is irrelevant.
+// (technique from ellekit's ElleKitJITLessHook.m)
+// ---------------------------------------------------------------------------
+#include <ptrauth.h>
+#include "mach_excServer.h"
+#include "mach_excServer.c"
+
+struct sbh_hook { uint64_t target; uint64_t replacement; };
+#define SBH_MAXHOOKS 4
+static struct sbh_hook g_hooks[SBH_MAXHOOKS];
+static int g_hook_count = 0;
+static mach_port_t g_exc_port = MACH_PORT_NULL;
+
+struct sbh_arm_dbg64 { uint64_t bvr[16], bcr[16], wvr[16], wcr[16], mdscr_el1; };
+#define SBH_ARM_DEBUG_STATE64 15
+#define SBH_ARM_DEBUG_STATE64_COUNT ((mach_msg_type_number_t)(sizeof(struct sbh_arm_dbg64)/sizeof(uint32_t)))
+static struct sbh_arm_dbg64 g_dbg;
+
+kern_return_t catch_mach_exception_raise(mach_port_t p, mach_port_t th, mach_port_t tk,
+        exception_type_t e, mach_exception_data_t c, mach_msg_type_number_t n) { return KERN_FAILURE; }
+
+kern_return_t catch_mach_exception_raise_state_identity(mach_port_t p, mach_port_t th, mach_port_t tk,
+        exception_type_t e, mach_exception_data_t c, mach_msg_type_number_t n, int* f,
+        thread_state_t os, mach_msg_type_number_t osc, thread_state_t ns, mach_msg_type_number_t* nsc) { return KERN_FAILURE; }
+
+kern_return_t catch_mach_exception_raise_state(mach_port_t p, exception_type_t e,
+        const mach_exception_data_t c, mach_msg_type_number_t n, int* flavor,
+        const thread_state_t old_state, mach_msg_type_number_t old_cnt,
+        thread_state_t new_state, mach_msg_type_number_t* new_cnt) {
+    arm_thread_state64_t* old = (arm_thread_state64_t*)old_state;
+    arm_thread_state64_t* neu = (arm_thread_state64_t*)new_state;
+    uint64_t pc = arm_thread_state64_get_pc(*old);
+    for (int i = 0; i < g_hook_count; i++) {
+        if (g_hooks[i].target == pc) {
+            *neu = *old;
+            *new_cnt = old_cnt;
+            arm_thread_state64_set_pc_fptr(*neu, (void*)g_hooks[i].replacement);
+            return KERN_SUCCESS;
+        }
+    }
+    // Not one of our targets. Before this fix we returned KERN_FAILURE, and because we have taken
+    // ownership of EXC_MASK_BREAKPOINT the kernel simply re-delivered it -> the thread looked
+    // "parked" forever on SpringBoard's `brk #0` assertion traps. Skip the trap instead, which is
+    // exactly the "ignore assertions" behaviour we want for SpringBoard-in-process.
+    {
+        uint32_t insn = *(volatile uint32_t*)(uintptr_t)pc;
+        if ((insn & 0xFFE0001Fu) == 0xD4200000u) {   // BRK #imm16
+            *neu = *old;
+            *new_cnt = old_cnt;
+            // Do NOT fall through: the `brk` is very often the last thing in a function (or in a
+            // fatal/assert path), so PC+4 lands in padding/data and the CPU then "executes" string
+            // bytes, which is exactly the garbage PC we observed. Return from the trap instead
+            // (PC = LR), which is the correct "ignore this fatal" semantics.
+            uint64_t lr = arm_thread_state64_get_lr(*old);
+            uint64_t npc = 0;
+            // Prefer returning to LR when it points at real code. Scanning forward for a `ret` can
+            // land in the NEXT function (these traps sit at the very end of *_fail() functions) and
+            // that is what kept the thread pinned on the trap.
+            char tmp[128];
+            sbh_img_of((uintptr_t)lr, tmp, sizeof(tmp));
+            if (lr && lr != pc && tmp[0] != '0') npc = lr;
+            if (!npc) {
+                npc = (pc + 4);
+            }
+            arm_thread_state64_set_pc_fptr(*neu, (void*)npc);
+            return KERN_SUCCESS;
+        }
+    }
+    return KERN_FAILURE;
+}
+
+static void* sbh_arm_loop(void* a) {
+    (void)a;
+    // Hardware breakpoints are per-thread; threads created after the initial arming never get them,
+    // and that is exactly where SpringBoard's FrontBoardServices asserts run. Re-arm continuously.
+    for (int i = 0; i < 6000; i++) { sbh_apply_debug_state(); usleep(1500); }
+    return NULL;
+}
+static void* sbh_exc_thread(void* arg);
+static void sbh_install_exc_port(void) {
+    if (g_exc_port != MACH_PORT_NULL) return;
+    if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &g_exc_port) != KERN_SUCCESS) return;
+    mach_port_insert_right(mach_task_self(), g_exc_port, g_exc_port, MACH_MSG_TYPE_MAKE_SEND);
+    kern_return_t er = task_set_exception_ports(mach_task_self(), EXC_MASK_BREAKPOINT, g_exc_port,
+                             EXCEPTION_STATE | MACH_EXCEPTION_CODES, ARM_THREAD_STATE64);
+    { char b[96]; int n=snprintf(b,sizeof(b),"[exc] port installed kr=%d\n", er); write(2,b,n); WW(b); }
+    pthread_t t; pthread_create(&t, NULL, sbh_exc_thread, NULL);
+}
+static void start_arm_loop(void) {
+    pthread_t t; pthread_create(&t, NULL, sbh_arm_loop, NULL); pthread_detach(t);
+    CLOG("[jitless] arm loop started");
+}
+
+static void* sbh_exc_thread(void* arg) {
+    (void)arg;
+    mach_msg_server(mach_exc_server, 8192,
+                    g_exc_port, MACH_MSG_OPTION_NONE);
+    return NULL;
+}
+
+static void sbh_apply_debug_state(void) {
+    thread_act_array_t ths = NULL; mach_msg_type_number_t cnt = 0;
+    if (task_threads(mach_task_self(), &ths, &cnt) != KERN_SUCCESS) return;
+    for (unsigned i = 0; i < cnt; i++)
+        thread_set_state(ths[i], SBH_ARM_DEBUG_STATE64, (thread_state_t)&g_dbg, SBH_ARM_DEBUG_STATE64_COUNT);
+}
+
+static void sbh_jitless_hook(void* target, void* replacement) {
+    if (g_hook_count >= SBH_MAXHOOKS || !target) return;
+    if (g_exc_port == MACH_PORT_NULL) {
+        if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &g_exc_port) != KERN_SUCCESS)
+            { WW("[jitless] port alloc failed\n"); return; }
+        mach_port_insert_right(mach_task_self(), g_exc_port, g_exc_port, MACH_MSG_TYPE_MAKE_SEND);
+        kern_return_t er = task_set_exception_ports(mach_task_self(), EXC_MASK_BREAKPOINT, g_exc_port,
+                                 EXCEPTION_STATE | MACH_EXCEPTION_CODES, ARM_THREAD_STATE64);
+        char b[96]; int bn = snprintf(b, sizeof(b), "[jitless] exception port set kr=%d\n", er);
+        write(2, b, bn); WW(b);
+        pthread_t t; pthread_create(&t, NULL, sbh_exc_thread, NULL);
+    }
+    g_hooks[g_hook_count].target = (uint64_t)target;
+    g_hooks[g_hook_count].replacement = (uint64_t)replacement;
+    g_dbg.bvr[g_hook_count] = (uint64_t)target;
+    g_dbg.bcr[g_hook_count] = 0x1e5;
+    g_hook_count++;
+    sbh_apply_debug_state();
+    char b2[128]; int b2n = snprintf(b2, sizeof(b2), "[jitless] hook %d target=%p -> %p\n",
+                                     g_hook_count, target, replacement);
+    write(2, b2, b2n); WW(b2);
+}
+
+static int sbh_probe_sbmain(int argc, char** argv, char** envp) {
+    WW("[probe] SBSystemAppMain entered (hook) -- returning\n");
+    return 0;
+}
+static void sbh_skip_sb_init(void) { /* empty: LR still holds dyld's return address */ }
+
+static void sbh_patch_springboard_image(const struct mach_header* mh, intptr_t slide) {
+    Dl_info di; memset(&di, 0, sizeof(di));
+    if (!dladdr((const void*)mh, &di) || !di.dli_fname) return;
+    const char* p = strrchr(di.dli_fname, '/');
+    const char* base = p ? p + 1 : di.dli_fname;
+    if (strcmp(base, "SpringBoard") != 0) return;
+    /* JIT-less hook of the initialiser entry: no memory is modified at all */
+    sbh_jitless_hook((void*)((uintptr_t)mh + 0x938e24), (void*)sbh_skip_sb_init);
+
+}
+static void sbh_prog(const char* fmt, ...);
+static void sbh_prog(const char* fmt, ...) {
+    char buf[512];
+    va_list ap; va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n <= 0) return;
+    write(2, "[SBHOST] ", 9); write(2, buf, n);
+    static int fd = -1;
+    if (fd < 0) {
+        char p[512];
+        snprintf(p, sizeof(p), "%s/progress.txt", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
+        fd = open(p, O_WRONLY|O_CREAT|O_APPEND, 0644);
+    }
+    if (fd >= 0) write(fd, buf, n);
+}
+
+static bool sbh_os_variant_has_internal_content(const char* subsystem) { return true; }
+static void sbh_die(const char* what) {
+    sbh_prog("[prog] %s called\n", what);
+    write(2, "[SBHOST] ", 9); write(2, what, strlen(what)); write(2, " called\n", 8);
+    void* bt[40]; int f = backtrace(bt, 40);
+    for (int i = 0; i < f && i < 20; i++) {
+        Dl_info di; memset(&di, 0, sizeof(di));
+        const char* img = "?";
+        if (dladdr(bt[i], &di) && di.dli_fname) { const char* p = strrchr(di.dli_fname, '/'); img = p ? p+1 : di.dli_fname; }
+        char buf[192];
+        int m = snprintf(buf, sizeof(buf), "[SBHOST]   bt %2d %-26s %s %p\n", i, img, di.dli_sname ? di.dli_sname : "-", bt[i]);
+        write(2, buf, m); sbh_prog("%s", buf);
+    }
+    _exit(0);
+}
+static void sbh_abort(void) { sbh_die("abort"); }
+static void sbh__exit(int c) { sbh_die("_exit"); }
+static void sbh_assert_rtn(const char* fn, const char* file, int line, const char* msg) {
+    WW("[assert] ignored\n");
+    return;   /* return instead of aborting: lets SpringBoard finish its initializers */
+}
+// SpringBoard's static initializers can call exit() when a precondition fails; log the caller.
+static void sbh_exit(int code) {
+    char buf[192];
+    int n = snprintf(buf, sizeof(buf), "[SBHOST] exit(%d) called\n", code);
+    write(2, buf, n);
+    void* bt[40]; int f = backtrace(bt, 40);
+    for (int i = 0; i < f && i < 20; i++) {
+        Dl_info di; memset(&di, 0, sizeof(di));
+        const char* img = "?";
+        if (dladdr(bt[i], &di) && di.dli_fname) { const char* p = strrchr(di.dli_fname, '/'); img = p ? p+1 : di.dli_fname; }
+        int m = snprintf(buf, sizeof(buf), "[SBHOST]   exitbt %2d %-26s %s %p\n", i, img,
+                         di.dli_sname ? di.dli_sname : "-", bt[i]);
+        write(2, buf, m);
+    }
+    _exit(code);
+}
+// SpringBoard's SBStaticInitializer asserts `platformBinary`; a stock app is not one.
+static bool sbh_SecTaskGetPlatformBinary(void* task) { return true; }
+// SpringBoardHome's SBStaticInitializer asserts `platformBinary`, which is derived from the
+// "platform-application" entitlement. Our device build is signed with an empty entitlement set,
+// so answer directly. (Unknown keys return NULL — identical to the current 1/12 state.)
+static CFTypeRef (*g_orig_SecTaskCopyValueForEntitlement)(void*, CFStringRef, CFErrorRef*);
+
+// ---- dyld __DATA,__interpose: works with chained fixups, no code patching (device-safe) ----
+extern int csops(int, unsigned int, void*, size_t);
+extern void __assert_rtn(const char*, const char*, int, const char*);
+static void (*g_real_assert_rtn)(const char*, const char*, int, const char*);
+static int g_in_assert;
+extern int getpid(void);
+extern void abort(void);
+static void (*g_real_abort)(void);
+static volatile int g_in_abort;
+static void sbh_i_abort(void) {
+    /* returning from abort() lets __assert_rtn's caller continue past the assertion */
+    WW("[SBHOST] abort ignored\n");
+    g_in_abort++;
+    if (g_in_abort > 8 && g_real_abort) g_real_abort();
+}
+static int (*g_real_getpid)(void);
+static int sbh_i_getpid(void) { WW("[interpose] getpid called\n"); return g_real_getpid ? g_real_getpid() : 1; }
+static void sbh_i_assert_rtn(const char* fn, const char* file, int line, const char* msg) {
+    /* do not die: let the caller continue past the assertion when we are the ones being asserted */
+    g_in_assert++;
+    write(2, "[SBHOST] assert ignored\n", 25);
+    if (g_in_assert > 4 && g_real_assert_rtn) { g_real_assert_rtn(fn, file, line, msg); }
+    g_in_assert--;
+    return;
+}
+extern int csops_audittoken(int, unsigned int, void*, size_t, void*);
+typedef struct { const void* replacement; const void* replacee; } sbh_interpose_t;
+static void sbh_fakefs_init(void);
+static int sbh_fs_openat(int, const char*, int, ...);
+static int sbh_fs_faccessat(int, const char*, int, int);
+static int sbh_fs_fstatat(int, const char*, struct stat*, int);
+static int sbh_fs_statfs(const char*, struct statfs*);
+static ssize_t sbh_fs_readlinkat(int, const char*, char*, size_t);
+static DIR* sbh_fs_opendir(const char*);
+static int sbh_fs_mkdir(const char*, mode_t);
+static int sbh_fs_unlinkat(int, const char*, int);
+static int sbh_fs_renameat(int, const char*, int, const char*);
+
+
+// Every new thread must get the HW breakpoints before it runs user code, otherwise JIT-less hooks
+// silently do not fire on dispatch worker threads (which is where SpringBoard's asserts happen).
+struct sbh_pc_arg { void* (*fn)(void*); void* arg; };
+static int (*g_real_pthread_create)(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*);
+// The FrontBoardServices assert runs inside a dispatch_sync'd block on a worker thread, which never
+// has our HW breakpoints. Running the block inline on the caller's thread makes our hooks apply.
+extern void dispatch_sync(dispatch_queue_t, dispatch_block_t);
+static void (*g_real_dispatch_sync)(dispatch_queue_t, dispatch_block_t);
+static void sbh_i_dispatch_sync(dispatch_queue_t q, dispatch_block_t b) {
+    if (getenv("SBHOST_SYNCINLINE")) {
+        CLOG("[sy] dispatch_sync inline");
+        b();
+        return;
+    }
+    if (g_real_dispatch_sync && (void*)g_real_dispatch_sync != (void*)sbh_i_dispatch_sync) g_real_dispatch_sync(q, b);
+    else b();
+}
+extern void dispatch_async(dispatch_queue_t, dispatch_block_t);
+static void (*g_real_dispatch_async)(dispatch_queue_t, dispatch_block_t);
+static void sbh_i_dispatch_async(dispatch_queue_t q, dispatch_block_t b) {
+    if (getenv("SBHOST_ASYNCLINEL")) { CLOG("[sy] dispatch_async inline"); b(); return; }
+    if (g_real_dispatch_async && (void*)g_real_dispatch_async != (void*)sbh_i_dispatch_async) g_real_dispatch_async(q, b);
+    else b();
+}static void* sbh_pc_tramp(void* p) {
+    sbh_apply_debug_state();
+    struct sbh_pc_arg* a = (struct sbh_pc_arg*)p;
+    void* (*fn)(void*) = a->fn; void* arg = a->arg; free(a);
+    return fn(arg);
+}
+static int sbh_i_pthread_create(pthread_t* t, const pthread_attr_t* at, void* (*fn)(void*), void* arg) {
+    CLOG("[pc] pthread_create fn=%p hooks=%d", (void*)fn, g_hook_count);
+    struct sbh_pc_arg* a = (struct sbh_pc_arg*)malloc(sizeof(*a));
+    a->fn = fn; a->arg = arg;
+    if (g_real_pthread_create && (void*)g_real_pthread_create != (void*)sbh_i_pthread_create)
+        return g_real_pthread_create(t, at, sbh_pc_tramp, a);
+    return pthread_create(t, at, sbh_pc_tramp, a);
+}
+
+static int (*g_real_csops)(int, unsigned int, void*, size_t);
+static int sbh_i_csops(int pid, unsigned int ops, void* addr, size_t size) {
+    int r;
+    if (g_real_csops && (void*)g_real_csops != (void*)sbh_i_csops)
+        r = g_real_csops(pid, ops, addr, size);
+    else
+        r = (int)syscall(169 /*SYS_csops*/, pid, ops, addr, size);
+    if (ops == 0 /*CS_OPS_STATUS*/ && addr && size >= 4) *(uint32_t*)addr |= 0x04000000u | 1u;
+    return r;
+}
+static int (*g_real_csops_at)(int, unsigned int, void*, size_t, void*);
+static int sbh_i_csops_at(int pid, unsigned int ops, void* addr, size_t size, void* tok) {
+    int r;
+    if (g_real_csops_at && (void*)g_real_csops_at != (void*)sbh_i_csops_at)
+        r = g_real_csops_at(pid, ops, addr, size, tok);
+    else
+        r = (int)syscall(170 /*SYS_csops_audittoken*/, pid, ops, addr, size, tok);
+    if (ops == 0 && addr && size >= 4) *(uint32_t*)addr |= 0x04000000u | 1u;
+    return r;
+}
+static CFTypeRef (*g_real_SecTaskCopyValueForEntitlement)(void*, CFStringRef, CFErrorRef*);
+static CFTypeRef sbh_i_SecTaskCopyValueForEntitlement(void* t, CFStringRef e, CFErrorRef* err) {
+    if (e && CFGetTypeID(e) == CFStringGetTypeID()) {
+        if (getenv("SBHOST_ENTALL")) {
+            CLOG("[ent] %@ -> true (all)", e);
+            return kCFBooleanTrue;
+        }
+        if (CFEqual(e, CFSTR("platform-application"))) return kCFBooleanTrue;
+        if (CFEqual(e, CFSTR("get-task-allow")))       return kCFBooleanTrue;
+    }
+    return g_real_SecTaskCopyValueForEntitlement ? g_real_SecTaskCopyValueForEntitlement(t, e, err) : NULL;
+}
+__attribute__((constructor(101))) static void sbh_probe_names(void) {
+    const char* names[] = {"csops","_csops","__csops","csops_audittoken","_csops_audittoken",
+                           "abort","__assert_rtn","getpid","SecTaskGetPlatformBinary",
+                           "proc_pidinfo","proc_pidpath", NULL};
+    for (int i = 0; names[i]; i++) {
+        void* d = dlsym(RTLD_DEFAULT, names[i]);
+        char b[128];
+        int n = snprintf(b, sizeof(b), "[probe] %s -> %p\n", names[i], d);
+        write(2, b, n);
+    }
+}
+__attribute__((constructor(101))) static void sbh_resolve_reals(void) {
+    g_real_csops    = (int(*)(int,unsigned int,void*,size_t))dlsym(RTLD_NEXT, "csops");
+    g_real_csops_at = (int(*)(int,unsigned int,void*,size_t,void*))dlsym(RTLD_NEXT, "csops_audittoken");
+    g_real_SecTaskCopyValueForEntitlement = (CFTypeRef(*)(void*,CFStringRef,CFErrorRef*))dlsym(RTLD_NEXT, "SecTaskCopyValueForEntitlement");
+    g_real_pthread_create = (int(*)(pthread_t*,const pthread_attr_t*,void*(*)(void*),void*))dlsym(RTLD_NEXT, "pthread_create");
+    g_real_dispatch_sync = (void(*)(dispatch_queue_t,dispatch_block_t))dlsym(RTLD_NEXT, "dispatch_sync");
+    g_real_dispatch_async = (void(*)(dispatch_queue_t,dispatch_block_t))dlsym(RTLD_NEXT, "dispatch_async");
+}
+static const sbh_interpose_t sbh_interposes[] __attribute__((used))
+__attribute__((section("__DATA,__interpose"))) = {
+    { (const void*)sbh_i_csops,                         (const void*)csops },
+    { (const void*)sbh_i_csops_at,                      (const void*)csops_audittoken },
+    { (const void*)sbh_i_SecTaskCopyValueForEntitlement,(const void*)SecTaskCopyValueForEntitlement },
+    { (const void*)sbh_i_assert_rtn,                    (const void*)__assert_rtn },
+    { (const void*)sbh_fs_openat,                       (const void*)openat },
+    { (const void*)sbh_fs_faccessat,                    (const void*)faccessat },
+    { (const void*)sbh_fs_fstatat,                      (const void*)fstatat },
+    { (const void*)sbh_fs_statfs,                       (const void*)statfs },
+    { (const void*)sbh_fs_readlinkat,                   (const void*)readlinkat },
+    { (const void*)sbh_fs_opendir,                      (const void*)opendir },
+    { (const void*)sbh_fs_mkdir,                        (const void*)mkdir },
+    { (const void*)sbh_fs_unlinkat,                     (const void*)unlinkat },
+    { (const void*)sbh_fs_renameat,                     (const void*)renameat },
+    { (const void*)sbh_i_getpid,                        (const void*)getpid },
+    { (const void*)sbh_i_abort,                         (const void*)abort },
+    { (const void*)sbh_i_pthread_create,                (const void*)pthread_create },
+};
+// csops(CS_OPS_STATUS) -> pretend CS_PLATFORM_BINARY
+#define SBH_CS_OPS_STATUS 0u
+#define SBH_CS_PLATFORM_BINARY 0x00000400u
+static int (*g_orig_csops)(int, unsigned int, void*, unsigned long);
+static int sbh_csops(int pid, unsigned int ops, void* addr, unsigned long size) {
+    static int logged = 0; if (!logged) { logged = 1; CLOG("[csops] sbh_csops called! ops=%u size=%lu", ops, size); }
+    int r = g_orig_csops ? g_orig_csops(pid, ops, addr, size) : -1;
+    if (ops == SBH_CS_OPS_STATUS && addr && size >= 4) *(uint32_t*)addr |= SBH_CS_PLATFORM_BINARY;
+    return r;
+}
+static int (*g_orig_csops_audittoken)(int, unsigned int, void*, unsigned long, void*);
+static int sbh_csops_audittoken(int pid, unsigned int ops, void* addr, unsigned long size, void* tok) {
+    static int logged = 0; if (!logged) { logged = 1; CLOG("[csops] sbh_csops_audittoken called! ops=%u size=%lu", ops, size); }
+    int r = g_orig_csops_audittoken ? g_orig_csops_audittoken(pid, ops, addr, size, tok) : -1;
+    if (ops == SBH_CS_OPS_STATUS && addr && size >= 4) *(uint32_t*)addr |= SBH_CS_PLATFORM_BINARY;
+    return r;
+}
+static int (*g_orig_proc_pidinfo)(int, int, uint64_t, void*, int);
+static const char* sbh_proc_pidpath(int pid, void* buf, uint32_t size);
+static int (*g_orig_BSSelfTaskHasEntitlement)(CFStringRef);
+static int sbh_BSSelfTaskHasEntitlement(CFStringRef e) {
+    if (e && CFGetTypeID(e) == CFStringGetTypeID()) {
+        if (CFEqual(e, CFSTR("platform-application"))) return 1;
+        if (CFEqual(e, CFSTR("get-task-allow")))       return 1;
+    }
+    return g_orig_BSSelfTaskHasEntitlement ? g_orig_BSSelfTaskHasEntitlement(e) : 0;
+}
+static int (*g_orig_BSSelfTaskHasEntitlementValue)(CFStringRef, void*);
+static int sbh_BSSelfTaskHasEntitlementValue(CFStringRef e, void* out) {
+    if (e && CFGetTypeID(e) == CFStringGetTypeID() && CFEqual(e, CFSTR("platform-application"))) return 1;
+    return g_orig_BSSelfTaskHasEntitlementValue ? g_orig_BSSelfTaskHasEntitlementValue(e, out) : 0;
+}
+typedef CFTypeRef (*SecTaskCopyValueForEntitlement_t)(void*, CFStringRef, CFErrorRef*);
+static CFTypeRef sbh_SecTaskCopyValueForEntitlement(void* task, CFStringRef ent, CFErrorRef* err) {
+    if (ent && CFGetTypeID(ent) == CFStringGetTypeID()) {
+        static int n = 0; if (n < 12) { n++; CLOG("[fhs] SecTask entitlement query: %p", ent); }
+        if (CFEqual(ent, CFSTR("platform-application"))) return kCFBooleanTrue;
+    }
+    if (g_orig_SecTaskCopyValueForEntitlement)
+        return g_orig_SecTaskCopyValueForEntitlement(task, ent, err);
+    SecTaskCopyValueForEntitlement_t orig =
+        (SecTaskCopyValueForEntitlement_t)trampFor("SecTaskCopyValueForEntitlement");
+    return orig ? orig(task, ent, err) : NULL;
+}
+static uint64_t sbh_IOHIDEventGetIntegerValueWithOptions(void* ev, uint32_t field, uint32_t opts) { return 0; }
+static uint64_t sbh_IOHIDEventGetIntegerValue(void* ev, uint32_t field) { return 0; }
+static int sbh_IOHIDEventGetType(void* ev) { return 0; }
+// The simulator cannot service a second HID event system client; creating/arming one faults
+// inside IOKit (__IOHIDEventSystemClientQueueCallback). Neutralise creation and callbacks.
+static void* sbh_IOHIDEventSystemClientQueueCallback(void* ctx, void* data, unsigned long size, int type, unsigned int gen) { return NULL; }
+static void* sbh_IOHIDEventSystemClientCreate(void* a) { return NULL; }
+static void* sbh_IOHIDEventSystemClientCreateWithType(void* a, int t, void* b) { return NULL; }
+static void  sbh_IOHIDEventSystemClientScheduleWithRunLoop(void* c, void* rl, void* mode) { }
+static void  sbh_IOHIDEventSystemClientRegisterEventCallback(void* c, void* cb, void* ctx) { }
+static void  sbh_IOHIDEventSystemClientUnscheduleWithRunLoop(void* c, void* rl, void* mode) { }
+// game-controller HID observer registration is irrelevant here and faults (SIGBUS) in our hosted app
+static void sbh_IOHIDManagerSetDeviceMatchingMultiple(void* mgr, void* matching) { }
+static void sbh_IOHIDManagerSetDeviceMatching(void* mgr, void* matching) { }
+static void sbh_os_unfair_lock_assert_owner(void) { }
+static void sbh_os_unfair_lock_assert_not_owner(void) { }
+
+static void install_springboardts_parity(void) {
+    CLOG("[hook] parity begin");
+    if (getenv("SBHOST_OSVARIANT")) hookCFunc("os_variant_has_internal_content", (void*)sbh_os_variant_has_internal_content);
+    hookCFunc("SecTaskGetPlatformBinary", (void*)sbh_SecTaskGetPlatformBinary);
+
+    /* assertions are neutralised via __DATA,__interpose (see sbh_i_assert_rtn) --
+       never by patching libsystem code in place: executing a modified system page is a
+       CODESIGNING kill on device. */
+
+    if (getenv("SBHOST_HIDHOOK")) {
+        hookCFunc("SecTaskCopyValueForEntitlement", (void*)sbh_SecTaskCopyValueForEntitlement);
+        hookCFunc("IOHIDEventGetIntegerValueWithOptions", (void*)sbh_IOHIDEventGetIntegerValueWithOptions);
+        hookCFunc("IOHIDEventGetIntegerValue", (void*)sbh_IOHIDEventGetIntegerValue);
+        hookCFunc("__IOHIDEventSystemClientQueueCallback", (void*)sbh_IOHIDEventSystemClientQueueCallback);
+        hookCFunc("IOHIDEventSystemClientScheduleWithRunLoop", (void*)sbh_IOHIDEventSystemClientScheduleWithRunLoop);
+        hookCFunc("IOHIDEventSystemClientRegisterEventCallback", (void*)sbh_IOHIDEventSystemClientRegisterEventCallback);
+        hookCFunc("IOHIDEventSystemClientUnscheduleWithRunLoop", (void*)sbh_IOHIDEventSystemClientUnscheduleWithRunLoop);
+    }
+    if (getenv("SBHOST_EXITHOOK")) {
+        hookCFunc("exit", (void*)sbh_exit);
+        hookCFunc("abort", (void*)sbh_abort);
+        hookCFunc("_exit", (void*)sbh__exit);
+    }
+    CLOG("[hook] parity done");
+}
+
+// step 1: proper lock-screen disable (SpringBoardTS parity)
+static void set_springboard_defaults(void) {
+    NSUserDefaults* d = [[NSUserDefaults alloc] initWithSuiteName:@"com.apple.springboard"];
+    if (!d) { CLOG("[def] no defaults"); return; }
+    [d setBool:YES forKey:@"SBDontLockAfterCrash"];
+    [d setBool:YES forKey:@"SBDontLockEver"];
+    BOOL ok = [d synchronize];
+    CLOG("[def] SBDontLockEver=%d SBDontLockAfterCrash=%d sync=%d", [d boolForKey:@"SBDontLockEver"], [d boolForKey:@"SBDontLockAfterCrash"], ok);
+}
+
+
+// dump a backtrace from a signal handler (works even when no crash report is produced)
+static void sbh_crash_handler(int sig, siginfo_t* info, void* uap) {
+    char path[512];
+    const char* tmp = getenv("TMPDIR"); if (!tmp) tmp = "/tmp";
+    char cpath[512];
+    snprintf(cpath, sizeof(cpath), "%s/progress.txt", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
+    int fd = open(cpath, O_WRONLY|O_CREAT|O_APPEND, 0644);
+    char hdr[256];
+    int n1 = snprintf(hdr, sizeof(hdr), "\n=== SIGNAL %d addr=%p ===\n", sig, info ? info->si_addr : NULL);
+    if (fd >= 0) write(fd, hdr, n1);
+    write(2, "[SBHOST] ", 9); write(2, hdr, n1);
+    void* frames[80];
+    int n = backtrace(frames, 80);
+    for (int i = 0; i < n; i++) {
+        Dl_info di; memset(&di, 0, sizeof(di));
+        uintptr_t pc = (uintptr_t)frames[i];
+        const char* img = "?";
+        if (dladdr(frames[i], &di) && di.dli_fname) {
+            const char* p = strrchr(di.dli_fname, '/');
+            img = p ? p + 1 : di.dli_fname;
+        }
+        char line[256];
+        uintptr_t base = (uintptr_t)di.dli_fbase;
+        int m = snprintf(line, sizeof(line), "%2d  %-24s pc=%#llx  off=%#llx  sym=%s\n",
+                         i, img, (unsigned long long)pc,
+                         (unsigned long long)(base ? pc - base : 0),
+                         (di.dli_sname ? di.dli_sname : "-"));
+        if (fd >= 0) write(fd, line, m);
+        if (i < 16) { write(2, "[SBHOST] ", 9); write(2, line, m); }
+        if (img && strstr(img, "SpringBoard") && fd >= 0) {
+            uintptr_t start = pc > 96 ? pc - 96 : 0;
+            char db[1400]; int p2 = snprintf(db, sizeof(db), "DUMP %s %#llx ", img, (unsigned long long)start);
+            for (int k = 0; k < 400 && p2 < (int)sizeof(db)-8; k++)
+                p2 += snprintf(db + p2, sizeof(db) - p2, "%02x", *(unsigned char*)(start + k));
+            p2 += snprintf(db + p2, sizeof(db) - p2, "\n");
+            write(fd, db, p2);
+        }
+    }
+    if (fd >= 0) close(fd);
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+static void install_crash_handler(void) {
+    struct sigaction sa; memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = sbh_crash_handler; sa.sa_flags = SA_SIGINFO;
+    for (int sig = 1; sig < 32; sig++) {
+        if (sig == SIGKILL || sig == SIGSTOP) continue;
+        sigaction(sig, &sa, NULL);
+    }
+    CLOG("[crash] handlers installed");
+}
+
+// ---------------- a1 mode: normal UIKit scene, then host SpringBoard's home screen ----------------
+@interface SBA1SceneDelegate : UIResponder <UIWindowSceneDelegate>
+@property (nonatomic, strong) UIWindow* window;
+@end
+
+@implementation SBA1SceneDelegate
+- (void)scene:(UIScene*)scene willConnectToSession:(UISceneSession*)session options:(UISceneConnectionOptions*)opts {
+    CLOG("[a1] willConnect role=%@ sceneClass=%@", session.role, NSStringFromClass([scene class]));
+    if (![scene isKindOfClass:[UIWindowScene class]]) { CLOG("[a1] scene is not UIWindowScene"); return; }
+    UIWindowScene* ws = (UIWindowScene*)scene;
+    self.window = [[UIWindow alloc] initWithWindowScene:ws];
+    self.window.frame = ws.coordinateSpace.bounds;
+    self.window.backgroundColor = nil;
+    [self.window makeKeyAndVisible];
+    CLOG("[a1] window=%p frame=%p", self.window, NSStringFromCGRect(self.window.frame));
+
+    Class ic = NSClassFromString(@"SBIconController");
+    CLOG("[a1] SBIconController=%p", ic);
+    if (ic) {
+        SEL ss = sel_registerName("sharedInstance");
+        id home = [ic respondsToSelector:ss] ? ((id(*)(id,SEL))objc_msgSend)(ic, ss) : nil;
+        CLOG("[a1] SBIconController.sharedInstance=%p", home);
+        if (home) {
+            const char* sels[] = {"homeScreenViewController", "iconListView", "contentView", "view", NULL};
+            for (int i = 0; sels[i]; i++) {
+                SEL s2 = sel_registerName(sels[i]);
+                if ([home respondsToSelector:s2]) {
+                    id v = ((id(*)(id,SEL))objc_msgSend)(home, s2);
+                    CLOG("[a1] iconController -%s => %p (%s)", sels[i], v, v ? class_getName([v class]) : "-");
+                    if (v && [v isKindOfClass:[UIView class]] && !self.window.rootViewController) {
+                        UIViewController* vc = [[UIViewController alloc] init];
+                        vc.view.backgroundColor = [UIColor clearColor];
+                        [vc.view addSubview:(UIView*)v];
+                        self.window.rootViewController = vc;
+                        CLOG("[a1] attached %s", sels[i]);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    Class hs = NSClassFromString(@"SBHomeScreenViewController");
+    CLOG("[a1] SBHomeScreenViewController=%p", hs);
+}
+@end
+
+@interface SBA1AppDelegate : UIResponder <UIApplicationDelegate>
+@end
+
+@implementation SBA1AppDelegate
+- (BOOL)application:(UIApplication*)app didFinishLaunchingWithOptions:(NSDictionary*)o {
+    CLOG("[a1] didFinishLaunching appClass=%@", NSStringFromClass([app class]));
+    return YES;
+}
+- (UISceneConfiguration*)application:(UIApplication*)app configurationForConnectingSceneSession:(UISceneSession*)s options:(UISceneConnectionOptions*)o {
+    CLOG("[a1] configurationForConnecting role=%@", s.role);
+    UISceneConfiguration* c = [[UISceneConfiguration alloc] initWithName:@"Default Configuration" sessionRole:s.role];
+    c.delegateClass = [SBA1SceneDelegate class];
+    return c;
+}
+@end
+
+static void sbh_a1_run(int argc, char** argv) {
+    WW("[a1] UIApplicationMain with SBA1AppDelegate\n");
+    UIApplicationMain(argc, argv, nil, @"SBA1AppDelegate");
+}
+
+// a2: no scene, no UIApplicationMain. Plain UIWindow + SpringBoard's own views.
+static void sbh_a2_run(void) {
+    WW("[a2] step1: window\n");
+    UIWindow* w = [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 402, 874)];
+    UIViewController* root = [[UIViewController alloc] init];
+    root.view.backgroundColor = [UIColor colorWithRed:0.10 green:0.12 blue:0.20 alpha:1.0];
+    w.rootViewController = root;
+    [w makeKeyAndVisible];
+    CLOG("[a2] step1 done window=%p", w);
+
+    WW("[a2] step2: SBIconController full init\n");
+    Class icc = NSClassFromString(@"SBIconController");
+    id ic = nil;
+    if (icc) {
+        SEL initSel = sel_registerName("initWithApplicationController:applicationPlaceholderController:analyticsClient:iconRepository:lockScreenCoordinator:");
+        @try {
+            ic = ((id(*)(id,SEL,id,id,id,id,id))objc_msgSend)([icc alloc], initSel, nil, nil, nil, nil, nil);
+        } @catch (NSException* e) { CLOG("[a2] step2 init threw: %@", e.reason); }
+    }
+    CLOG("[a2] step2 done iconController=%p (%s)", ic, ic?class_getName([ic class]):"-");
+
+    id model = nil, folder = nil;
+    if (ic) {
+        @try { model = ((id(*)(id,SEL))objc_msgSend)(ic, sel_registerName("iconModel")); } @catch (NSException* e) {}
+        @try { folder = ((id(*)(id,SEL))objc_msgSend)(ic, sel_registerName("rootFolder")); } @catch (NSException* e) {}
+        CLOG("[a2] step2 model=%p (%s) folder=%p (%s)", model, model?class_getName([model class]):"-",
+             folder, folder?class_getName([folder class]):"-");
+        if (model && [model respondsToSelector:sel_registerName("icons")]) {
+            id arr = nil; @try { arr = ((id(*)(id,SEL))objc_msgSend)(model, sel_registerName("icons")); } @catch (NSException* e) {}
+            CLOG("[a2] step2 model.icons=%lu", (unsigned long)[arr count]);
+        }
+    }
+
+    WW("[a2] step3: SBRootFolderController\n");
+    Class rfc = NSClassFromString(@"SBRootFolderController");
+    id r = nil;
+    if (rfc) {
+        SEL is1 = sel_registerName("initWithFolder:");
+        if (folder && [rfc instancesRespondToSelector:is1]) {
+            @try { r = ((id(*)(id,SEL,id))objc_msgSend)([rfc alloc], is1, folder); CLOG("[a2] rfc initWithFolder"); } @catch (NSException* e) { CLOG("[a2] initWithFolder threw"); }
+        }
+        if (!r) { @try { r = ((id(*)(id,SEL))objc_msgSend)([rfc alloc], sel_registerName("init")); } @catch (NSException* e) {} }
+    }
+    CLOG("[a2] step3 done rfc=%p (%s)", r, r?class_getName([r class]):"-");
+
+    WW("[a2] step4: attach + layout + capture\n");
+    UIView* hv = nil;
+    if (r) { @try { hv = ((id(*)(id,SEL))objc_msgSend)(r, sel_registerName("view")); } @catch (NSException* e) {} }
+    if (!hv) {
+        Class hs = NSClassFromString(@"SBHomeScreenViewController");
+        if (hs) { @try { id hvc = ((id(*)(id,SEL))objc_msgSend)([hs alloc], sel_registerName("init"));
+                        hv = ((id(*)(id,SEL))objc_msgSend)(hvc, sel_registerName("view")); } @catch (NSException* e) {} }
+    }
+    CLOG("[a2] hostView=%p (%s)", hv, hv?class_getName([hv class]):"-");
+    if (hv) {
+        hv.frame = root.view.bounds;
+        hv.autoresizingMask = UIViewAutoresizingFlexibleWidth|UIViewAutoresizingFlexibleHeight;
+        [root.view addSubview:hv];
+        [hv setNeedsLayout]; [hv layoutIfNeeded];
+    }
+    [root.view setNeedsLayout]; [root.view layoutIfNeeded];
+    CLOG("[a2] root subviews=%lu", (unsigned long)root.view.subviews.count);
+    for (UIView* sv in root.view.subviews) {
+        CLOG("[a2] sub %s xy=%.0f,%.0f wh=%.0f,%.0f subviews=%lu", class_getName([sv class]),
+             sv.frame.origin.x, sv.frame.origin.y, sv.frame.size.width, sv.frame.size.height, (unsigned long)sv.subviews.count);
+        if (sv.layer) { NSString* f=[NSString stringWithFormat:@"a2-%s.png",class_getName([sv class])];
+                        capture_layer_to(sv.layer,f); CLOG("[a2] captured %s",(const char*)[f UTF8String]); }
+        for (UIView* s2 in sv.subviews) {
+            CLOG("[a2]  - %s xy=%.0f,%.0f wh=%.0f,%.0f subviews=%lu", class_getName([s2 class]),
+                 s2.frame.origin.x, s2.frame.origin.y, s2.frame.size.width, s2.frame.size.height, (unsigned long)s2.subviews.count);
+            if (s2.layer) { NSString* f=[NSString stringWithFormat:@"a2-%s.png",class_getName([s2 class])];
+                            capture_layer_to(s2.layer,f); CLOG("[a2] captured %s",(const char*)[f UTF8String]); }
+        }
+    }
+    if (hv && hv.layer) capture_layer_to(hv.layer, @"a2home.png");
+    CLOG("[a2] done");
+}
+
+// ---------------- JIT test/自前コード実行 ----------------
+#include <sys/mman.h>
+#include <ptrauth.h>
+typedef unsigned long long sbh_mv_addr_t;
+typedef unsigned long long sbh_mv_size_t;
+static int (*g_mv_allocate)(unsigned int, sbh_mv_addr_t*, sbh_mv_size_t, int) = NULL;
+static int (*g_mv_protect)(unsigned int, sbh_mv_addr_t, sbh_mv_size_t, int, int) = NULL;
+static int  (*g_jit_supported)(void) = NULL;
+static void (*g_jit_protect)(int)   = NULL;
+static int sbh_jit_test(void) {
+    if (!g_jit_supported) {
+        g_jit_supported = (int(*)(void))dlsym(RTLD_DEFAULT, "pthread_jit_write_protect_supported_np");
+        g_jit_protect   = (void(*)(int))dlsym(RTLD_DEFAULT, "pthread_jit_write_protect_np");
+    }
+    size_t pg = 0x4000;
+    {
+        uint32_t realSt = 0;
+        long kr0 = syscall(169 /*csops*/, getpid(), 0 /*CS_OPS_STATUS*/, &realSt, 4u);
+        CLOG("[jit] REAL csops status=%#x (rc=%ld) CS_DEBUGGED=%d CS_VALID=%d CS_PLATFORM=%d",
+             realSt, kr0, (realSt>>28)&1, realSt&1, (realSt>>26)&1);
+    }
+    uint8_t* p = (uint8_t*)mmap(NULL, pg, PROT_READ|PROT_WRITE|PROT_EXEC,
+                                MAP_PRIVATE|MAP_ANON|MAP_JIT, -1, 0);
+    if (p == MAP_FAILED) {
+        CLOG("[jit] mmap MAP_JIT failed errno=%d; trying mach_vm_allocate VM_FLAGS_MAP_JIT", errno);
+#if defined(__APPLE__)
+        if (!g_mv_allocate) {
+            g_mv_allocate = (int(*)(unsigned int,sbh_mv_addr_t*,sbh_mv_size_t,int))dlsym(RTLD_DEFAULT, "mach_vm_allocate");
+            g_mv_protect  = (int(*)(unsigned int,sbh_mv_addr_t,sbh_mv_size_t,int,int))dlsym(RTLD_DEFAULT, "mach_vm_protect");
+        }
+        CLOG("[jit] mach_vm syms alloc=%p protect=%p", g_mv_allocate, g_mv_protect);
+        sbh_mv_addr_t a = 0;
+        if (g_mv_allocate) {
+            int kr = g_mv_allocate(mach_task_self(), &a, pg, 0x1 /*ANYWHERE*/ | 0x8000 /*MAP_JIT*/);
+            CLOG("[jit] mach_vm_allocate(MAP_JIT) kr=%d addr=%#llx", kr, (unsigned long long)a);
+            if (kr != 0) { a = 0; kr = g_mv_allocate(mach_task_self(), &a, pg, 0x1); CLOG("[jit] mach_vm_allocate(plain) kr=%d addr=%#llx", kr, (unsigned long long)a); }
+            if (kr == 0 && g_mv_protect) {
+                int p1 = g_mv_protect(mach_task_self(), a, pg, 0, 0x1|0x2);
+                uint32_t code[] = { 0x52800540u, 0xD65F03C0u };
+                memcpy((void*)(uintptr_t)a, code, sizeof(code));
+                sys_icache_invalidate((void*)(uintptr_t)a, sizeof(code));
+                int p2 = g_mv_protect(mach_task_self(), a, pg, 0, 0x1|0x4);
+                CLOG("[jit] protect rw=%d rx=%d", p1, p2);
+                int rr = -1;
+                void* raw = (void*)(uintptr_t)a;
+                void* signed_fn = ptrauth_sign_unauthenticated(raw, ptrauth_key_function_pointer, 0);
+                CLOG("[jit] calling signed fn %p (raw %p)", signed_fn, raw);
+                @try { rr = ((int(*)(void))signed_fn)(); } @catch (NSException* e) { CLOG("[jit] threw"); }
+                CLOG("[jit] mach path called generated code -> %d (expect 42)", rr);
+            }
+        }
+#endif
+        return -1;
+    }
+    CLOG("[jit] mmap ok %p supported=%d protect=%p", p, g_jit_supported?g_jit_supported():-1, g_jit_protect);
+    if (g_jit_protect) g_jit_protect(0);
+    uint32_t code[] = { 0x52800540u, 0xD65F03C0u };   // mov w0,#42 ; ret
+    memcpy(p, code, sizeof(code));
+    sys_icache_invalidate(p, sizeof(code));
+    if (g_jit_protect) g_jit_protect(1);
+    int r = -1;
+    @try { r = ((int(*)(void))p)(); } @catch (NSException* e) { CLOG("[jit] call threw"); }
+    CLOG("[jit] called generated code -> %d (expect 42)", r);
+    return r;
+}
+
+// ---- iOS 26/27 universal JIT protocol (TXM/SPTM aware, driven by an external debugger) ----
+// The app executes `brk #0xf00d` with x16=1 (prepare region, x0=addr x1=len) or x16=0 (detach).
+// The attached debugger catches the brk, "blesses" every 0x4000 page (RSP `M<addr>,1:69`) and
+// resumes. See StikDebug/StikJIT Resources/universal.js + Sources/ScriptRunner.swift.
+__attribute__((noinline, optnone, naked))
+void sbh_jit26_prepare(void* addr, size_t len) {
+    __asm__ volatile(
+        "mov x16, #1\n"
+        "brk #0xf00d\n"
+        "ret\n");
+}
+__attribute__((noinline, optnone, naked))
+void sbh_jit26_detach(void) {
+    __asm__ volatile(
+        "mov x16, #0\n"
+        "brk #0xf00d\n"
+        "ret\n");
+}
+// x16=3: copy `len` (x2) bytes from the app's RW buffer (x1) into the blessed RX page (x0).
+// The debugger reads the source over the debug connection and writes it into the RX mapping.
+__attribute__((noinline, optnone, naked))
+void sbh_jit26_copy(void* dst, const void* src, size_t len) {
+    __asm__ volatile(
+        "mov x16, #3\n"
+        "brk #0xf00d\n"
+        "ret\n");
+}
+
+static int sbh_wait_csdebugged(int seconds) {
+    for (int i = 0; i < seconds * 20; i++) {
+        uint32_t st = 0;
+        syscall(169, getpid(), 0, &st, 4u);
+        if (st & (1u<<28)) return 1;      // CS_DEBUGGED
+        usleep(50000);
+    }
+    return 0;
+}
+
+static int g_jit26_no_write = 0;
+static int sbh_jit26_test(void) {
+    CLOG("[jit26] waiting for CS_DEBUGGED (debugger)");
+    int ok = sbh_wait_csdebugged(60);
+    CLOG("[jit26] CS_DEBUGGED=%d", ok);
+    if (!ok) return -1;
+    size_t pg = 0x4000;
+    uint8_t* p = NULL;      // RX (blessed)
+    uint8_t* w = NULL;      // RW alias of the same physical pages (W^X)
+    if (getenv("SBHOST_JIT26_ALIAS")) {
+        char name[64]; snprintf(name, sizeof(name), "/sbhjit26_%d", (int)getpid());
+        shm_unlink(name);
+        int fd = shm_open(name, O_RDWR|O_CREAT|O_EXCL, 0600);
+        CLOG("[jit26] shm fd=%d errno=%d", fd, errno);
+        if (fd >= 0) {
+            ftruncate(fd, pg);
+            w = (uint8_t*)mmap(NULL, pg, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0);
+            p = (uint8_t*)mmap(NULL, pg, PROT_READ|PROT_EXEC,  MAP_SHARED, fd, 0);
+            CLOG("[jit26] rw alias=%p rx alias=%p errno=%d", w, p, errno);
+            if (!w || w == MAP_FAILED || !p || p == MAP_FAILED) { w = NULL; p = NULL; }
+        }
+    }
+    if (!w && getenv("SBHOST_JIT26_REQ")) {
+        void* got = NULL;
+        __asm__ volatile("mov x16, #1\n" "mov x0, #0\n" "mov x1, %1\n"
+                         "brk #0xf00d\n" "mov %0, x0\n"
+                         : "=r"(got) : "r"(pg) : "x0","x1","x16","memory");
+        CLOG("[jit26] debugger-allocated RX = %p", got);
+        w = p = (uint8_t*)got;
+        // write the payload into a normal RW buffer and have the debugger copy it into the RX page
+        uint32_t code[] = { 0x52800540u, 0xD65F03C0u };   // mov w0,#42 ; ret
+        void* rwbuf = mmap(NULL, pg, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0);
+        memcpy(rwbuf, code, sizeof(code));
+        sys_icache_invalidate(rwbuf, sizeof(code));
+        CLOG("[jit26] copying %zu bytes %p -> %p via debugger", sizeof(code), rwbuf, p);
+        sbh_jit26_copy(p, rwbuf, sizeof(code));
+        g_jit26_no_write = 1;
+    }
+    if (!w) {
+        p = (uint8_t*)mmap(NULL, pg, PROT_READ|PROT_WRITE|PROT_EXEC,
+                           MAP_PRIVATE|MAP_ANON|MAP_JIT, -1, 0);
+        if (p == MAP_FAILED) {
+            CLOG("[jit26] mmap MAP_JIT failed errno=%d; using plain RW mapping", errno);
+            p = (uint8_t*)mmap(NULL, pg, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0);
+        }
+        w = p;
+        CLOG("[jit26] own region=%p errno=%d", p, errno);
+        if (p == MAP_FAILED) return -1;
+    }
+    uint32_t code[] = { 0x52800540u, 0xD65F03C0u };   // mov w0,#42 ; ret
+    if (!g_jit26_no_write) {
+        memcpy(w, code, sizeof(code));                // write through the RW alias
+        sys_icache_invalidate(w, sizeof(code));
+        CLOG("[jit26] code written via %p; asking debugger to bless RX %p", w, p);
+        sbh_jit26_prepare(p, pg);                     // bless the RX alias
+    }
+    CLOG("[jit26] blessed (or debugger-provided); calling generated code at %p", p);
+    int r = -1;
+    void* f = ptrauth_sign_unauthenticated(p, ptrauth_key_function_pointer, 0);
+    @try { r = ((int(*)(void))f)(); } @catch (NSException* e) {}
+    CLOG("[jit26] executed -> %d (expect 42)", r);
+    return r;
+}
+
+
+// ---- a3: put a real icon on the home screen (SpringBoard classes, no SB boot, no scene) ----
+static void sbh_a3_run(void) {
+    WW("[a3] start\n");
+    UIWindow* w = [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 402, 874)];
+    UIViewController* root = [[UIViewController alloc] init];
+    root.view.backgroundColor = [UIColor colorWithRed:0.10 green:0.12 blue:0.20 alpha:1.0];
+    w.rootViewController = root;
+    [w makeKeyAndVisible];
+    CLOG("[a3] window=%p", w);
+
+    Class rfc = NSClassFromString(@"SBRootFolderController");
+    id r = nil;
+    if (rfc) { @try { r = ((id(*)(id,SEL))objc_msgSend)([rfc alloc], sel_registerName("init")); } @catch (NSException* e) { CLOG("[a3] rfc init threw %@", e.reason); } }
+    CLOG("[a3] rfc=%p", r);
+    UIView* rv = nil;
+    if (r) { @try { rv = ((id(*)(id,SEL))objc_msgSend)(r, sel_registerName("view")); } @catch (NSException* e) {} }
+    CLOG("[a3] rfc.view=%p (%s)", rv, rv?class_getName([rv class]):"-");
+    id folder = nil;
+    const char* fget[] = {"folder", "_folder", "rootFolder", "folderController", NULL};
+    for (int fi = 0; fget[fi] && !folder; fi++) {
+        SEL sg = sel_registerName(fget[fi]);
+        if (r && [r respondsToSelector:sg]) { @try { folder = ((id(*)(id,SEL))objc_msgSend)(r, sg); } @catch (NSException* e) {} }
+        CLOG("[a3] rfc -%s => %p", fget[fi], folder);
+    }
+    CLOG("[a3] folder=%p (%s)", folder, folder?class_getName([folder class]):"-");
+    if (folder) {
+        id icons = nil, lists = nil;
+        @try { icons = ((id(*)(id,SEL))objc_msgSend)(folder, sel_registerName("icons")); } @catch (NSException* e) {}
+        @try { lists = ((id(*)(id,SEL))objc_msgSend)(folder, sel_registerName("iconLists")); } @catch (NSException* e) {}
+        CLOG("[a3] icons=%lu iconLists=%lu", (unsigned long)[icons count], (unsigned long)[lists count]);
+        if ([lists count]) {
+            id l0 = [lists objectAtIndex:0];
+            CLOG("[a3] list[0]=%p (%s)", l0, class_getName([l0 class]));
+            const char* fsel[] = {"firstIconList", "dock", "ignoredList", NULL};
+            for (int fi = 0; fsel[fi]; fi++) {
+                SEL s2 = sel_registerName(fsel[fi]);
+                if ([folder respondsToSelector:s2]) {
+                    id v = nil; @try { v = ((id(*)(id,SEL))objc_msgSend)(folder, s2); } @catch (NSException* e) {}
+                    CLOG("[a3]  folder -%s => %p (%s)", fsel[fi], v, v?class_getName([v class]):"-");
+                }
+            }
+        }
+        id model = nil;
+        @try { model = ((id(*)(id,SEL))objc_msgSend)(folder, sel_registerName("model")); } @catch (NSException* e) {}
+        CLOG("[a3] model=%p (%s)", model, model?class_getName([model class]):"-");
+    }
+    Class icc = NSClassFromString(@"SBIconController");
+    id ic = nil;
+    if (icc) { @try { ic = ((id(*)(id,SEL))objc_msgSend)([icc alloc], sel_registerName("init")); } @catch (NSException* e) {} }
+    CLOG("[a3] iconController=%p", ic);
+    // dock icon list view -> its list model
+    id dlv = nil;
+    const char* dget[] = {"dockIconListView", "dockListView", NULL};
+    for (int i = 0; dget[i] && !dlv; i++) {
+        SEL sg = sel_registerName(dget[i]);
+        if (r && [r respondsToSelector:sg]) { @try { dlv = ((id(*)(id,SEL))objc_msgSend)(r, sg); } @catch (NSException* e) {} }
+        CLOG("[a3] rfc -%s => %p", dget[i], dlv);
+    }
+    id lmodel = nil;
+    if (dlv) {
+        const char* mget[] = {"model", "iconListModel", "listModel", NULL};
+        for (int i = 0; mget[i] && !lmodel; i++) {
+            SEL sg = sel_registerName(mget[i]);
+            if ([dlv respondsToSelector:sg]) { @try { lmodel = ((id(*)(id,SEL))objc_msgSend)(dlv, sg); } @catch (NSException* e) {} }
+            CLOG("[a3] dlv -%s => %p (%s)", mget[i], lmodel, lmodel?class_getName([lmodel class]):"-");
+        }
+    }
+    CLOG("[a3] dock model=%p", lmodel);
+    if (ic) {
+        const char* cget[] = {"iconModel", "rootFolder", "rootFolderController", NULL};
+        for (int i = 0; cget[i]; i++) {
+            SEL sg = sel_registerName(cget[i]);
+            if ([ic respondsToSelector:sg]) {
+                id v = nil; @try { v = ((id(*)(id,SEL))objc_msgSend)(ic, sg); } @catch (NSException* e) {}
+                CLOG("[a3] ic -%s => %p (%s)", cget[i], v, v?class_getName([v class]):"-");
+            }
+        }
+    }
+    Class appIcon = NSClassFromString(@"SBApplicationIcon");
+    Class leaf = NSClassFromString(@"SBIcon");
+    CLOG("[a3] SBApplicationIcon=%p SBIcon=%p", appIcon, leaf);
+    // find the store classes
+    {
+        const char* stores[] = {"SBIconModelStore","SBHIconModelStore","SBIconModelMemoryStore",
+                                "SBIconModelPropertyListFileStore","SBIconModelStoreMemory",
+                                "SBHIconModelMemoryStore", NULL};
+        for (int i = 0; stores[i]; i++) {
+            Class sc = NSClassFromString([NSString stringWithUTF8String:stores[i]]);
+            CLOG("[a3] store class %s = %p", stores[i], sc);
+            if (sc) sbh_dump_methods(sc, stores[i]);
+        }
+        unsigned int cnt = 0;
+        int n = objc_getClassList(NULL, 0);
+        if (n > 0) {
+            Class* cls = (Class*)malloc(sizeof(Class) * n);
+            n = objc_getClassList(cls, n);
+            for (int i = 0; i < n; i++) {
+                const char* nm = class_getName(cls[i]);
+                if (strstr(nm, "IconModel") && (strstr(nm, "Store") || strstr(nm, "Memory")))
+                    CLOG("[a3] candidate store: %s", nm);
+            }
+            free(cls);
+        }
+        (void)cnt;
+    }
+    // try to stand up an icon model ourselves
+    Class hm = NSClassFromString(@"SBHIconModel");
+    Class im = NSClassFromString(@"SBIconModel");
+    CLOG("[a3] SBHIconModel=%p SBIconModel=%p", hm, im);
+    for (Class mc = hm; mc; mc = class_getSuperclass(mc)) {
+        if (mc == [NSObject class]) break;
+        Method mi = class_getInstanceMethod(mc, sel_registerName("initWithStore:iconRepository:"));
+        if (mi) { CLOG("[a3] %s has initWithStore:iconRepository:", class_getName(mc)); break; }
+    }
+    if (im) {
+        id mdl = nil;
+        id store = nil;
+        const char* storeNames[] = {"SBIconModelMemoryStore","SBIconModelPropertyListFileStore","SBDefaultIconModelStore",NULL};
+        for (int i = 0; storeNames[i] && !store; i++) {
+            Class sc = NSClassFromString([NSString stringWithUTF8String:storeNames[i]]);
+            if (!sc) continue;
+            @try { store = ((id(*)(id,SEL))objc_msgSend)([sc alloc], sel_registerName("init")); } @catch (NSException* e) { CLOG("[a3] store %s init threw", storeNames[i]); }
+            CLOG("[a3] store %s instance=%p", storeNames[i], store);
+        }
+        SEL isel = sel_registerName("initWithStore:iconRepository:");
+        if ([im instancesRespondToSelector:isel]) {
+            @try { mdl = ((id(*)(id,SEL,id,id))objc_msgSend)([im alloc], isel, store, nil); } @catch (NSException* e) { CLOG("[a3] model init threw %@", e.reason); }
+        }
+        if (store && [store respondsToSelector:sel_registerName("setCurrentState:")]) {
+            @try { ((void(*)(id,SEL,id))objc_msgSend)(store, sel_registerName("setCurrentState:"), @{}); CLOG("[a3] setCurrentState:@{}"); } @catch (NSException* e) { CLOG("[a3] setCurrentState threw"); }
+        }
+        CLOG("[a3] SBIconModel instance=%p", mdl);
+        if (mdl) {
+            @try { ((void(*)(id,SEL))objc_msgSend)(mdl, sel_registerName("loadAllIcons")); CLOG("[a3] loadAllIcons ok"); } @catch (NSException* e) { CLOG("[a3] loadAllIcons threw %@", e.reason); }
+            id rf = nil; @try { rf = ((id(*)(id,SEL))objc_msgSend)(mdl, sel_registerName("rootFolder")); } @catch (NSException* e) {}
+            CLOG("[a3] model.rootFolder=%p (%s)", rf, rf?class_getName([rf class]):"-");
+            if (rf) {
+                id dk = nil; @try { dk = ((id(*)(id,SEL))objc_msgSend)(rf, sel_registerName("dock")); } @catch (NSException* e) {}
+                CLOG("[a3] rootFolder.dock=%p (%s)", dk, dk?class_getName([dk class]):"-");
+                if (r) { @try { ((void(*)(id,SEL,id))objc_msgSend)(r, sel_registerName("setModel:"), mdl); CLOG("[a3] rfc setModel: ok"); } @catch (NSException* e) { CLOG("[a3] setModel threw"); } }
+            }
+        }
+    }
+    if (leaf) sbh_dump_methods(leaf, "SBIcon");
+    sbh_dump_methods(NSClassFromString(@"SBRootFolderController"), "SBRootFolderController");
+    sbh_dump_methods(NSClassFromString(@"SBRootFolder"), "SBRootFolder");
+    const char* more2[] = {"SBIconModelPropertyListFileStore","SBIconModel","SBIconState","SBHIconModel","SBFolder","SBFolderController","SBIconListGridLayout",NULL};
+    for (int mi = 0; more2[mi]; mi++) sbh_dump_methods(NSClassFromString([NSString stringWithUTF8String:more2[mi]]), more2[mi]);
+    Class lm = NSClassFromString(@"SBIconListModel");
+    if (lm) sbh_dump_methods(lm, "SBIconListModel");
+    if (root.view) { [root.view setNeedsLayout]; [root.view layoutIfNeeded]; }
+    CLOG("[a3] done");
+}
+
+
+// ================= Substrate / ElleKit compatible API (so tweaks load unmodified) ==============
+// MSHookMessageEx  -> ObjC method swizzle (metadata only; proven to work on device)
+// MSHookFunction   -> HW-breakpoint hook + a JIT trampoline returned in *old so tweaks can call
+//                     through to the original implementation.
+typedef struct { const void* replacement; const void* replacee; } SBHInterpose;
+
+typedef void (*MSHookFunction_t)(void* symbol, void* hook, void** old);
+typedef void (*MSHookMessageEx_t)(Class klass, SEL selector, void* hook, void** old);
+
+// -- a tiny trampoline builder: copy N non-PC-relative instructions, then branch back -----------
+static int sbh_insn_is_pcrel(uint32_t w) {
+    if ((w & 0x7C000000u) == 0x14000000u) return 1;   // B / BL
+    if ((w & 0x7E000000u) == 0x34000000u) return 1;   // CBZ/CBNZ
+    if ((w & 0x7E000000u) == 0x36000000u) return 1;   // TBZ/TBNZ
+    if ((w & 0x1F000000u) == 0x10000000u) return 1;   // ADR / ADRP
+    if ((w & 0x3B000000u) == 0x18000000u) return 1;   // LDR literal
+    if ((w & 0xFF000010u) == 0x54000000u) return 1;   // B.cond
+    return 0;
+}
+static void* sbh_make_trampoline(void* target) {
+    if (!target) return NULL;
+    uint32_t* src = (uint32_t*)target;
+    int n = 0;
+    for (; n < 8; n++) if (sbh_insn_is_pcrel(src[n])) break;   // stop before a pc-relative insn
+    if (n < 2) return NULL;                                     // too risky
+    size_t bytes = (size_t)(n + 2) * 4;
+    void* mem = mmap(NULL, 0x4000, PROT_READ|PROT_WRITE|PROT_EXEC,
+                     MAP_PRIVATE|MAP_ANON|MAP_JIT, -1, 0);
+    if (mem == MAP_FAILED) mem = mmap(NULL, 0x4000, PROT_READ|PROT_WRITE|PROT_EXEC,
+                                      MAP_PRIVATE|MAP_ANON, -1, 0);
+    if (mem == MAP_FAILED) return NULL;
+    uint32_t* d = (uint32_t*)mem;
+    for (int i = 0; i < n; i++) d[i] = src[i];                 // (prologue has no pc-rel by construction)
+    uint64_t cont = (uint64_t)(uintptr_t)target + (uint64_t)n * 4;
+    d[n]   = 0x58000051u;                                      // ldr x17, #8
+    d[n+1] = 0xD61F0220u;                                      // br  x17
+    __builtin_memcpy(&d[n+2], &cont, 8);
+    sys_icache_invalidate(mem, bytes + 8);
+    CLOG("[ms] trampoline %p -> %p (copied %d insn)", mem, target, n);
+    return mem;
+}
+
+void MSHookFunction(void* symbol, void* hook, void** old) {
+    CLOG("[ms] MSHookFunction(%p, %p)", symbol, hook);
+    if (old) *old = sbh_make_trampoline(symbol);
+    sbh_jitless_hook(symbol, hook);
+}
+void MSHookMessageEx(Class klass, SEL selector, void* hook, void** old) {
+    CLOG("[ms] MSHookMessageEx(%s, %s)", klass?class_getName(klass):"?", sel_getName(selector));
+    Method m = klass ? class_getInstanceMethod(klass, selector) : NULL;
+    if (!m) m = klass ? class_getClassMethod(klass, selector) : NULL;
+    if (!m) { CLOG("[ms]   method not found"); if (old) *old = NULL; return; }
+    if (old) *old = (void*)method_getImplementation(m);
+    method_setImplementation(m, (IMP)hook);
+}
+void* MSFindSymbol(void* image, const char* name) {
+    void* h = image ? (void*)image : RTLD_DEFAULT;
+    void* p = dlsym(h, name);
+    CLOG("[ms] MSFindSymbol(%s) -> %p", name, p);
+    return p;
+}
+void* MSGetImageByName(const char* path) { return dlopen(path, RTLD_NOW); }
+
+// exported under the names tweaks look up
+__attribute__((used)) static struct { const char* name; void* fn; } g_ms_exports[] = {
+    {"MSHookFunction",   (void*)MSHookFunction},
+    {"MSHookMessageEx",  (void*)MSHookMessageEx},
+    {"MSFindSymbol",     (void*)MSFindSymbol},
+    {"MSGetImageByName", (void*)MSGetImageByName},
+    // ElleKit compat
+    {"hookFunction",     (void*)MSHookFunction},
+    {"hookMessage",      (void*)MSHookMessageEx},
+};
+
+
+// ---- tweak loader: dlopen every dylib in Documents/tweaks and run its constructors ------------
+static int sbh_load_tweaks(void) {
+    const char* home = getenv("HOME");
+    if (!home) { CLOG("[tw] no HOME"); return 0; }
+    { const char* t = NSTemporaryDirectory().UTF8String;
+      char f[600]; snprintf(f, sizeof(f), "%s/sbhprobe", t);
+      FILE* fp = fopen(f, "w"); CLOG("[tw] probe write %s => %p errno=%d", f, fp, errno); if (fp) fclose(fp); }
+    char dirs[2][512];
+    snprintf(dirs[0], sizeof(dirs[0]), "%s/Documents", home);
+    snprintf(dirs[1], sizeof(dirs[1]), "%s/Documents/tweaks", home);
+    int n = 0;
+    // also load dylibs shipped inside the app bundle (Tweaks/)
+    NSString* bt = [[NSBundle mainBundle] builtInPlugInsPath];
+    NSString* res = [[NSBundle mainBundle] resourcePath];
+    char cand[1024]; snprintf(cand, sizeof(cand), "%s/Tweaks", res ? res.UTF8String : "");
+    errno = 0;
+    DIR* bd = opendir(cand);
+    CLOG("[tw] bundle opendir %s => %p errno=%d", cand, bd, errno);
+    if (bd) {
+        struct dirent* be;
+        while ((be = readdir(bd))) {
+            const char* nm = be->d_name; size_t L = strlen(nm);
+            if (L < 7 || strcmp(nm + L - 6, ".dylib")) continue;
+            char full[1200]; snprintf(full, sizeof(full), "%s/%s", cand, nm);
+            void* h = dlopen(full, RTLD_NOW|RTLD_GLOBAL);
+            CLOG("[tw] dlopen(bundle) %s => %p %s", nm, h, h ? "" : dlerror());
+            if (h) n++;
+        }
+        closedir(bd);
+    }
+    (void)bt;
+    for (int i = 0; i < 2; i++) {
+        errno = 0;
+        DIR* d = opendir(dirs[i]);
+        CLOG("[tw] opendir %s => %p errno=%d", dirs[i], d, errno);
+        if (!d && errno == ENOENT) { mkdir(dirs[i], 0755); errno = 0; d = opendir(dirs[i]);
+            CLOG("[tw]   after mkdir => %p errno=%d", d, errno); }
+        if (!d) continue;
+        struct dirent* e;
+        while ((e = readdir(d))) {
+            const char* nm = e->d_name;
+            size_t L = strlen(nm);
+            if (L < 7 || strcmp(nm + L - 6, ".dylib")) continue;
+            char full[1024]; snprintf(full, sizeof(full), "%s/%s", dirs[i], nm);
+            void* h = dlopen(full, RTLD_NOW|RTLD_GLOBAL);
+            CLOG("[tw] dlopen %s => %p %s", nm, h, h ? "" : dlerror());
+            if (h) n++;
+        }
+        closedir(d);
+    }
+    CLOG("[tw] loaded %d tweak(s)", n);
+    return n;
+}
+
+
+// ==================== userland fakefs ========================================================
+// Remap a set of prefixes into <container>/fakefs so SpringBoard's own state files and tweak
+// preference paths resolve to our fabricated tree. Non-existent mappings fall through to the real
+// path, so nothing else changes. Enabled with SBHOST_FAKEFS (comma separated prefixes).
+#include <dirent.h>
+#include <sys/stat.h>
+#include <sys/mount.h>
+
+static char  g_fakefs_root[512];
+static char  g_fakefs_prefixes[16][256];
+static int   g_fakefs_n = 0;
+
+static int (*r_openat)(int, const char*, int, ...);
+static int (*r_faccessat)(int, const char*, int, int);
+static int (*r_fstatat)(int, const char*, struct stat*, int);
+static int (*r_statfs)(const char*, struct statfs*);
+static ssize_t (*r_readlinkat)(int, const char*, char*, size_t);
+static DIR* (*r_opendir)(const char*);
+static int (*r_mkdir)(const char*, mode_t);
+static int (*r_unlinkat)(int, const char*, int);
+static int (*r_renameat)(int, const char*, int, const char*);
+
+static const char* sbh_fake(const char* path, char* buf, size_t n) {
+    if (!g_fakefs_n || !path) return path;
+    for (int i = 0; i < g_fakefs_n; i++) {
+        size_t L = strlen(g_fakefs_prefixes[i]);
+        if (L && strncmp(path, g_fakefs_prefixes[i], L) == 0) {
+            snprintf(buf, n, "%s%s", g_fakefs_root, path);
+            struct stat st;
+            if (r_fstatat && r_fstatat(AT_FDCWD, buf, &st, 0) == 0) return buf;
+            return path;                 // not present in the fake tree -> use the real one
+        }
+    }
+    return path;
+}
+static int sbh_fs_openat(int fd, const char* p, int flags, ...) {
+    mode_t m = 0; if (flags & O_CREAT) { va_list a; va_start(a, flags); m = va_arg(a, int); va_end(a); }
+    if (!g_fakefs_n || !r_openat) { errno = ENOSYS; return -1; }
+    char b[1024]; const char* q = sbh_fake(p, b, sizeof(b));
+    if (q != p) CLOG("[fs] openat %s -> %s", p, q);
+    return r_openat(fd, q, flags, m);
+}
+static int sbh_fs_faccessat(int fd, const char* p, int mode, int flags) {
+    if (!g_fakefs_n || !r_faccessat) { errno = ENOSYS; return -1; }
+    char b[1024]; const char* q = sbh_fake(p, b, sizeof(b));
+    return r_faccessat(fd, q, mode, flags);
+}
+static int sbh_fs_fstatat(int fd, const char* p, struct stat* st, int flags) {
+    if (!g_fakefs_n || !r_fstatat) { errno = ENOSYS; return -1; }
+    char b[1024]; const char* q = sbh_fake(p, b, sizeof(b));
+    return r_fstatat(fd, q, st, flags);
+}
+static int sbh_fs_statfs(const char* p, struct statfs* st) {
+    if (!g_fakefs_n || !r_statfs) { errno = ENOSYS; return -1; }
+    char b[1024]; const char* q = sbh_fake(p, b, sizeof(b));
+    return r_statfs(q, st);
+}
+static ssize_t sbh_fs_readlinkat(int fd, const char* p, char* out, size_t n) {
+    if (!g_fakefs_n || !r_readlinkat) { errno = ENOSYS; return -1; }
+    char b[1024]; const char* q = sbh_fake(p, b, sizeof(b));
+    return r_readlinkat(fd, q, out, n);
+}
+static DIR* sbh_fs_opendir(const char* p) {
+    if (!g_fakefs_n || !r_opendir) { errno = ENOSYS; return NULL; }
+    char b[1024]; const char* q = sbh_fake(p, b, sizeof(b));
+    if (q != p) CLOG("[fs] opendir %s -> %s", p, q);
+    return r_opendir(q);
+}
+static int sbh_fs_mkdir(const char* p, mode_t m) {
+    if (!g_fakefs_n || !r_mkdir) { errno = ENOSYS; return -1; }
+    char b[1024]; const char* q = sbh_fake(p, b, sizeof(b));
+    if (q != p) { char dir[1024]; snprintf(dir, sizeof(dir), "%s", q);
+                  for (char* c = dir + strlen(g_fakefs_root) + 1; *c; c++) if (*c == '/') { *c = 0; r_mkdir(dir, 0755); *c = '/'; } }
+    return r_mkdir(q, m);
+}
+static int sbh_fs_unlinkat(int fd, const char* p, int f) {
+    if (!g_fakefs_n || !r_unlinkat) { errno = ENOSYS; return -1; }
+    char b[1024]; const char* q = sbh_fake(p, b, sizeof(b));
+    return r_unlinkat(fd, q, f);
+}
+static int sbh_fs_renameat(int a, const char* o, int b2, const char* nn) {
+    if (!g_fakefs_n || !r_renameat) { errno = ENOSYS; return -1; }
+    char bo[1024], bn[1024];
+    const char* qo = sbh_fake(o, bo, sizeof(bo));
+    const char* qn = sbh_fake(nn, bn, sizeof(bn));
+    return r_renameat(a, qo, b2, qn);
+}
+
+
+
+// ============ resolve the ORIGINAL address of a symbol (interpose gives no other way) =========
+// Parses the dyld export trie of the image that defines the symbol. Works for shared-cache images.
+static uint64_t sbh_rd_uleb(const uint8_t** pp) {
+    uint64_t r = 0; int sh = 0; const uint8_t* p = *pp;
+    while (1) { uint8_t b = *p++; r |= (uint64_t)(b & 0x7f) << sh; if (!(b & 0x80)) break; sh += 7; }
+    *pp = p; return r;
+}
+static int sbh_trie_lookup(const uint8_t* start, const char* sym, uint64_t* out) {
+    const uint8_t* p = start;
+    const uint8_t* children = p + 1 + *p;      // terminal-size uleb (usually 1 byte) + terminal
+    (void)children;
+    const uint8_t* cur = start;
+    const char* s = sym;
+    while (1) {
+        uint8_t term = *cur++;
+        const uint8_t* ch = cur + term;
+        if (!*s) {
+            const uint8_t* t = cur;
+            uint64_t flags = sbh_rd_uleb(&t);
+            if (flags & 0x08) return 0;         // REEXPORT -> unsupported
+            if (flags & 0x10) return 0;         // STUB_AND_RESOLVER
+            *out = sbh_rd_uleb(&t);
+            return 1;
+        }
+        int found = 0;
+        while (*ch) {
+            if (*ch == (uint8_t)*s) {
+                ch++;                            // past the matching char
+                while (*ch) ch++;                // rest of the edge label
+                ch++;                            // NUL
+                uint64_t off = sbh_rd_uleb(&ch);
+                cur = start + off;
+                found = 1;
+                break;
+            }
+            while (*ch) ch++;                    // skip this edge label
+            ch++;                                // NUL
+            (void)sbh_rd_uleb(&ch);              // skip its child offset
+        }
+        if (!found) return 0;
+        s++;
+    }
+}
+static void* sbh_real_symbol(const char* lib, const char* sym) {
+    uint32_t cnt = _dyld_image_count();
+    for (uint32_t i = 0; i < cnt; i++) {
+        const char* nm = _dyld_get_image_name(i);
+        if (!nm || !strstr(nm, lib)) continue;
+        const struct mach_header_64* mh = (const struct mach_header_64*)_dyld_get_image_header(i);
+        if (!mh) continue;
+        intptr_t slide = _dyld_get_image_vmaddr_slide(i);
+        uint64_t textva = 0, textfoff = 0, trie_off = 0, trie_size = 0, info_off = 0, info_size = 0;
+        const uint8_t* p = (const uint8_t*)(mh + 1);
+        for (uint32_t k = 0; k < mh->ncmds; k++) {
+            const struct load_command* lc = (const struct load_command*)p;
+            if (lc->cmd == LC_SEGMENT_64) {
+                const struct segment_command_64* sc = (const struct segment_command_64*)lc;
+                if (!strcmp(sc->segname, "__TEXT")) { textva = sc->vmaddr; textfoff = sc->fileoff; }
+            } else if (lc->cmd == LC_DYLD_EXPORTS_TRIE) {
+                const struct linkedit_data_command* ld = (const struct linkedit_data_command*)lc;
+                trie_off = ld->dataoff; trie_size = ld->datasize;
+            } else if (lc->cmd == LC_DYLD_INFO_ONLY) {
+                const struct dyld_info_command* di = (const struct dyld_info_command*)lc;
+                info_off = di->export_off; info_size = di->export_size;
+            }
+            p += lc->cmdsize;
+        }
+        if (!trie_size) { trie_off = info_off; trie_size = info_size; }
+        if (!textva || !trie_size) continue;
+        // in the dyld shared cache, LC_* file offsets are relative to the CACHE file start, while mh
+        // sits at __TEXT.fileoff inside it. Convert.
+        const uint8_t* trie = (const uint8_t*)mh + (trie_off - textfoff);
+        uint64_t unslid = 0;
+        if (sbh_trie_lookup(trie, sym, &unslid)) {
+            void* addr = (void*)(uintptr_t)(unslid + slide);
+            CLOG("[res] %s!%s = %p (unslid %#llx slide %#llx)", lib, sym, addr,
+                 (unsigned long long)unslid, (unsigned long long)slide);
+            return addr;
+        }
+        CLOG("[res] %s is loaded but %s not in its export trie", lib, sym);
+    }
+    return NULL;
+}
+
+static void* sbh_sym(const char* n) {
+    static void* hk = NULL, *hc = NULL;
+    if (!hk) hk = dlopen("/usr/lib/system/libsystem_kernel.dylib", RTLD_NOW|RTLD_LOCAL);
+    if (!hc) hc = dlopen("/usr/lib/system/libsystem_c.dylib", RTLD_NOW|RTLD_LOCAL);
+    // NOTE: dlsym returns our own interposer here (that is what caused the recursion), so use the
+    // export-trie resolver to get the real implementation.
+    // dlsym (even with RTLD_FIRST) returns OUR interposer -- the only way to the original is to
+    // parse the defining image's export trie ourselves.
+    static struct { const char* path; void* h; } libs_unused[] = {
+        {"/usr/lib/system/libsystem_kernel.dylib", NULL},
+        {"/usr/lib/system/libsystem_c.dylib", NULL},
+        {"/usr/lib/libSystem.B.dylib", NULL},
+        {NULL, NULL},
+    };
+    (void)libs_unused;
+    const char* libs[] = {"libsystem_kernel.dylib","libsystem_c.dylib","libsystem_platform.dylib",NULL};
+    void* p = NULL;
+    for (int i = 0; libs[i] && !p; i++) {
+        p = sbh_real_symbol(libs[i], n);
+        if (!p) { char b[128]; snprintf(b, sizeof(b), "%s$INODE64", n); p = sbh_real_symbol(libs[i], b); }
+    }
+    CLOG("[fs] real %s = %p", n, p);
+    return p;
+}
+
+static void sbh_fakefs_init(void) __attribute__((constructor));
+static void sbh_fakefs_init(void) {
+    const char* pre = getenv("SBHOST_FAKEFS");
+    const char* home = getenv("HOME");
+    if (pre && *pre && home) {
+        snprintf(g_fakefs_root, sizeof(g_fakefs_root), "%s/Documents/fakefs", home);
+        g_fakefs_n = 0;
+        char tmp[512]; snprintf(tmp, sizeof(tmp), "%s", pre);
+        for (char* t = strtok(tmp, ","); t && g_fakefs_n < 16; t = strtok(NULL, ","))
+            snprintf(g_fakefs_prefixes[g_fakefs_n++], 256, "%s", t);
+        int hasApplicationsPrefix = 0;
+        for (int i = 0; i < g_fakefs_n; i++) if (!strcmp(g_fakefs_prefixes[i], "/Applications")) hasApplicationsPrefix = 1;
+        if (!hasApplicationsPrefix && g_fakefs_n < 16)
+            snprintf(g_fakefs_prefixes[g_fakefs_n++], 256, "/Applications");
+    }
+    r_openat      = sbh_sym("openat");
+    r_faccessat   = sbh_sym("faccessat");
+    r_fstatat     = sbh_sym("fstatat");
+    r_statfs      = sbh_sym("statfs");
+    r_readlinkat  = sbh_sym("readlinkat");
+    r_opendir     = sbh_sym("opendir");
+    r_mkdir       = sbh_sym("mkdir");
+    r_unlinkat    = sbh_sym("unlinkat");
+    r_renameat    = sbh_sym("renameat");
+    CLOG("[fs] fakefs root=%s prefixes=%d", g_fakefs_root, g_fakefs_n);
+    for (int i = 0; i < g_fakefs_n; i++) CLOG("[fs]   prefix %s", g_fakefs_prefixes[i]);
+}
+
+
+static void sbh_fakefs_selftest(void) {
+    const char* p = "/var/mobile/Library/SpringBoard/IconState.plist";
+    struct stat st;
+    int r = sbh_fs_fstatat(AT_FDCWD, p, &st, 0);
+    CLOG("[fs-test] fstatat(%s) = %d size=%lld", p, r, r==0 ? (long long)st.st_size : -1LL);
+    NSError* e = nil; NSArray* ls = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:@"/var/mobile/Library/SpringBoard" error:&e];
+    CLOG("[fs-test] NSFileManager contentsOfDirectory => %lu (err=%s)", (unsigned long)ls.count, e?e.localizedDescription.UTF8String:"-");
+    BOOL ex = [[NSFileManager defaultManager] fileExistsAtPath:@"/var/mobile/Library/SpringBoard/IconState.plist"];
+    CLOG("[fs-test] fileExistsAtPath => %d", (int)ex);
+    DIR* d = sbh_fs_opendir("/var/mobile/Library/SpringBoard");
+    CLOG("[fs-test] opendir => %p", d);
+    if (d) { struct dirent* e; int n=0; while ((e = readdir(d)) && n < 8) { CLOG("[fs-test]   %s", e->d_name); n++; } closedir(d); }
+}
+
+
+// ==================== ObjC-level fakefs (no libc interpose -> no recursion) ==================
+// Maps path prefixes into <HOME>/Documents/fakefs, then calls through. Uses only method swizzling,
+// the mechanism we have proven to work on device.
+static NSString* sbh_map_path(NSString* path) {
+    if (!path || !g_fakefs_n) return path;
+    const char* c = path.UTF8String;
+    if (!c) return path;
+    for (int i = 0; i < g_fakefs_n; i++) {
+        size_t L = strlen(g_fakefs_prefixes[i]);
+        if (L && strncmp(c, g_fakefs_prefixes[i], L) == 0) {
+            NSString* cand = [NSString stringWithFormat:@"%s%@", g_fakefs_root, path];
+            if ([[NSFileManager defaultManager] fileExistsAtPath:cand]) {
+                CLOG("[fx] map %s -> %s", path.UTF8String, cand.UTF8String);
+                return cand;
+            }
+            CLOG("[fx] map(miss) %s", path.UTF8String);
+            return path;
+        }
+    }
+    return path;
+}
+static IMP o_fm_contents, o_fm_exists, o_fm_existsDir, o_fm_attrs, o_fm_contentsAtPath;
+static NSArray*  h_fm_contents(id s, SEL c, NSString* path, NSError** e) {
+    return ((NSArray*(*)(id,SEL,NSString*,NSError**))o_fm_contents)(s, c, sbh_map_path(path), e); }
+static BOOL      h_fm_exists(id s, SEL c, NSString* path) {
+    return ((BOOL(*)(id,SEL,NSString*))o_fm_exists)(s, c, sbh_map_path(path)); }
+static BOOL      h_fm_existsDir(id s, SEL c, NSString* path, BOOL* isDir) {
+    return ((BOOL(*)(id,SEL,NSString*,BOOL*))o_fm_existsDir)(s, c, sbh_map_path(path), isDir); }
+static NSDictionary* h_fm_attrs(id s, SEL c, NSString* path, NSError** e) {
+    return ((NSDictionary*(*)(id,SEL,NSString*,NSError**))o_fm_attrs)(s, c, sbh_map_path(path), e); }
+static NSData*   h_fm_contentsAtPath(id s, SEL c, NSString* path) {
+    return ((NSData*(*)(id,SEL,NSString*))o_fm_contentsAtPath)(s, c, sbh_map_path(path)); }
+static IMP o_data_file, o_data_file_opt, o_dict_file, o_arr_file;
+static id sbh_call_orig4(IMP imp, id s, SEL c, NSString* p, NSInteger o, NSError** e) {
+    return ((id(*)(id,SEL,NSString*,NSInteger,NSError**))imp)(s, c, sbh_map_path(p), o, e); }
+static id h_data_file(id s, SEL c, NSString* path) {
+    return ((id(*)(id,SEL,NSString*))o_data_file)(s, c, sbh_map_path(path)); }
+static id h_data_file_opt(id s, SEL c, NSString* path, NSInteger opts, NSError** e) {
+    return sbh_call_orig4(o_data_file_opt, s, c, path, opts, e); }
+static id h_dict_file(id s, SEL c, NSString* path) {
+    return ((id(*)(id,SEL,NSString*))o_dict_file)(s, c, sbh_map_path(path)); }
+static id h_arr_file(id s, SEL c, NSString* path) {
+    return ((id(*)(id,SEL,NSString*))o_arr_file)(s, c, sbh_map_path(path)); }
+
+static void sbh_fakefs_objc_init(void) {
+    if (!g_fakefs_n) return;
+    Class fm = [NSFileManager class];
+    Class fmReal = object_getClass([NSFileManager defaultManager]);
+    CLOG("[fx] NSFileManager=%s defaultManager class=%s", class_getName(fm), class_getName(fmReal));
+    swizzleAny(fm, "contentsOfDirectoryAtPath:error:", (IMP)h_fm_contents, &o_fm_contents);
+    if (fmReal != fm) swizzleAny(fmReal, "contentsOfDirectoryAtPath:error:", (IMP)h_fm_contents, NULL);
+    swizzleAny(fm, "fileExistsAtPath:",            (IMP)h_fm_exists,   &o_fm_exists);
+    swizzleAny(fm, "fileExistsAtPath:isDirectory:",(IMP)h_fm_existsDir,&o_fm_existsDir);
+    swizzleAny(fm, "attributesOfItemAtPath:error:",(IMP)h_fm_attrs,    &o_fm_attrs);
+    swizzleAny(fm, "contentsAtPath:",              (IMP)h_fm_contentsAtPath, &o_fm_contentsAtPath);
+    swizzleCls([NSData class],        "dataWithContentsOfFile:",                 (IMP)h_data_file,     &o_data_file);
+    swizzleCls([NSData class],        "dataWithContentsOfFile:options:error:",   (IMP)h_data_file_opt, &o_data_file_opt);
+    swizzleCls([NSDictionary class],  "dictionaryWithContentsOfFile:",           (IMP)h_dict_file,     &o_dict_file);
+    swizzleCls([NSArray class],       "arrayWithContentsOfFile:",                (IMP)h_arr_file,      &o_arr_file);
+    CLOG("[fx] objc fakefs installed");
+}
+
+
+static void sbh_a3b_run(void) {
+    WW("[a3b] start\n");
+    UIWindow* w = [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 402, 874)];
+    UIViewController* root = [[UIViewController alloc] init];
+    root.view.backgroundColor = [UIColor colorWithRed:0.08 green:0.10 blue:0.18 alpha:1.0];
+    w.rootViewController = root;
+    [w makeKeyAndVisible];
+    Class store = NSClassFromString(@"SBIconModelPropertyListFileStore");
+    CLOG("[a3b] store class=%p", store);
+    id st = nil;
+    const char* home = getenv("HOME");
+    char iconpath[700]; snprintf(iconpath, sizeof(iconpath),
+        "%s/Documents/fakefs/var/mobile/Library/SpringBoard/IconState.plist", home ? home : "/tmp");
+    NSURL* u = [NSURL fileURLWithPath:[NSString stringWithUTF8String:iconpath]];
+    CLOG("[a3b] iconStateURL=%s", iconpath);
+    if (store) {
+        SEL isel2 = sel_registerName("initWithIconStateURL:desiredIconStateURL:");
+        if ([store instancesRespondToSelector:isel2]) {
+            @try { st = ((id(*)(id,SEL,id,id))objc_msgSend)([store alloc], isel2, u, nil); CLOG("[a3b] store initWithIconStateURL ok"); } @catch (NSException* e) { CLOG("[a3b] store init2 threw %@", e.reason); }
+        }
+        if (!st) { @try { st = ((id(*)(id,SEL))objc_msgSend)([store alloc], sel_registerName("init")); } @catch (NSException* e) {} }
+    }
+    CLOG("[a3b] store=%p (%s)", st, st?class_getName([st class]):"-");
+    if (st) {
+        SEL lc = sel_registerName("loadCurrentIconState:");
+        if ([st respondsToSelector:lc]) {
+            id stt = nil; NSError* e3 = nil;
+            NSMethodSignature* sig = [st methodSignatureForSelector:lc];
+            CLOG("[a3b] loadCurrentIconState: nargs=%lu ret=%s", (unsigned long)sig.numberOfArguments, sig.methodReturnType);
+            @try {
+                if (sig.numberOfArguments == 3) { stt = ((id(*)(id,SEL,NSError**))objc_msgSend)(st, lc, &e3); }
+                else { stt = ((id(*)(id,SEL))objc_msgSend)(st, lc); }
+            } @catch (NSException* ex) { CLOG("[a3b] loadCurrentIconState threw %@", ex.reason); }
+            CLOG("[a3b] state=%p (%s) err=%s", stt, stt?class_getName([stt class]):"-", e3?e3.localizedDescription.UTF8String:"-");
+            if (stt) CLOG("[a3b] state=%s", [[stt description] UTF8String]);
+        }
+    }
+    Class im = NSClassFromString(@"SBHIconModel");
+    id mdl = nil;
+    CLOG("[a3b] using SBHIconModel=%p", im);
+    if (im) { SEL isel = sel_registerName("initWithStore:iconRepository:");
+        @try { mdl = ((id(*)(id,SEL,id,id))objc_msgSend)([im alloc], isel, st, nil); } @catch (NSException* e) { CLOG("[a3b] model init threw"); } }
+    CLOG("[a3b] model=%p", mdl);
+    if (mdl) {
+        @try { ((void(*)(id,SEL))objc_msgSend)(mdl, sel_registerName("loadAllIcons")); } @catch (NSException* e) {}
+        id rf = nil; @try { rf = ((id(*)(id,SEL))objc_msgSend)(mdl, sel_registerName("rootFolder")); } @catch (NSException* e) {}
+        CLOG("[a3b] rootFolder=%p (%s)", rf, rf?class_getName([rf class]):"-");
+        if (rf) {
+            id icons = nil; @try { icons = ((id(*)(id,SEL))objc_msgSend)(rf, sel_registerName("icons")); } @catch (NSException* e) {}
+            CLOG("[a3b] rootFolder.icons=%lu", (unsigned long)[icons count]);
+            id dk = nil; @try { dk = ((id(*)(id,SEL))objc_msgSend)(rf, sel_registerName("dock")); } @catch (NSException* e) {}
+            CLOG("[a3b] dock=%p", dk);
+        }
+        Class rfc = NSClassFromString(@"SBRootFolderController");
+        id r = nil;
+        if (rfc && rf) { SEL is1 = sel_registerName("initWithFolder:");
+            if ([rfc instancesRespondToSelector:is1]) { @try { r = ((id(*)(id,SEL,id))objc_msgSend)([rfc alloc], is1, rf); CLOG("[a3b] rfc initWithFolder ok"); } @catch (NSException* e) { CLOG("[a3b] rfc initWithFolder threw"); } } }
+        if (!r && rfc) { @try { ((void(*)(id,SEL,id))objc_msgSend)(rfc, sel_registerName("setModel:"), mdl); } @catch (NSException* e) {} }
+        id rv = nil;
+        if (r) { @try { rv = ((id(*)(id,SEL))objc_msgSend)(r, sel_registerName("view")); } @catch (NSException* e) {} }
+        CLOG("[a3b] hostView=%p (%s)", rv, rv?class_getName([rv class]):"-");
+        if (rv) { ((UIView*)rv).frame = root.view.bounds; [root.view addSubview:(UIView*)rv]; [(UIView*)rv setNeedsLayout]; [(UIView*)rv layoutIfNeeded]; }
+    }
+    [root.view setNeedsLayout]; [root.view layoutIfNeeded];
+    for (UIView* sv in root.view.subviews) {
+        CLOG("[a3b] sub %s wh=%.0f,%.0f subviews=%lu", class_getName([sv class]), sv.frame.size.width, sv.frame.size.height, (unsigned long)sv.subviews.count);
+        if (sv.layer) { NSString* f=[NSString stringWithFormat:@"a3b-%s.png",class_getName([sv class])]; capture_layer_to(sv.layer, f); CLOG("[a3b] captured %s",(const char*)[f UTF8String]); }
+    }
+    CLOG("[a3b] done");
+}
+
+
+static void sbh_make_fake_tree(void) {
+    NSString* base = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/fakefs"];
+    NSString* directory = [base stringByAppendingPathComponent:@"var/mobile/Library/SpringBoard"];
+    NSFileManager* fm = [NSFileManager defaultManager];
+    NSError* error = nil;
+    if (![fm createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:&error]) {
+        CLOG("[fx] create fake SpringBoard directory failed: %s", error.localizedDescription.UTF8String);
+        return;
+    }
+    NSString* file = [directory stringByAppendingPathComponent:@"IconState.plist"];
+    NSDictionary* dock = @{@"iconType": @"app", @"displayIdentifier": @"org.coolstar.SileoStore"};
+    NSDictionary* page = @{@"iconType": @"app", @"displayIdentifier": @"com.apple.Preferences"};
+    NSDictionary* state = @{ @"buttonBar": @[dock], @"iconState": @[ @[page] ] };
+    if ([state writeToFile:file atomically:YES])
+        CLOG("[fx] wrote Sileo Dock entry to IconState.plist at %s", file.UTF8String);
+    else
+        CLOG("[fx] failed writing IconState.plist at %s", file.UTF8String);
+}
+
+// App-local LaunchServices/FakeFS bridge. This deliberately does not install or launch Sileo.
+static NSArray* sbh_empty_supported_types(id self, SEL _cmd) { return @[]; }
+static BOOL sbh_yes_compat(id self, SEL _cmd) { return YES; }
+static BOOL sbh_no_compat(id self, SEL _cmd) { return NO; }
+static id sbh_nil_compat(id self, SEL _cmd) { return nil; }
+static NSString* sbh_sileo_display_name(id self, SEL _cmd) { return @"Sileo"; }
+static NSString* const g_sbh_sileo_bundle_id = @"org.coolstar.SileoStore";
+static NSURL* g_sbh_sileo_physical_url = nil;
+static NSURL* g_sbh_sileo_virtual_url = nil;
+static id g_sbh_sileo_application = nil;
+static Class g_sbh_sileo_proxy_class = Nil;
+static Class g_sbh_sileo_bound_icon_info_class = Nil;
+static IMP g_sbh_ls_bundle_url_original = NULL;
+static IMP g_sbh_ls_bundle_id_original = NULL;
+static IMP g_sbh_ls_icon_data_original[3] = {NULL, NULL, NULL};
+static IMP g_sbh_ls_icon_asset_catalog_original = NULL;
+
+static NSData* sbh_sileo_icon_data(void) {
+    if (!g_sbh_sileo_physical_url) return nil;
+    NSString* path = [g_sbh_sileo_physical_url.path stringByAppendingPathComponent:@"AppIcon60x60@2x.png"];
+    NSData* data = [NSData dataWithContentsOfFile:path];
+    CLOG("[sileo-icon] loaded source bytes=%lu path=%s", (unsigned long)data.length, path.UTF8String);
+    return data;
+}
+static BOOL sbh_sileo_record_is_target(id record) {
+    NSString* identifier = nil;
+    for (const char** key = (const char*[]){"applicationIdentifier", "bundleIdentifier", NULL}; *key; key++) {
+        SEL selector = sel_registerName(*key);
+        if (![record respondsToSelector:selector]) continue;
+        @try { identifier = ((NSString*(*)(id,SEL))objc_msgSend)(record, selector); } @catch (NSException* e) {}
+        if (identifier.length) break;
+    }
+    if ([identifier isEqualToString:g_sbh_sileo_bundle_id]) return YES;
+    SEL urlSelector = sel_registerName("bundleURL");
+    if ([record respondsToSelector:urlSelector]) {
+        @try {
+            NSURL* url = ((NSURL*(*)(id,SEL))objc_msgSend)(record, urlSelector);
+            return [url.path isEqualToString:g_sbh_sileo_virtual_url.path] || [url.path isEqualToString:g_sbh_sileo_physical_url.path];
+        } @catch (NSException* e) {}
+    }
+    return NO;
+}
+static NSData* sbh_ls_icon_variant(id self, SEL cmd, NSUInteger variant) {
+    if (sbh_sileo_record_is_target(self)) return sbh_sileo_icon_data();
+    return g_sbh_ls_icon_data_original[0] ? ((id(*)(id,SEL,NSUInteger))g_sbh_ls_icon_data_original[0])(self,cmd,variant) : nil;
+}
+static NSData* sbh_ls_icon_variant_options(id self, SEL cmd, NSUInteger variant, id options) {
+    if (sbh_sileo_record_is_target(self)) return sbh_sileo_icon_data();
+    return g_sbh_ls_icon_data_original[1] ? ((id(*)(id,SEL,NSUInteger,id))g_sbh_ls_icon_data_original[1])(self,cmd,variant,options) : nil;
+}
+static NSData* sbh_ls_icon_variant_name_options(id self, SEL cmd, NSUInteger variant, NSString* iconName, id options) {
+    if (sbh_sileo_record_is_target(self)) return sbh_sileo_icon_data();
+    return g_sbh_ls_icon_data_original[2] ? ((id(*)(id,SEL,NSUInteger,id,id))g_sbh_ls_icon_data_original[2])(self,cmd,variant,iconName,options) : nil;
+}
+static BOOL sbh_ls_uses_asset_catalog(id self, SEL cmd) {
+    if (sbh_sileo_record_is_target(self)) return NO;
+    return g_sbh_ls_icon_asset_catalog_original ? ((BOOL(*)(id,SEL))g_sbh_ls_icon_asset_catalog_original)(self,cmd) : NO;
+}
+static void sbh_install_sileo_icon_data_hooks(void) {
+    Class recordClass = NSClassFromString(@"LSApplicationRecord");
+    const char* selectors[] = {"iconDataForVariant:", "iconDataForVariant:withOptions:", "iconDataForVariant:preferredIconName:withOptions:"};
+    IMP hooks[] = {(IMP)sbh_ls_icon_variant, (IMP)sbh_ls_icon_variant_options, (IMP)sbh_ls_icon_variant_name_options};
+    for (int i = 0; recordClass && i < 3; i++) {
+        Method method = class_getInstanceMethod(recordClass, sel_registerName(selectors[i]));
+        if (method) { g_sbh_ls_icon_data_original[i] = method_getImplementation(method); method_setImplementation(method,hooks[i]); }
+        else class_addMethod(recordClass,sel_registerName(selectors[i]),hooks[i],i==0?"@@:Q":(i==1?"@@:Q@":"@@:Q@@"));
+    }
+    SEL assetSelector = sel_registerName("iconUsesAssetCatalog");
+    Method assetMethod = recordClass ? class_getInstanceMethod(recordClass,assetSelector) : NULL;
+    if (assetMethod) { g_sbh_ls_icon_asset_catalog_original=method_getImplementation(assetMethod); method_setImplementation(assetMethod,(IMP)sbh_ls_uses_asset_catalog); }
+    else if (recordClass) class_addMethod(recordClass,assetSelector,(IMP)sbh_ls_uses_asset_catalog,"c@:");
+    CLOG("[sileo-icon] installed LSApplicationRecord data hooks class=%p",recordClass);
+}
+
+@interface SBHLocalApplicationInfoController : NSObject @end
+@implementation SBHLocalApplicationInfoController
+- (NSArray*)applications { return g_sbh_sileo_application ? @[g_sbh_sileo_application] : @[]; }
+- (NSArray*)allApplications { return self.applications; }
+- (NSArray*)allInstalledApplications { return self.applications; }
+- (id)applicationWithBundleIdentifier:(NSString*)bundleID { return [bundleID isEqualToString:g_sbh_sileo_bundle_id] ? g_sbh_sileo_application : nil; }
+- (id)applicationWithDisplayIdentifier:(NSString*)displayID { return [self applicationWithBundleIdentifier:displayID]; }
+- (BOOL)isApplicationAlwaysAvailableForInfo:(id)info { return YES; }
+@end
+@interface SBHLocalPlaceholderInfoController : NSObject @end
+@implementation SBHLocalPlaceholderInfoController
+- (NSArray*)applicationPlaceholders { return @[]; }
+- (NSArray*)placeholdersByDisplayID { return @[]; }
+- (id)placeholderForDisplayID:(NSString*)displayID { return nil; }
+@end
+
+static NSURL* sbh_local_sileo_bundle_url(id self, SEL cmd) {
+    NSString* identifier = nil;
+    @try { identifier=((NSString*(*)(id,SEL))objc_msgSend)(self,sel_registerName("applicationIdentifier")); } @catch(NSException* e){}
+    if ([identifier isEqualToString:g_sbh_sileo_bundle_id]) return g_sbh_sileo_virtual_url;
+    return g_sbh_ls_bundle_url_original ? ((id(*)(id,SEL))g_sbh_ls_bundle_url_original)(self,cmd) : nil;
+}
+static NSString* sbh_local_sileo_bundle_id(id self, SEL cmd) {
+    NSString* identifier=g_sbh_ls_bundle_id_original?((id(*)(id,SEL))g_sbh_ls_bundle_id_original)(self,cmd):nil;
+    return identifier.length?identifier:g_sbh_sileo_bundle_id;
+}
+static NSDictionary* sbh_local_sileo_bound_icons(id self, SEL cmd) {
+    NSDictionary* info=g_sbh_sileo_physical_url?[NSDictionary dictionaryWithContentsOfURL:[g_sbh_sileo_physical_url URLByAppendingPathComponent:@"Info.plist"]]:nil;
+    return info[@"CFBundleIcons"];
+}
+static void sbh_prepare_local_sileo_proxy(id proxy) {
+    if (!proxy) return;
+    Class proxyClass=object_getClass(proxy);
+    Method urlMethod=class_getInstanceMethod(proxyClass,sel_registerName("bundleURL"));
+    Method idMethod=class_getInstanceMethod(proxyClass,sel_registerName("bundleIdentifier"));
+    if (!g_sbh_sileo_proxy_class && urlMethod && idMethod) {
+        g_sbh_ls_bundle_url_original=method_getImplementation(urlMethod);
+        g_sbh_ls_bundle_id_original=method_getImplementation(idMethod);
+        g_sbh_sileo_proxy_class=objc_allocateClassPair(proxyClass,"SBHLocalSileoApplicationProxy",0);
+        if (g_sbh_sileo_proxy_class) {
+            class_addMethod(g_sbh_sileo_proxy_class,sel_registerName("bundleURL"),(IMP)sbh_local_sileo_bundle_url,method_getTypeEncoding(urlMethod));
+            class_addMethod(g_sbh_sileo_proxy_class,sel_registerName("bundleIdentifier"),(IMP)sbh_local_sileo_bundle_id,method_getTypeEncoding(idMethod));
+            objc_registerClassPair(g_sbh_sileo_proxy_class);
+        }
+    }
+    if (g_sbh_sileo_proxy_class) object_setClass(proxy,g_sbh_sileo_proxy_class);
+    SEL boundSel=sel_registerName("bundleIconsDictionary");
+    for (Class cls=object_getClass(proxy);cls && cls!=[NSObject class];cls=class_getSuperclass(cls)) {
+        unsigned n=0; Ivar* ivars=class_copyIvarList(cls,&n);
+        for (unsigned i=0;i<n;i++) {
+            const char* name=ivar_getName(ivars[i]); const char* type=ivar_getTypeEncoding(ivars[i]);
+            if (!name || strcmp(name,"__boundIconInfo") || !type || type[0]!='@') continue;
+            id info=object_getIvar(proxy,ivars[i]); if (!info) continue;
+            SEL resSel=sel_registerName("setResourcesDirectoryURL:");
+            if ([info respondsToSelector:resSel]) @try { ((void(*)(id,SEL,id))objc_msgSend)(info,resSel,g_sbh_sileo_virtual_url); } @catch(NSException* e){}
+            if (!g_sbh_sileo_bound_icon_info_class) {
+                Class base=object_getClass(info);
+                g_sbh_sileo_bound_icon_info_class=objc_allocateClassPair(base,"SBHLocalSileoBoundIconInfo",0);
+                if (g_sbh_sileo_bound_icon_info_class) {
+                    Method m=class_getInstanceMethod(base,boundSel);
+                    class_addMethod(g_sbh_sileo_bound_icon_info_class,boundSel,(IMP)sbh_local_sileo_bound_icons,m?method_getTypeEncoding(m):"@@:");
+                    objc_registerClassPair(g_sbh_sileo_bound_icon_info_class);
+                }
+            }
+            if (g_sbh_sileo_bound_icon_info_class) object_setClass(info,g_sbh_sileo_bound_icon_info_class);
+        }
+        if(ivars)free(ivars);
+    }
+    CLOG("[sileo-fakefs] local proxy prepared URL=%s",g_sbh_sileo_virtual_url.path.UTF8String);
+}
+static NSURL* sbh_install_sileo_fakefs_bundle(void) {
+    NSString* home=NSHomeDirectory();
+    NSURL* source=[[[NSBundle mainBundle] resourceURL] URLByAppendingPathComponent:@"SileoPayload" isDirectory:YES];
+    NSString* fakeRoot=[home stringByAppendingPathComponent:@"Documents/fakefs"];
+    NSString* targetPath=[fakeRoot stringByAppendingPathComponent:@"Applications/Sileo.app"];
+    NSString* iconState=[fakeRoot stringByAppendingPathComponent:@"var/mobile/Library/SpringBoard"];
+    NSFileManager* fm=[NSFileManager defaultManager]; NSError* error=nil;
+    [fm createDirectoryAtPath:targetPath withIntermediateDirectories:YES attributes:nil error:&error];
+    [fm createDirectoryAtPath:iconState withIntermediateDirectories:YES attributes:nil error:nil];
+    NSURL* physical=[NSURL fileURLWithPath:targetPath isDirectory:YES];
+    if (![fm fileExistsAtPath:[targetPath stringByAppendingPathComponent:@"Info.plist"]]) {
+        [fm removeItemAtPath:targetPath error:nil];
+        if (![fm copyItemAtURL:source toURL:physical error:&error]) { CLOG("[sileo-fakefs] copy failed %s",error.localizedDescription.UTF8String); return nil; }
+    }
+    g_sbh_sileo_physical_url=physical;
+    g_sbh_sileo_virtual_url=[NSURL fileURLWithPath:@"/Applications/Sileo.app" isDirectory:YES];
+    CLOG("[sileo-fakefs] fake path=/Applications/Sileo.app storage=%s",physical.path.UTF8String);
+    sbh_install_sileo_icon_data_hooks();
+    return physical;
+}
+
+
+@interface SBHShowSceneDelegate : UIResponder <UIWindowSceneDelegate>
+@property (nonatomic, strong) UIWindow* window;
+@end
+@implementation SBHShowSceneDelegate
+- (void)scene:(UIScene*)scene willConnectToSession:(UISceneSession*)session options:(UISceneConnectionOptions*)opts {
+    CLOG("[show] scene willConnect role=%s class=%s", session.role.UTF8String, class_getName([scene class]));
+    UIWindow* w = nil;
+    if ([scene isKindOfClass:[UIWindowScene class]]) {
+        w = [[UIWindow alloc] initWithWindowScene:(UIWindowScene*)scene];
+    } else {
+        w = [[UIWindow alloc] initWithFrame:CGRectMake(0,0,402,874)];
+    }
+    UIViewController* root = [[UIViewController alloc] init];
+    root.view.backgroundColor = nil;   // let the SpringBoard home view show through
+    w.rootViewController = root;
+    self.window = w;
+    [w makeKeyAndVisible];
+    CLOG("[show] host scene window visible before SpringBoard model/layout");
+    if (getenv("SBHOST_SBHOME")) {
+        CLOG("[sbhome] loading SpringBoard frameworks");
+        dlopen("/System/Library/PrivateFrameworks/SpringBoardHome.framework/SpringBoardHome", RTLD_NOW|RTLD_GLOBAL);
+        dlopen("/System/Library/PrivateFrameworks/SpringBoardUI.framework/SpringBoardUI", RTLD_NOW|RTLD_GLOBAL);
+         dlopen("/System/Library/PrivateFrameworks/SpringBoardFoundation.framework/SpringBoardFoundation", RTLD_NOW|RTLD_GLOBAL);
+         dlopen("/System/Library/PrivateFrameworks/SpringBoard.framework/SpringBoard", RTLD_NOW|RTLD_GLOBAL);
+         if (getenv("SBHOST_DUMP_ICON_RUNTIME")) {
+             dump_classes_like("IconRepository");
+             dump_classes_like("IconViewProvider");
+             dump_classes_like("IconViewMap");
+             dump_classes_like("IconModel");
+             const char* viewClasses[] = {"SBIconViewMap", "SBHIconViewMap", "SBIconViewProvider",
+                                          "SBIconViewFactory", "SBIconController", "SBDockIconListView",
+                                          "SBHIconModel", "SBIconRepository", "SBHApplicationIcon",
+                                          "SBIconImageInfo", "SBIconImageCache", "SBHIconImageCache",
+                                          "SBIconImageView", "_LSBoundIconInfo", NULL};
+             for (int vi = 0; viewClasses[vi]; vi++) {
+                 Class vc = NSClassFromString([NSString stringWithUTF8String:viewClasses[vi]]);
+                 sbh_dump_methods(vc, viewClasses[vi]);
+                 if (vc && (strstr(viewClasses[vi], "ListView") || strstr(viewClasses[vi], "Map"))) {
+                     unsigned int vn = 0; Ivar* vars = class_copyIvarList(vc, &vn);
+                     for (unsigned int vii = 0; vii < vn; vii++) CLOG("[dm] %s ivar %s", viewClasses[vi], ivar_getName(vars[vii]));
+                     if (vars) free(vars);
+                 }
+             }
+             sbh_dump_methods(NSClassFromString(@"SBHIconRepository"), "SBHIconRepository");
+             sbh_dump_methods(NSClassFromString(@"SBIconRepositoryInfoProvider"), "SBIconRepositoryInfoProvider");
+             sbh_dump_methods(NSClassFromString(@"SBApplicationController"), "SBApplicationController");
+             sbh_dump_methods(NSClassFromString(@"SBApplicationPlaceholderController"), "SBApplicationPlaceholderController");
+         }
+         if (getenv("SBHOST_DUMP_ICONS")) {
+             const char* dumpNames[] = {"SBApplicationIcon", "SBIconView", "SBApplication", "SBApplicationController",
+                                        "SBApplicationInfo", "SBApplicationInfoProvider", "LSApplicationProxy",
+                                        "LSApplicationWorkspace", "SBIconRepository", "SBIconListModel",
+                                        "SBDockIconListView", "SBRootFolder", NULL};
+             for (int di = 0; dumpNames[di]; di++) {
+                 Class dc = NSClassFromString([NSString stringWithUTF8String:dumpNames[di]]);
+                 sbh_dump_methods(dc, dumpNames[di]);
+                 if (dc == NSClassFromString(@"SBIconView")) {
+                     unsigned int ivn = 0; Ivar* ivs = class_copyIvarList(dc, &ivn);
+                     for (unsigned int ii = 0; ii < ivn; ii++) CLOG("[dm] SBIconView ivar %s", ivar_getName(ivs[ii]));
+                     if (ivs) free(ivs);
+                 }
+             }
+         }
+           if (getenv("SBHOST_TRY_APPICON") || getenv("SBHOST_SBHOME")) {
+                Class lsp = NSClassFromString(@"LSApplicationProxy");
+                Class sbac = NSClassFromString(@"SBApplication");
+                id proxy = nil;
+               NSURL* sileoBundleURL = sbh_install_sileo_fakefs_bundle();
+               SEL supportedTypesSel = sel_registerName("supportedTypes");
+               if (lsp && !class_getInstanceMethod(lsp, supportedTypesSel))
+                   class_addMethod(lsp, supportedTypesSel, (IMP)sbh_empty_supported_types, "@@:");
+               SEL splashSel = sel_registerName("usesSplashBoard");
+               if (lsp && !class_getInstanceMethod(lsp, splashSel))
+                   class_addMethod(lsp, splashSel, (IMP)sbh_yes_compat, "c@:");
+               SEL displayNameSel = sel_registerName("displayName");
+               if (lsp && !class_getInstanceMethod(lsp, displayNameSel))
+                   class_addMethod(lsp, displayNameSel, (IMP)sbh_sileo_display_name, "@@:");
+               Class applicationRecordClass = NSClassFromString(@"LSApplicationRecord");
+               SEL screenTimeSel = sel_registerName("isBlockedForScreenTimeExpiration");
+               if (applicationRecordClass && !class_getInstanceMethod(applicationRecordClass, screenTimeSel))
+                   class_addMethod(applicationRecordClass, screenTimeSel, (IMP)sbh_no_compat, "c@:");
+               SEL restrictionReasonSel = sel_registerName("restrictionReason");
+               if (applicationRecordClass && !class_getInstanceMethod(applicationRecordClass, restrictionReasonSel))
+                   class_addMethod(applicationRecordClass, restrictionReasonSel, (IMP)sbh_nil_compat, "@@:");
+               SEL bundleProxySel = sel_registerName("applicationProxyForBundleURL:");
+              if (lsp && sileoBundleURL && class_getClassMethod(lsp, bundleProxySel)) {
+                  @try { proxy = ((id(*)(id,SEL,id))objc_msgSend)(lsp, bundleProxySel, sileoBundleURL); }
+                  @catch (NSException* e) { CLOG("[appicon] bundle proxy threw: %s", e.reason.UTF8String); }
+                  CLOG("[appicon] Sileo bundle proxy=%p (%s)", proxy, proxy ? class_getName([proxy class]) : "-");
+              }
+               if (!proxy) {
+                  SEL proxySel = sel_registerName("applicationProxyForIdentifier:");
+                  NSDictionary* info = sileoBundleURL ? [NSDictionary dictionaryWithContentsOfURL:[sileoBundleURL URLByAppendingPathComponent:@"Info.plist"]] : nil;
+                  NSString* bundleID = info[@"CFBundleIdentifier"] ?: @"com.test.sbhost";
+                  if (lsp && class_getClassMethod(lsp, proxySel)) {
+                      @try { proxy = ((id(*)(id,SEL,id))objc_msgSend)(lsp, proxySel, bundleID); }
+                      @catch (NSException* e) { CLOG("[appicon] identifier proxy threw: %s", e.reason.UTF8String); }
+                   }
+               }
+                sbh_prepare_local_sileo_proxy(proxy);
+                CLOG("[appicon] LS proxy=%p (%s)", proxy, proxy ? class_getName([proxy class]) : "-");
+             id sbapp = nil;
+             SEL appInfoSel = sel_registerName("initWithApplicationInfo:");
+             if (proxy && sbac && [sbac instancesRespondToSelector:appInfoSel]) {
+                 @try { sbapp = ((id(*)(id,SEL,id))objc_msgSend)([sbac alloc], appInfoSel, proxy); }
+                 @catch (NSException* e) { CLOG("[appicon] SBApplication init threw: %s", e.reason.UTF8String); }
+             }
+              CLOG("[appicon] SBApplication=%p (%s)", sbapp, sbapp ? class_getName([sbapp class]) : "-");
+              g_sbh_sileo_application = sbapp;
+             if (sbapp) {
+                 @try { CLOG("[appicon] bundle=%s display=%s", ((NSString*(*)(id,SEL))objc_msgSend)(sbapp, sel_registerName("bundleIdentifier")).UTF8String, ((NSString*(*)(id,SEL))objc_msgSend)(sbapp, sel_registerName("displayName")).UTF8String); }
+                 @catch (NSException* e) { CLOG("[appicon] SBApplication properties threw: %s", e.reason.UTF8String); }
+             }
+         }
+         const char* home = NSHomeDirectory().UTF8String;
+         sbh_make_fake_tree();
+         char iconpath[700]; snprintf(iconpath, sizeof(iconpath),
+            "%s/Documents/fakefs/var/mobile/Library/SpringBoard/IconState.plist", home ? home : "/tmp");
+         Class storeC = NSClassFromString(@"SBIconModelPropertyListFileStore");
+         Class modelC = NSClassFromString(@"SBHIconModel");
+         if (!modelC) modelC = NSClassFromString(@"SBIconModel");
+          Class infoProviderClass = NSClassFromString(@"SBIconRepositoryInfoProvider");
+          Class repoC = NSClassFromString(@"SBHIconRepository");
+          id st = nil, mdl = nil, rf = nil, iconRepository = nil;
+           id applicationController = [SBHLocalApplicationInfoController new];
+           id placeholderController = [SBHLocalPlaceholderInfoController new];
+           id infoProvider = nil;
+           CLOG("[sbhome] applicationController=%p (%s)", applicationController, applicationController ? class_getName([applicationController class]) : "-");
+           CLOG("[sbhome] placeholderController=%p (%s)", placeholderController, placeholderController ? class_getName([placeholderController class]) : "-");
+          SEL infoProviderInit = sel_registerName("initWithApplicationController:applicationPlaceholderController:");
+          if (infoProviderClass && applicationController && placeholderController && [infoProviderClass instancesRespondToSelector:infoProviderInit]) {
+              @try { infoProvider = ((id(*)(id,SEL,id,id))objc_msgSend)([infoProviderClass alloc], infoProviderInit, applicationController, placeholderController); }
+              @catch (NSException* e) { CLOG("[sbhome] icon info provider init threw: %s", e.reason.UTF8String); }
+           }
+           CLOG("[sbhome] iconInfoProvider=%p (%s)", infoProvider, infoProvider ? class_getName([infoProvider class]) : "-");
+           if (applicationController) {
+               id localApps = nil;
+               @try { localApps = ((id(*)(id,SEL))objc_msgSend)(applicationController, sel_registerName("applications")); } @catch (NSException* e) { CLOG("[sbhome] local apps query threw: %s", e.reason.UTF8String); }
+               CLOG("[sbhome] local application controller apps=%lu", (unsigned long)[localApps count]);
+           }
+           if (infoProvider) {
+               id providedApps = nil;
+               @try { providedApps = ((id(*)(id,SEL))objc_msgSend)(infoProvider, sel_registerName("applications")); } @catch (NSException* e) { CLOG("[sbhome] info-provider apps query threw: %s", e.reason.UTF8String); }
+               CLOG("[sbhome] info-provider apps=%lu", (unsigned long)[providedApps count]);
+           }
+           SEL repoInit = sel_registerName("initWithApplicationInfoProvider:");
+          if (repoC && infoProvider && [repoC instancesRespondToSelector:repoInit]) {
+              @try { iconRepository = ((id(*)(id,SEL,id))objc_msgSend)([repoC alloc], repoInit, infoProvider); }
+              @catch (NSException* e) { CLOG("[sbhome] icon repository init threw: %s", e.reason.UTF8String); }
+           }
+           CLOG("[sbhome] iconRepository=%p (%s)", iconRepository, iconRepository ? class_getName([iconRepository class]) : "-");
+           if (iconRepository) {
+               id repositoryIcons = nil;
+               @try { repositoryIcons = ((id(*)(id,SEL))objc_msgSend)(iconRepository, sel_registerName("icons")); } @catch (NSException* e) { CLOG("[sbhome] repository icons query threw: %s", e.reason.UTF8String); }
+               CLOG("[sbhome] repository icons=%lu", (unsigned long)[repositoryIcons count]);
+           }
+         if (storeC) { SEL is1 = sel_registerName("initWithIconStateURL:desiredIconStateURL:");
+             if ([storeC instancesRespondToSelector:is1]) {
+                 NSURL* u = [NSURL fileURLWithPath:[NSString stringWithUTF8String:iconpath]];
+                 @try { st = ((id(*)(id,SEL,id,id))objc_msgSend)([storeC alloc], is1, u, nil); } @catch (NSException* e) {}
+             } }
+         if (st) {
+             SEL loadStateSel = sel_registerName("loadCurrentIconState:");
+             NSMethodSignature* loadSignature = [st methodSignatureForSelector:loadStateSel];
+             if (loadSignature) {
+                 NSError* loadError = nil;
+                 id loadedState = nil;
+                 @try {
+                     if (loadSignature.numberOfArguments == 3)
+                         loadedState = ((id(*)(id,SEL,NSError**))objc_msgSend)(st, loadStateSel, &loadError);
+                     else
+                         loadedState = ((id(*)(id,SEL))objc_msgSend)(st, loadStateSel);
+                     CLOG("[sbhome] file-store state=%s error=%s", [[loadedState description] UTF8String] ?: "-", loadError.localizedDescription.UTF8String ?: "-");
+                 } @catch (NSException* e) { CLOG("[sbhome] loadCurrentIconState threw: %s", e.reason.UTF8String); }
+             }
+         }
+          if (modelC) { SEL is2 = sel_registerName("initWithStore:iconRepository:");
+              @try { mdl = ((id(*)(id,SEL,id,id))objc_msgSend)([modelC alloc], is2, st, iconRepository); } @catch (NSException* e) {}
+             if (mdl) { @try { ((void(*)(id,SEL))objc_msgSend)(mdl, sel_registerName("loadAllIcons")); } @catch (NSException* e) {}
+                        @try { rf = ((id(*)(id,SEL))objc_msgSend)(mdl, sel_registerName("rootFolder")); } @catch (NSException* e) {} } }
+          id modelSileoIcon = nil;
+          SEL appIconForBundleID = sel_registerName("applicationIconForBundleIdentifier:");
+          if (iconRepository && [iconRepository respondsToSelector:appIconForBundleID]) {
+              @try { modelSileoIcon = ((id(*)(id,SEL,id))objc_msgSend)(iconRepository, appIconForBundleID, @"org.coolstar.SileoStore"); }
+              @catch (NSException* e) { CLOG("[sbhome] repository app icon lookup threw: %s", e.reason.UTF8String); }
+          }
+          CLOG("[sbhome] repository Sileo icon=%p (%s)", modelSileoIcon, modelSileoIcon ? class_getName([modelSileoIcon class]) : "-");
+          id layoutProv = nil; // the SBHDefaultIconListLayoutProvider we install
+        // Introspect the controller's ivars to find the folder it built internally
+        // Build a root folder with the SAFE 4-arg initialiser, then give it lists and a controller.
+        if (!rf) {
+            Class rfc2 = NSClassFromString(@"SBRootFolder");
+            SEL i4 = sel_registerName("initWithUniqueIdentifier:displayName:maxListCount:listGridSize:");
+            CLOG("[sbhome] SBRootFolder=%p responds4=%d", rfc2, (int)(rfc2 && [rfc2 instancesRespondToSelector:i4]));
+            if (rfc2 && [rfc2 instancesRespondToSelector:i4]) {
+                CLOG("[sbhome] calling 4-arg init...");
+                @try {
+                    rf = ((id(*)(id,SEL,id,id,unsigned long,unsigned long))objc_msgSend)(
+                            [rfc2 alloc], i4, @"com.apple.springboard", @"SBHost Home", (unsigned long)3, (unsigned long)4);
+                    CLOG("[sbhome] rootFolder(4-arg) = %p (%s)", rf, rf?class_getName([rf class]):"-");
+                 } @catch (NSException* e) { CLOG("[sbhome] 4-arg init threw: %s", e.reason.UTF8String); }
+                 if (rf) {
+                     if (mdl && class_getInstanceMethod([rf class], sel_registerName("setModel:"))) {
+                         @try { ((void(*)(id,SEL,id))objc_msgSend)(rf, sel_registerName("setModel:"), mdl); CLOG("[sbhome] rootFolder setModel:"); }
+                         @catch (NSException* e) { CLOG("[sbhome] rootFolder setModel threw %s", e.reason.UTF8String); }
+                     }
+                     @try { ((void(*)(id,SEL))objc_msgSend)(rf, sel_registerName("addEmptyList")); CLOG("[sbhome] addEmptyList ok"); } @catch (NSException* e) { CLOG("[sbhome] addEmptyList threw"); }
+                    id lists = nil; @try { lists = ((id(*)(id,SEL))objc_msgSend)(rf, sel_registerName("lists")); } @catch (NSException* e) {}
+                    CLOG("[sbhome] rootFolder.lists=%lu", (unsigned long)[lists count]);
+                }
+            }
+        }
+        for (Class cc = NSClassFromString(@"SBRootFolderController"); cc && cc != [NSObject class]; cc = class_getSuperclass(cc)) {
+            unsigned int n = 0; Ivar* ivs = class_copyIvarList(cc, &n);
+            CLOG("[sbhome] class %s ivars=%u", class_getName(cc), n);
+            for (unsigned int k = 0; k < n; k++) {
+                const char* nm = ivar_getName(ivs[k]);
+                if (!nm) continue;
+                if (strstr(nm, "folder") || strstr(nm, "Folder") || strstr(nm, "model") || strstr(nm, "Model"))
+                    CLOG("[sbhome]  %s :: %s", class_getName(cc), nm);
+            }
+            if (ivs) free(ivs);
+        }
+        id rfcProbe = NSClassFromString(@"SBRootFolderController") ? ((id(*)(id,SEL))objc_msgSend)([NSClassFromString(@"SBRootFolderController") alloc], sel_registerName("init")) : nil;
+        if (rfcProbe) {
+            for (Class cc = object_getClass(rfcProbe); cc && cc != [NSObject class]; cc = class_getSuperclass(cc)) {
+                unsigned int n = 0; Ivar* ivs = class_copyIvarList(cc, &n);
+                for (unsigned int k = 0; k < n; k++) {
+                    const char* nm = ivar_getName(ivs[k]);
+                    if (!nm) continue;
+                    if (strstr(nm, "folder") || strstr(nm, "Folder")) {
+                        id v = object_getIvar(rfcProbe, ivs[k]);
+                        CLOG("[sbhome]  probe %s = %p (%s)", nm, v, v?class_getName([v class]):"-");
+                    }
+                }
+                if (ivs) free(ivs);
+            }
+        }
+         CLOG("[sbhome] store=%p model=%p rootFolder=%p", st, mdl, rf);
+         if (rf && modelSileoIcon) {
+             id dockModelForInsert = nil;
+             @try { dockModelForInsert = ((id(*)(id,SEL))objc_msgSend)(rf, sel_registerName("dock")); } @catch (NSException* e) {}
+             SEL addWithOptions = sel_registerName("addIcon:options:");
+             if (dockModelForInsert && [dockModelForInsert respondsToSelector:addWithOptions]) {
+                 @try { ((void(*)(id,SEL,id,NSUInteger))objc_msgSend)(dockModelForInsert, addWithOptions, modelSileoIcon, (NSUInteger)0); CLOG("[sbhome] repository icon inserted into Dock model"); }
+                 @catch (NSException* e) { CLOG("[sbhome] Dock model repository insert threw: %s", e.reason.UTF8String); }
+             }
+         }
+        Class rfcC = NSClassFromString(@"SBRootFolderController");
+        id rfc = nil;
+        if (rfcC) { SEL is3 = sel_registerName("initWithFolder:");
+            CLOG("[sbhome] rfc responds initWithFolder: %d rf=%p", (int)[rfcC instancesRespondToSelector:is3], rf);
+            if (rf && [rfcC instancesRespondToSelector:is3]) { @try { rfc = ((id(*)(id,SEL,id))objc_msgSend)([rfcC alloc], is3, rf); CLOG("[sbhome] rfc initWithFolder -> %p", rfc); } @catch (NSException* e) { CLOG("[sbhome] initWithFolder threw %s", e.reason.UTF8String); } }
+            if (!rfc) { @try { rfc = ((id(*)(id,SEL))objc_msgSend)([rfcC alloc], sel_registerName("init")); } @catch (NSException* e) {} }
+            if (rfc && mdl) { @try { ((void(*)(id,SEL,id))objc_msgSend)(rfc, sel_registerName("setModel:"), mdl); } @catch (NSException* e) {} }
+            // hand our root folder to the controller and give it a grid layout provider
+            if (rfc && rf) {
+                @try { ((void(*)(id,SEL,id))objc_msgSend)(rfc, sel_registerName("setFolder:"), rf);
+                       CLOG("[sbhome] rfc setFolder: ok"); } @catch (NSException* e) { CLOG("[sbhome] setFolder threw %s", e.reason.UTF8String); }
+                // scan the runtime for any class implementing the layout-provider selector
+                SEL lsel0 = sel_registerName("layoutForIconLocation:");
+                int nb = objc_getClassList(NULL, 0);
+                Class* allc = (Class*)malloc(sizeof(Class) * (nb ? nb : 1));
+                nb = objc_getClassList(allc, nb);
+                Class found = NULL;
+                for (int ci = 0; ci < nb; ci++) {
+                    const char* cn = class_getName(allc[ci]);
+                    if (!cn || strncmp(cn, "SB", 2)) continue;
+                    if (class_getInstanceMethod(allc[ci], lsel0)) {
+                        CLOG("[sbhome] layoutProvider candidate: %s", cn);
+                        if (!found) found = allc[ci];
+                    }
+                }
+                free(allc);
+                const char* provs[] = {found ? class_getName(found) : "SBIconListGridLayout", NULL};
+                SEL lsel = sel_registerName("layoutForIconLocation:");
+                for (int pi = 0; provs[pi]; pi++) {
+                    Class pc = NSClassFromString([NSString stringWithUTF8String:provs[pi]]);
+                    if (!pc) { CLOG("[sbhome] no class %s", provs[pi]); continue; }
+                    BOOL inst = [pc instancesRespondToSelector:lsel];
+                    CLOG("[sbhome] %s = %p respondsLayout=%d", provs[pi], pc, (int)inst);
+                    if (!inst) continue;
+                    @try {
+                        id prov = ((id(*)(id,SEL))objc_msgSend)([pc alloc], sel_registerName("init"));
+                        if (prov) { ((void(*)(id,SEL,id))objc_msgSend)(rfc, sel_registerName("setListLayoutProvider:"), prov);
+                                    layoutProv = prov;
+                                    CLOG("[sbhome] setListLayoutProvider(%s) ok -> %p", provs[pi], prov); break; }
+                    } @catch (NSException* e) { CLOG("[sbhome] %s threw: %s", provs[pi], e.reason.UTF8String); }
+                }
+                // verify the controller took the folder
+                for (Class cc = object_getClass(rfc); cc && cc != [NSObject class]; cc = class_getSuperclass(cc)) {
+                    unsigned int n2 = 0; Ivar* ivs2 = class_copyIvarList(cc, &n2);
+                    for (unsigned int k2 = 0; k2 < n2; k2++) {
+                        const char* nm2 = ivar_getName(ivs2[k2]);
+                        if (nm2 && !strcmp(nm2, "_folder")) {
+                            id fv = object_getIvar(rfc, ivs2[k2]);
+                            CLOG("[sbhome] controller _folder = %p (%s)", fv, fv?class_getName([fv class]):"-");
+                        }
+                    }
+                    if (ivs2) free(ivs2);
+                }
+            } }
+        CLOG("[sbhome] rfc=%p", rfc);
+        UIView* hv = nil;
+        if (rfc) { @try { hv = ((id(*)(id,SEL))objc_msgSend)(rfc, sel_registerName("view")); } @catch (NSException* e) {} }
+        CLOG("[sbhome] homeView=%p (%s)", hv, hv?class_getName([hv class]):"-");
+        if (hv) {
+            hv.frame = root.view.bounds;
+            hv.autoresizingMask = UIViewAutoresizingFlexibleWidth|UIViewAutoresizingFlexibleHeight;
+            [root.view addSubview:hv];
+            [hv setNeedsLayout]; [hv layoutIfNeeded];
+            CLOG("[sbhome] attached; subviews=%lu", (unsigned long)hv.subviews.count);
+        // walk the home view hierarchy looking for the dock / icon list views
+        int level = 0;
+        __block UIView* dockListView = nil;
+        NSMutableArray* queue = [NSMutableArray arrayWithObject:hv];
+        NSMutableArray* depths = [NSMutableArray arrayWithObject:@0];
+        int found = 0;
+        while (queue.count && found < 24) {
+            UIView* v = queue[0]; int d = [depths[0] intValue];
+            [queue removeObjectAtIndex:0]; [depths removeObjectAtIndex:0];
+            const char* cn = class_getName([v class]);
+            if (strstr(cn, "Dock") || strstr(cn, "IconList") || strstr(cn, "Page") || strstr(cn, "Grid")) {
+                CLOG("[sbhome]  L%d %s wh=%.0f,%.0f subviews=%lu", d, cn, v.frame.size.width, v.frame.size.height, (unsigned long)v.subviews.count);
+                if (strstr(cn, "SBDockIconListView")) dockListView = v;
+                found++;
+            }
+            for (UIView* sv in v.subviews) { [queue addObject:sv]; [depths addObject:@(d+1)]; }
+        }
+        (void)level;
+        // Observe the model populated through the Sileo IconState and repository.
+        // The stock SBDockIconListView owns all SBIconView creation and layout.
+        id dockModel = nil;
+        if (rf) {
+            SEL dk = sel_registerName("dock");
+            if ([rf respondsToSelector:dk]) { @try { dockModel = ((id(*)(id,SEL))objc_msgSend)(rf, dk); } @catch (NSException* e) {} }
+            CLOG("[sbhome] rootFolder.dock = %p (%s)", dockModel, dockModel?class_getName([dockModel class]):"-");
+            if (dockModel) {
+                unsigned long ic2 = 0;
+                SEL icn = sel_registerName("iconCount");
+                if ([dockModel respondsToSelector:icn]) @try { ic2 = (unsigned long)((unsigned long(*)(id,SEL))objc_msgSend)(dockModel, icn); } @catch (NSException* e) {}
+                CLOG("[sbhome] dock model iconCount=%lu", ic2);
+                id modelIcons = nil;
+                @try { modelIcons = ((id(*)(id,SEL))objc_msgSend)(dockModel, sel_registerName("icons")); } @catch (NSException* e) {}
+                CLOG("[sbhome] dock model icons=%lu", (unsigned long)[modelIcons count]);
+            }
+        }
+        // Icon views are created only by SpringBoard's stock list/provider pipeline.
+        // When an icon model is populated, let the scene's normal first layout drive its view
+        // provider. Replaying reloadData here can enter SpringBoard's unhosted transition path.
+        if (rfc && layoutProv && !modelSileoIcon) {
+            SEL sla = sel_registerName("setListLayoutProvider:animated:");
+            CLOG("[sbhome] rfc responds setListLayoutProvider:animated: %d", (int)[rfc respondsToSelector:sla]);
+            if ([rfc respondsToSelector:sla]) {
+                @try { ((void(*)(id,SEL,id,BOOL))objc_msgSend)(rfc, sla, layoutProv, NO);
+                       CLOG("[sbhome] setListLayoutProvider:animated: ok"); }
+                @catch (NSException* e) { CLOG("[sbhome] sla threw: %s", e.reason.UTF8String); }
+            }
+            // force the view to reload from the model
+            SEL rl = sel_registerName("reloadData");
+            if ([rfc respondsToSelector:rl]) { @try { ((void(*)(id,SEL))objc_msgSend)(rfc, rl); CLOG("[sbhome] rfc reloadData ok"); } @catch (NSException* e) {} }
+            @try { [hv setNeedsLayout]; [hv layoutIfNeeded]; CLOG("[sbhome] relayout ok, hv subviews=%lu", (unsigned long)hv.subviews.count); } @catch (NSException* e) {}
+        }
+        if (dockListView && modelSileoIcon) {
+            for (int tick = 1; tick <= 5; tick++) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(tick * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    id modelIconsNow = nil;
+                    @try { modelIconsNow = ((id(*)(id,SEL))objc_msgSend)(dockModel, sel_registerName("icons")); } @catch (NSException* e) {}
+                    CLOG("[auto-observe] t=%d list=%p listModel=%p modelIcons=%lu subviews=%lu", tick, dockListView,
+                         ((id(*)(id,SEL))objc_msgSend)(dockListView, sel_registerName("model")),
+                         (unsigned long)[modelIconsNow count], (unsigned long)dockListView.subviews.count);
+                    for (UIView* child in dockListView.subviews) {
+                        CLOG("[auto-observe]  child=%s frame=%s", class_getName([child class]), NSStringFromCGRect(child.frame).UTF8String);
+                        SEL iconSel = sel_registerName("icon");
+                        id displayedIcon = class_getInstanceMethod([child class], iconSel)
+                            ? ((id(*)(id,SEL))objc_msgSend)(child, iconSel) : nil;
+                        SEL applicationSel = sel_registerName("application");
+                        id displayedApplication = displayedIcon && class_getInstanceMethod([displayedIcon class], applicationSel)
+                            ? ((id(*)(id,SEL))objc_msgSend)(displayedIcon, applicationSel) : nil;
+                        NSString* displayedBundleID = displayedApplication
+                            ? ((NSString*(*)(id,SEL))objc_msgSend)(displayedApplication, sel_registerName("bundleIdentifier")) : nil;
+                        NSString* displayedName = displayedApplication
+                            ? ((NSString*(*)(id,SEL))objc_msgSend)(displayedApplication, sel_registerName("displayName")) : nil;
+                        NSURL* displayedBundleURL = displayedApplication && [displayedApplication respondsToSelector:sel_registerName("bundleURL")]
+                            ? ((NSURL*(*)(id,SEL))objc_msgSend)(displayedApplication, sel_registerName("bundleURL")) : nil;
+                        id iconCacheID = displayedIcon && [displayedIcon respondsToSelector:sel_registerName("iconImageCacheIdentifier")]
+                            ? ((id(*)(id,SEL))objc_msgSend)(displayedIcon, sel_registerName("iconImageCacheIdentifier")) : nil;
+                        CLOG("[auto-observe]  icon=%s app=%s bundle=%s name=%s", displayedIcon ? class_getName([displayedIcon class]) : "-",
+                             displayedApplication ? class_getName([displayedApplication class]) : "-",
+                             displayedBundleID.UTF8String ?: "-", displayedName.UTF8String ?: "-");
+                        CLOG("[auto-observe]  app bundleURL=%s icon cache id=%s", displayedBundleURL.path.UTF8String ?: "-",
+                             [[iconCacheID description] UTF8String] ?: "-");
+                        SEL appIconInfoSel = sel_registerName("iconImageInfo");
+                        id appIconInfo = displayedIcon && class_getInstanceMethod([displayedIcon class], appIconInfoSel)
+                            ? ((id(*)(id,SEL))objc_msgSend)(displayedIcon, appIconInfoSel) : nil;
+                        CLOG("[auto-observe]  app iconImageInfo=%s %s", appIconInfo ? class_getName([appIconInfo class]) : "-",
+                             [[appIconInfo description] UTF8String] ?: "-");
+                        SEL imageViewSel = sel_registerName("iconImageView");
+                        id imageView = class_getInstanceMethod([child class], imageViewSel)
+                            ? ((id(*)(id,SEL))objc_msgSend)(child, imageViewSel) : nil;
+                        CLOG("[auto-observe]  native icon image view=%s image=%p", imageView ? class_getName([imageView class]) : "-",
+                             [imageView isKindOfClass:[UIImageView class]] ? ((UIImageView*)imageView).image.CGImage : nil);
+                        if (imageView) {
+                            const char* imageGetters[] = {"iconImageInfo", "displayedImage", "contentsImage", "iconLayerView", NULL};
+                            for (int imageGetterIndex = 0; imageGetters[imageGetterIndex]; imageGetterIndex++) {
+                                SEL imageGetter = sel_registerName(imageGetters[imageGetterIndex]);
+                                if (!class_getInstanceMethod([imageView class], imageGetter)) continue;
+                                @try {
+                                    id value = ((id(*)(id,SEL))objc_msgSend)(imageView, imageGetter);
+                                    CLOG("[auto-observe]  imageView -%s => %s %p", imageGetters[imageGetterIndex],
+                                         value ? class_getName([value class]) : "-", value);
+                                } @catch (NSException* e) {
+                                    CLOG("[auto-observe]  imageView -%s threw %s", imageGetters[imageGetterIndex], e.reason.UTF8String);
+                                }
+                            }
+                        }
+                        SEL imageInfoSel = sel_registerName("iconImageInfo");
+                        id imageInfo = class_getInstanceMethod([child class], imageInfoSel)
+                            ? ((id(*)(id,SEL))objc_msgSend)(child, imageInfoSel) : nil;
+                        CLOG("[auto-observe]  iconImageInfo=%s %s", imageInfo ? class_getName([imageInfo class]) : "-",
+                             [[imageInfo description] UTF8String] ?: "-");
+                        Ivar imageInfoIvar = class_getInstanceVariable([child class], "_iconImageInfo");
+                        id imageInfoIvarValue = imageInfoIvar ? object_getIvar(child, imageInfoIvar) : nil;
+                        CLOG("[auto-observe]  _iconImageInfo=%s %p", imageInfoIvarValue ? class_getName([imageInfoIvarValue class]) : "-", imageInfoIvarValue);
+                        SEL iconCacheSel = sel_registerName("iconImageCache");
+                        id iconCache = class_getInstanceMethod([child class], iconCacheSel)
+                            ? ((id(*)(id,SEL))objc_msgSend)(child, iconCacheSel) : nil;
+                        CLOG("[auto-observe]  iconImageCache=%s %p", iconCache ? class_getName([iconCache class]) : "-", iconCache);
+                        id imageViewCache = imageView && class_getInstanceMethod([imageView class], iconCacheSel)
+                            ? ((id(*)(id,SEL))objc_msgSend)(imageView, iconCacheSel) : nil;
+                        CLOG("[auto-observe]  imageView iconImageCache=%s %p", imageViewCache ? class_getName([imageViewCache class]) : "-", imageViewCache);
+                        SEL labelSel = sel_registerName("labelView");
+                        id label = class_getInstanceMethod([child class], labelSel)
+                            ? ((id(*)(id,SEL))objc_msgSend)(child, labelSel) : nil;
+                        CLOG("[auto-observe]  labelView=%s accessibility=%s", label ? class_getName([label class]) : "-",
+                             ((UIView*)label).accessibilityLabel.UTF8String ?: "-");
+                    }
+                });
+            }
+        }
+        }
+    }
+    w.rootViewController = root;
+    self.window = w;
+    [w makeKeyAndVisible];
+    CLOG("[show] scene window shown %p", w);
+}
+@end
+
+@interface SBHShowDelegate : UIResponder <UIApplicationDelegate>
+@property (nonatomic, strong) UIWindow* win;
+@end
+@implementation SBHShowDelegate
+- (BOOL)application:(UIApplication*)app willFinishLaunchingWithOptions:(NSDictionary*)o { CLOG("[show] willFinishLaunching"); return YES; }
+- (BOOL)application:(UIApplication*)app didFinishLaunchingWithOptions:(NSDictionary*)o {
+    CLOG("[show] didFinishLaunching class=%@", NSStringFromClass([app class]));
+    self.win = [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 402, 874)];
+    UIViewController* root = [[UIViewController alloc] init];
+    self.win.rootViewController = root;
+    [self.win makeKeyAndVisible];
+    CLOG("[show] window shown %p bounds=%.0fx%.0f", self.win, self.win.bounds.size.width, self.win.bounds.size.height);
+    return YES;
+}
+@end
+static void sbh_show_run(void) {
+    UIWindow* w = [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 402, 874)];
+    UIViewController* root = [[UIViewController alloc] init];
+    w.rootViewController = root;
+    [w makeKeyAndVisible];
+    CLOG("[show] (unused static path)");
+}
+
+static void sbh_uncaught(NSException* e) {
+    CLOG("[show] UNCAUGHT %s: %s", e.name.UTF8String, e.reason.UTF8String);
+    CLOG("[show] stack: %s", [[e.callStackSymbols componentsJoinedByString:@" | "] UTF8String]);
+}
+static void sbh_abort_bt(int sig) {
+    void* bt[40]; int n = backtrace(bt, 40);
+    char hdr[80]; int hn = snprintf(hdr, sizeof(hdr), "[show] signal %d backtrace n=%d\n", sig, n); write(2,hdr,hn); WW(hdr);
+    char** sy = backtrace_symbols(bt, n);
+    for (int i = 0; i < n && sy; i++) { CLOG("[show]  bt %s", sy[i]); }
+    _exit(9);
+}
+static void* sbh_hb_thread(void* a) {
+    for (int i = 0; i < 30; i++) {
+        usleep(2000000);
+        UIApplication* a = [UIApplication sharedApplication];
+        CLOG("[hb] i=%d appState=%ld scenes=%lu windows=%lu windowsScene=%p", i, (long)a.applicationState,
+             (unsigned long)a.connectedScenes.count, (unsigned long)a.windows.count, a.windows.firstObject.windowScene);
+        sbh_log_main_pc();
+    }
+    return NULL;
+}
+static void sbh_start_hb(void) { pthread_t t; pthread_create(&t, NULL, sbh_hb_thread, NULL); pthread_detach(t); }
+
+// Neutralise the FBS callout-queue wait that blocks UIKit's launch handshake.
+static void h_fbs_callout(id self, SEL _cmd, id source, id block) {
+    CLOG("[fbs] callout src=%s block=%s", source?class_getName([source class]):"-", block?[[block description] UTF8String]:"-");
+    if (block) { @try { ((void(^)(void))block)(); } @catch (NSException* e) { CLOG("[fbs] block threw %s", e.reason.UTF8String); } }
+}
+static void sbh_hook_fbs_callout(void) {
+    Class ws = NSClassFromString(@"FBSWorkspace");
+    CLOG("[fbs] FBSWorkspace=%p", ws);
+    if (!ws) return;
+    IMP old = NULL;
+    swizzleAny(ws, "_calloutQueue_executeCalloutFromSource:withBlock:", (IMP)h_fbs_callout, &old);
+    CLOG("[fbs] hooked callout (old=%p)", old);
+}
+
+
+// Some FBS callouts insert a nil object (a scene/registration that could not be created in our
+// sandbox) and throw. Ignore nil inserts so the launch can continue.
+static IMP o_arr_insert, o_arr_add;
+static void h_arr_insert(id s, SEL c, id obj, NSUInteger idx) {
+    if (!obj) { CLOG("[fix] ignored nil insertObject:atIndex:%lu", (unsigned long)idx); return; }
+    ((void(*)(id,SEL,id,NSUInteger))o_arr_insert)(s, c, obj, idx);
+}
+static void h_arr_add(id s, SEL c, id obj) {
+    if (!obj) { CLOG("[fix] ignored nil addObject:"); return; }
+    ((void(*)(id,SEL,id))o_arr_add)(s, c, obj);
+}
+static void sbh_guard_nil_arrays(void) {
+    Class am = NSClassFromString(@"__NSArrayM");
+    Class aq = NSClassFromString(@"__NSArrayM");
+    CLOG("[fix] __NSArrayM=%p", am);
+    if (am) {
+        Method m = class_getInstanceMethod(am, sel_registerName("insertObject:atIndex:"));
+        if (m) { o_arr_insert = method_getImplementation(m); method_setImplementation(m, (IMP)h_arr_insert); CLOG("[fix] hooked insertObject:atIndex:"); }
+        Method m2 = class_getInstanceMethod(aq, sel_registerName("addObject:"));
+        if (m2) { o_arr_add = method_getImplementation(m2); method_setImplementation(m2, (IMP)h_arr_add); CLOG("[fix] hooked addObject:"); }
+    }
+}
+
+static void sbh_show2_run(void) {
+    WW("[show2] creating window without UIApplicationMain\n");
+    CLOG("[show2] mainBundle ident=%s path=%s", [NSBundle mainBundle].bundleIdentifier.UTF8String, [NSBundle mainBundle].bundlePath.UTF8String);
+    CLOG("[show2] processInfo name=%s", NSProcessInfo.processInfo.processName.UTF8String);
+    CLOG("[show2] currentBundle ident=%s", [NSBundle bundleForClass:[UIWindow class]].bundleIdentifier.UTF8String);
+    UIWindow* w = [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 402, 874)];
+    UIViewController* root = [[UIViewController alloc] init];
+    w.rootViewController = root;
+    [w makeKeyAndVisible];
+    CLOG("[show2] window=%p madeKeyAndVisible", w);
+    CFRunLoopRun();
+}
+static IMP o_bundleid, o_infodict;
+static NSString* h_bundleid(id s, SEL c) {
+    NSString* r = nil;
+    if (o_bundleid) r = ((id(*)(id,SEL))o_bundleid)(s, c);
+    if (!r) r = @"com.test.sbhost";
+    return r;
+}
+static NSDictionary* h_infodict(id s, SEL c) {
+    NSDictionary* d = nil;
+    if (o_infodict) d = ((id(*)(id,SEL))o_infodict)(s, c);
+    if (d && d[@"CFBundleIdentifier"]) return d;
+    NSMutableDictionary* m = d ? [d mutableCopy] : [NSMutableDictionary dictionary];
+    m[@"CFBundleIdentifier"] = @"com.test.sbhost";
+    m[@"CFBundleExecutable"]   = @"SBHost";
+    m[@"CFBundlePackageType"]  = @"APPL";
+    m[@"CFBundleName"]         = @"SBHost";
+    return m;
+}
+static void sbh_fix_bundle(void) {
+    static int done = 0; if (done) return; done = 1;
+    Class nsc = [NSBundle class];
+    Method m1 = class_getInstanceMethod(nsc, sel_registerName("bundleIdentifier"));
+    if (m1) { o_bundleid = method_getImplementation(m1); method_setImplementation(m1, (IMP)h_bundleid); CLOG("[fx] swizzled bundleIdentifier"); }
+    Method m2 = class_getInstanceMethod(nsc, sel_registerName("infoDictionary"));
+    if (m2) { o_infodict = method_getImplementation(m2); method_setImplementation(m2, (IMP)h_infodict); CLOG("[fx] swizzled infoDictionary"); }
+}
+int main(int argc, char** argv, char** envp) {
+    if (getenv("SBHOST_FIXBUNDLE")) sbh_fix_bundle();
+    if (getenv("SBHOST_SHOW2")) { sbh_fix_bundle(); sbh_install_exc_port(); sbh_start_hb(); sbh_show2_run(); return 0; }
+    if (getenv("SBHOST_SHOW")) { CLOG("[show] entering UIApplicationMain"); sbh_install_exc_port(); sbh_start_hb(); _dyld_register_func_for_add_image(sbh_patch_springboard_image); if (getenv("SBHOST_FBSHACK")) { sbh_hook_fbs_callout(); sbh_guard_nil_arrays(); } UIApplicationMain(argc, argv, nil, @"SBHShowDelegate"); return 0; }
+    if (getenv("SBHOST_SHOW2")) { sbh_install_exc_port(); sbh_show2_run(); return 0; }
+    if (getenv("SBHOST_SHOW")) {            // plain foreground app, no SBHost machinery
+        CLOG("[show] entering UIApplicationMain"); WW("[show] entering UIApplicationMain\n");
+        sbh_install_exc_port();              // let the brk-skip handler absorb framework asserts
+        NSSetUncaughtExceptionHandler(&sbh_uncaught);
+        sbh_start_hb();
+
+        signal(SIGABRT, sbh_abort_bt);
+        signal(SIGSEGV, sbh_abort_bt);
+        signal(SIGTRAP, sbh_abort_bt);
+        UIApplicationMain(argc, argv, nil, @"SBHShowDelegate");
+        return 0;
+    }
+    if (getenv("SBHOST_JIT26")) {
+        // must run before any of our exception ports are installed, so the debugger owns the brk
+        { char b[96]; int n=snprintf(b,sizeof(b),"[jit26] pid=%d\n", (int)getpid()); write(2,b,n); WW(b); }
+        int r = sbh_jit26_test();
+        { char b[96]; int n=snprintf(b,sizeof(b),"[jit26] result=%d\n", r); write(2,b,n); WW(b); }
+        for (;;) sleep(1);
+    }
+    @autoreleasepool {
+        
+        if (getenv("SBHOST_FETCH")) {
+            const char* srcs[] = { "/System/Library/PrivateFrameworks/SpringBoard.framework/SpringBoard",
+                "/System/Library/PrivateFrameworks/SpringBoardHome.framework/SpringBoardHome",
+                "/System/Library/PrivateFrameworks/SpringBoardUI.framework/SpringBoardUI", NULL };
+            const char* dsts[] = { "SpringBoard", "SpringBoardHome", "SpringBoardUI" };
+            for (int i = 0; srcs[i]; i++) {
+                NSString* s2 = [NSString stringWithUTF8String:srcs[i]];
+                NSString* docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+                NSString* d2 = [docs stringByAppendingPathComponent:[NSString stringWithUTF8String:dsts[i]]];
+                [[NSFileManager defaultManager] removeItemAtPath:d2 error:nil];
+                NSError* e = nil;
+                BOOL ok = [[NSFileManager defaultManager] copyItemAtPath:s2 toPath:d2 error:&e];
+                unsigned long long sz = [[[NSFileManager defaultManager] attributesOfItemAtPath:d2 error:nil] fileSize];
+                char b[256]; int n = snprintf(b, sizeof(b), "[fetch] %s ok=%d size=%llu\n", dsts[i], ok, sz);
+                write(2, b, n);
+            }
+        }
+CLOG("[boot] 1 main entered");
+#ifndef KERN_PROC_PID
+#define KERN_PROC_PID 1
+#endif
+#ifndef P_TRACED
+#define P_TRACED 0x00000800
+#endif
+        if (getenv("SBHOST_WAIT_DEBUG")) {
+            /* give the host time to attach lldb so the process runs CS_DEBUGGED (JIT-ish) */
+            for (int i = 0; i < 60; i++) {
+                struct kinfo_proc kp; size_t sz = sizeof(kp);
+                int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid() };
+                if (sysctl(mib, 4, &kp, &sz, NULL, 0) == 0 && (kp.kp_proc.p_flag & P_TRACED)) break;
+                usleep(500000);
+            }
+            write(2, "[SBHOST] debugger attach window done\n", 36);
+            CLOG("[boot] 1b debugger window done");
+        }
+        install_crash_handler();
+        installIgnoredAssertions();
+        CLOG("[boot] 2 assertions installed");
+        install_bssec_fake();
+        _dyld_register_func_for_add_image(sbh_patch_springboard_image);
+        {
+            struct rebinding rb[] = {
+                { "SecTaskCopyValueForEntitlement", (void*)sbh_SecTaskCopyValueForEntitlement, (void**)&g_orig_SecTaskCopyValueForEntitlement },
+                { "SecTaskGetPlatformBinary",       (void*)sbh_SecTaskGetPlatformBinary,       NULL },
+                { "BSSelfTaskHasEntitlement",       (void*)sbh_BSSelfTaskHasEntitlement, (void**)&g_orig_BSSelfTaskHasEntitlement },
+                { "BSSelfTaskHasEntitlementValue",  (void*)sbh_BSSelfTaskHasEntitlementValue, (void**)&g_orig_BSSelfTaskHasEntitlementValue },
+                { "csops",                          (void*)sbh_csops,                          (void**)&g_orig_csops },
+                { "csops_audittoken",               (void*)sbh_csops_audittoken,               (void**)&g_orig_csops_audittoken },
+            };
+            int rr = rebind_symbols(rb, 6);
+            CLOG("[fh] rebind_symbols=%d origSecTask=%p", rr, g_orig_SecTaskCopyValueForEntitlement);
+        }
+        if (getenv("SBHOST_PRELOAD")) {
+            sbh_prog("[prog] PRELOAD start\n");
+            void* hh = dlopen("/System/Library/PrivateFrameworks/SpringBoardHome.framework/SpringBoardHome", RTLD_GLOBAL|RTLD_NOW);
+            sbh_prog("[prog] PRELOAD SBH=%p err=%s\n", hh, hh?"":dlerror());
+            void* hs = dlopen("/System/Library/PrivateFrameworks/SpringBoard.framework/SpringBoard", RTLD_GLOBAL|RTLD_NOW);
+            sbh_prog("[prog] PRELOAD SB=%p err=%s\n", hs, hs?"":dlerror());
+        }
+        install_uncaught_handler();
+        CLOG("[boot] 3 uncaught handler installed");
+        install_springboardts_parity();
+        if (getenv("SBHOST_SBDEFAULTS")) set_springboard_defaults();
+        CLOG("[boot] 4 (defaults gated by SBHOST_SBDEFAULTS)");
+        CLOG("[boot] 4 parity + defaults done");
+        if (getenv("SBHOST_MINIMAL")) {
+            CLOG("[min] === minimal control run: no SpringBoard ===");
+            int r = UIApplicationMain(argc, argv, nil, @"SBHAppDelegate");
+            CLOG("[min] UIApplicationMain returned %d", r);
+            return r;
+        }
+        swizzle(NSClassFromString(@"UIApplication"), "_connectUISceneFromFBSScene:transitionContext:", (IMP)h_connectScene, &o_connectScene);
+        swizzle(NSClassFromString(@"UIApplication"), "sceneDidDisconnect:", (IMP)h_sceneDisconnect, &o_sceneDisconnect);
+        swizzle(NSClassFromString(@"UIScene"), "_invalidate", (IMP)h_sceneInvalidate, &o_sceneInvalidate);
+        swizzle(NSClassFromString(@"UIScene"), "_setActivationState:", (IMP)h_setAct, &o_setAct);
+        swizzle(NSClassFromString(@"UIApplication"), "_sceneDidActivate:", (IMP)h_sceneDidAct, &o_sceneDidAct);
+        swizzle(NSClassFromString(@"UIWindow"), "makeKeyAndVisible", (IMP)h_winKey, &o_winKey);
+        swizzle(NSClassFromString(@"UIWindow"), "setHidden:", (IMP)h_winSetHidden, &o_winSetHidden);
+        start_state_watcher();
+        swizzle(NSClassFromString(@"__NSSetM"), "addObject:", (IMP)h_setm_add, &o_setm_add);
+        swizzle(NSClassFromString(@"__NSCFSet"), "addObject:", (IMP)h_cfset_add, &o_cfset_add);
+        swizzle(NSClassFromString(@"__NSPlaceholderSet"), "addObject:", (IMP)h_setm_add, NULL);
+        swizzle(NSClassFromString(@"UIView"), "setFrame:", (IMP)h_uv_setFrame, &o_uv_setFrame);
+        swizzle(NSClassFromString(@"UIView"), "setCenter:", (IMP)h_uv_setCenter, &o_uv_setCenter);
+        swizzle(NSClassFromString(@"CALayer"), "setPosition:", (IMP)h_cl_setPosition, &o_cl_setPosition);
+        swizzle(NSClassFromString(@"CALayer"), "setFrame:", (IMP)h_cl_setFrame, &o_cl_setFrame);
+        swizzle(NSClassFromString(@"UIView"), "setBounds:", (IMP)h_uv_setBounds, &o_uv_setBounds);
+        swizzle(NSClassFromString(@"CALayer"), "setBounds:", (IMP)h_cl_setBounds, &o_cl_setBounds);
+        CLOG("=== SBHost main: launching real SpringBoard ===");
+        if (getenv("SBHOST_DUMPENT")) { NSLog(@"[SBHOST] mark: before dump_entitlements"); dump_entitlements(); NSLog(@"[SBHOST] mark: after dump_entitlements"); }
+
+        /* prefer our own pre-patched + self-signed copy (no runtime code patching needed) */
+        void* hsb = dlopen("@executable_path/Frameworks/SpringBoard.framework/SpringBoard", RTLD_GLOBAL|RTLD_NOW);
+        if (hsb) { write(2, "[SBHOST] using BUNDLED SpringBoard\n", 34); }
+        else {
+            const char* e = dlerror();
+            char eb[320]; int en = snprintf(eb, sizeof(eb), "[SBHOST] bundled failed: %s\n", e ? e : "(nil)");
+            write(2, eb, en);
+            hsb = dlopen("/System/Library/PrivateFrameworks/SpringBoard.framework/SpringBoard", RTLD_GLOBAL|RTLD_NOW);
+        void* hhome = dlopen("/System/Library/PrivateFrameworks/SpringBoardHome.framework/SpringBoardHome", RTLD_GLOBAL|RTLD_NOW);
+        CLOG("[dl] SpringBoardHome=%p", hhome);
+        sbh_prog("[prog] before dlopen SpringBoard\n");
+        { char wf[512]; snprintf(wf,sizeof(wf),"%s/watchdog.txt",getenv("TMPDIR")?getenv("TMPDIR"):"/tmp"); int wfd=open(wf,O_WRONLY|O_CREAT|O_TRUNC,0644); if(wfd>=0){write(wfd,"before\n",7);close(wfd);} }
+        }
+        sbh_prog("[prog] after dlopen SpringBoard hsb=%p err=%s\n", hsb, hsb?"":dlerror());
+        { char wf[512]; snprintf(wf,sizeof(wf),"%s/watchdog.txt",getenv("TMPDIR")?getenv("TMPDIR"):"/tmp"); int wfd=open(wf,O_WRONLY|O_CREAT|O_APPEND,0644); if(wfd>=0){write(wfd,"after\n",6);close(wfd);} }
+        CLOG("[dl] SpringBoard=%p err=%s", hsb, hsb?"":dlerror());
+        if (!hsb) return 1;
+
+        // stubs
+        swizzle(NSClassFromString(@"BKSSystemShellService"), "initWithConfigurator:", (IMP)h_shell_init, &o_shell_init);
+        swizzle(NSClassFromString(@"SpringBoard"), "_startBulletinBoardServer", (IMP)h_sb_bulletin, &o_sb_bulletin);
+        swizzle(NSClassFromString(@"SpringBoard"), "_prepareBacklightServices", (IMP)h_sb_backlight, &o_sb_backlight);
+        swizzle(NSClassFromString(@"TLAlert"), "_stopAllAlerts", (IMP)h_alert_stop, &o_alert_stop);
+        swizzle(NSClassFromString(@"SWSystemSleepMonitorProvider"), "registerForSystemPowerOnQueue:withDelegate:", (IMP)h_sleep_reg, &o_sleep_reg);
+        swizzle(NSClassFromString(@"_UIEventDeferringManager"), "setSystemShellBehaviorDelegate:", (IMP)h_defer_set, &o_defer_set);
+        swizzle(NSClassFromString(@"PBUIPosterViewController"), "fetchWallpaperProminentColor:", (IMP)h_poster_fetch, &o_poster_fetch);
+        // PosterBoardUI's wallpaper image caches assert (PUIMappedImageCacheManager ... .cold) in a
+        // hosted app because the poster services/paths do not exist; skip the configuration steps.
+        swizzle(NSClassFromString(@"PBUIPosterViewController"), "updateConfiguration:", (IMP)h_poster_updateCfg, &o_poster_updateCfg);
+        swizzle(NSClassFromString(@"PBUIPosterWallpaperViewController"), "updateConfiguration:withAnimationSettings:", (IMP)h_poster_wallCfg, &o_poster_wallCfg);
+        swizzle(NSClassFromString(@"PBUIPosterWallpaperRemoteViewController"), "setConfiguration:withAnimationSettings:", (IMP)h_poster_wallCfg, &o_poster_wallCfg2);
+        swizzle(NSClassFromString(@"BKSTouchDeliveryObservationService"), "_connectToTouchDeliveryService", (IMP)h_touch_connect, &o_touch_connect);
+        swizzle(NSClassFromString(@"SpringBoard"), "application:configurationForConnectingSceneSession:options:", (IMP)h_sb_sceneconfig, &o_sb_sceneconfig);
+        swizzle(NSClassFromString(@"SpringBoard"), "_createAssistantIslandWorkspace", (IMP)h_ai_ws, &o_ai_ws);
+        swizzle(NSClassFromString(@"SpringBoard"), "applicationDidFinishLaunching:", (IMP)h_sb_dfl, &o_sb_dfl);
+        swizzle(NSClassFromString(@"SBVoiceControlController"), "initWithConferenceManager:policyAggregator:telephonyManager:transientOverlayPresentationManager:workspace:", (IMP)h_voice_ctl, &o_voice_ctl);
+        swizzle(NSClassFromString(@"SBApplicationShortcutService"), "initWithApplicationController:applicationPlaceholderController:iconController:recentAppLayouts:windowSceneManager:", (IMP)h_shortcut_svc, &o_shortcut_svc);
+        swizzle(NSClassFromString(@"SBAlertItemsController"), "_presentAlertItem:withPresenter:animated:", (IMP)h_present_alert, &o_present_alert);
+        swizzle(NSClassFromString(@"SpringBoard"), "handleKeyHIDEvent:", (IMP)h_keyhid, &o_keyhid);
+        if (getenv("SBHOST_COLDPATCH")) patch_cold_blocks();
+        swizzle(NSClassFromString(@"_UIFocusSystemSceneComponent"), "_updateDeviceCapabilityObserver", (IMP)h_focus_devcap, &o_focus_devcap);
+        swizzle(NSClassFromString(@"_UIFocusGameControllerObserver"), "init", (IMP)h_focus_gc_init, &o_focus_gc);
+        swizzle(NSClassFromString(@"UIApplication"), "_callInitializationDelegatesWithActions:forScene:payload:fromOriginatingProcess:", (IMP)h_ui_init_delegates, &o_ui_main_run);
+        swizzle(NSClassFromString(@"SBDisplayLinkController"), "initWithCADisplay:backlight:", (IMP)h_displink_init, NULL);
+        swizzle(NSClassFromString(@"SBLiftToWakeController"), "initWithBacklightController:", (IMP)h_lifttowake_init, NULL);
+        dlopen("/System/Library/PrivateFrameworks/BacklightServicesHost.framework/BacklightServicesHost", RTLD_GLOBAL|RTLD_NOW);
+        swizzleCls(NSClassFromString(@"BLSHService"), "sharedService", (IMP)h_blsh_shared, NULL);
+        swizzle(NSClassFromString(@"SBManagedDisplayWindowSceneDelegate"), "_configureForConnectingWindowScene:windowSceneContext:", (IMP)h_display_configure, &o_display_configure);
+        swizzle(NSClassFromString(@"SBCoverSheetPresentationManager"), "loadViewsIfNeeded", (IMP)h_cs_loadviews, NULL);
+        // ---- iOS 27 presentation-binder discovery ----
+        if (getenv("SBHOST_DUMP")) { dump_who_has("rootWindow"); }
+        if (getenv("SBHOST_DUMP")) { dump_who_has("rootWindowScene"); }
+        if (getenv("SBHOST_DUMP")) { dump_who_has("presentationBinder"); }
+        if (getenv("SBHOST_DUMP")) { dump_class("UIRootWindowScenePresentationBinder"); }
+        if (getenv("SBHOST_DUMP")) { dump_class("SBPresentationBinderIndirectAccess"); }
+        if (getenv("SBHOST_DUMP")) { dump_class("SBPresentationBinderIndirectAccessManager"); }
+        if (getenv("SBHOST_DUMP")) { dump_class("SBPresentationBinderIndirectAccessWindowSceneDelegate"); }
+        if (getenv("SBHOST_DUMP")) { dump_class("SBRootWindowingModifier"); }
+        swizzle(NSClassFromString(@"SBManagedDisplayWindowSceneDelegate"), "completeStartupAfterAllEmbeddedScenesConnect", (IMP)h_gate, &o_gate);
+        swizzle(NSClassFromString(@"FBSScene"), "updateSettings:", (IMP)h_fbs_updateSettings, &o_fbs_updateSettings);
+        swizzle(NSClassFromString(@"FBSScene"), "updater:didUpdateSettings:withDiff:transitionContext:completion:", (IMP)h_fbs_updaterDidUpdate, &o_fbs_updaterDidUpdate);
+        swizzle(NSClassFromString(@"UIApplication"), "_handleDaemonApplicationActivationWithScene:completion:", (IMP)h_daemonAct, &o_daemonAct);
+        swizzle(NSClassFromString(@"UIApplication"), "_initiateLaunchActionsBackgrounded:firstActivation:", (IMP)h_initLaunch, &o_initLaunch);
+        swizzle(NSClassFromString(@"UIApplication"), "applicationDidBecomeActive", (IMP)h_appDidBecomeActive, NULL);
+        swizzle(NSClassFromString(@"UIApplication"), "applicationWillEnterForeground", (IMP)h_appWillEnterFg, NULL);
+        swizzleCls(NSClassFromString(@"UIScene"), "_activationStateFromSceneSettings:", (IMP)h_actFromSettings, &o_actFromSettings);
+        if (getenv("SBHOST_DUMP")) { dump_class("FBSSceneSettings"); }
+        if (getenv("SBHOST_DUMP")) { dump_class("UIApplicationSceneSettings"); }
+        if (getenv("SBHOST_DUMP")) { dump_classes_like("SceneSettings"); }
+        if (getenv("SBHOST_DUMP")) { dump_classes_like("FBSMutableSceneSettings"); }
+        if (getenv("SBHOST_DUMP")) { dump_class("UIScene"); }
+        if (getenv("SBHOST_DUMP")) { dump_sel_like("FBSSceneSettings", "oreground"); }
+        if (getenv("SBHOST_DUMP")) { dump_sel_like("FBSSceneSettings", "evel"); }
+        if (getenv("SBHOST_DUMP")) { dump_sel_like("FBSSceneSettings", "ttach"); }
+        if (getenv("SBHOST_DUMP")) { dump_sel_like("FBSScene", "ettings"); }
+        if (getenv("SBHOST_DUMP")) { dump_sel_like("UIScene", "ttach"); }
+        if (getenv("SBHOST_DUMP")) { dump_class("UIScenePresentationBinder"); }
+        if (getenv("SBHOST_DUMP")) { dump_class("UIRootSceneWindow"); }
+        if (getenv("SBHOST_DUMP")) { dump_who_has("initWithIdentifier:priority:appearanceStyle:rootWindow:"); }
+        if (getenv("SBHOST_DUMP")) { dump_who_has("initWithPriority:displayConfiguration:"); }
+        if (getenv("SBHOST_DUMP")) { dump_who_has("addSceneToPresentationBinder:traitsRole:presentingBlock:"); }
+        if (getenv("SBHOST_DUMP")) { dump_who_has("setWindowScene:"); }
+        swizzle(NSClassFromString(@"SBPresentationBinderIndirectAccessManager"), "windowSceneDidConnect:", (IMP)h_mgr_didconnect, &o_mgr_didconnect);
+        swizzle(NSClassFromString(@"SBPresentationBinderIndirectAccessManager"), "currentPresentationBinderForScene:", (IMP)h_mgr_binderForScene, &o_mgr_binderForScene);
+        swizzle(NSClassFromString(@"SBPresentationBinderIndirectAccess"), "_createPresentationBinderWindowSceneForScene:traitsRole:", (IMP)h_pb_create, &o_pb_create);
+        swizzle(NSClassFromString(@"SBPresentationBinderIndirectAccess"), "presentationBinderWindowSceneForScene:", (IMP)h_pb_wsForScene, &o_pb_wsForScene);
+        WW("[mark] A\n"); dump_class("SBUIPresentationBinderIndirectAccessHostingSceneSpecification"); WW("[mark] B\n");
+        WW("[mark] C\n"); dump_who_has("windowSceneDidConnect:"); WW("[mark] D\n");
+        WW("[mark] E\n"); dump_who_has("_createPresentationBinderWindowSceneForScene:traitsRole:"); WW("[mark] F\n");
+        {
+            WW("[mark] G\n");
+            Class sc = NSClassFromString(@"SBUIPresentationBinderIndirectAccessHostingSceneSpecification");
+            if (sc) {
+                WW("[mark] H\n");
+                id inst = [[sc alloc] init];
+                WW("[mark] I\n");
+                CLOG("[spec] inst=%p", inst);
+                NSArray* sels = @[@"uiSceneSessionRole", @"delegateClass", @"sceneClass", @"defaultSceneClass",
+                                  @"configurationName", @"allowsConfigurationByAppDelegate", @"allowsHostedSoftwareKeyboard"];
+                for (NSString* k in sels) {
+                    SEL sl = NSSelectorFromString(k);
+                    WW("[mark] J\n");
+                    if ([inst respondsToSelector:sl]) {
+                        WW("[mark] K\n");
+                        id v = ((id(*)(id,SEL))objc_msgSend)(inst, sl);
+                        WW("[mark] L\n");
+                        CLOG("[spec] %p = %p", k, v);
+                    } else CLOG("[spec] %p : NO", k);
+                }
+            }
+            Class mgr = NSClassFromString(@"SBPresentationBinderIndirectAccessManager");
+            CLOG("[spec] manager=%p", mgr);
+        }
+
+        // neutralize the "I own frontboard system services" step entirely (inline patch).
+        // ENTRY of -[FBWorkspaceDomain injectEndpointToFBSWorkspace] (runtime-resolved via lldb).
+        // It is void, so `ret` at entry is safe; patching the tail (+120) corrupts SP/registers.
+        WW("[mark] M (before FB patch)\n");
+        void* fbBase = imageBaseNamed("FrontBoard.framework/FrontBoard");
+        CLOG("[patch] FrontBoard base = %p", fbBase);
+        WW("[mark] N\n");
+        if (getenv("SBHOST_PAGEPATCH")) patchRetAt(fbBase, 0x159ac, "FBWorkspaceDomain injectEndpointToFBSWorkspace (entry)");
+        WW("[mark] O\n");
+        struct sigaction sa; memset(&sa,0,sizeof(sa)); sa.sa_sigaction = trap_handler; sa.sa_flags = SA_SIGINFO; sigaction(SIGTRAP, &sa, NULL);
+        WW("[mark] P (before dlsym)\n");
+        SBSystemAppMain_t SBSystemAppMain = (SBSystemAppMain_t)dlsym(hsb, "SBSystemAppMain");
+        { char b[96]; int n2=snprintf(b,sizeof(b),"[mark] Q dlsym=%p\n",(void*)SBSystemAppMain); write(2,b,n2); }
+        WW("[mark] R (before hookDomain)\n");
+        hookDomainForIdentifier();
+        WW("[mark] S (after hookDomain)\n");
+        start_arm_loop();
+        WW("[mark] before SBSystemAppMain\n");
+        CLOG("[*] SBSystemAppMain=%p -> calling", SBSystemAppMain);
+        for (int i = 1; i <= 10; i++) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(i * 1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ dump_windows(); });
+        }
+        int r = 0;
+        g_in_sb = 1;
+        { char b[96]; int n=snprintf(b,sizeof(b),"[time] setup took %.2fs\n", CFAbsoluteTimeGetCurrent()-g_t0); write(2,b,n); }
+        if (getenv("SBHOST_PROBESB")) sbh_jitless_hook((void*)SBSystemAppMain, (void*)sbh_probe_sbmain);
+        sbh_fakefs_objc_init();
+        if (getenv("SBHOST_FAKEFS") && getenv("SBHOST_FAKEFS_TEST")) sbh_fakefs_selftest();
+        if (getenv("SBHOST_JIT26")) { sbh_jit26_test(); }
+        if (getenv("SBHOST_JITTEST")) { sbh_jit_test(); }
+        if (getenv("SBHOST_A1")) { sbh_a1_run(argc, argv); return 0; }
+        if (getenv("SBHOST_A2")) { sbh_a2_run(); for(;;) sleep(1); }
+        if (getenv("SBHOST_A3")) { sbh_a3_run(); for(;;) sleep(1); }
+        if (getenv("SBHOST_FAKEFS")) sbh_make_fake_tree();
+        if (getenv("SBHOST_A3B")) { sbh_a3b_run(); for(;;) sleep(1); }
+        if (getenv("SBHOST_TWEAKS")) { sbh_load_tweaks(); }
+        WW("[mark] calling SBSystemAppMain now\n");
+        r = SBSystemAppMain(argc, argv, envp);
+        WW("[mark] SBSystemAppMain returned\n");
+        CLOG("[*] SBSystemAppMain returned %d", r);
+        return r;
+    }
+}
