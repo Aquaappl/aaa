@@ -3079,7 +3079,7 @@ static void sbh_apply_icon_treatment(id iv) {
     id owner = [iv respondsToSelector:sel_registerName("iconView")] ? ((id(*)(id,SEL))objc_msgSend)(iv, sel_registerName("iconView")) : nil;
     if (owner && [owner respondsToSelector:sic]) @try { ((void(*)(id,SEL,id))objc_msgSend)(owner, sic, g_sbh_icon_image_cache); } @catch (NSException* e) {}
     Class sc = NSClassFromString(@"SBHIconImageStyleConfiguration");
-    SEL cs = sel_registerName("clearLightStyleConfiguration");
+    SEL cs = sel_registerName("clearAutomaticStyleConfiguration");
     id cfg = (sc && [sc respondsToSelector:cs]) ? ((id(*)(id,SEL))objc_msgSend)((id)sc, cs) : nil;
     if (cfg) {
         SEL setOvr = sel_registerName("setOverrideIconImageStyleConfiguration:");
@@ -3694,7 +3694,7 @@ static NSURL* sbh_install_sileo_fakefs_bundle(void) {
                                 }
 
                                 Class sc = NSClassFromString(@"SBHIconImageStyleConfiguration");
-                                SEL cs = sel_registerName("clearLightStyleConfiguration");
+                                SEL cs = sel_registerName("clearAutomaticStyleConfiguration");
                                 id cfg = (sc && [sc respondsToSelector:cs]) ? ((id(*)(id,SEL))objc_msgSend)((id)sc, cs) : nil;
                                 if (cfg) {
                                     SEL setOvr = sel_registerName("setOverrideIconImageStyleConfiguration:");
