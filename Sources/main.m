@@ -3067,25 +3067,28 @@ static void sbh_install_icon_image_seam(void) {
     CLOG("[icon-image] cache seam installed (%d selectors)", g_sbh_iic_n);
 }
 static IMP g_sbh_iciv_seticon_orig = NULL;
+static IMP g_sbh_iciv_update_orig = NULL;
+static int g_sbh_icon_treat_logged = 0;
 // Applied at SBIconImageView configuration time (not a tick later) so the icon never flashes as an
 // un-masked / un-glassed square on launch. The view is SpringBoard's own; we only supply the icon
 // image cache and the Clear (Liquid Glass) style configuration it is missing.
-static void sbh_iciv_seticon(id self, SEL c, id icon, id loc, BOOL animated) {
-    if (g_sbh_icon_image_cache) {
-        SEL sic = sel_registerName("setIconImageCache:");
-        if ([self respondsToSelector:sic]) @try { ((void(*)(id,SEL,id))objc_msgSend)(self, sic, g_sbh_icon_image_cache); } @catch (NSException* e) {}
-        id owner = [self respondsToSelector:sel_registerName("iconView")] ? ((id(*)(id,SEL))objc_msgSend)(self, sel_registerName("iconView")) : nil;
-        if (owner && [owner respondsToSelector:sic]) @try { ((void(*)(id,SEL,id))objc_msgSend)(owner, sic, g_sbh_icon_image_cache); } @catch (NSException* e) {}
-        Class sc = NSClassFromString(@"SBHIconImageStyleConfiguration");
-        SEL cs = sel_registerName("clearLightStyleConfiguration");
-        id cfg = (sc && [sc respondsToSelector:cs]) ? ((id(*)(id,SEL))objc_msgSend)((id)sc, cs) : nil;
-        if (cfg) {
-            SEL setOvr = sel_registerName("setOverrideIconImageStyleConfiguration:");
-            if ([self respondsToSelector:setOvr]) @try { ((void(*)(id,SEL,id))objc_msgSend)(self, setOvr, cfg); } @catch (NSException* e) {}
-            if (owner && [owner respondsToSelector:setOvr]) @try { ((void(*)(id,SEL,id))objc_msgSend)(owner, setOvr, cfg); } @catch (NSException* e) {}
-        }
+static void sbh_apply_icon_treatment(id iv) {
+    if (!iv || !g_sbh_icon_image_cache) return;
+    SEL sic = sel_registerName("setIconImageCache:");
+    if ([iv respondsToSelector:sic]) @try { ((void(*)(id,SEL,id))objc_msgSend)(iv, sic, g_sbh_icon_image_cache); } @catch (NSException* e) {}
+    id owner = [iv respondsToSelector:sel_registerName("iconView")] ? ((id(*)(id,SEL))objc_msgSend)(iv, sel_registerName("iconView")) : nil;
+    if (owner && [owner respondsToSelector:sic]) @try { ((void(*)(id,SEL,id))objc_msgSend)(owner, sic, g_sbh_icon_image_cache); } @catch (NSException* e) {}
+    Class sc = NSClassFromString(@"SBHIconImageStyleConfiguration");
+    SEL cs = sel_registerName("clearLightStyleConfiguration");
+    id cfg = (sc && [sc respondsToSelector:cs]) ? ((id(*)(id,SEL))objc_msgSend)((id)sc, cs) : nil;
+    if (cfg) {
+        SEL setOvr = sel_registerName("setOverrideIconImageStyleConfiguration:");
+        if ([iv respondsToSelector:setOvr]) @try { ((void(*)(id,SEL,id))objc_msgSend)(iv, setOvr, cfg); } @catch (NSException* e) {}
+        if (owner && [owner respondsToSelector:setOvr]) @try { ((void(*)(id,SEL,id))objc_msgSend)(owner, setOvr, cfg); } @catch (NSException* e) {}
     }
-    if (g_sbh_iciv_seticon_orig) ((void(*)(id,SEL,id,id,BOOL))g_sbh_iciv_seticon_orig)(self, c, icon, loc, animated);
+    if (!g_sbh_icon_treat_logged) { g_sbh_icon_treat_logged = 1; CLOG("[icon-image] applied cache+glass at view configuration time"); }
+}
+static void sbh_iciv_apply_squircle(id self) {
     @try {
         typedef struct { CGSize size; double scale; double cr; } III2;
         III2 ii2; memset(&ii2, 0, sizeof(ii2));
@@ -3094,12 +3097,24 @@ static void sbh_iciv_seticon(id self, SEL c, id icon, id loc, BOOL animated) {
         if (ii2.cr > 0.5) { v.layer.cornerRadius = (CGFloat)ii2.cr; v.layer.cornerCurve = kCACornerCurveContinuous; v.layer.masksToBounds = YES; }
     } @catch (NSException* e) {}
 }
+static void sbh_iciv_seticon(id self, SEL c, id icon, id loc, BOOL animated) {
+    sbh_apply_icon_treatment(self);
+    if (g_sbh_iciv_seticon_orig) ((void(*)(id,SEL,id,id,BOOL))g_sbh_iciv_seticon_orig)(self, c, icon, loc, animated);
+    sbh_iciv_apply_squircle(self);
+}
+static void sbh_iciv_update(id self, SEL c, BOOL animated) {
+    // Set the cache + Clear style BEFORE the stock update so the very first image pull is treated.
+    sbh_apply_icon_treatment(self);
+    if (g_sbh_iciv_update_orig) ((void(*)(id,SEL,BOOL))g_sbh_iciv_update_orig)(self, c, animated);
+    sbh_iciv_apply_squircle(self);
+}
 static void sbh_hook_icon_image_view(void) {
     static int done = 0; if (done) return; done = 1;
     Class c = NSClassFromString(@"SBIconImageView");
     if (!c) { CLOG("[icon-image] SBIconImageView missing"); return; }
     swizzleAny(c, "setIcon:location:animated:", (IMP)sbh_iciv_seticon, &g_sbh_iciv_seticon_orig);
-    CLOG("[icon-image] hooked SBIconImageView setIcon:location:animated: orig=%p", g_sbh_iciv_seticon_orig);
+    swizzleAny(c, "updateImageAnimated:", (IMP)sbh_iciv_update, &g_sbh_iciv_update_orig);
+    CLOG("[icon-image] hooked SBIconImageView setIcon/updateImageAnimated orig=%p/%p", g_sbh_iciv_seticon_orig, g_sbh_iciv_update_orig);
 }
 static IMP g_sbh_ls_ws_installed_orig = NULL;
 static IMP g_sbh_ls_ws_install_orig = NULL;
