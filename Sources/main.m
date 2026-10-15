@@ -3070,25 +3070,19 @@ static IMP g_sbh_iciv_seticon_orig = NULL;
 static IMP g_sbh_iciv_update_orig = NULL;
 static int g_sbh_icon_treat_logged = 0;
 // Applied at SBIconImageView configuration time (not a tick later) so the icon never flashes as an
-// un-masked / un-glassed square on launch. The view is SpringBoard's own; we only supply the icon
-// image cache and the Clear (Liquid Glass) style configuration it is missing.
+// un-masked square on launch. The view is SpringBoard's own; we only supply the icon image cache
+// that the hosted graph never hands it, so SpringBoard's normal image pipeline can render Sileo's
+// artwork through it.
 static void sbh_apply_icon_treatment(id iv) {
     if (!iv || !g_sbh_icon_image_cache) return;
     SEL sic = sel_registerName("setIconImageCache:");
     if ([iv respondsToSelector:sic]) @try { ((void(*)(id,SEL,id))objc_msgSend)(iv, sic, g_sbh_icon_image_cache); } @catch (NSException* e) {}
     id owner = [iv respondsToSelector:sel_registerName("iconView")] ? ((id(*)(id,SEL))objc_msgSend)(iv, sel_registerName("iconView")) : nil;
     if (owner && [owner respondsToSelector:sic]) @try { ((void(*)(id,SEL,id))objc_msgSend)(owner, sic, g_sbh_icon_image_cache); } @catch (NSException* e) {}
-    Class sc = NSClassFromString(@"SBHIconImageStyleConfiguration");
-    SEL cs = sel_registerName("clearAutomaticStyleConfiguration");
-    id cfg = (sc && [sc respondsToSelector:cs]) ? ((id(*)(id,SEL))objc_msgSend)((id)sc, cs) : nil;
-    if (cfg) {
-        SEL setOvr = sel_registerName("setOverrideIconImageStyleConfiguration:");
-        if ([iv respondsToSelector:setOvr]) @try { ((void(*)(id,SEL,id))objc_msgSend)(iv, setOvr, cfg); } @catch (NSException* e) {}
-        if (owner && [owner respondsToSelector:setOvr]) @try { ((void(*)(id,SEL,id))objc_msgSend)(owner, setOvr, cfg); } @catch (NSException* e) {}
-    }
-    if (!g_sbh_icon_treat_logged) { g_sbh_icon_treat_logged = 1; CLOG("[icon-image] applied cache+glass at view configuration time"); }
+    if (!g_sbh_icon_treat_logged) { g_sbh_icon_treat_logged = 1; CLOG("[icon-image] applied icon image cache at view configuration time"); }
 }
 static void sbh_iciv_apply_squircle(id self) {
+    if (getenv("SBHOST_NOMASK")) return;
     @try {
         typedef struct { CGSize size; double scale; double cr; } III2;
         III2 ii2; memset(&ii2, 0, sizeof(ii2));
@@ -3212,6 +3206,17 @@ static NSURL* sbh_install_sileo_fakefs_bundle(void) {
     }
     UIViewController* root = [[UIViewController alloc] init];
     root.view.backgroundColor = nil;   // let the SpringBoard home view show through
+    {
+        // Wallpaper behind the home view: the Clear (glass) icons sample this backdrop.
+        CAGradientLayer* g = [CAGradientLayer layer];
+        g.frame = w.bounds;
+        g.colors = @[(id)[UIColor colorWithRed:0.98 green:0.45 blue:0.15 alpha:1.0].CGColor,
+                     (id)[UIColor colorWithRed:0.20 green:0.50 blue:0.98 alpha:1.0].CGColor];
+        g.startPoint = CGPointMake(0.1, 0); g.endPoint = CGPointMake(0.9, 1);
+        [root.view.layer insertSublayer:g atIndex:0];
+        if (getenv("SBHOST_LIGHT")) { w.overrideUserInterfaceStyle = UIUserInterfaceStyleLight; CLOG("[show] forced light UI style"); }
+        CLOG("[show] wallpaper gradient applied");
+    }
     w.rootViewController = root;
     self.window = w;
     [w makeKeyAndVisible];
@@ -3671,42 +3676,28 @@ static NSURL* sbh_install_sileo_fakefs_bundle(void) {
                                 ? ((id(*)(id,SEL))objc_msgSend)(imageView, cacheSel) : nil;
                             CLOG("[auto-observe]  imageView cache=%s", cache ? class_getName([cache class]) : "-");
                             if (!cache && g_sbh_icon_image_cache) {
-                                // The stock image view is created with no icon image cache, so it never
-                                // resolves artwork. Hand it the real cache owned by SBIconController's
-                                // icon manager, apply the icon's own continuous corner radius, apply the
-                                // iOS 26/27 "Clear" (Liquid Glass) icon style, then ask the view to re-pull
-                                // the image. No SBIconView is constructed here; all views are SpringBoard's.
+                                // Fallback (normally the SBIconImageView hook already supplied the cache
+                                // at configuration time): hand the stock image view the cache so
+                                // SpringBoard's own pipeline renders Sileo's artwork, and apply the
+                                // icon's continuous corner radius.
                                 SEL sicv = sel_registerName("setIconImageCache:");
                                 if (class_getInstanceMethod([child class], sicv))
                                     @try { ((void(*)(id,SEL,id))objc_msgSend)(child, sicv, g_sbh_icon_image_cache); } @catch (NSException* e) {}
                                 if (class_getInstanceMethod([imageView class], sicv))
                                     @try { ((void(*)(id,SEL,id))objc_msgSend)(imageView, sicv, g_sbh_icon_image_cache); } @catch (NSException* e) {}
-
                                 typedef struct { CGSize size; double scale; double cr; } SBHSIII2;
                                 SBHSIII2 ii2; memset(&ii2, 0, sizeof(ii2));
                                 if (class_getInstanceMethod([imageView class], sel_registerName("iconImageInfo")))
                                     ii2 = ((SBHSIII2(*)(id,SEL))objc_msgSend)(imageView, sel_registerName("iconImageInfo"));
                                 UIView* iv2 = (UIView*)imageView;
-                                if (ii2.cr > 0.5) {
+                                if (ii2.cr > 0.5 && !getenv("SBHOST_NOMASK")) {
                                     iv2.layer.cornerRadius = (CGFloat)ii2.cr;
                                     iv2.layer.cornerCurve = kCACornerCurveContinuous;
                                     iv2.layer.masksToBounds = YES;
                                 }
-
-                                Class sc = NSClassFromString(@"SBHIconImageStyleConfiguration");
-                                SEL cs = sel_registerName("clearAutomaticStyleConfiguration");
-                                id cfg = (sc && [sc respondsToSelector:cs]) ? ((id(*)(id,SEL))objc_msgSend)((id)sc, cs) : nil;
-                                if (cfg) {
-                                    SEL setOvr = sel_registerName("setOverrideIconImageStyleConfiguration:");
-                                    if ([child respondsToSelector:setOvr]) @try { ((void(*)(id,SEL,id))objc_msgSend)(child, setOvr, cfg); } @catch (NSException* e) {}
-                                    if ([imageView respondsToSelector:setOvr]) @try { ((void(*)(id,SEL,id))objc_msgSend)(imageView, setOvr, cfg); } @catch (NSException* e) {}
-                                }
-
                                 @try { [child setNeedsLayout]; [child layoutIfNeeded]; } @catch (NSException* e) {}
                                 @try { ((void(*)(id,SEL,BOOL))objc_msgSend)(imageView, sel_registerName("updateImageAnimated:"), NO); } @catch (NSException* e) {}
-                                @try { id loc = ((id(*)(id,SEL))objc_msgSend)(imageView, sel_registerName("location"));
-                                       ((void(*)(id,SEL,id,id,BOOL))objc_msgSend)(imageView, sel_registerName("setIcon:location:animated:"), displayedIcon, loc, NO); } @catch (NSException* e) {}
-                                CLOG("[auto-observe]  applied cache+squircle+glass to SBIconView (%s)", displayedBundleID.UTF8String ?: "-");
+                                CLOG("[auto-observe]  supplied cache+squircle to SBIconView (%s)", displayedBundleID.UTF8String ?: "-");
                                 cache = class_getInstanceMethod([imageView class], cacheSel)
                                     ? ((id(*)(id,SEL))objc_msgSend)(imageView, cacheSel) : nil;
                             }
