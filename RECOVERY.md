@@ -19,3 +19,6 @@ Keep `recovery/` private; it includes a large OpenCode database backup, session 
 
 ## Session 63 update
 The native path now renders the Sileo artwork. `SBIconController` initialises successfully (tolerant stand-ins for analyticsClient/lockScreenCoordinator), its `SBHIconManager -iconImageCache` is handed to the stock `SBDockIconListView`, and the `SBHIconImageCache` image accessors are seamed to serve Sileo's image. Device screenshot confirms the real Sileo icon in the native Dock, with no manual `SBIconView` creation.
+
+## Session 63 update 2
+The Dock icon renders the normal Sileo artwork (opaque) on a gradient wallpaper. The iOS 26/27 Clear (Liquid Glass) icon look was investigated but not achievable in this host: `-[SBIconImageView shouldHaveGlass]` is 0 in this SpringBoardHome build, so no backdrop-sampling glass layer is created for icons (only the Dock's own glass samples the backdrop). Clear style override and glass-group forcing were removed; icon image cache supply, squircle mask and the configuration-time hook remain.
