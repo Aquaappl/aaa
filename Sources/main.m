@@ -3362,7 +3362,9 @@ static void sbh_strip_drag_interactions(UIView* v) {
         id dstIcon = dstIcv ? sbh_icv_icon(dstIcv) : nil;
         if (g_dv_srcIconView) g_dv_srcIconView.alpha = 1.0;
         if (g_dv_srcIcon) {
-            if (dstIcon && dstIcon != g_dv_srcIcon) {
+            // Folder creation is experimental (a hand-built SBFolder's list does not accept icons,
+            // so the folder would be empty and the two icons would be lost). Default to a move.
+            if (dstIcon && dstIcon != g_dv_srcIcon && getenv("SBHOST_FOLDER_TEST")) {
                 [self sbhFolderFromIcon:g_dv_srcIcon andIcon:dstIcon];
             } else {
                 [self sbhMoveIcon:g_dv_srcIcon toPoint:pt];
