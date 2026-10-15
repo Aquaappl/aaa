@@ -15,7 +15,7 @@
 #include <sys/mman.h>
 #include <stdlib.h>
 #include "../litehook/src/litehook.h"
-#import "Tweaks/Tweaks.h"
+#import "Tweaks.h"
 #include <mach-o/ldsyms.h>
 
 extern char **environ;

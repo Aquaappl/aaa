@@ -12,6 +12,8 @@ targets:
         excludes:
           - "mach_excServer.c"
           - "fishhook.c"
+          - "LC/Tweaks"
+          - "LC/dyld_bypass_validation.m"
       - path: Resources/SileoPayload
         type: folder
         buildPhase: resources
