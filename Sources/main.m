@@ -1307,6 +1307,20 @@ kern_return_t catch_mach_exception_raise_state(mach_port_t p, exception_type_t e
     {
         uint32_t insn = *(volatile uint32_t*)(uintptr_t)pc;
         if ((insn & 0xFFE0001Fu) == 0xD4200000u) {   // BRK #imm16
+            // Log the trap site + argument registers (bounded) so we can identify which assertion
+            // fired and what the "failure in ... : <reason>" string pointer is.
+            static int s_brk_logs = 0;
+            if (s_brk_logs < 60) {
+                s_brk_logs++;
+                char b[320];
+                int m = snprintf(b, sizeof(b),
+                    "[exc] BRK pc=%llx lr=%llx x0=%llx x1=%llx x2=%llx x3=%llx x8=%llx\n",
+                    (unsigned long long)pc, (unsigned long long)arm_thread_state64_get_lr(*old),
+                    (unsigned long long)old->__x[0], (unsigned long long)old->__x[1],
+                    (unsigned long long)old->__x[2], (unsigned long long)old->__x[3],
+                    (unsigned long long)old->__x[8]);
+                write(2, b, m);
+            }
             *neu = *old;
             *new_cnt = old_cnt;
             // Do NOT fall through: the `brk` is very often the last thing in a function (or in a
@@ -2766,10 +2780,37 @@ static BOOL sbh_yes_compat(id self, SEL _cmd) { return YES; }
 static BOOL sbh_no_compat(id self, SEL _cmd) { return NO; }
 static id sbh_nil_compat(id self, SEL _cmd) { return nil; }
 static NSString* sbh_sileo_display_name(id self, SEL _cmd) { return @"Sileo"; }
+// Tolerant forwarding for LSApplicationRecord/LSApplicationProxy. SpringBoard's icon-tag and
+// icon-visibility code probes many LS accessors (tags, hasHiddenTag, ...) that our partial
+// record shim does not implement; answer unknown selectors with a zeroed value of the correct
+// type instead of aborting with NSInvalidArgumentException during Dock layout.
+static NSMethodSignature* sbh_ls_tolerant_sig(id self, SEL aSelector) {
+    Class cls = object_getClass(self);
+    Method m = class_getInstanceMethod(cls, aSelector);
+    if (m) return [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(m)];
+    static const char* src[] = {"LSApplicationRecord", "LSApplicationProxy", NULL};
+    for (int i = 0; src[i]; i++) {
+        Class c = NSClassFromString([NSString stringWithUTF8String:src[i]]);
+        if (!c) continue;
+        NSMethodSignature* s = [c instanceMethodSignatureForSelector:aSelector];
+        if (s) return s;
+    }
+    return [NSMethodSignature signatureWithObjCTypes:"@@:"];
+}
+static void sbh_ls_tolerant_fwd(id self, SEL _cmd, NSInvocation* inv) {
+    NSUInteger len = inv.methodSignature.methodReturnLength;
+    if (len > 0) { void* b = calloc(1, len); [inv setReturnValue:b]; free(b); }
+}
+static void sbh_install_tolerant_forwarding(Class c) {
+    if (!c) return;
+    class_replaceMethod(c, sel_registerName("methodSignatureForSelector:"), (IMP)sbh_ls_tolerant_sig, "@@::");
+    class_replaceMethod(c, sel_registerName("forwardInvocation:"), (IMP)sbh_ls_tolerant_fwd, "v@:@");
+}
 static NSString* const g_sbh_sileo_bundle_id = @"org.coolstar.SileoStore";
 static NSURL* g_sbh_sileo_physical_url = nil;
 static NSURL* g_sbh_sileo_virtual_url = nil;
 static id g_sbh_sileo_application = nil;
+static id g_sbh_icon_image_cache = nil;
 static Class g_sbh_sileo_proxy_class = Nil;
 static Class g_sbh_sileo_bound_icon_info_class = Nil;
 static IMP g_sbh_ls_bundle_url_original = NULL;
@@ -2834,7 +2875,41 @@ static void sbh_install_sileo_icon_data_hooks(void) {
     CLOG("[sileo-icon] installed LSApplicationRecord data hooks class=%p",recordClass);
 }
 
-@interface SBHLocalApplicationInfoController : NSObject @end
+// SBIconController's initialiser messages its injected collaborators with selectors that our
+// minimal shims do not implement (it threw on -restrictionController). Rather than enumerate
+// SpringBoard's whole SBApplicationController / placeholder-controller surface, these stand-ins
+// answer unknown selectors with a zeroed value of the *correct* type (signature borrowed from the
+// real class when available) so the initialiser can proceed.
+@interface SBHTolerantInfoStub : NSObject @end
+@implementation SBHTolerantInfoStub
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector {
+    NSMethodSignature *s = [super methodSignatureForSelector:aSelector];
+    if (s) return s;
+    // Borrow the real signature (correct argument/return ABI) from whichever SpringBoard class
+    // actually declares this selector, so forwarding is safe for arbitrary messages.
+    static const char *cands[] = {
+        "SBApplicationController", "SBApplicationPlaceholderController",
+        "SBFAnalyticsClient", "SBAnalyticsEventsController", "SBAnalyticsEventsControllerForIconController",
+        "SBLockScreenCoordinator", "SBIconController", NULL };
+    for (int i = 0; cands[i]; i++) {
+        Class c = NSClassFromString([NSString stringWithUTF8String:cands[i]]);
+        if (!c) continue;
+        s = [c instanceMethodSignatureForSelector:aSelector];
+        if (s) return s;
+    }
+    return [NSMethodSignature signatureWithObjCTypes:"@@:"];
+}
+- (void)forwardInvocation:(NSInvocation *)anInvocation {
+    NSUInteger len = anInvocation.methodSignature.methodReturnLength;
+    if (len > 0) { void *buf = calloc(1, len); [anInvocation setReturnValue:buf]; free(buf); }
+}
+- (BOOL)respondsToSelector:(SEL)aSelector {
+    if ([super respondsToSelector:aSelector]) return YES;
+    return YES;
+}
+@end
+
+@interface SBHLocalApplicationInfoController : SBHTolerantInfoStub @end
 @implementation SBHLocalApplicationInfoController
 - (NSArray*)applications { return g_sbh_sileo_application ? @[g_sbh_sileo_application] : @[]; }
 - (NSArray*)allApplications { return self.applications; }
@@ -2842,12 +2917,19 @@ static void sbh_install_sileo_icon_data_hooks(void) {
 - (id)applicationWithBundleIdentifier:(NSString*)bundleID { return [bundleID isEqualToString:g_sbh_sileo_bundle_id] ? g_sbh_sileo_application : nil; }
 - (id)applicationWithDisplayIdentifier:(NSString*)displayID { return [self applicationWithBundleIdentifier:displayID]; }
 - (BOOL)isApplicationAlwaysAvailableForInfo:(id)info { return YES; }
+- (id)restrictionController { return nil; }
+- (id)applicationRestrictionController { return nil; }
 @end
-@interface SBHLocalPlaceholderInfoController : NSObject @end
+@interface SBHLocalPlaceholderInfoController : SBHTolerantInfoStub @end
 @implementation SBHLocalPlaceholderInfoController
-- (NSArray*)applicationPlaceholders { return @[]; }
-- (NSArray*)placeholdersByDisplayID { return @[]; }
+// SBIconRepositoryInfoProvider / SBHIconRepository call -allValues / keyed lookups on these,
+// so they must be dictionaries (returning @[] made SBHIconRepository -icons throw
+// "-[__NSArray0 allValues]"). Empty dictionary is the correct "no placeholders" answer.
+- (NSDictionary*)applicationPlaceholders { return @{}; }
+- (NSDictionary*)placeholdersByDisplayID { return @{}; }
+- (NSDictionary*)placeholders { return @{}; }
 - (id)placeholderForDisplayID:(NSString*)displayID { return nil; }
+- (id)placeholderWithBundleIdentifier:(NSString*)bundleID { return nil; }
 @end
 
 static NSURL* sbh_local_sileo_bundle_url(id self, SEL cmd) {
@@ -2906,15 +2988,22 @@ static void sbh_prepare_local_sileo_proxy(id proxy) {
     }
     CLOG("[sileo-fakefs] local proxy prepared URL=%s",g_sbh_sileo_virtual_url.path.UTF8String);
 }
-static IMP g_sbh_iic_real_orig = NULL;
+static IMP g_sbh_iic_orig[12];
+static SEL g_sbh_iic_sels[12];
+static int g_sbh_iic_n = 0;
 static UIImage* sbh_sileo_icon_image(void) {
     if (!g_sbh_sileo_physical_url) return nil;
-    NSBundle* bundle = [NSBundle bundleWithURL:g_sbh_sileo_physical_url];
     UIImage* img = nil;
-    if (bundle) @try { img = [UIImage imageNamed:@"AppIcon" inBundle:bundle compatibleWithTraitCollection:nil]; } @catch (NSException* e) {}
+    NSString* dir = g_sbh_sileo_physical_url.path;
+    // Prefer the full-size PNGs: -imageNamed:@"AppIcon" resolves to a 20x20 notification variant
+    // through Assets.car, which is far too small for a Dock icon.
+    for (NSString* n in @[@"AppIcon60x60@3x.png", @"AppIcon76x76@2x~ipad.png", @"AppIcon60x60@2x.png"]) {
+        img = [UIImage imageWithContentsOfFile:[dir stringByAppendingPathComponent:n]];
+        if (img) break;
+    }
     if (!img) {
-        NSString* path = [g_sbh_sileo_physical_url.path stringByAppendingPathComponent:@"AppIcon60x60@2x.png"];
-        img = [UIImage imageWithContentsOfFile:path];
+        NSBundle* bundle = [NSBundle bundleWithURL:g_sbh_sileo_physical_url];
+        if (bundle) @try { img = [UIImage imageNamed:@"AppIcon" inBundle:bundle compatibleWithTraitCollection:nil]; } @catch (NSException* e) {}
     }
     if (img) CLOG("[icon-image] built Sileo image %s", NSStringFromCGSize(img.size).UTF8String);
     return img;
@@ -2931,20 +3020,51 @@ static BOOL sbh_icon_is_sileo(id icon) {
     if (!bid) @try { bid = ((NSString*(*)(id,SEL))objc_msgSend)(icon, sel_registerName("iconImageCacheIdentifier")); } @catch (NSException* e) {}
     return [bid isEqualToString:g_sbh_sileo_bundle_id];
 }
-static UIImage* sbh_iic_real(id self, SEL c, id icon, id appearance, NSUInteger options) {
-    UIImage* img = g_sbh_iic_real_orig ? ((UIImage*(*)(id,SEL,id,id,NSUInteger))g_sbh_iic_real_orig)(self,c,icon,appearance,options) : nil;
-    if (!img && sbh_icon_is_sileo(icon)) {
-        img = sbh_sileo_icon_image();
-        if (img) CLOG("[icon-image] supplied Sileo image at cache seam %s", NSStringFromCGSize(img.size).UTF8String);
-    }
+static IMP sbh_iic_orig_for(SEL c) {
+    for (int i = 0; i < g_sbh_iic_n; i++) if (g_sbh_iic_sels[i] == c) return g_sbh_iic_orig[i];
+    return NULL;
+}
+static UIImage* sbh_iic_a(id self, SEL c, id icon) {
+    IMP o = sbh_iic_orig_for(c);
+    UIImage* img = o ? ((UIImage*(*)(id,SEL,id))o)(self,c,icon) : nil;
+    if (!img && sbh_icon_is_sileo(icon)) { img = sbh_sileo_icon_image(); if (img) CLOG("[icon-image] served Sileo image via %s", sel_getName(c)); }
     return img;
+}
+static UIImage* sbh_iic_b(id self, SEL c, id icon, NSUInteger options) {
+    IMP o = sbh_iic_orig_for(c);
+    UIImage* img = o ? ((UIImage*(*)(id,SEL,id,NSUInteger))o)(self,c,icon,options) : nil;
+    if (!img && sbh_icon_is_sileo(icon)) { img = sbh_sileo_icon_image(); if (img) CLOG("[icon-image] served Sileo image via %s", sel_getName(c)); }
+    return img;
+}
+static UIImage* sbh_iic_c(id self, SEL c, id icon, id a, NSUInteger options) {
+    IMP o = sbh_iic_orig_for(c);
+    UIImage* img = o ? ((UIImage*(*)(id,SEL,id,id,NSUInteger))o)(self,c,icon,a,options) : nil;
+    if (!img && sbh_icon_is_sileo(icon)) { img = sbh_sileo_icon_image(); if (img) CLOG("[icon-image] served Sileo image via %s", sel_getName(c)); }
+    return img;
+}
+static void sbh_iic_install(Class c, const char* name, IMP imp) {
+    SEL s = sel_registerName(name);
+    Method m = class_getInstanceMethod(c, s);
+    if (!m) return;
+    if (g_sbh_iic_n < 12) { g_sbh_iic_sels[g_sbh_iic_n] = s; g_sbh_iic_orig[g_sbh_iic_n] = method_getImplementation(m); g_sbh_iic_n++; }
+    method_setImplementation(m, imp);
 }
 static void sbh_install_icon_image_seam(void) {
     static int done = 0; if (done) return; done = 1;
     Class c = NSClassFromString(@"SBHIconImageCache");
-    Method m = c ? class_getInstanceMethod(c, sel_registerName("realImageForIcon:imageAppearance:options:")) : NULL;
-    if (m) { g_sbh_iic_real_orig = method_getImplementation(m); method_setImplementation(m, (IMP)sbh_iic_real); CLOG("[icon-image] cache seam installed"); }
-    else CLOG("[icon-image] SBHIconImageCache seam NOT found");
+    if (!c) { CLOG("[icon-image] SBHIconImageCache missing"); return; }
+    // Seam every image accessor so whichever path the native SBIconImageView takes, it gets the
+    // Sileo image for the Sileo icon (the unregistered sandbox bundle cannot be rendered by
+    // IconServices, so the stock cache would otherwise return nil).
+    sbh_iic_install(c, "imageForIcon:", (IMP)sbh_iic_a);
+    sbh_iic_install(c, "cachedImageForIcon:", (IMP)sbh_iic_a);
+    sbh_iic_install(c, "imageForIcon:options:", (IMP)sbh_iic_b);
+    sbh_iic_install(c, "imageForIcon:compatibleWithTraitCollection:options:", (IMP)sbh_iic_c);
+    sbh_iic_install(c, "imageForIcon:imageAppearance:options:", (IMP)sbh_iic_c);
+    sbh_iic_install(c, "realImageForIcon:compatibleWithTraitCollection:options:", (IMP)sbh_iic_c);
+    sbh_iic_install(c, "realImageForIcon:imageAppearance:options:", (IMP)sbh_iic_c);
+    sbh_iic_install(c, "cachedImageForIcon:imageAppearance:options:", (IMP)sbh_iic_c);
+    CLOG("[icon-image] cache seam installed (%d selectors)", g_sbh_iic_n);
 }
 static IMP g_sbh_ls_ws_installed_orig = NULL;
 static IMP g_sbh_ls_ws_install_orig = NULL;
@@ -3111,6 +3231,17 @@ static NSURL* sbh_install_sileo_fakefs_bundle(void) {
                SEL restrictionReasonSel = sel_registerName("restrictionReason");
                if (applicationRecordClass && !class_getInstanceMethod(applicationRecordClass, restrictionReasonSel))
                    class_addMethod(applicationRecordClass, restrictionReasonSel, (IMP)sbh_nil_compat, "@@:");
+               // SBIconModel -isIconVisible: -> SBLeafIcon -tags -> SBApplication -tagsForIcon:
+               // -> LSApplicationRecord -tags. Without this the Dock icon layout aborts with
+               // "-[LSApplicationRecord tags]: unrecognized selector".
+               SEL tagsSel = sel_registerName("tags");
+               if (applicationRecordClass && !class_getInstanceMethod(applicationRecordClass, tagsSel))
+                   class_addMethod(applicationRecordClass, tagsSel, (IMP)sbh_empty_supported_types, "@@:");
+               if (lsp && !class_getInstanceMethod(lsp, tagsSel))
+                   class_addMethod(lsp, tagsSel, (IMP)sbh_empty_supported_types, "@@:");
+               // Absorb any other LS accessors the icon model probes (e.g. -hasHiddenTag).
+               sbh_install_tolerant_forwarding(applicationRecordClass);
+               sbh_install_tolerant_forwarding(lsp);
                SEL bundleProxySel = sel_registerName("applicationProxyForBundleURL:");
               if (lsp && sileoBundleURL && class_getClassMethod(lsp, bundleProxySel)) {
                   @try { proxy = ((id(*)(id,SEL,id))objc_msgSend)(lsp, bundleProxySel, sileoBundleURL); }
@@ -3183,6 +3314,43 @@ static NSURL* sbh_install_sileo_fakefs_bundle(void) {
                @try { repositoryIcons = ((id(*)(id,SEL))objc_msgSend)(iconRepository, sel_registerName("icons")); } @catch (NSException* e) { CLOG("[sbhome] repository icons query threw: %s", e.reason.UTF8String); }
                CLOG("[sbhome] repository icons=%lu", (unsigned long)[repositoryIcons count]);
            }
+         id nativeRootController = nil;
+         if (getenv("SBHOST_NATIVE_ICON_CONTROLLER") && applicationController && placeholderController && iconRepository) {
+             Class icc = NSClassFromString(@"SBIconController");
+             SEL fullInit = sel_registerName("initWithApplicationController:applicationPlaceholderController:analyticsClient:iconRepository:lockScreenCoordinator:");
+             // The initialiser nil-checks its 5 arguments in order (applicationController@0xe0,
+             // applicationPlaceholderController@0xe8, analyticsClient@0xf0, iconRepository@0xf8,
+             // lockScreenCoordinator@0x100) and asserts on the first nil. We used to pass nil for
+             // analyticsClient + lockScreenCoordinator, which trapped us in .cold.3 / .cold.1.
+             id analyticsClient = [SBHTolerantInfoStub new];
+             id lockCoord = nil;
+             // SBLockScreenCoordinator's own -init performs real lock-screen setup and deadlocks
+             // in this partial host, so pass a tolerant non-nil stand-in: SBIconController's
+             // initialiser only nil-checks this argument (it trapped in .cold.1 when it was nil)
+             // and then messages it (-widgetMetricsProvider etc.), which the stub answers.
+             lockCoord = [SBHTolerantInfoStub new];
+             CLOG("[native-ic] analytics=%p(%s) lockCoord=%p(%s)", analyticsClient, class_getName([analyticsClient class]), lockCoord, class_getName([lockCoord class]));
+             CLOG("[native-ic] before init icc=%p responds=%d", icc, (int)(icc && [icc instancesRespondToSelector:fullInit]));
+             if (icc && [icc instancesRespondToSelector:fullInit]) {
+                 CLOG("[native-ic] calling init now");
+                 id nic = nil;
+                 @try { nic = ((id(*)(id,SEL,id,id,id,id,id))objc_msgSend)([icc alloc], fullInit, applicationController, placeholderController, analyticsClient, iconRepository, lockCoord); }
+                 @catch (NSException* e) { CLOG("[native-ic] init threw: %s", e.reason.UTF8String); }
+                 CLOG("[native-ic] init returned %p (%s)", nic, nic ? class_getName([nic class]) : "-");
+                 if (nic) {
+                     @try { id m = ((id(*)(id,SEL))objc_msgSend)(nic, sel_registerName("iconModel")); CLOG("[native-ic] iconModel=%p", m); if (m) mdl = m; } @catch (NSException* e) {}
+                     @try { id f = ((id(*)(id,SEL))objc_msgSend)(nic, sel_registerName("rootFolder")); CLOG("[native-ic] rootFolder=%p", f); if (f) rf = f; } @catch (NSException* e) {}
+                     @try { nativeRootController = ((id(*)(id,SEL))objc_msgSend)(nic, sel_registerName("rootFolderController")); CLOG("[native-ic] rootFolderController=%p (%s)", nativeRootController, nativeRootController ? class_getName([nativeRootController class]) : "-"); } @catch (NSException* e) {}
+                     // The stock list view only renders icon images when it has an SBHIconImageCache.
+                     // SBIconController's SBHIconManager owns the real one; capture it for the Dock list.
+                     @try {
+                         id im2 = ((id(*)(id,SEL))objc_msgSend)(nic, sel_registerName("iconManager"));
+                         CLOG("[native-ic] iconManager=%p (%s)", im2, im2 ? class_getName([im2 class]) : "-");
+                         if (im2) { id cc = ((id(*)(id,SEL))objc_msgSend)(im2, sel_registerName("iconImageCache")); CLOG("[native-ic] iconManager.iconImageCache=%p", cc); if (cc) g_sbh_icon_image_cache = cc; }
+                     } @catch (NSException* e) { CLOG("[native-ic] iconManager lookup threw: %s", e.reason.UTF8String); }
+                 }
+             }
+         }
          if (storeC) { SEL is1 = sel_registerName("initWithIconStateURL:desiredIconStateURL:");
              if ([storeC instancesRespondToSelector:is1]) {
                  NSURL* u = [NSURL fileURLWithPath:[NSString stringWithUTF8String:iconpath]];
@@ -3276,7 +3444,7 @@ static NSURL* sbh_install_sileo_fakefs_bundle(void) {
              }
          }
         Class rfcC = NSClassFromString(@"SBRootFolderController");
-        id rfc = nil;
+        id rfc = nativeRootController;
         if (rfcC) { SEL is3 = sel_registerName("initWithFolder:");
             CLOG("[sbhome] rfc responds initWithFolder: %d rf=%p", (int)[rfcC instancesRespondToSelector:is3], rf);
             if (rf && [rfcC instancesRespondToSelector:is3]) { @try { rfc = ((id(*)(id,SEL,id))objc_msgSend)([rfcC alloc], is3, rf); CLOG("[sbhome] rfc initWithFolder -> %p", rfc); } @catch (NSException* e) { CLOG("[sbhome] initWithFolder threw %s", e.reason.UTF8String); } }
@@ -3364,6 +3532,15 @@ static NSURL* sbh_install_sileo_fakefs_bundle(void) {
         // Hand the dock's model to its stock list view so SpringBoard's own provider creates and
         // lays out the SBIconView. No view instance is constructed here.
         if (dockListView && dockModel) {
+            // Give the stock list the real icon image cache BEFORE it builds cells, so its
+            // natively-created SBIconViews can render (our cache seam supplies the Sileo image).
+            if (g_sbh_icon_image_cache) {
+                SEL sic = sel_registerName("setIconImageCache:");
+                if (class_getInstanceMethod([dockListView class], sic)) {
+                    @try { ((void(*)(id,SEL,id))objc_msgSend)(dockListView, sic, g_sbh_icon_image_cache); CLOG("[sbhome] dock list setIconImageCache: %p", g_sbh_icon_image_cache); }
+                    @catch (NSException* e) { CLOG("[sbhome] dock list setIconImageCache threw: %s", e.reason.UTF8String); }
+                }
+            }
             SEL dockSetModel = sel_registerName("setModel:");
             if (class_getInstanceMethod([dockListView class], dockSetModel)) {
                 @try { ((void(*)(id,SEL,id))objc_msgSend)(dockListView, dockSetModel, dockModel); CLOG("[sbhome] stock dock list setModel:"); }
@@ -3442,6 +3619,32 @@ static NSURL* sbh_install_sileo_fakefs_bundle(void) {
                             id cache = class_getInstanceMethod([imageView class], cacheSel)
                                 ? ((id(*)(id,SEL))objc_msgSend)(imageView, cacheSel) : nil;
                             CLOG("[auto-observe]  imageView cache=%s", cache ? class_getName([cache class]) : "-");
+                            if (!cache && g_sbh_icon_image_cache) {
+                                SEL sicv = sel_registerName("setIconImageCache:");
+                                if (class_getInstanceMethod([child class], sicv)) {
+                                    @try { ((void(*)(id,SEL,id))objc_msgSend)(child, sicv, g_sbh_icon_image_cache); CLOG("[auto-observe]  set child iconImageCache=%p", g_sbh_icon_image_cache); }
+                                    @catch (NSException* e) { CLOG("[auto-observe]  set child cache threw %s", e.reason.UTF8String); }
+                                }
+                                if (class_getInstanceMethod([imageView class], sicv)) {
+                                    @try { ((void(*)(id,SEL,id))objc_msgSend)(imageView, sicv, g_sbh_icon_image_cache); CLOG("[auto-observe]  set imageView iconImageCache"); }
+                                    @catch (NSException* e) { CLOG("[auto-observe]  set imageView cache threw %s", e.reason.UTF8String); }
+                                }
+                                @try { [child setNeedsLayout]; [child layoutIfNeeded]; } @catch (NSException* e) {}
+                                // Force the native image view to pull the (now-seamed) image.
+                                @try { ((void(*)(id,SEL,BOOL))objc_msgSend)(imageView, sel_registerName("updateImageAnimated:"), NO); CLOG("[auto-observe]  updateImageAnimated"); } @catch (NSException* e) { CLOG("[auto-observe]  updateImageAnimated threw %s", e.reason.UTF8String); }
+                                @try { id loc = ((id(*)(id,SEL))objc_msgSend)(imageView, sel_registerName("location")); ((void(*)(id,SEL,id,id,BOOL))objc_msgSend)(imageView, sel_registerName("setIcon:location:animated:"), displayedIcon, loc, NO); CLOG("[auto-observe]  setIcon:location:animated: loc=%s", loc ? [(NSString*)loc UTF8String] : "-"); } @catch (NSException* e) { CLOG("[auto-observe]  setIcon threw %s", e.reason.UTF8String); }
+                                @try {
+                                    id curIcon = ((id(*)(id,SEL))objc_msgSend)(imageView, sel_registerName("icon"));
+                                    long cv = ((long(*)(id,SEL))objc_msgSend)(imageView, sel_registerName("contentVisibility"));
+                                    BOOL can = ((BOOL(*)(id,SEL))objc_msgSend)(imageView, sel_registerName("canUpdateImage"));
+                                    BOOL sdl = ((BOOL(*)(id,SEL))objc_msgSend)(imageView, sel_registerName("shouldDisplayImageLayer"));
+                                    BOOL idl = ((BOOL(*)(id,SEL))objc_msgSend)(imageView, sel_registerName("isDisplayingImageLayer"));
+                                    CLOG("[auto-observe]  dbg icon=%s cv=%ld canUpdate=%d shouldLayer=%d isLayer=%d", curIcon?class_getName([curIcon class]):"-", cv, (int)can, (int)sdl, (int)idl);
+                                } @catch (NSException* e) { CLOG("[auto-observe]  dbg threw %s", e.reason.UTF8String); }
+                                cache = class_getInstanceMethod([imageView class], cacheSel)
+                                    ? ((id(*)(id,SEL))objc_msgSend)(imageView, cacheSel) : nil;
+                                CLOG("[auto-observe]  imageView cache after set=%s", cache ? class_getName([cache class]) : "-");
+                            }
                             if (cache && displayedIcon && [cache respondsToSelector:sel_registerName("imageForIcon:")]) {
                                 @try { UIImage* ci = ((UIImage*(*)(id,SEL,id))objc_msgSend)(cache, sel_registerName("imageForIcon:"), displayedIcon);
                                         CLOG("[auto-observe]  cache imageForIcon=%p size=%s", ci.CGImage, NSStringFromCGSize(ci.size).UTF8String); }

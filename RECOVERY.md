@@ -16,3 +16,6 @@ The first post-recovery build found ordinary reconstruction errors (duplicate de
 Recovery continuation: `Sources/main.m` has been reconstructed in the persistent project from the OpenCode session records. The active Dock path no longer constructs/tints/adds an `SBIconView`; it inserts the repository's `SBHApplicationIcon` into the dock model and relies on SpringBoard's `SBIconListView` provider. Latest pre-restart device observations showed the correct Sileo app identity and an automatically positioned `SBIconView`, but the native `SBIconImageView.image` was nil. Source recovery is imperfect until the copy builds; the app bundle, object, session DB, and replay diffs remain in `recovery/`.
 
 Keep `recovery/` private; it includes a large OpenCode database backup, session data, built app, and object file. Keep the installed device app intact during recovery.
+
+## Session 63 update
+The native path now renders the Sileo artwork. `SBIconController` initialises successfully (tolerant stand-ins for analyticsClient/lockScreenCoordinator), its `SBHIconManager -iconImageCache` is handed to the stock `SBDockIconListView`, and the `SBHIconImageCache` image accessors are seamed to serve Sileo's image. Device screenshot confirms the real Sileo icon in the native Dock, with no manual `SBIconView` creation.
