@@ -2766,8 +2766,11 @@ static void sbh_make_fake_tree(void) {
     }
     NSString* file = [directory stringByAppendingPathComponent:@"IconState.plist"];
     NSDictionary* dock = @{@"iconType": @"app", @"displayIdentifier": @"org.coolstar.SileoStore"};
-    NSDictionary* page = @{@"iconType": @"app", @"displayIdentifier": @"com.apple.Preferences"};
-    NSDictionary* state = @{ @"buttonBar": @[dock], @"iconState": @[ @[page] ] };
+    NSArray* pageApps = @[ @{@"iconType": @"app", @"displayIdentifier": @"com.apple.Preferences"},
+                           @{@"iconType": @"app", @"displayIdentifier": @"com.apple.mobilesafari"},
+                           @{@"iconType": @"app", @"displayIdentifier": @"com.apple.clock"},
+                           @{@"iconType": @"app", @"displayIdentifier": @"com.apple.calculator"} ];
+    NSDictionary* state = @{ @"buttonBar": @[dock], @"iconState": @[ pageApps ] };
     if ([state writeToFile:file atomically:YES])
         CLOG("[fx] wrote Sileo Dock entry to IconState.plist at %s", file.UTF8String);
     else
@@ -2811,6 +2814,27 @@ static NSURL* g_sbh_sileo_physical_url = nil;
 static NSURL* g_sbh_sileo_virtual_url = nil;
 static id g_sbh_sileo_application = nil;
 static id g_sbh_icon_image_cache = nil;
+static NSArray* g_sbh_extra_apps = nil;   // real system apps shown alongside Sileo (for move/folder)
+// Build SBApplication instances for a few real, installed system apps so the home screen has more
+// than one icon to move around. Their artwork is rendered by the stock IconServices cache.
+static void sbh_build_extra_apps(void) {
+    static int done = 0; if (done) return; done = 1;
+    Class lsp = NSClassFromString(@"LSApplicationProxy");
+    Class sbac = NSClassFromString(@"SBApplication");
+    SEL appInfoSel = sel_registerName("initWithApplicationInfo:");
+    if (!lsp || !sbac || ![sbac instancesRespondToSelector:appInfoSel]) { CLOG("[extra] classes missing"); return; }
+    NSMutableArray* arr = [NSMutableArray array];
+    for (NSString* bid in @[@"com.apple.Preferences", @"com.apple.mobilesafari", @"com.apple.clock", @"com.apple.calculator"]) {
+        @try {
+            id proxy = ((id(*)(id,SEL,id))objc_msgSend)((id)lsp, sel_registerName("applicationProxyForIdentifier:"), bid);
+            if (!proxy) { CLOG("[extra] no proxy for %s", bid.UTF8String); continue; }
+            id app = ((id(*)(id,SEL,id))objc_msgSend)([sbac alloc], appInfoSel, proxy);
+            if (app) [arr addObject:app];
+        } @catch (NSException* e) { CLOG("[extra] %s threw %s", bid.UTF8String, e.reason.UTF8String); }
+    }
+    g_sbh_extra_apps = arr;
+    CLOG("[extra] built %lu extra apps", (unsigned long)arr.count);
+}
 static Class g_sbh_sileo_proxy_class = Nil;
 static Class g_sbh_sileo_bound_icon_info_class = Nil;
 static IMP g_sbh_ls_bundle_url_original = NULL;
@@ -2911,10 +2935,21 @@ static void sbh_install_sileo_icon_data_hooks(void) {
 
 @interface SBHLocalApplicationInfoController : SBHTolerantInfoStub @end
 @implementation SBHLocalApplicationInfoController
-- (NSArray*)applications { return g_sbh_sileo_application ? @[g_sbh_sileo_application] : @[]; }
+- (NSArray*)applications {
+    NSMutableArray* a = [NSMutableArray array];
+    if (g_sbh_sileo_application) [a addObject:g_sbh_sileo_application];
+    if (g_sbh_extra_apps) [a addObjectsFromArray:g_sbh_extra_apps];
+    return a;
+}
 - (NSArray*)allApplications { return self.applications; }
 - (NSArray*)allInstalledApplications { return self.applications; }
-- (id)applicationWithBundleIdentifier:(NSString*)bundleID { return [bundleID isEqualToString:g_sbh_sileo_bundle_id] ? g_sbh_sileo_application : nil; }
+- (id)applicationWithBundleIdentifier:(NSString*)bundleID {
+    if ([bundleID isEqualToString:g_sbh_sileo_bundle_id]) return g_sbh_sileo_application;
+    for (id app in g_sbh_extra_apps) {
+        @try { NSString* b = ((NSString*(*)(id,SEL))objc_msgSend)(app, sel_registerName("bundleIdentifier")); if ([b isEqualToString:bundleID]) return app; } @catch (NSException* e) {}
+    }
+    return nil;
+}
 - (id)applicationWithDisplayIdentifier:(NSString*)displayID { return [self applicationWithBundleIdentifier:displayID]; }
 - (BOOL)isApplicationAlwaysAvailableForInfo:(id)info { return YES; }
 - (id)restrictionController { return nil; }
@@ -3323,6 +3358,7 @@ static NSURL* sbh_install_sileo_fakefs_bundle(void) {
              }
               CLOG("[appicon] SBApplication=%p (%s)", sbapp, sbapp ? class_getName([sbapp class]) : "-");
               g_sbh_sileo_application = sbapp;
+              sbh_build_extra_apps();
              if (sbapp) {
                  @try { CLOG("[appicon] bundle=%s display=%s", ((NSString*(*)(id,SEL))objc_msgSend)(sbapp, sel_registerName("bundleIdentifier")).UTF8String, ((NSString*(*)(id,SEL))objc_msgSend)(sbapp, sel_registerName("displayName")).UTF8String); }
                  @catch (NSException* e) { CLOG("[appicon] SBApplication properties threw: %s", e.reason.UTF8String); }
@@ -3333,8 +3369,9 @@ static NSURL* sbh_install_sileo_fakefs_bundle(void) {
          char iconpath[700]; snprintf(iconpath, sizeof(iconpath),
             "%s/Documents/fakefs/var/mobile/Library/SpringBoard/IconState.plist", home ? home : "/tmp");
          Class storeC = NSClassFromString(@"SBIconModelPropertyListFileStore");
-         Class modelC = NSClassFromString(@"SBHIconModel");
-         if (!modelC) modelC = NSClassFromString(@"SBIconModel");
+         Class modelC = NSClassFromString(@"SBIconModel");
+         if (!modelC || ![modelC instancesRespondToSelector:sel_registerName("initWithStore:iconRepository:")]) modelC = NSClassFromString(@"SBHIconModel");
+         CLOG("[sbhome] modelC=%s", modelC?class_getName(modelC):"-");
           Class infoProviderClass = NSClassFromString(@"SBIconRepositoryInfoProvider");
           Class repoC = NSClassFromString(@"SBHIconRepository");
           id st = nil, mdl = nil, rf = nil, iconRepository = nil;
@@ -3371,6 +3408,7 @@ static NSURL* sbh_install_sileo_fakefs_bundle(void) {
                CLOG("[sbhome] repository icons=%lu", (unsigned long)[repositoryIcons count]);
            }
          id nativeRootController = nil;
+         id nativeIconManager = nil;
          if (getenv("SBHOST_NATIVE_ICON_CONTROLLER") && applicationController && placeholderController && iconRepository) {
              Class icc = NSClassFromString(@"SBIconController");
              SEL fullInit = sel_registerName("initWithApplicationController:applicationPlaceholderController:analyticsClient:iconRepository:lockScreenCoordinator:");
@@ -3402,6 +3440,7 @@ static NSURL* sbh_install_sileo_fakefs_bundle(void) {
                      @try {
                          id im2 = ((id(*)(id,SEL))objc_msgSend)(nic, sel_registerName("iconManager"));
                          CLOG("[native-ic] iconManager=%p (%s)", im2, im2 ? class_getName([im2 class]) : "-");
+                         nativeIconManager = im2;
                          if (im2) { id cc = ((id(*)(id,SEL))objc_msgSend)(im2, sel_registerName("iconImageCache")); CLOG("[native-ic] iconManager.iconImageCache=%p", cc); if (cc) g_sbh_icon_image_cache = cc; }
                      } @catch (NSException* e) { CLOG("[native-ic] iconManager lookup threw: %s", e.reason.UTF8String); }
                  }
@@ -3410,14 +3449,16 @@ static NSURL* sbh_install_sileo_fakefs_bundle(void) {
          if (storeC) { SEL is1 = sel_registerName("initWithIconStateURL:desiredIconStateURL:");
              if ([storeC instancesRespondToSelector:is1]) {
                  NSURL* u = [NSURL fileURLWithPath:[NSString stringWithUTF8String:iconpath]];
-                 @try { st = ((id(*)(id,SEL,id,id))objc_msgSend)([storeC alloc], is1, u, nil); } @catch (NSException* e) {}
+                 NSString* dir0 = [u URLByDeletingLastPathComponent].path;
+                 NSURL* du = [NSURL fileURLWithPath:[dir0 stringByAppendingPathComponent:@"DesiredIconState.plist"]];
+                 @try { st = ((id(*)(id,SEL,id,id))objc_msgSend)([storeC alloc], is1, u, du); } @catch (NSException* e) {}
              } }
+         id loadedState = nil;
          if (st) {
              SEL loadStateSel = sel_registerName("loadCurrentIconState:");
              NSMethodSignature* loadSignature = [st methodSignatureForSelector:loadStateSel];
              if (loadSignature) {
                  NSError* loadError = nil;
-                 id loadedState = nil;
                  @try {
                      if (loadSignature.numberOfArguments == 3)
                          loadedState = ((id(*)(id,SEL,NSError**))objc_msgSend)(st, loadStateSel, &loadError);
@@ -3427,10 +3468,21 @@ static NSURL* sbh_install_sileo_fakefs_bundle(void) {
                  } @catch (NSException* e) { CLOG("[sbhome] loadCurrentIconState threw: %s", e.reason.UTF8String); }
              }
          }
-          if (modelC) { SEL is2 = sel_registerName("initWithStore:iconRepository:");
-              @try { mdl = ((id(*)(id,SEL,id,id))objc_msgSend)([modelC alloc], is2, st, iconRepository); } @catch (NSException* e) {}
-             if (mdl) { @try { ((void(*)(id,SEL))objc_msgSend)(mdl, sel_registerName("loadAllIcons")); } @catch (NSException* e) {}
-                        @try { rf = ((id(*)(id,SEL))objc_msgSend)(mdl, sel_registerName("rootFolder")); } @catch (NSException* e) {} } }
+         if (modelC) {
+             SEL is2 = sel_registerName("initWithStore:iconRepository:");
+             @try { mdl = ((id(*)(id,SEL,id,id))objc_msgSend)([modelC alloc], is2, st, iconRepository); } @catch (NSException* e) {}
+             if (mdl) {
+                 @try { ((void(*)(id,SEL))objc_msgSend)(mdl, sel_registerName("loadAllIcons")); } @catch (NSException* e) { CLOG("[sbhome] loadAllIcons threw %s", e.reason.UTF8String); }
+                 @try { rf = ((id(*)(id,SEL))objc_msgSend)(mdl, sel_registerName("rootFolder")); } @catch (NSException* e) {}
+                 CLOG("[sbhome] after loadAllIcons rootFolder=%p (%s) modelClass=%s", rf, rf?class_getName([rf class]):"-", class_getName([mdl class]));
+                 if (!rf && loadedState && [mdl respondsToSelector:sel_registerName("importState:")]) {
+                     @try { ((void(*)(id,SEL,id))objc_msgSend)(mdl, sel_registerName("importState:"), loadedState); } @catch (NSException* e) { CLOG("[sbhome] importState threw %s", e.reason.UTF8String); }
+                     @try { rf = ((id(*)(id,SEL))objc_msgSend)(mdl, sel_registerName("rootFolder")); } @catch (NSException* e) {}
+                     CLOG("[sbhome] after importState rootFolder=%p (%s)", rf, rf?class_getName([rf class]):"-");
+                 }
+                 if (rf) { id rfl = nil; @try { rfl = ((id(*)(id,SEL))objc_msgSend)(rf, sel_registerName("lists")); } @catch (NSException* e) {} CLOG("[sbhome] model rootFolder lists=%lu", (unsigned long)[rfl count]); }
+             }
+         }
           id modelSileoIcon = nil;
           SEL appIconForBundleID = sel_registerName("applicationIconForBundleIdentifier:");
           if (iconRepository && [iconRepository respondsToSelector:appIconForBundleID]) {
@@ -3460,6 +3512,32 @@ static NSURL* sbh_install_sileo_fakefs_bundle(void) {
                      @try { ((void(*)(id,SEL))objc_msgSend)(rf, sel_registerName("addEmptyList")); CLOG("[sbhome] addEmptyList ok"); } @catch (NSException* e) { CLOG("[sbhome] addEmptyList threw"); }
                     id lists = nil; @try { lists = ((id(*)(id,SEL))objc_msgSend)(rf, sel_registerName("lists")); } @catch (NSException* e) {}
                     CLOG("[sbhome] rootFolder.lists=%lu", (unsigned long)[lists count]);
+                    // Populate the model's lists BEFORE the root folder controller is created, so
+                    // SBFolderView builds the page list with its icons present from the start.
+                    if (iconRepository) {
+                        SEL addOpts = sel_registerName("addIcon:options:");
+                        id dockM = nil; @try { dockM = ((id(*)(id,SEL))objc_msgSend)(rf, sel_registerName("dock")); } @catch (NSException* e) {}
+                        if (modelSileoIcon && dockM && [dockM respondsToSelector:addOpts]) @try { ((void(*)(id,SEL,id,NSUInteger))objc_msgSend)(dockM, addOpts, modelSileoIcon, (NSUInteger)0); } @catch (NSException* e) {}
+                        id repoIcons = nil; @try { repoIcons = ((id(*)(id,SEL))objc_msgSend)(iconRepository, sel_registerName("icons")); } @catch (NSException* e) {}
+                        for (int li = 0; li < 4; li++) {
+                            id lm = nil; @try { lm = ((id(*)(id,SEL,unsigned long))objc_msgSend)(rf, sel_registerName("listAtIndex:"), (unsigned long)li); } @catch (NSException* e) {}
+                            if (!lm) break;
+                            id ic = nil; @try { ic = ((id(*)(id,SEL))objc_msgSend)(lm, sel_registerName("icons")); } @catch (NSException* e) {}
+                            unsigned long gs = 0; @try { gs = (unsigned long)((unsigned long(*)(id,SEL))objc_msgSend)(lm, sel_registerName("gridSize")); } @catch (NSException* e) {}
+                            CLOG("[sbhome] list[%d]=%p icons=%lu gridSize=%lu isDock=%d", li, lm, (unsigned long)[ic count], gs, lm==dockM);
+                            if (lm == dockM) continue;
+                            // A hand-built 4-arg SBRootFolder may not have back-linked its list models
+                            // to the icon model; without that the list rejects icon insertions.
+                            if (mdl && [lm respondsToSelector:sel_registerName("setModel:")]) { @try { ((void(*)(id,SEL,id))objc_msgSend)(lm, sel_registerName("setModel:"), mdl); } @catch (NSException* e) {} }
+                            NSMutableArray* toAdd = [NSMutableArray array];
+                            for (id icn in repoIcons) { if (icn == modelSileoIcon) continue; [toAdd addObject:icn]; if (toAdd.count >= 8) break; }
+                            SEL insArr = sel_registerName("insertIcons:atIndex:options:");
+                            if ([lm respondsToSelector:insArr]) { @try { ((void(*)(id,SEL,id,unsigned long,NSUInteger))objc_msgSend)(lm, insArr, toAdd, (unsigned long)0, (NSUInteger)0); CLOG("[sbhome] list[%d] insertIcons:%lu", li, (unsigned long)toAdd.count); } @catch (NSException* e) { CLOG("[sbhome] insertIcons threw %s", e.reason.UTF8String); } }
+                            else CLOG("[sbhome] list[%d] no insertIcons:atIndex:options:", li);
+                            id after = nil; @try { after = ((id(*)(id,SEL))objc_msgSend)(lm, sel_registerName("icons")); } @catch (NSException* e) {}
+                            CLOG("[sbhome] seeded list[%d] now=%lu", li, (unsigned long)[after count]);
+                        }
+                    }
                 }
             }
         }
@@ -3499,9 +3577,53 @@ static NSURL* sbh_install_sileo_fakefs_bundle(void) {
                  @catch (NSException* e) { CLOG("[sbhome] Dock model repository insert threw: %s", e.reason.UTF8String); }
              }
          }
+         // Feasibility probe: hand our icon model to the real SBHIconManager and see whether it
+         // produces a native root folder + root folder controller (which brings the native icon
+         // drag manager and folder creation).
+         if (getenv("SBHOST_SBHIM") && nativeIconManager) {
+             @try {
+                 id im0 = ((id(*)(id,SEL))objc_msgSend)(nativeIconManager, sel_registerName("iconModel"));
+                 id imRoot0 = ((id(*)(id,SEL))objc_msgSend)(nativeIconManager, sel_registerName("rootFolder"));
+                 id imRFC0 = ((id(*)(id,SEL))objc_msgSend)(nativeIconManager, sel_registerName("rootFolderController"));
+                 CLOG("[sbhim] own model=%p rootFolder=%p (%s) rfc=%p (%s)", im0, imRoot0, imRoot0?class_getName([imRoot0 class]):"-", imRFC0, imRFC0?class_getName([imRFC0 class]):"-");
+                 if (imRFC0) nativeRootController = imRFC0;
+                 if (imRoot0 && !rf) rf = imRoot0;
+                 if (mdl) {
+                     @try {
+                         ((void(*)(id,SEL,id))objc_msgSend)(nativeIconManager, sel_registerName("setIconModel:"), mdl);
+                         id imRoot = ((id(*)(id,SEL))objc_msgSend)(nativeIconManager, sel_registerName("rootFolder"));
+                         id imRFC = ((id(*)(id,SEL))objc_msgSend)(nativeIconManager, sel_registerName("rootFolderController"));
+                         CLOG("[sbhim] setIconModel -> rootFolder=%p (%s) rfc=%p (%s)", imRoot, imRoot?class_getName([imRoot class]):"-", imRFC, imRFC?class_getName([imRFC class]):"-");
+                         if (imRFC) nativeRootController = imRFC;
+                         if (imRoot && !rf) rf = imRoot;
+                     } @catch (NSException* e) { CLOG("[sbhim] setIconModel threw %s", e.reason.UTF8String); }
+                 }
+             } @catch (NSException* e) { CLOG("[sbhim] threw %s", e.reason.UTF8String); }
+         }
         Class rfcC = NSClassFromString(@"SBRootFolderController");
         id rfc = nativeRootController;
-        if (rfcC) { SEL is3 = sel_registerName("initWithFolder:");
+        // Build the grid layout provider first and construct via the stock configuration so that
+        // SBFolderView creates a page SBIconListView per list (a bare -init gave only a dock).
+        {
+            Class pc = NSClassFromString(@"SBHDefaultIconListLayoutProvider");
+            SEL lsel = sel_registerName("layoutForIconLocation:");
+            if (pc && [pc instancesRespondToSelector:lsel]) {
+                @try { layoutProv = ((id(*)(id,SEL))objc_msgSend)([pc alloc], sel_registerName("init")); } @catch (NSException* e) {}
+            }
+            CLOG("[sbhome] layoutProv=%p (%s)", layoutProv, layoutProv?class_getName([layoutProv class]):"-");
+            Class cfgC = NSClassFromString(@"SBRootFolderControllerConfiguration");
+            if (rfcC && rf && cfgC) {
+                @try {
+                    id cfg = ((id(*)(id,SEL))objc_msgSend)([cfgC alloc], sel_registerName("init"));
+                    if ([cfg respondsToSelector:sel_registerName("setFolder:")]) ((void(*)(id,SEL,id))objc_msgSend)(cfg, sel_registerName("setFolder:"), rf);
+                    if (layoutProv && [cfg respondsToSelector:sel_registerName("setListLayoutProvider:")]) ((void(*)(id,SEL,id))objc_msgSend)(cfg, sel_registerName("setListLayoutProvider:"), layoutProv);
+                    if (g_sbh_icon_image_cache && [cfg respondsToSelector:sel_registerName("setIconImageCache:")]) ((void(*)(id,SEL,id))objc_msgSend)(cfg, sel_registerName("setIconImageCache:"), g_sbh_icon_image_cache);
+                    rfc = ((id(*)(id,SEL,id))objc_msgSend)([rfcC alloc], sel_registerName("initWithConfiguration:"), cfg);
+                    CLOG("[sbhome] rfc initWithConfiguration -> %p (%s)", rfc, rfc?class_getName([rfc class]):"-");
+                } @catch (NSException* e) { CLOG("[sbhome] initWithConfiguration threw %s", e.reason.UTF8String); }
+            }
+        }
+        if (!rfc && rfcC) { SEL is3 = sel_registerName("initWithFolder:");
             CLOG("[sbhome] rfc responds initWithFolder: %d rf=%p", (int)[rfcC instancesRespondToSelector:is3], rf);
             if (rf && [rfcC instancesRespondToSelector:is3]) { @try { rfc = ((id(*)(id,SEL,id))objc_msgSend)([rfcC alloc], is3, rf); CLOG("[sbhome] rfc initWithFolder -> %p", rfc); } @catch (NSException* e) { CLOG("[sbhome] initWithFolder threw %s", e.reason.UTF8String); } }
             if (!rfc) { @try { rfc = ((id(*)(id,SEL))objc_msgSend)([rfcC alloc], sel_registerName("init")); } @catch (NSException* e) {} }
@@ -3550,9 +3672,21 @@ static NSURL* sbh_install_sileo_fakefs_bundle(void) {
             [root.view addSubview:hv];
             [hv setNeedsLayout]; [hv layoutIfNeeded];
             CLOG("[sbhome] attached; subviews=%lu", (unsigned long)hv.subviews.count);
+            // Probe: does the stock editing mode (jiggle + delete badges + native drag) engage?
+            if (getenv("SBHOST_EDIT")) {
+                for (id target in @[rfc ?: (id)[NSNull null]]) {
+                    if (target == (id)[NSNull null]) continue;
+                    SEL se = sel_registerName("setEditing:animated:");
+                    if ([target respondsToSelector:se]) {
+                        @try { ((void(*)(id,SEL,BOOL,BOOL))objc_msgSend)(target, se, YES, NO); CLOG("[sbhome] %s setEditing:YES", class_getName([target class])); }
+                        @catch (NSException* e) { CLOG("[sbhome] setEditing threw %s", e.reason.UTF8String); }
+                    }
+                }
+            }
         // walk the home view hierarchy looking for the dock / icon list views
         int level = 0;
         __block UIView* dockListView = nil;
+        __block UIView* pageListView = nil;
         NSMutableArray* queue = [NSMutableArray arrayWithObject:hv];
         NSMutableArray* depths = [NSMutableArray arrayWithObject:@0];
         int found = 0;
@@ -3563,6 +3697,7 @@ static NSURL* sbh_install_sileo_fakefs_bundle(void) {
             if (strstr(cn, "Dock") || strstr(cn, "IconList") || strstr(cn, "Page") || strstr(cn, "Grid")) {
                 CLOG("[sbhome]  L%d %s wh=%.0f,%.0f subviews=%lu", d, cn, v.frame.size.width, v.frame.size.height, (unsigned long)v.subviews.count);
                 if (strstr(cn, "SBDockIconListView")) dockListView = v;
+                else if (strstr(cn, "SBIconListView")) pageListView = v;
                 found++;
             }
             for (UIView* sv in v.subviews) { [queue addObject:sv]; [depths addObject:@(d+1)]; }
@@ -3610,6 +3745,45 @@ static NSURL* sbh_install_sileo_fakefs_bundle(void) {
             [dockListView setNeedsLayout];
             [dockListView layoutIfNeeded];
             CLOG("[sbhome] automatic dock layout subviews=%lu", (unsigned long)dockListView.subviews.count);
+        }
+        // Wire the main page's SBIconListView to the root folder's first list and, if the store did
+        // not populate it, seed it from the repository icons (same idea as the Dock list). No
+        // SBIconView is constructed here; SpringBoard's own list/provider pipeline renders them.
+        if (pageListView && rf) {
+            @try {
+                id pageModel = ((id(*)(id,SEL,unsigned long))objc_msgSend)(rf, sel_registerName("listAtIndex:"), (unsigned long)0);
+                CLOG("[sbhome] page listAtIndex:0 = %p (%s)", pageModel, pageModel?class_getName([pageModel class]):"-");
+                if (pageModel) {
+                    SEL pSetModel = sel_registerName("setModel:");
+                    if (class_getInstanceMethod([pageListView class], pSetModel)) { ((void(*)(id,SEL,id))objc_msgSend)(pageListView, pSetModel, pageModel); CLOG("[sbhome] page list setModel:"); }
+                    id pIcons = ((id(*)(id,SEL))objc_msgSend)(pageModel, sel_registerName("icons"));
+                    CLOG("[sbhome] page list model icons=%lu", (unsigned long)[pIcons count]);
+                    if ([pIcons count] == 0 && iconRepository) {
+                        id repoIcons = nil;
+                        @try { repoIcons = ((id(*)(id,SEL))objc_msgSend)(iconRepository, sel_registerName("icons")); } @catch (NSException* e) {}
+                        SEL addOpts = sel_registerName("addIcon:options:");
+                        unsigned long idx = 0;
+                        for (id ic in repoIcons) {
+                            if ([pageModel respondsToSelector:addOpts]) { @try { ((void(*)(id,SEL,id,NSUInteger))objc_msgSend)(pageModel, addOpts, ic, (NSUInteger)0); idx++; } @catch (NSException* e) { CLOG("[sbhome] page add threw %s", e.reason.UTF8String); } }
+                            if (idx >= 8) break;
+                        }
+                        CLOG("[sbhome] page seeded icons=%lu", idx);
+                    }
+                    SEL prl = sel_registerName("reloadData");
+                    if (class_getInstanceMethod([pageListView class], prl)) @try { ((void(*)(id,SEL))objc_msgSend)(pageListView, prl); } @catch (NSException* e) {}
+                    // SBIconListView actually creates its icon views from -layoutIconsIfNeeded /
+                    // -layoutIconsNow, which a plain layoutIfNeeded does not drive.
+                    if ([pageListView respondsToSelector:sel_registerName("layoutIconsIfNeeded")]) @try { ((void(*)(id,SEL))objc_msgSend)(pageListView, sel_registerName("layoutIconsIfNeeded")); } @catch (NSException* e) {}
+                    if ([pageListView respondsToSelector:sel_registerName("layoutIconsNow")]) @try { ((void(*)(id,SEL))objc_msgSend)(pageListView, sel_registerName("layoutIconsNow")); } @catch (NSException* e) {}
+                    [(UIView*)pageListView setNeedsLayout]; [(UIView*)pageListView layoutIfNeeded];
+                    CLOG("[sbhome] page list subviews(now)=%lu", (unsigned long)((UIView*)pageListView).subviews.count);
+                    UIView* plv = (UIView*)pageListView;
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        [plv setNeedsLayout]; [plv layoutIfNeeded];
+                        CLOG("[sbhome] page list subviews(later)=%lu", (unsigned long)plv.subviews.count);
+                    });
+                }
+            } @catch (NSException* e) { CLOG("[sbhome] page list wiring threw %s", e.reason.UTF8String); }
         }
         // Icon views are created only by SpringBoard's stock list/provider pipeline.
         // When an icon model is populated, let the scene's normal first layout drive its view
