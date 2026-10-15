@@ -3412,17 +3412,43 @@ static void sbh_strip_drag_interactions(UIView* v) {
     if ([folder respondsToSelector:sel_registerName("addEmptyList")]) @try { ((void(*)(id,SEL))objc_msgSend)(folder, sel_registerName("addEmptyList")); } @catch (NSException* e) {}
     id flist = nil; @try { flist = ((id(*)(id,SEL,unsigned long))objc_msgSend)(folder, sel_registerName("listAtIndex:"), (unsigned long)0); } @catch (NSException* e) {}
     SEL ins = sel_registerName("insertIcons:atIndex:options:");
-    if (flist && [flist respondsToSelector:ins]) @try { ((void(*)(id,SEL,id,unsigned long,NSUInteger))objc_msgSend)(flist, ins, @[a,b], (unsigned long)0, (NSUInteger)0); CLOG("[drag] folder list inserted a,b"); } @catch (NSException* e) { CLOG("[drag] folder list insert threw %s", e.reason.UTF8String); }
-    id fic = nil;
-    if (fico && [fico instancesRespondToSelector:sel_registerName("initWithFolder:")]) @try { fic = ((id(*)(id,SEL,id))objc_msgSend)([fico alloc], sel_registerName("initWithFolder:"), folder); } @catch (NSException* e) { CLOG("[drag] folderIcon threw %s", e.reason.UTF8String); }
-    id fin = flist ? ((id(*)(id,SEL))objc_msgSend)(flist, sel_registerName("icons")) : nil;
-    CLOG("[drag] folder=%p list=%p folderIcons=%lu folderIcon=%p", folder, flist, (unsigned long)[fin count], fic);
-    if (!fic) return;
+    CLOG("[drag] folder resp addIcon=%d addIconOpts=%d insertIconAtIndex=%d addEmptyList=%d setModel=%d listAtIndex=%d flist=%p",
+         (int)[folder respondsToSelector:sel_registerName("addIcon:")],
+         (int)[folder respondsToSelector:sel_registerName("addIcon:options:")],
+         (int)[folder respondsToSelector:sel_registerName("insertIcon:atIndex:")],
+         (int)[folder respondsToSelector:sel_registerName("addEmptyList")],
+         (int)[folder respondsToSelector:sel_registerName("setModel:")],
+         (int)[folder respondsToSelector:sel_registerName("listAtIndex:")],
+         flist);
     id model = g_dv_srcModel;
     NSArray* icons = nil; @try { icons = ((id(*)(id,SEL))objc_msgSend)(model, sel_registerName("icons")); } @catch (NSException* e) {}
     NSUInteger idx = [icons indexOfObject:a]; if (idx == NSNotFound) idx = 0;
+    // Remove from the source list FIRST (an icon can only belong to one list model), then insert
+    // into the folder's list, then create the folder icon.
     @try {
         if ([model respondsToSelector:sel_registerName("removeIcon:")]) { ((void(*)(id,SEL,id))objc_msgSend)(model, sel_registerName("removeIcon:"), a); ((void(*)(id,SEL,id))objc_msgSend)(model, sel_registerName("removeIcon:"), b); }
+    } @catch (NSException* e) { CLOG("[drag] remove a,b threw %s", e.reason.UTF8String); }
+    SEL addOpts = sel_registerName("addIcon:options:");
+    SEL addOne = sel_registerName("addIcon:");
+    for (id ic in @[a,b]) {
+        if ([folder respondsToSelector:addOpts]) @try { ((void(*)(id,SEL,id,NSUInteger))objc_msgSend)(folder, addOpts, ic, (NSUInteger)0); CLOG("[drag] folder addIcon:options: ok"); } @catch (NSException* e) { CLOG("[drag] folder addIcon:options: threw %s", e.reason.UTF8String); }
+        else if ([folder respondsToSelector:addOne]) @try { ((void(*)(id,SEL,id))objc_msgSend)(folder, addOne, ic); CLOG("[drag] folder addIcon: ok"); } @catch (NSException* e) { CLOG("[drag] folder addIcon: threw %s", e.reason.UTF8String); }
+        else if (flist && [flist respondsToSelector:ins]) @try { ((void(*)(id,SEL,id,unsigned long,NSUInteger))objc_msgSend)(flist, ins, @[ic], (unsigned long)0, (NSUInteger)0); } @catch (NSException* e) {}
+    }
+    id srcAfter = nil; @try { srcAfter = ((id(*)(id,SEL))objc_msgSend)(model, sel_registerName("icons")); } @catch (NSException* e) {}
+    id flModel = nil; @try { flModel = ((id(*)(id,SEL))objc_msgSend)(flist, sel_registerName("model")); } @catch (NSException* e) {}
+    CLOG("[drag] src icons after remove=%lu flist.model=%p", (unsigned long)[srcAfter count], flModel);
+    id fic = nil;
+    if (fico && [fico instancesRespondToSelector:sel_registerName("initWithFolder:")]) @try { fic = ((id(*)(id,SEL,id))objc_msgSend)([fico alloc], sel_registerName("initWithFolder:"), folder); } @catch (NSException* e) { CLOG("[drag] folderIcon threw %s", e.reason.UTF8String); }
+    for (int li = 0; li < 4; li++) {
+        id lm = nil; @try { lm = ((id(*)(id,SEL,unsigned long))objc_msgSend)(folder, sel_registerName("listAtIndex:"), (unsigned long)li); } @catch (NSException* e) {}
+        if (!lm) break;
+        id lc = nil; @try { lc = ((id(*)(id,SEL))objc_msgSend)(lm, sel_registerName("icons")); } @catch (NSException* e) {}
+        CLOG("[drag] folder list[%d]=%p icons=%lu", li, lm, (unsigned long)[lc count]);
+    }
+    CLOG("[drag] folder=%p folderIcon=%p", folder, fic);
+    if (!fic) return;
+    @try {
         ((void(*)(id,SEL,id,unsigned long,NSUInteger))objc_msgSend)(model, ins, @[fic], (unsigned long)idx, (NSUInteger)0);
         CLOG("[drag] folder icon inserted at %lu", (unsigned long)idx);
     } @catch (NSException* e) { CLOG("[drag] folder model update threw %s", e.reason.UTF8String); }
@@ -3487,7 +3513,7 @@ static void sbh_strip_drag_interactions(UIView* v) {
              const char* dumpNames[] = {"SBApplicationIcon", "SBIconView", "SBApplication", "SBApplicationController",
                                         "SBApplicationInfo", "SBApplicationInfoProvider", "LSApplicationProxy",
                                         "LSApplicationWorkspace", "SBIconRepository", "SBIconListModel",
-                                        "SBDockIconListView", "SBRootFolder", NULL};
+                                        "SBDockIconListView", "SBRootFolder", "SBFolder", "SBFolderIcon", "SBIconModel", NULL};
              for (int di = 0; dumpNames[di]; di++) {
                  Class dc = NSClassFromString([NSString stringWithUTF8String:dumpNames[di]]);
                  sbh_dump_methods(dc, dumpNames[di]);
