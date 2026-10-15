@@ -3734,6 +3734,7 @@ static NSURL* sbh_install_sileo_fakefs_bundle(void) {
         int level = 0;
         __block UIView* dockListView = nil;
         __block UIView* pageListView = nil;
+        __block UIView* folderView = nil;
         NSMutableArray* queue = [NSMutableArray arrayWithObject:hv];
         NSMutableArray* depths = [NSMutableArray arrayWithObject:@0];
         int found = 0;
@@ -3741,6 +3742,7 @@ static NSURL* sbh_install_sileo_fakefs_bundle(void) {
             UIView* v = queue[0]; int d = [depths[0] intValue];
             [queue removeObjectAtIndex:0]; [depths removeObjectAtIndex:0];
             const char* cn = class_getName([v class]);
+            if (strstr(cn, "FolderView")) folderView = v;
             if (strstr(cn, "Dock") || strstr(cn, "IconList") || strstr(cn, "Page") || strstr(cn, "Grid")) {
                 CLOG("[sbhome]  L%d %s wh=%.0f,%.0f subviews=%lu", d, cn, v.frame.size.width, v.frame.size.height, (unsigned long)v.subviews.count);
                 if (strstr(cn, "SBDockIconListView")) dockListView = v;
@@ -3832,6 +3834,16 @@ static NSURL* sbh_install_sileo_fakefs_bundle(void) {
                 }
             } @catch (NSException* e) { CLOG("[sbhome] page list wiring threw %s", e.reason.UTF8String); }
         }
+        // Inspect and, if needed, repair the drag/drop delegation chain (list -> folder view ->
+        // folder controller -> SBHIconManager.iconDragManager).
+        @try {
+            id pdd = (pageListView && [pageListView respondsToSelector:sel_registerName("effectiveDragDelegate")]) ? ((id(*)(id,SEL))objc_msgSend)(pageListView, sel_registerName("effectiveDragDelegate")) : nil;
+            id fvd = (folderView && [folderView respondsToSelector:sel_registerName("_dragDelegate")]) ? ((id(*)(id,SEL))objc_msgSend)(folderView, sel_registerName("_dragDelegate")) : nil;
+            CLOG("[sbhome] drag chain list.effective=%p (%s) folderView._drag=%p (%s)", pdd, pdd?class_getName([pdd class]):"-", fvd, fvd?class_getName([fvd class]):"-");
+            if (folderView && !fvd && [folderView respondsToSelector:sel_registerName("setDelegate:")]) {
+                @try { ((void(*)(id,SEL,id))objc_msgSend)(folderView, sel_registerName("setDelegate:"), rfc); CLOG("[sbhome] folderView setDelegate: rfc"); } @catch (NSException* e) {}
+            }
+        } @catch (NSException* e) { CLOG("[sbhome] drag chain check threw %s", e.reason.UTF8String); }
         // Icon views are created only by SpringBoard's stock list/provider pipeline.
         // When an icon model is populated, let the scene's normal first layout drive its view
         // provider. Replaying reloadData here can enter SpringBoard's unhosted transition path.
