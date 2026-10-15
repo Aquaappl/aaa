@@ -2787,8 +2787,17 @@ static NSString* sbh_sileo_display_name(id self, SEL _cmd) {
     NSString* bid = nil;
     @try { bid = ((NSString*(*)(id,SEL))objc_msgSend)(self, sel_registerName("bundleIdentifier")); } @catch (NSException* e) {}
     if ([bid isEqualToString:@"org.coolstar.SileoStore"]) return @"Sileo";
+    // Non-Sileo: use the app's real display name from its Info.plist.
+    @try {
+        id burl = ((id(*)(id,SEL))objc_msgSend)(self, sel_registerName("bundleURL"));
+        if (burl) {
+            NSDictionary* info = [NSDictionary dictionaryWithContentsOfURL:[(NSURL*)burl URLByAppendingPathComponent:@"Info.plist"]];
+            NSString* n = info[@"CFBundleDisplayName"] ?: info[@"CFBundleName"];
+            if (n.length) return n;
+        }
+    } @catch (NSException* e) {}
     if (g_sbh_ls_displayname_orig) return ((NSString*(*)(id,SEL))g_sbh_ls_displayname_orig)(self, _cmd);
-    return nil;
+    return bid;
 }
 // Tolerant forwarding for LSApplicationRecord/LSApplicationProxy. SpringBoard's icon-tag and
 // icon-visibility code probes many LS accessors (tags, hasHiddenTag, ...) that our partial
@@ -3597,7 +3606,7 @@ static NSURL* sbh_install_sileo_fakefs_bundle(void) {
          // Feasibility probe: hand our icon model to the real SBHIconManager and see whether it
          // produces a native root folder + root folder controller (which brings the native icon
          // drag manager and folder creation).
-         if (getenv("SBHOST_SBHIM") && nativeIconManager) {
+         if (nativeIconManager && mdl) {
              @try {
                  id im0 = ((id(*)(id,SEL))objc_msgSend)(nativeIconManager, sel_registerName("iconModel"));
                  id imRoot0 = ((id(*)(id,SEL))objc_msgSend)(nativeIconManager, sel_registerName("rootFolder"));
@@ -3688,6 +3697,12 @@ static NSURL* sbh_install_sileo_fakefs_bundle(void) {
             hv.autoresizingMask = UIViewAutoresizingFlexibleWidth|UIViewAutoresizingFlexibleHeight;
             [root.view addSubview:hv];
             g_sbh_rfc = rfc;
+            // Wire the real SBHIconManager as the root folder controller's delegate so SpringBoard's
+            // own drag manager handles the drop (reorder) and folder creation.
+            if (nativeIconManager && rfc && [rfc respondsToSelector:sel_registerName("setDelegate:")]) {
+                @try { ((void(*)(id,SEL,id))objc_msgSend)(rfc, sel_registerName("setDelegate:"), nativeIconManager); CLOG("[sbhome] rfc setDelegate: SBHIconManager"); }
+                @catch (NSException* e) { CLOG("[sbhome] rfc setDelegate threw %s", e.reason.UTF8String); }
+            }
             if (hv) {
                 UILongPressGestureRecognizer* lp = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(sbhHomeLongPress:)];
                 lp.minimumPressDuration = 0.6;
