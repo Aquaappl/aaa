@@ -2782,7 +2782,14 @@ static NSArray* sbh_empty_supported_types(id self, SEL _cmd) { return @[]; }
 static BOOL sbh_yes_compat(id self, SEL _cmd) { return YES; }
 static BOOL sbh_no_compat(id self, SEL _cmd) { return NO; }
 static id sbh_nil_compat(id self, SEL _cmd) { return nil; }
-static NSString* sbh_sileo_display_name(id self, SEL _cmd) { return @"Sileo"; }
+static IMP g_sbh_ls_displayname_orig = NULL;
+static NSString* sbh_sileo_display_name(id self, SEL _cmd) {
+    NSString* bid = nil;
+    @try { bid = ((NSString*(*)(id,SEL))objc_msgSend)(self, sel_registerName("bundleIdentifier")); } @catch (NSException* e) {}
+    if ([bid isEqualToString:@"org.coolstar.SileoStore"]) return @"Sileo";
+    if (g_sbh_ls_displayname_orig) return ((NSString*(*)(id,SEL))g_sbh_ls_displayname_orig)(self, _cmd);
+    return nil;
+}
 // Tolerant forwarding for LSApplicationRecord/LSApplicationProxy. SpringBoard's icon-tag and
 // icon-visibility code probes many LS accessors (tags, hasHiddenTag, ...) that our partial
 // record shim does not implement; answer unknown selectors with a zeroed value of the correct
@@ -2814,6 +2821,7 @@ static NSURL* g_sbh_sileo_physical_url = nil;
 static NSURL* g_sbh_sileo_virtual_url = nil;
 static id g_sbh_sileo_application = nil;
 static id g_sbh_icon_image_cache = nil;
+static id g_sbh_rfc = nil;
 static NSArray* g_sbh_extra_apps = nil;   // real system apps shown alongside Sileo (for move/folder)
 // Build SBApplication instances for a few real, installed system apps so the home screen has more
 // than one icon to move around. Their artwork is rendered by the stock IconServices cache.
@@ -3231,6 +3239,12 @@ static NSURL* sbh_install_sileo_fakefs_bundle(void) {
 @property (nonatomic, strong) UIWindow* window;
 @end
 @implementation SBHShowSceneDelegate
+- (void)sbhHomeLongPress:(UILongPressGestureRecognizer*)g {
+    if (g.state == UIGestureRecognizerStateBegan && g_sbh_rfc) {
+        @try { ((void(*)(id,SEL,BOOL,BOOL))objc_msgSend)(g_sbh_rfc, sel_registerName("setEditing:animated:"), YES, YES); CLOG("[sbhome] long-press -> editing ON"); }
+        @catch (NSException* e) { CLOG("[sbhome] long-press setEditing threw %s", e.reason.UTF8String); }
+    }
+}
 - (void)scene:(UIScene*)scene willConnectToSession:(UISceneSession*)session options:(UISceneConnectionOptions*)opts {
     CLOG("[show] scene willConnect role=%s class=%s", session.role.UTF8String, class_getName([scene class]));
     UIWindow* w = nil;
@@ -3313,8 +3327,11 @@ static NSURL* sbh_install_sileo_fakefs_bundle(void) {
                if (lsp && !class_getInstanceMethod(lsp, splashSel))
                    class_addMethod(lsp, splashSel, (IMP)sbh_yes_compat, "c@:");
                SEL displayNameSel = sel_registerName("displayName");
-               if (lsp && !class_getInstanceMethod(lsp, displayNameSel))
-                   class_addMethod(lsp, displayNameSel, (IMP)sbh_sileo_display_name, "@@:");
+               if (lsp) {
+                   Method dm = class_getInstanceMethod(lsp, displayNameSel);
+                   if (dm) { g_sbh_ls_displayname_orig = method_getImplementation(dm); method_setImplementation(dm, (IMP)sbh_sileo_display_name); }
+                   else class_addMethod(lsp, displayNameSel, (IMP)sbh_sileo_display_name, "@@:");
+               }
                Class applicationRecordClass = NSClassFromString(@"LSApplicationRecord");
                SEL screenTimeSel = sel_registerName("isBlockedForScreenTimeExpiration");
                if (applicationRecordClass && !class_getInstanceMethod(applicationRecordClass, screenTimeSel))
@@ -3670,6 +3687,13 @@ static NSURL* sbh_install_sileo_fakefs_bundle(void) {
             hv.frame = root.view.bounds;
             hv.autoresizingMask = UIViewAutoresizingFlexibleWidth|UIViewAutoresizingFlexibleHeight;
             [root.view addSubview:hv];
+            g_sbh_rfc = rfc;
+            if (hv) {
+                UILongPressGestureRecognizer* lp = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(sbhHomeLongPress:)];
+                lp.minimumPressDuration = 0.6;
+                [hv addGestureRecognizer:lp];
+                CLOG("[sbhome] long-press gesture added");
+            }
             [hv setNeedsLayout]; [hv layoutIfNeeded];
             CLOG("[sbhome] attached; subviews=%lu", (unsigned long)hv.subviews.count);
             // Probe: does the stock editing mode (jiggle + delete badges + native drag) engage?
