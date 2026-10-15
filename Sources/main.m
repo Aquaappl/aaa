@@ -2831,6 +2831,7 @@ static NSURL* g_sbh_sileo_virtual_url = nil;
 static id g_sbh_sileo_application = nil;
 static id g_sbh_icon_image_cache = nil;
 static id g_sbh_rfc = nil;
+static id g_sbh_model = nil;
 static NSArray* g_sbh_extra_apps = nil;   // real system apps shown alongside Sileo (for move/folder)
 // Build SBApplication instances for a few real, installed system apps so the home screen has more
 // than one icon to move around. Their artwork is rendered by the stock IconServices cache.
@@ -3162,6 +3163,58 @@ static void sbh_hook_icon_image_view(void) {
     swizzleAny(c, "updateImageAnimated:", (IMP)sbh_iciv_update, &g_sbh_iciv_update_orig);
     CLOG("[icon-image] hooked SBIconImageView setIcon/updateImageAnimated orig=%p/%p", g_sbh_iciv_seticon_orig, g_sbh_iciv_update_orig);
 }
+static IMP g_sbh_orig_canAccept = NULL;
+static BOOL sbh_canAccept(id self, SEL c, id mgr, id session, id listView) {
+    BOOL r = g_sbh_orig_canAccept ? ((BOOL(*)(id,SEL,id,id,id))g_sbh_orig_canAccept)(self,c,mgr,session,listView) : NO;
+    CLOG("[drag] canAcceptDrop=%d session=%p list=%s", (int)r, session, listView?class_getName([listView class]):"-");
+    return r;
+}
+static IMP g_sbh_orig_startTrack = NULL;
+static void sbh_startTrack(id self, SEL c, id ident, id session) {
+    CLOG("[drag] startTracking ident=%s session=%p", ident?[(NSString*)ident UTF8String]:"-", session);
+    if (g_sbh_orig_startTrack) ((void(*)(id,SEL,id,id))g_sbh_orig_startTrack)(self,c,ident,session);
+}
+static IMP g_sbh_orig_droppedGrid = NULL;
+static id sbh_droppedGrid(id self, SEL c, id session, id listView, id ident) {
+    id r = g_sbh_orig_droppedGrid ? ((id(*)(id,SEL,id,id,id))g_sbh_orig_droppedGrid)(self,c,session,listView,ident) : nil;
+    CLOG("[drag] droppedGridPath=%p list=%s", r, listView?class_getName([listView class]):"-");
+    return r;
+}
+static IMP g_sbh_orig_canHandle = NULL;
+static BOOL sbh_canHandle(id self, SEL c, id listView, id session) {
+    BOOL r = g_sbh_orig_canHandle ? ((BOOL(*)(id,SEL,id,id))g_sbh_orig_canHandle)(self,c,listView,session) : NO;
+    CLOG("[drag] folderView canHandleDrop=%d list=%s", (int)r, listView?class_getName([listView class]):"-");
+    return r;
+}
+static IMP g_sbh_orig_performDrop = NULL;
+static void sbh_performDrop(id self, SEL c, id session) {
+    CLOG("[drag] folderView performIconDrop session=%p", session);
+    if (g_sbh_orig_performDrop) ((void(*)(id,SEL,id))g_sbh_orig_performDrop)(self,c,session);
+}
+static IMP g_sbh_orig_iconForDragItem = NULL;
+static id sbh_iconForDragItem(id self, SEL c, id item) {
+    id r = g_sbh_orig_iconForDragItem ? ((id(*)(id,SEL,id))g_sbh_orig_iconForDragItem)(self,c,item) : nil;
+    CLOG("[drag] list _iconForDragItem -> %p", r);
+    return r;
+}
+static void sbh_hook_drag(void) {
+    static int done = 0; if (done) return; done = 1;
+    Class im = NSClassFromString(@"SBHIconManager");
+    if (im) swizzleAny(im, "iconDragManager:canAcceptDropInSession:inIconListView:", (IMP)sbh_canAccept, &g_sbh_orig_canAccept);
+    Class dm = NSClassFromString(@"SBIconDragManager");
+    if (dm) {
+        swizzleAny(dm, "_startTrackingDragWithIdentifier:session:", (IMP)sbh_startTrack, &g_sbh_orig_startTrack);
+        swizzleAny(dm, "droppedGridPathForDropSession:inIconListView:dragIdentifier:", (IMP)sbh_droppedGrid, &g_sbh_orig_droppedGrid);
+    }
+    Class fv = NSClassFromString(@"SBFolderView");
+    if (fv) {
+        swizzleAny(fv, "iconListView:canHandleIconDropSession:", (IMP)sbh_canHandle, &g_sbh_orig_canHandle);
+        swizzleAny(fv, "iconListView:performIconDrop:", (IMP)sbh_performDrop, &g_sbh_orig_performDrop);
+    }
+    Class ilv = NSClassFromString(@"SBIconListView");
+    if (ilv) swizzleAny(ilv, "_iconForDragItem:", (IMP)sbh_iconForDragItem, &g_sbh_orig_iconForDragItem);
+    CLOG("[drag] hooks installed");
+}
 static IMP g_sbh_ls_ws_installed_orig = NULL;
 static IMP g_sbh_ls_ws_install_orig = NULL;
 static IMP g_sbh_ls_proxy_isinstalled_orig = NULL;
@@ -3239,6 +3292,7 @@ static NSURL* sbh_install_sileo_fakefs_bundle(void) {
     sbh_install_sileo_icon_data_hooks();
     sbh_install_icon_image_seam();
     sbh_hook_icon_image_view();
+    sbh_hook_drag();
     sbh_install_ls_workspace_shim();
     return physical;
 }
@@ -3247,12 +3301,132 @@ static NSURL* sbh_install_sileo_fakefs_bundle(void) {
 @interface SBHShowSceneDelegate : UIResponder <UIWindowSceneDelegate>
 @property (nonatomic, strong) UIWindow* window;
 @end
+// --- custom icon drag (move / folder) -------------------------------------
+static UIView* g_dv_lifted = nil;      // snapshot view that follows the finger
+static UIView* g_dv_srcIconView = nil; // source SBIconView
+static UIView* g_dv_srcList = nil;     // source SBIconListView
+static id      g_dv_srcModel = nil;    // source SBIconListModel
+static id      g_dv_srcIcon = nil;     // source SBIcon
+static CGPoint g_dv_grabOffset = {0,0};
+static UIView* g_dv_hv = nil;
+
+static UIView* sbh_ancestor(UIView* v, NSString* cls) {
+    Class c = NSClassFromString(cls);
+    for (UIView* p = v; p; p = p.superview) if ([p isKindOfClass:c]) return p;
+    return nil;
+}
+static UIView* sbh_iconview_at(UIView* root, CGPoint pt) {
+    UIView* hit = [root hitTest:pt withEvent:nil];
+    return sbh_ancestor(hit, @"SBIconView");
+}
+static id sbh_icv_icon(UIView* icv) { @try { return ((id(*)(id,SEL))objc_msgSend)(icv, sel_registerName("icon")); } @catch (NSException* e) { return nil; } }
+static id sbh_lv_model(UIView* lv) { @try { return ((id(*)(id,SEL))objc_msgSend)(lv, sel_registerName("model")); } @catch (NSException* e) { return nil; } }
+static void sbh_strip_drag_interactions(UIView* v) {
+    Class di = NSClassFromString(@"UIDragInteraction");
+    for (id it in [v.interactions copy]) if (di && [it isKindOfClass:di]) [v removeInteraction:it];
+    for (UIView* sv in v.subviews) sbh_strip_drag_interactions(sv);
+}
+
 @implementation SBHShowSceneDelegate
 - (void)sbhHomeLongPress:(UILongPressGestureRecognizer*)g {
-    if (g.state == UIGestureRecognizerStateBegan && g_sbh_rfc) {
-        @try { ((void(*)(id,SEL,BOOL,BOOL))objc_msgSend)(g_sbh_rfc, sel_registerName("setEditing:animated:"), YES, YES); CLOG("[sbhome] long-press -> editing ON"); }
-        @catch (NSException* e) { CLOG("[sbhome] long-press setEditing threw %s", e.reason.UTF8String); }
+    UIView* hv = g.view;
+    CGPoint pt = [g locationInView:hv];
+    if (g.state == UIGestureRecognizerStateBegan) {
+        if (g_sbh_rfc) @try { ((void(*)(id,SEL,BOOL,BOOL))objc_msgSend)(g_sbh_rfc, sel_registerName("setEditing:animated:"), YES, YES); } @catch (NSException* e) {}
+        UIView* icv = sbh_iconview_at(hv, pt);
+        if (!icv) { CLOG("[drag] begin: no icon at %.0f,%.0f", pt.x, pt.y); return; }
+        UIView* lv = sbh_ancestor(icv, @"SBIconListView");
+        id icon = sbh_icv_icon(icv);
+        if (!icon || !lv) { CLOG("[drag] begin: missing icon/list"); return; }
+        g_dv_srcIconView = icv; g_dv_srcList = lv; g_dv_srcModel = sbh_lv_model(lv); g_dv_srcIcon = icon;
+        g_dv_hv = hv;
+        CGPoint origin = [icv convertPoint:CGPointZero toView:hv];
+        g_dv_grabOffset = CGPointMake(pt.x - origin.x, pt.y - origin.y);
+        UIView* snap = [icv snapshotViewAfterScreenUpdates:NO];
+        snap.frame = CGRectMake(origin.x, origin.y, icv.bounds.size.width, icv.bounds.size.height);
+        snap.alpha = 0.85; snap.userInteractionEnabled = NO;
+        [hv addSubview:snap]; g_dv_lifted = snap;
+        icv.alpha = 0.3;
+        CLOG("[drag] begin icon=%s", class_getName([icon class]));
+        return;
     }
+    if (!g_dv_lifted) return;
+    if (g.state == UIGestureRecognizerStateChanged) {
+        g_dv_lifted.center = CGPointMake(pt.x - g_dv_grabOffset.x + g_dv_lifted.bounds.size.width/2.0,
+                                         pt.y - g_dv_grabOffset.y + g_dv_lifted.bounds.size.height/2.0);
+        return;
+    }
+    if (g.state == UIGestureRecognizerStateEnded || g.state == UIGestureRecognizerStateCancelled) {
+        [g_dv_lifted removeFromSuperview]; g_dv_lifted = nil;
+        UIView* dstIcv = sbh_iconview_at(hv, pt);
+        id dstIcon = dstIcv ? sbh_icv_icon(dstIcv) : nil;
+        if (g_dv_srcIconView) g_dv_srcIconView.alpha = 1.0;
+        if (g_dv_srcIcon) {
+            if (dstIcon && dstIcon != g_dv_srcIcon) {
+                [self sbhFolderFromIcon:g_dv_srcIcon andIcon:dstIcon];
+            } else {
+                [self sbhMoveIcon:g_dv_srcIcon toPoint:pt];
+            }
+        }
+        g_dv_srcIconView = nil; g_dv_srcList = nil; g_dv_srcModel = nil; g_dv_srcIcon = nil;
+        @try { [hv setNeedsLayout]; [hv layoutIfNeeded]; } @catch (NSException* e) {}
+    }
+}
+- (void)sbhMoveIcon:(id)icon toPoint:(CGPoint)ptInHv {
+    UIView* lv = g_dv_srcList; id model = g_dv_srcModel;
+    if (!lv || !model || !icon) return;
+    CGPoint p = [lv convertPoint:ptInHv fromView:g_dv_hv ?: lv];
+    NSArray* icons = nil; @try { icons = ((id(*)(id,SEL))objc_msgSend)(model, sel_registerName("icons")); } @catch (NSException* e) {}
+    NSUInteger idx = [icons count];
+    double best = 1e18;
+    for (UIView* sv in lv.subviews) {
+        if (![sv isKindOfClass:NSClassFromString(@"SBIconView")]) continue;
+        if (sv == g_dv_srcIconView) continue;
+        CGPoint c = [sv convertPoint:CGPointMake(sv.bounds.size.width/2.0, sv.bounds.size.height/2.0) toView:lv];
+        double dx = c.x - p.x, dy = c.y - p.y, d = dx*dx + dy*dy;
+        if (d < best) { best = d; id svIcon = sbh_icv_icon(sv); NSUInteger i = [icons indexOfObject:svIcon]; if (i != NSNotFound) idx = (p.x < c.x) ? i : i + 1; }
+    }
+    CLOG("[drag] move icon -> index %lu (of %lu) in %s", (unsigned long)idx, (unsigned long)[icons count], class_getName([lv class]));
+    NSUInteger src = [icons indexOfObject:icon];
+    if (src != NSNotFound && src < idx) idx -= 1;
+    @try {
+        if ([model respondsToSelector:sel_registerName("removeIcon:")]) ((void(*)(id,SEL,id))objc_msgSend)(model, sel_registerName("removeIcon:"), icon);
+        ((void(*)(id,SEL,id,unsigned long,NSUInteger))objc_msgSend)(model, sel_registerName("insertIcons:atIndex:options:"), @[icon], (unsigned long)idx, (NSUInteger)0);
+    } @catch (NSException* e) { CLOG("[drag] move threw %s", e.reason.UTF8String); }
+    if ([lv respondsToSelector:sel_registerName("reloadData")]) @try { ((void(*)(id,SEL))objc_msgSend)(lv, sel_registerName("reloadData")); } @catch (NSException* e) {}
+    if ([lv respondsToSelector:sel_registerName("layoutIconsIfNeeded")]) @try { ((void(*)(id,SEL))objc_msgSend)(lv, sel_registerName("layoutIconsIfNeeded")); } @catch (NSException* e) {}
+    [lv setNeedsLayout]; [lv layoutIfNeeded];
+    NSArray* after = nil; @try { after = ((id(*)(id,SEL))objc_msgSend)(model, sel_registerName("icons")); } @catch (NSException* e) {}
+    CLOG("[drag] after move icons=%lu", (unsigned long)[after count]);
+}
+- (void)sbhFolderFromIcon:(id)a andIcon:(id)b {
+    // Build an SBFolder containing both icons and replace them in the root model with a folder icon.
+    Class sbf = NSClassFromString(@"SBFolder");
+    Class fico = NSClassFromString(@"SBFolderIcon");
+    if (!sbf) { CLOG("[drag] folder: no SBFolder"); return; }
+    SEL i4 = sel_registerName("initWithUniqueIdentifier:displayName:maxListCount:listGridSize:");
+    id folder = nil;
+    @try { folder = ((id(*)(id,SEL,id,id,unsigned long,unsigned long))objc_msgSend)([sbf alloc], i4, @"com.apple.springboard.folder", @"Folder", (unsigned long)1, (unsigned long)4); } @catch (NSException* e) { CLOG("[drag] folder init threw %s", e.reason.UTF8String); }
+    if (!folder) { CLOG("[drag] folder: init nil"); return; }
+    if (g_sbh_model && [folder respondsToSelector:sel_registerName("setModel:")]) @try { ((void(*)(id,SEL,id))objc_msgSend)(folder, sel_registerName("setModel:"), g_sbh_model); } @catch (NSException* e) {}
+    if ([folder respondsToSelector:sel_registerName("addEmptyList")]) @try { ((void(*)(id,SEL))objc_msgSend)(folder, sel_registerName("addEmptyList")); } @catch (NSException* e) {}
+    id flist = nil; @try { flist = ((id(*)(id,SEL,unsigned long))objc_msgSend)(folder, sel_registerName("listAtIndex:"), (unsigned long)0); } @catch (NSException* e) {}
+    SEL ins = sel_registerName("insertIcons:atIndex:options:");
+    if (flist && [flist respondsToSelector:ins]) @try { ((void(*)(id,SEL,id,unsigned long,NSUInteger))objc_msgSend)(flist, ins, @[a,b], (unsigned long)0, (NSUInteger)0); CLOG("[drag] folder list inserted a,b"); } @catch (NSException* e) { CLOG("[drag] folder list insert threw %s", e.reason.UTF8String); }
+    id fic = nil;
+    if (fico && [fico instancesRespondToSelector:sel_registerName("initWithFolder:")]) @try { fic = ((id(*)(id,SEL,id))objc_msgSend)([fico alloc], sel_registerName("initWithFolder:"), folder); } @catch (NSException* e) { CLOG("[drag] folderIcon threw %s", e.reason.UTF8String); }
+    id fin = flist ? ((id(*)(id,SEL))objc_msgSend)(flist, sel_registerName("icons")) : nil;
+    CLOG("[drag] folder=%p list=%p folderIcons=%lu folderIcon=%p", folder, flist, (unsigned long)[fin count], fic);
+    if (!fic) return;
+    id model = g_dv_srcModel;
+    NSArray* icons = nil; @try { icons = ((id(*)(id,SEL))objc_msgSend)(model, sel_registerName("icons")); } @catch (NSException* e) {}
+    NSUInteger idx = [icons indexOfObject:a]; if (idx == NSNotFound) idx = 0;
+    @try {
+        if ([model respondsToSelector:sel_registerName("removeIcon:")]) { ((void(*)(id,SEL,id))objc_msgSend)(model, sel_registerName("removeIcon:"), a); ((void(*)(id,SEL,id))objc_msgSend)(model, sel_registerName("removeIcon:"), b); }
+        ((void(*)(id,SEL,id,unsigned long,NSUInteger))objc_msgSend)(model, ins, @[fic], (unsigned long)idx, (NSUInteger)0);
+        CLOG("[drag] folder icon inserted at %lu", (unsigned long)idx);
+    } @catch (NSException* e) { CLOG("[drag] folder model update threw %s", e.reason.UTF8String); }
+    if (g_dv_srcList) { if ([g_dv_srcList respondsToSelector:sel_registerName("layoutIconsIfNeeded")]) @try { ((void(*)(id,SEL))objc_msgSend)(g_dv_srcList, sel_registerName("layoutIconsIfNeeded")); } @catch (NSException* e) {} [g_dv_srcList setNeedsLayout]; [g_dv_srcList layoutIfNeeded]; }
 }
 - (void)scene:(UIScene*)scene willConnectToSession:(UISceneSession*)session options:(UISceneConnectionOptions*)opts {
     CLOG("[show] scene willConnect role=%s class=%s", session.role.UTF8String, class_getName([scene class]));
@@ -3607,6 +3781,7 @@ static NSURL* sbh_install_sileo_fakefs_bundle(void) {
          // produces a native root folder + root folder controller (which brings the native icon
          // drag manager and folder creation).
          if (nativeIconManager && mdl) {
+             g_sbh_model = mdl;
              @try {
                  id im0 = ((id(*)(id,SEL))objc_msgSend)(nativeIconManager, sel_registerName("iconModel"));
                  id imRoot0 = ((id(*)(id,SEL))objc_msgSend)(nativeIconManager, sel_registerName("rootFolder"));
@@ -3713,9 +3888,16 @@ static NSURL* sbh_install_sileo_fakefs_bundle(void) {
             }
             if (hv) {
                 UILongPressGestureRecognizer* lp = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(sbhHomeLongPress:)];
-                lp.minimumPressDuration = 0.6;
+                lp.minimumPressDuration = 0.4;
+                lp.allowableMovement = 1e9;
                 [hv addGestureRecognizer:lp];
                 CLOG("[sbhome] long-press gesture added");
+                // Our custom long-press drag needs to win over SpringBoard's native UIDragInteraction.
+                sbh_strip_drag_interactions(hv);
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    sbh_strip_drag_interactions(hv);
+                    CLOG("[sbhome] stripped drag interactions (delayed)");
+                });
             }
             [hv setNeedsLayout]; [hv layoutIfNeeded];
             CLOG("[sbhome] attached; subviews=%lu", (unsigned long)hv.subviews.count);
@@ -3842,6 +4024,11 @@ static NSURL* sbh_install_sileo_fakefs_bundle(void) {
             CLOG("[sbhome] drag chain list.effective=%p (%s) folderView._drag=%p (%s)", pdd, pdd?class_getName([pdd class]):"-", fvd, fvd?class_getName([fvd class]):"-");
             if (folderView && !fvd && [folderView respondsToSelector:sel_registerName("setDelegate:")]) {
                 @try { ((void(*)(id,SEL,id))objc_msgSend)(folderView, sel_registerName("setDelegate:"), rfc); CLOG("[sbhome] folderView setDelegate: rfc"); } @catch (NSException* e) {}
+            }
+            if (pageListView) {
+                NSMutableArray* ints = [NSMutableArray array];
+                for (id it in [(UIView*)pageListView interactions]) [ints addObject:NSStringFromClass([it class])];
+                CLOG("[sbhome] pageListView interactions=[%s]", [[ints componentsJoinedByString:@"|"] UTF8String]);
             }
         } @catch (NSException* e) { CLOG("[sbhome] drag chain check threw %s", e.reason.UTF8String); }
         // Icon views are created only by SpringBoard's stock list/provider pipeline.
