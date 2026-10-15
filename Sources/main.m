@@ -2860,7 +2860,9 @@ static void sbh_install_sileo_icon_data_hooks(void) {
 static NSURL* sbh_local_sileo_bundle_url(id self, SEL cmd) {
     NSString* identifier = nil;
     @try { identifier=((NSString*(*)(id,SEL))objc_msgSend)(self,sel_registerName("applicationIdentifier")); } @catch(NSException* e){}
-    if ([identifier isEqualToString:g_sbh_sileo_bundle_id]) return g_sbh_sileo_virtual_url;
+    // Keep the FakeFS-visible /Applications alias, but give Apple image/bundle loaders the real
+    // sandbox URL: several CoreUI and LS image paths bypass our NSFileManager swizzles.
+    if ([identifier isEqualToString:g_sbh_sileo_bundle_id]) return g_sbh_sileo_physical_url;
     return g_sbh_ls_bundle_url_original ? ((id(*)(id,SEL))g_sbh_ls_bundle_url_original)(self,cmd) : nil;
 }
 static NSString* sbh_local_sileo_bundle_id(id self, SEL cmd) {
@@ -2895,7 +2897,7 @@ static void sbh_prepare_local_sileo_proxy(id proxy) {
             if (!name || strcmp(name,"__boundIconInfo") || !type || type[0]!='@') continue;
             id info=object_getIvar(proxy,ivars[i]); if (!info) continue;
             SEL resSel=sel_registerName("setResourcesDirectoryURL:");
-            if ([info respondsToSelector:resSel]) @try { ((void(*)(id,SEL,id))objc_msgSend)(info,resSel,g_sbh_sileo_virtual_url); } @catch(NSException* e){}
+            if ([info respondsToSelector:resSel]) @try { ((void(*)(id,SEL,id))objc_msgSend)(info,resSel,g_sbh_sileo_physical_url); } @catch(NSException* e){}
             if (!g_sbh_sileo_bound_icon_info_class) {
                 Class base=object_getClass(info);
                 g_sbh_sileo_bound_icon_info_class=objc_allocateClassPair(base,"SBHLocalSileoBoundIconInfo",0);
