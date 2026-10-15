@@ -113,6 +113,7 @@ void overwriteMainCFBundle(void) {
     
 #if !TARGET_OS_SIMULATOR
     if(@available(iOS 27.0, *)) {
+        SBHGuestLogf("cfbundle: using iOS 27+ (tbz) layout branch");
         // at least in iOS 27.0 db1, the logic is inversed and the __mainBundle is right after the first tbz instruction
         while (true) {
             bool isTbz = ((*pc) & 0x7F000000) == 0x36000000;
@@ -221,6 +222,10 @@ int hook__NSGetExecutablePath_overwriteExecPath(DyldAPI* dyldApiInstancePtr, cha
 }
 
 void overwriteExecPath(const char *newExecPath) {
+    // SBHost: LiveContainer's dyld API hooking (Tweaks/Dyld.m) is not ported, and calling the real
+    // _NSGetExecutablePath with a NULL size crashes, so skip rewriting dyld's exec path for now.
+    (void)newExecPath;
+    return;
     // dyld4 stores executable path in a different place (iOS 15.0 +)
     // https://github.com/apple-oss-distributions/dyld/blob/ce1cc2088ef390df1c48a1648075bbd51c5bbc6a/dyld/DyldAPIs.cpp#L802
     int (*orig__NSGetExecutablePath)(void* dyldPtr, char* buf, uint32_t* bufsize);
@@ -253,7 +258,7 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
     if([[lcUserDefaults objectForKey:@"LCWaitForDebugger"] boolValue]) {
         sleep(100);
     }
-    if (!LCSharedUtils.certificatePassword && !isSideStore) {
+    if (!getenv("SBHOST_SKIP_CERT_CHECK") && !LCSharedUtils.certificatePassword && !isSideStore) {
 #if !TARGET_OS_SIMULATOR
         if(@available(iOS 26.0 ,*))  {
             return @"JITLess mode is required since iOS 26. Please set it up in settings. \nPlease go to LiveContainer settings -> tap \"Import Certificate from SideStore\" / \"Import Certificate\"";
@@ -882,3 +887,111 @@ int callAppMain(int argc, char *argv[], char *envp[]) {
     __attribute__((musttail)) return appMain(argc, argv, envp);
 }
 #endif
+
+// --- SBHost integration -----------------------------------------------------
+// Run a guest app (e.g. Sileo) from $HOME/Documents/Applications/<name>. The guest must already be
+// signed by the host's certificate (iOS 26+ cannot use the dyld bypass).
+// Progress goes to stderr and $TMPDIR/sbhost.log via SBHGuestLogf (defined in SBGuestDyldHooks.m).
+#define SBHG_LOG(...) SBHGuestLogf(__VA_ARGS__)
+
+// Diagnostic: once the guest's run loop is going, report what is actually on screen (scenes,
+// windows, key window's root view controller). This is how we verify the guest UI came up.
+// With SBHOST_GUEST_SCREENSHOT=1 it also writes a PNG of the key window to $TMPDIR.
+static void SBHScheduleGuestUIProbe(void) {
+    BOOL takeScreenshot = getenv("SBHOST_GUEST_SCREENSHOT") != NULL;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        @try {
+            Class UIApplicationClass = NSClassFromString(@"UIApplication");
+            id app = [UIApplicationClass performSelector:sel_registerName("sharedApplication")];
+            NSSet *scenes = [app performSelector:sel_registerName("connectedScenes")];
+            NSArray *windows = [app performSelector:sel_registerName("windows")];
+            id keyWindow = [app performSelector:sel_registerName("keyWindow")];
+            id rootViewController = [keyWindow performSelector:sel_registerName("rootViewController")];
+            BOOL hidden = [[keyWindow valueForKey:@"hidden"] boolValue];
+            CGRect frame = [[keyWindow valueForKey:@"frame"] CGRectValue];
+            SBHG_LOG("ui-probe: scenes=%lu windows=%lu key=%s hidden=%d frame=%.0fx%.0f rootVC=%s",
+                     (unsigned long)scenes.count, (unsigned long)windows.count,
+                     keyWindow ? object_getClassName(keyWindow) : "(nil)",
+                     (int)hidden, frame.size.width, frame.size.height,
+                     rootViewController ? object_getClassName(rootViewController) : "(nil)");
+
+            // Confirm the main-bundle swap took effect (the guest's NSBundle/CFBundle is now "main").
+            CFBundleRef cfMainBundle = CFBundleGetMainBundle();
+            CFStringRef cfMainBundleId = cfMainBundle ? CFBundleGetIdentifier(cfMainBundle) : NULL;
+            SBHG_LOG("ui-probe: NSBundle.mainBundle=%s id=%s CFBundle.main=%s",
+                     NSBundle.mainBundle.bundlePath.UTF8String,
+                     NSBundle.mainBundle.bundleIdentifier.UTF8String ?: "(nil)",
+                     cfMainBundleId ? [(__bridge NSString *)cfMainBundleId UTF8String] : "(nil)");
+
+            if (takeScreenshot && keyWindow) {
+                UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:frame.size];
+                UIImage *image = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+                    [(UIWindow *)keyWindow drawViewHierarchyInRect:frame afterScreenUpdates:YES];
+                }];
+                NSData *png = UIImagePNGRepresentation(image);
+                const char *tmpDir = getenv("TMPDIR");
+                NSString *path = [NSString stringWithFormat:@"%s/sileo_probe.png", tmpDir ?: "/tmp"];
+                BOOL wrote = [png writeToFile:path atomically:YES];
+                SBHG_LOG("ui-probe: screenshot %s bytes=%lu -> %s",
+                         wrote ? "written" : "FAILED", (unsigned long)png.length, path.UTF8String);
+            }
+        } @catch (NSException *exception) {
+            SBHG_LOG("ui-probe: exception %s", exception.reason.UTF8String);
+        }
+    });
+}
+
+int SBHRunGuestApp(const char *appName, const char *containerUUID, int argc, char *argv[]) {
+    @autoreleasepool {
+        lcUserDefaults = [NSUserDefaults standardUserDefaults];
+        lcMainBundle = [NSBundle mainBundle];
+        isLiveProcess = false;
+        isSideStore = false;
+        setenv("LC_HOME_PATH", getenv("HOME"), 1);
+        lcAppUrlScheme = @"sbhost";
+
+        NSString *home = [NSString stringWithUTF8String:getenv("HOME")];
+        NSString *doc = [home stringByAppendingPathComponent:@"Documents"];
+        NSString *appsDir = [doc stringByAppendingPathComponent:@"Applications"];
+        NSString *appNameStr = [NSString stringWithUTF8String:appName ? appName : "Sileo.app"];
+        NSString *appPath = [appsDir stringByAppendingPathComponent:appNameStr];
+        NSFileManager *fm = NSFileManager.defaultManager;
+        [fm createDirectoryAtPath:appsDir withIntermediateDirectories:YES attributes:nil error:nil];
+        {
+            NSString *payload = [lcMainBundle.bundlePath stringByAppendingPathComponent:@"SileoPayload"];
+            if ([fm fileExistsAtPath:payload]) {
+                NSError *e = nil;
+                if ([fm fileExistsAtPath:appPath]) [fm removeItemAtPath:appPath error:nil];
+                [fm copyItemAtPath:payload toPath:appPath error:&e];
+                SBHG_LOG("copied payload -> %s err=%s", appPath.UTF8String, e.localizedDescription.UTF8String ?: "(nil)");
+            } else {
+                SBHG_LOG("payload not found at %s", payload.UTF8String);
+            }
+        }
+        NSString *uuid = containerUUID ? [NSString stringWithUTF8String:containerUUID] : @"SileoData";
+
+        // Tell the guest loader which SDK the guest binary was built with. The process main
+        // executable is SBHost (built with the iOS 27 SDK), so without this UIKit would refuse the
+        // guest's legacy (non-UIScene) lifecycle. See SBGuestDyldHooks.m.
+        NSString *exeName = [NSDictionary dictionaryWithContentsOfFile:[appPath stringByAppendingPathComponent:@"Info.plist"]][@"CFBundleExecutable"]
+            ?: appNameStr.stringByDeletingPathExtension;
+        uint32_t guestSDKVersion = SBHGuestAppSDKVersionAtPath([appPath stringByAppendingPathComponent:exeName].fileSystemRepresentation);
+        SBHG_LOG("guest executable=%s sdk=%#x (%u.%u)", exeName.UTF8String, guestSDKVersion, guestSDKVersion >> 16, (guestSDKVersion >> 8) & 0xff);
+
+        NSMutableDictionary *appInfo = [@{@"LCDataUUID": uuid, @"LCOrignalBundleIdentifier": @"org.coolstar.SileoStore"} mutableCopy];
+        if (guestSDKVersion) {
+            appInfo[@"spoofSDKVersion"] = @(guestSDKVersion);
+        }
+        [appInfo writeToFile:[appPath stringByAppendingPathComponent:@"LCAppInfo.plist"] atomically:YES];
+        NSString *container = [doc stringByAppendingPathComponent:[NSString stringWithFormat:@"Data/Application/%@", uuid]];
+        [fm createDirectoryAtPath:[container stringByAppendingPathComponent:@"Library/Preferences"] withIntermediateDirectories:YES attributes:nil error:nil];
+        [fm createDirectoryAtPath:[container stringByAppendingPathComponent:@"Documents"] withIntermediateDirectories:YES attributes:nil error:nil];
+        SBHG_LOG("app=%s container=%s", appPath.UTF8String, container.UTF8String);
+
+        SBHG_LOG("calling invokeAppMain app=%s uuid=%s", appNameStr.UTF8String, uuid.UTF8String);
+        SBHScheduleGuestUIProbe();
+        NSString *err = invokeAppMain(appNameStr, uuid, argc, argv);
+        SBHG_LOG("invokeAppMain returned: %s", err.UTF8String ?: "(nil)");
+    }
+    return 0;
+}

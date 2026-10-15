@@ -114,6 +114,10 @@ NSString* FBSOpenApplicationOptionKeyPayloadURL = @"__PayloadURL";
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         appGroupPath = [NSFileManager.defaultManager containerURLForSecurityApplicationGroupIdentifier:[LCSharedUtils appGroupID]];
+        if (!appGroupPath) {
+            // SBHost has no app group; fall back to the app's Documents directory.
+            appGroupPath = [NSURL fileURLWithPath:[NSHomeDirectory() stringByAppendingPathComponent:@"Documents"]];
+        }
     });
     return appGroupPath;
 }

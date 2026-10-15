@@ -4291,6 +4291,11 @@ static void sbh_fix_bundle(void) {
     if (m2) { o_infodict = method_getImplementation(m2); method_setImplementation(m2, (IMP)h_infodict); CLOG("[fx] swizzled infoDictionary"); }
 }
 int main(int argc, char** argv, char** envp) {
+    // LiveContainer guest mode: run a guest app (e.g. Sileo) instead of the SpringBoard host UI.
+    if (getenv("SBHOST_GUEST")) {
+        extern int SBHRunGuestApp(const char *appName, const char *containerUUID, int argc, char *argv[]);
+        return SBHRunGuestApp(getenv("SBHOST_GUEST_APP"), getenv("SBHOST_GUEST_CONTAINER"), argc, argv);
+    }
     if (getenv("SBHOST_FIXBUNDLE")) sbh_fix_bundle();
     if (getenv("SBHOST_SHOW2")) { sbh_fix_bundle(); sbh_install_exc_port(); sbh_start_hb(); sbh_show2_run(); return 0; }
     if (getenv("SBHOST_SHOW")) { CLOG("[show] entering UIApplicationMain"); sbh_install_exc_port(); sbh_start_hb(); _dyld_register_func_for_add_image(sbh_patch_springboard_image); if (getenv("SBHOST_FBSHACK")) { sbh_hook_fbs_callout(); sbh_guard_nil_arrays(); } UIApplicationMain(argc, argv, nil, @"SBHShowDelegate"); return 0; }
