@@ -807,19 +807,12 @@ static void sbh_log_main_pc(void) {
             (unsigned long long)st.__fp, (unsigned long long)st.__lr);
         write(2, out, n); WW(out);
     }
-    uint64_t fp = (uint64_t)st.__fp;
-    for (int i = 0; i < 24; i++) {
-        if (fp < 0x100000000ULL || (fp & 7)) break;
-        uint64_t* p = (uint64_t*)(uintptr_t)fp;
-        uint64_t nfp = p[0], ret = p[1];
-        if (ret) {
-            char b[128]; sbh_img_of((uintptr_t)ret, b, sizeof(b));
-            char o2[192]; int k = snprintf(o2, sizeof(o2), "[mbt]  #%d ret=%#llx %s\n",
-                                            i, (unsigned long long)ret, b);
-            write(2, o2, k); WW(o2);
-        }
-        if (nfp <= fp) break;
-        fp = nfp;
+    // Do NOT walk the main thread's frame chain from this thread. Its frame pointers can be
+    // pointer-authenticated values, and dereferencing them here has segfaulted the process.
+    {
+        char b[128]; sbh_img_of((uintptr_t)st.__pc, b, sizeof(b));
+        char o2[192]; int k = snprintf(o2, sizeof(o2), "[mbt]  main pc=%s\n", b);
+        write(2, o2, k); WW(o2);
     }
 }
 
@@ -2822,7 +2815,7 @@ static NSData* sbh_ls_icon_variant_name_options(id self, SEL cmd, NSUInteger var
     return g_sbh_ls_icon_data_original[2] ? ((id(*)(id,SEL,NSUInteger,id,id))g_sbh_ls_icon_data_original[2])(self,cmd,variant,iconName,options) : nil;
 }
 static BOOL sbh_ls_uses_asset_catalog(id self, SEL cmd) {
-    if (sbh_sileo_record_is_target(self)) return NO;
+    if (sbh_sileo_record_is_target(self)) return YES;
     return g_sbh_ls_icon_asset_catalog_original ? ((BOOL(*)(id,SEL))g_sbh_ls_icon_asset_catalog_original)(self,cmd) : NO;
 }
 static void sbh_install_sileo_icon_data_hooks(void) {
@@ -2913,6 +2906,103 @@ static void sbh_prepare_local_sileo_proxy(id proxy) {
     }
     CLOG("[sileo-fakefs] local proxy prepared URL=%s",g_sbh_sileo_virtual_url.path.UTF8String);
 }
+static IMP g_sbh_iic_real_orig = NULL;
+static UIImage* sbh_sileo_icon_image(void) {
+    if (!g_sbh_sileo_physical_url) return nil;
+    NSBundle* bundle = [NSBundle bundleWithURL:g_sbh_sileo_physical_url];
+    UIImage* img = nil;
+    if (bundle) @try { img = [UIImage imageNamed:@"AppIcon" inBundle:bundle compatibleWithTraitCollection:nil]; } @catch (NSException* e) {}
+    if (!img) {
+        NSString* path = [g_sbh_sileo_physical_url.path stringByAppendingPathComponent:@"AppIcon60x60@2x.png"];
+        img = [UIImage imageWithContentsOfFile:path];
+    }
+    if (img) CLOG("[icon-image] built Sileo image %s", NSStringFromCGSize(img.size).UTF8String);
+    return img;
+}
+static BOOL sbh_icon_is_sileo(id icon) {
+    if (!icon) return NO;
+    NSString* bid = nil;
+    @try {
+        if ([icon respondsToSelector:sel_registerName("application")]) {
+            id app = ((id(*)(id,SEL))objc_msgSend)(icon, sel_registerName("application"));
+            if (app) bid = ((NSString*(*)(id,SEL))objc_msgSend)(app, sel_registerName("bundleIdentifier"));
+        }
+    } @catch (NSException* e) {}
+    if (!bid) @try { bid = ((NSString*(*)(id,SEL))objc_msgSend)(icon, sel_registerName("iconImageCacheIdentifier")); } @catch (NSException* e) {}
+    return [bid isEqualToString:g_sbh_sileo_bundle_id];
+}
+static UIImage* sbh_iic_real(id self, SEL c, id icon, id appearance, NSUInteger options) {
+    UIImage* img = g_sbh_iic_real_orig ? ((UIImage*(*)(id,SEL,id,id,NSUInteger))g_sbh_iic_real_orig)(self,c,icon,appearance,options) : nil;
+    if (!img && sbh_icon_is_sileo(icon)) {
+        img = sbh_sileo_icon_image();
+        if (img) CLOG("[icon-image] supplied Sileo image at cache seam %s", NSStringFromCGSize(img.size).UTF8String);
+    }
+    return img;
+}
+static void sbh_install_icon_image_seam(void) {
+    static int done = 0; if (done) return; done = 1;
+    Class c = NSClassFromString(@"SBHIconImageCache");
+    Method m = c ? class_getInstanceMethod(c, sel_registerName("realImageForIcon:imageAppearance:options:")) : NULL;
+    if (m) { g_sbh_iic_real_orig = method_getImplementation(m); method_setImplementation(m, (IMP)sbh_iic_real); CLOG("[icon-image] cache seam installed"); }
+    else CLOG("[icon-image] SBHIconImageCache seam NOT found");
+}
+static IMP g_sbh_ls_ws_installed_orig = NULL;
+static IMP g_sbh_ls_ws_install_orig = NULL;
+static IMP g_sbh_ls_proxy_isinstalled_orig = NULL;
+static IMP g_sbh_ls_proxy_isplaceholder_orig = NULL;
+static IMP g_sbh_ls_proxy_apptype_orig = NULL;
+
+static BOOL sbh_ls_ws_installed(id self, SEL _cmd, id bundleID) {
+    if ([bundleID isKindOfClass:[NSString class]] && [(NSString*)bundleID isEqualToString:g_sbh_sileo_bundle_id]) {
+        CLOG("[ls-shim] applicationIsInstalled(Sileo)=YES"); return YES;
+    }
+    return g_sbh_ls_ws_installed_orig ? ((BOOL(*)(id,SEL,id))g_sbh_ls_ws_installed_orig)(self,_cmd,bundleID) : NO;
+}
+static BOOL sbh_ls_ws_install(id self, SEL _cmd, id url, id options) {
+    NSString* path = [url isKindOfClass:[NSURL class]] ? [(NSURL*)url path] : ([url isKindOfClass:[NSString class]] ? (NSString*)url : nil);
+    if (path && [path rangeOfString:@"Sileo.app"].location != NSNotFound) {
+        CLOG("[ls-shim] installApplication accepted Sileo"); return YES;
+    }
+    return g_sbh_ls_ws_install_orig ? ((BOOL(*)(id,SEL,id,id))g_sbh_ls_ws_install_orig)(self,_cmd,url,options) : NO;
+}
+static NSString* sbh_proxy_sileo_bundle_id(id self) {
+    NSString* bid = nil;
+    @try { bid = ((NSString*(*)(id,SEL))objc_msgSend)(self, sel_registerName("bundleIdentifier")); } @catch (NSException* e) {}
+    return bid;
+}
+static BOOL sbh_ls_proxy_isinstalled(id self, SEL _cmd) {
+    if ([sbh_proxy_sileo_bundle_id(self) isEqualToString:g_sbh_sileo_bundle_id]) return YES;
+    return g_sbh_ls_proxy_isinstalled_orig ? ((BOOL(*)(id,SEL))g_sbh_ls_proxy_isinstalled_orig)(self,_cmd) : NO;
+}
+static BOOL sbh_ls_proxy_isplaceholder(id self, SEL _cmd) {
+    if ([sbh_proxy_sileo_bundle_id(self) isEqualToString:g_sbh_sileo_bundle_id]) return NO;
+    return g_sbh_ls_proxy_isplaceholder_orig ? ((BOOL(*)(id,SEL))g_sbh_ls_proxy_isplaceholder_orig)(self,_cmd) : NO;
+}
+static NSString* sbh_ls_proxy_apptype(id self, SEL _cmd) {
+    if ([sbh_proxy_sileo_bundle_id(self) isEqualToString:g_sbh_sileo_bundle_id]) return @"User";
+    return g_sbh_ls_proxy_apptype_orig ? ((NSString*(*)(id,SEL))g_sbh_ls_proxy_apptype_orig)(self,_cmd) : nil;
+}
+static void sbh_install_ls_workspace_shim(void) {
+    static int done = 0; if (done) return; done = 1;
+    Class ws = NSClassFromString(@"LSApplicationWorkspace");
+    Class px = NSClassFromString(@"LSApplicationProxy");
+    Method m = NULL;
+    if (ws) {
+        m = class_getInstanceMethod(ws, sel_registerName("applicationIsInstalled:"));
+        if (m) { g_sbh_ls_ws_installed_orig = method_getImplementation(m); method_setImplementation(m, (IMP)sbh_ls_ws_installed); }
+        m = class_getInstanceMethod(ws, sel_registerName("installApplication:withOptions:"));
+        if (m) { g_sbh_ls_ws_install_orig = method_getImplementation(m); method_setImplementation(m, (IMP)sbh_ls_ws_install); }
+    }
+    if (px) {
+        m = class_getInstanceMethod(px, sel_registerName("isInstalled"));
+        if (m) { g_sbh_ls_proxy_isinstalled_orig = method_getImplementation(m); method_setImplementation(m, (IMP)sbh_ls_proxy_isinstalled); }
+        m = class_getInstanceMethod(px, sel_registerName("isPlaceholder"));
+        if (m) { g_sbh_ls_proxy_isplaceholder_orig = method_getImplementation(m); method_setImplementation(m, (IMP)sbh_ls_proxy_isplaceholder); }
+        m = class_getInstanceMethod(px, sel_registerName("applicationType"));
+        if (m) { g_sbh_ls_proxy_apptype_orig = method_getImplementation(m); method_setImplementation(m, (IMP)sbh_ls_proxy_apptype); }
+    }
+    CLOG("[ls-shim] workspace/proxy installed-state shim installed");
+}
 static NSURL* sbh_install_sileo_fakefs_bundle(void) {
     NSString* home=NSHomeDirectory();
     NSURL* source=[[[NSBundle mainBundle] resourceURL] URLByAppendingPathComponent:@"SileoPayload" isDirectory:YES];
@@ -2931,6 +3021,8 @@ static NSURL* sbh_install_sileo_fakefs_bundle(void) {
     g_sbh_sileo_virtual_url=[NSURL fileURLWithPath:@"/Applications/Sileo.app" isDirectory:YES];
     CLOG("[sileo-fakefs] fake path=/Applications/Sileo.app storage=%s",physical.path.UTF8String);
     sbh_install_sileo_icon_data_hooks();
+    sbh_install_icon_image_seam();
+    sbh_install_ls_workspace_shim();
     return physical;
 }
 
@@ -3194,22 +3286,9 @@ static NSURL* sbh_install_sileo_fakefs_bundle(void) {
             if (rfc && rf) {
                 @try { ((void(*)(id,SEL,id))objc_msgSend)(rfc, sel_registerName("setFolder:"), rf);
                        CLOG("[sbhome] rfc setFolder: ok"); } @catch (NSException* e) { CLOG("[sbhome] setFolder threw %s", e.reason.UTF8String); }
-                // scan the runtime for any class implementing the layout-provider selector
-                SEL lsel0 = sel_registerName("layoutForIconLocation:");
-                int nb = objc_getClassList(NULL, 0);
-                Class* allc = (Class*)malloc(sizeof(Class) * (nb ? nb : 1));
-                nb = objc_getClassList(allc, nb);
-                Class found = NULL;
-                for (int ci = 0; ci < nb; ci++) {
-                    const char* cn = class_getName(allc[ci]);
-                    if (!cn || strncmp(cn, "SB", 2)) continue;
-                    if (class_getInstanceMethod(allc[ci], lsel0)) {
-                        CLOG("[sbhome] layoutProvider candidate: %s", cn);
-                        if (!found) found = allc[ci];
-                    }
-                }
-                free(allc);
-                const char* provs[] = {found ? class_getName(found) : "SBIconListGridLayout", NULL};
+                // Do NOT enumerate every class here: objc_getClassList realizes all classes, which
+                // triggers Swift metadata initialization and hangs under the hosted SpringBoard.
+                const char* provs[] = {"SBHDefaultIconListLayoutProvider", NULL};
                 SEL lsel = sel_registerName("layoutForIconLocation:");
                 for (int pi = 0; provs[pi]; pi++) {
                     Class pc = NSClassFromString([NSString stringWithUTF8String:provs[pi]]);
@@ -3282,6 +3361,23 @@ static NSURL* sbh_install_sileo_fakefs_bundle(void) {
                 CLOG("[sbhome] dock model icons=%lu", (unsigned long)[modelIcons count]);
             }
         }
+        // Hand the dock's model to its stock list view so SpringBoard's own provider creates and
+        // lays out the SBIconView. No view instance is constructed here.
+        if (dockListView && dockModel) {
+            SEL dockSetModel = sel_registerName("setModel:");
+            if (class_getInstanceMethod([dockListView class], dockSetModel)) {
+                @try { ((void(*)(id,SEL,id))objc_msgSend)(dockListView, dockSetModel, dockModel); CLOG("[sbhome] stock dock list setModel:"); }
+                @catch (NSException* e) { CLOG("[sbhome] dock list setModel threw: %s", e.reason.UTF8String); }
+            }
+            SEL dockReload = sel_registerName("reloadData");
+            if (class_getInstanceMethod([dockListView class], dockReload)) {
+                @try { ((void(*)(id,SEL))objc_msgSend)(dockListView, dockReload); CLOG("[sbhome] stock dock list reloadData"); }
+                @catch (NSException* e) { CLOG("[sbhome] dock reloadData threw: %s", e.reason.UTF8String); }
+            }
+            [dockListView setNeedsLayout];
+            [dockListView layoutIfNeeded];
+            CLOG("[sbhome] automatic dock layout subviews=%lu", (unsigned long)dockListView.subviews.count);
+        }
         // Icon views are created only by SpringBoard's stock list/provider pipeline.
         // When an icon model is populated, let the scene's normal first layout drive its view
         // provider. Replaying reloadData here can enter SpringBoard's unhosted transition path.
@@ -3308,69 +3404,50 @@ static NSURL* sbh_install_sileo_fakefs_bundle(void) {
                          (unsigned long)[modelIconsNow count], (unsigned long)dockListView.subviews.count);
                     for (UIView* child in dockListView.subviews) {
                         CLOG("[auto-observe]  child=%s frame=%s", class_getName([child class]), NSStringFromCGRect(child.frame).UTF8String);
+                        id displayedIcon = nil;
                         SEL iconSel = sel_registerName("icon");
-                        id displayedIcon = class_getInstanceMethod([child class], iconSel)
-                            ? ((id(*)(id,SEL))objc_msgSend)(child, iconSel) : nil;
+                        if (class_getInstanceMethod([child class], iconSel)) {
+                            @try { displayedIcon = ((id(*)(id,SEL))objc_msgSend)(child, iconSel); } @catch (NSException* e) {}
+                        }
+                        id displayedApplication = nil;
                         SEL applicationSel = sel_registerName("application");
-                        id displayedApplication = displayedIcon && class_getInstanceMethod([displayedIcon class], applicationSel)
-                            ? ((id(*)(id,SEL))objc_msgSend)(displayedIcon, applicationSel) : nil;
-                        NSString* displayedBundleID = displayedApplication
-                            ? ((NSString*(*)(id,SEL))objc_msgSend)(displayedApplication, sel_registerName("bundleIdentifier")) : nil;
-                        NSString* displayedName = displayedApplication
-                            ? ((NSString*(*)(id,SEL))objc_msgSend)(displayedApplication, sel_registerName("displayName")) : nil;
-                        NSURL* displayedBundleURL = displayedApplication && [displayedApplication respondsToSelector:sel_registerName("bundleURL")]
-                            ? ((NSURL*(*)(id,SEL))objc_msgSend)(displayedApplication, sel_registerName("bundleURL")) : nil;
-                        id iconCacheID = displayedIcon && [displayedIcon respondsToSelector:sel_registerName("iconImageCacheIdentifier")]
-                            ? ((id(*)(id,SEL))objc_msgSend)(displayedIcon, sel_registerName("iconImageCacheIdentifier")) : nil;
-                        CLOG("[auto-observe]  icon=%s app=%s bundle=%s name=%s", displayedIcon ? class_getName([displayedIcon class]) : "-",
+                        if (displayedIcon && class_getInstanceMethod([displayedIcon class], applicationSel)) {
+                            @try { displayedApplication = ((id(*)(id,SEL))objc_msgSend)(displayedIcon, applicationSel); } @catch (NSException* e) {}
+                        }
+                        NSString* displayedBundleID = nil;
+                        if (displayedApplication && [displayedApplication respondsToSelector:sel_registerName("bundleIdentifier")]) {
+                            @try { displayedBundleID = ((NSString*(*)(id,SEL))objc_msgSend)(displayedApplication, sel_registerName("bundleIdentifier")); } @catch (NSException* e) {}
+                        }
+                        CLOG("[auto-observe]  icon=%s app=%s bundle=%s", displayedIcon ? class_getName([displayedIcon class]) : "-",
                              displayedApplication ? class_getName([displayedApplication class]) : "-",
-                             displayedBundleID.UTF8String ?: "-", displayedName.UTF8String ?: "-");
-                        CLOG("[auto-observe]  app bundleURL=%s icon cache id=%s", displayedBundleURL.path.UTF8String ?: "-",
-                             [[iconCacheID description] UTF8String] ?: "-");
-                        SEL appIconInfoSel = sel_registerName("iconImageInfo");
-                        id appIconInfo = displayedIcon && class_getInstanceMethod([displayedIcon class], appIconInfoSel)
-                            ? ((id(*)(id,SEL))objc_msgSend)(displayedIcon, appIconInfoSel) : nil;
-                        CLOG("[auto-observe]  app iconImageInfo=%s %s", appIconInfo ? class_getName([appIconInfo class]) : "-",
-                             [[appIconInfo description] UTF8String] ?: "-");
+                             displayedBundleID.UTF8String ?: "-");
+                        id imageView = nil;
                         SEL imageViewSel = sel_registerName("iconImageView");
-                        id imageView = class_getInstanceMethod([child class], imageViewSel)
-                            ? ((id(*)(id,SEL))objc_msgSend)(child, imageViewSel) : nil;
+                        if (class_getInstanceMethod([child class], imageViewSel)) {
+                            @try { imageView = ((id(*)(id,SEL))objc_msgSend)(child, imageViewSel); } @catch (NSException* e) {}
+                        }
+                        UIImage* childImage = [imageView isKindOfClass:[UIImageView class]] ? ((UIImageView*)imageView).image : nil;
                         CLOG("[auto-observe]  native icon image view=%s image=%p", imageView ? class_getName([imageView class]) : "-",
-                             [imageView isKindOfClass:[UIImageView class]] ? ((UIImageView*)imageView).image.CGImage : nil);
+                             childImage.CGImage);
                         if (imageView) {
-                            const char* imageGetters[] = {"iconImageInfo", "displayedImage", "contentsImage", "iconLayerView", NULL};
-                            for (int imageGetterIndex = 0; imageGetters[imageGetterIndex]; imageGetterIndex++) {
-                                SEL imageGetter = sel_registerName(imageGetters[imageGetterIndex]);
-                                if (!class_getInstanceMethod([imageView class], imageGetter)) continue;
-                                @try {
-                                    id value = ((id(*)(id,SEL))objc_msgSend)(imageView, imageGetter);
-                                    CLOG("[auto-observe]  imageView -%s => %s %p", imageGetters[imageGetterIndex],
-                                         value ? class_getName([value class]) : "-", value);
-                                } @catch (NSException* e) {
-                                    CLOG("[auto-observe]  imageView -%s threw %s", imageGetters[imageGetterIndex], e.reason.UTF8String);
-                                }
+                            Class sup = class_getSuperclass([imageView class]);
+                            CLOG("[auto-observe]  imageView super=%s", sup ? class_getName(sup) : "-");
+                            SEL dispSel = sel_registerName("displayedImage");
+                            if (class_getInstanceMethod([imageView class], dispSel)) {
+                                @try { UIImage* di = ((UIImage*(*)(id,SEL))objc_msgSend)(imageView, dispSel);
+                                        CLOG("[auto-observe]  displayedImage=%p size=%s", di.CGImage, NSStringFromCGSize(di.size).UTF8String); }
+                                @catch (NSException* e) { CLOG("[auto-observe]  displayedImage threw %s", e.reason.UTF8String); }
+                            }
+                            SEL cacheSel = sel_registerName("iconImageCache");
+                            id cache = class_getInstanceMethod([imageView class], cacheSel)
+                                ? ((id(*)(id,SEL))objc_msgSend)(imageView, cacheSel) : nil;
+                            CLOG("[auto-observe]  imageView cache=%s", cache ? class_getName([cache class]) : "-");
+                            if (cache && displayedIcon && [cache respondsToSelector:sel_registerName("imageForIcon:")]) {
+                                @try { UIImage* ci = ((UIImage*(*)(id,SEL,id))objc_msgSend)(cache, sel_registerName("imageForIcon:"), displayedIcon);
+                                        CLOG("[auto-observe]  cache imageForIcon=%p size=%s", ci.CGImage, NSStringFromCGSize(ci.size).UTF8String); }
+                                @catch (NSException* e) { CLOG("[auto-observe]  cache imageForIcon threw %s", e.reason.UTF8String); }
                             }
                         }
-                        SEL imageInfoSel = sel_registerName("iconImageInfo");
-                        id imageInfo = class_getInstanceMethod([child class], imageInfoSel)
-                            ? ((id(*)(id,SEL))objc_msgSend)(child, imageInfoSel) : nil;
-                        CLOG("[auto-observe]  iconImageInfo=%s %s", imageInfo ? class_getName([imageInfo class]) : "-",
-                             [[imageInfo description] UTF8String] ?: "-");
-                        Ivar imageInfoIvar = class_getInstanceVariable([child class], "_iconImageInfo");
-                        id imageInfoIvarValue = imageInfoIvar ? object_getIvar(child, imageInfoIvar) : nil;
-                        CLOG("[auto-observe]  _iconImageInfo=%s %p", imageInfoIvarValue ? class_getName([imageInfoIvarValue class]) : "-", imageInfoIvarValue);
-                        SEL iconCacheSel = sel_registerName("iconImageCache");
-                        id iconCache = class_getInstanceMethod([child class], iconCacheSel)
-                            ? ((id(*)(id,SEL))objc_msgSend)(child, iconCacheSel) : nil;
-                        CLOG("[auto-observe]  iconImageCache=%s %p", iconCache ? class_getName([iconCache class]) : "-", iconCache);
-                        id imageViewCache = imageView && class_getInstanceMethod([imageView class], iconCacheSel)
-                            ? ((id(*)(id,SEL))objc_msgSend)(imageView, iconCacheSel) : nil;
-                        CLOG("[auto-observe]  imageView iconImageCache=%s %p", imageViewCache ? class_getName([imageViewCache class]) : "-", imageViewCache);
-                        SEL labelSel = sel_registerName("labelView");
-                        id label = class_getInstanceMethod([child class], labelSel)
-                            ? ((id(*)(id,SEL))objc_msgSend)(child, labelSel) : nil;
-                        CLOG("[auto-observe]  labelView=%s accessibility=%s", label ? class_getName([label class]) : "-",
-                             ((UIView*)label).accessibilityLabel.UTF8String ?: "-");
                     }
                 });
             }
