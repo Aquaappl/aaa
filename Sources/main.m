@@ -2787,7 +2787,8 @@ static NSString* sbh_sileo_display_name(id self, SEL _cmd) {
     NSString* bid = nil;
     @try { bid = ((NSString*(*)(id,SEL))objc_msgSend)(self, sel_registerName("bundleIdentifier")); } @catch (NSException* e) {}
     if ([bid isEqualToString:@"org.coolstar.SileoStore"]) return @"Sileo";
-    // Non-Sileo: use the app's real display name from its Info.plist.
+    if (g_sbh_ls_displayname_orig) { @try { NSString* n = ((NSString*(*)(id,SEL))g_sbh_ls_displayname_orig)(self, _cmd); if (n.length) return n; } @catch (NSException* e) {} }
+    @try { if ([self respondsToSelector:sel_registerName("localizedName")]) { NSString* n = ((NSString*(*)(id,SEL))objc_msgSend)(self, sel_registerName("localizedName")); if (n.length) return n; } } @catch (NSException* e) {}
     @try {
         id burl = ((id(*)(id,SEL))objc_msgSend)(self, sel_registerName("bundleURL"));
         if (burl) {
@@ -2796,7 +2797,6 @@ static NSString* sbh_sileo_display_name(id self, SEL _cmd) {
             if (n.length) return n;
         }
     } @catch (NSException* e) {}
-    if (g_sbh_ls_displayname_orig) return ((NSString*(*)(id,SEL))g_sbh_ls_displayname_orig)(self, _cmd);
     return bid;
 }
 // Tolerant forwarding for LSApplicationRecord/LSApplicationProxy. SpringBoard's icon-tag and
@@ -3702,6 +3702,14 @@ static NSURL* sbh_install_sileo_fakefs_bundle(void) {
             if (nativeIconManager && rfc && [rfc respondsToSelector:sel_registerName("setDelegate:")]) {
                 @try { ((void(*)(id,SEL,id))objc_msgSend)(rfc, sel_registerName("setDelegate:"), nativeIconManager); CLOG("[sbhome] rfc setDelegate: SBHIconManager"); }
                 @catch (NSException* e) { CLOG("[sbhome] rfc setDelegate threw %s", e.reason.UTF8String); }
+            }
+            // Let the icon manager own our root folder controller so its icon drag manager (which
+            // performs the drop/reorder and folder creation) is created and wired.
+            if (nativeIconManager && rfc && [nativeIconManager respondsToSelector:sel_registerName("setRootFolderController:")]) {
+                @try { ((void(*)(id,SEL,id))objc_msgSend)(nativeIconManager, sel_registerName("setRootFolderController:"), rfc); CLOG("[sbhome] iconManager setRootFolderController: rfc"); }
+                @catch (NSException* e) { CLOG("[sbhome] setRootFolderController threw %s", e.reason.UTF8String); }
+                @try { id dm = ((id(*)(id,SEL))objc_msgSend)(nativeIconManager, sel_registerName("iconDragManager")); CLOG("[sbhome] iconDragManager=%p (%s)", dm, dm?class_getName([dm class]):"-"); }
+                @catch (NSException* e) { CLOG("[sbhome] iconDragManager threw %s", e.reason.UTF8String); }
             }
             if (hv) {
                 UILongPressGestureRecognizer* lp = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(sbhHomeLongPress:)];
