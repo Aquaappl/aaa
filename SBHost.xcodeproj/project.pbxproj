@@ -7,16 +7,80 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		133E10504FF5DD10B14F19C9 /* litehook.c in Sources */ = {isa = PBXBuildFile; fileRef = F8585804342E315FA3D8736D /* litehook.c */; };
+		3592E985B55F16CEA952B5CF /* utils.m in Sources */ = {isa = PBXBuildFile; fileRef = 4E09B15E6D6C52341285ED4A /* utils.m */; };
+		3B19D061EE54187BE8CF544B /* LCSharedUtils.m in Sources */ = {isa = PBXBuildFile; fileRef = B4B653655ED4411EB4B824F2 /* LCSharedUtils.m */; };
+		3E38DF6F1C928F7B9EAF0882 /* utils.m in Sources */ = {isa = PBXBuildFile; fileRef = 4E09B15E6D6C52341285ED4A /* utils.m */; };
 		432688E91C1ED0800769E994 /* SileoPayload in Resources */ = {isa = PBXBuildFile; fileRef = 402461789C0C4022DEAC5FB2 /* SileoPayload */; };
+		50F0678CD297843423C8F0C6 /* LCMachOUtils.m in Sources */ = {isa = PBXBuildFile; fileRef = 20E43C5EFC117BA9496E2076 /* LCMachOUtils.m */; };
+		63A767AA1CF57AAA0DBD53EC /* lc_stubs.m in Sources */ = {isa = PBXBuildFile; fileRef = AF08AB2A838E04B3A82E4DDE /* lc_stubs.m */; };
+		6501AE308EE9252A8FF14FE1 /* LCBootstrap.m in Sources */ = {isa = PBXBuildFile; fileRef = 348820D9578FA717AD7BDC8C /* LCBootstrap.m */; };
+		74D62CC13AE2A560B096148E /* SBGuestDyldHooks.m in Sources */ = {isa = PBXBuildFile; fileRef = 9974D546729604E8C126ABAB /* SBGuestDyldHooks.m */; };
+		97995565B011497C1DF65108 /* GuestHost.m in Sources */ = {isa = PBXBuildFile; fileRef = 877058D91E78CADCFAFE30CE /* GuestHost.m */; };
+		9A5C245098A0B794DF8AD2D3 /* LiveProcess.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 0D03675A2FC3091C90FC6DA3 /* LiveProcess.appex */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
+		A92F596802305A03A279F160 /* LCBootstrap.m in Sources */ = {isa = PBXBuildFile; fileRef = 348820D9578FA717AD7BDC8C /* LCBootstrap.m */; };
+		B971B4C58EC34FF02A846535 /* SBGuestDyldHooks.m in Sources */ = {isa = PBXBuildFile; fileRef = 9974D546729604E8C126ABAB /* SBGuestDyldHooks.m */; };
+		C7698BBBD6BDC01F44C3F6E6 /* litehook.c in Sources */ = {isa = PBXBuildFile; fileRef = F8585804342E315FA3D8736D /* litehook.c */; };
 		C925E3052BF8EEEC2BA03A8E /* main.m in Sources */ = {isa = PBXBuildFile; fileRef = AB83AC17698C0B92E80B2B5C /* main.m */; };
+		CF2CA1A57478456051AB79E7 /* LCMachOUtils.m in Sources */ = {isa = PBXBuildFile; fileRef = 20E43C5EFC117BA9496E2076 /* LCMachOUtils.m */; };
+		D11B08E3FE25023F08F5DEE7 /* LCSharedUtils.m in Sources */ = {isa = PBXBuildFile; fileRef = B4B653655ED4411EB4B824F2 /* LCSharedUtils.m */; };
+		DC5EA4998135FAEA37275A1F /* main.m in Sources */ = {isa = PBXBuildFile; fileRef = 6C90273A428E72E55932B200 /* main.m */; };
+		F8A4001B9E18A66AFEFA3876 /* lc_stubs.m in Sources */ = {isa = PBXBuildFile; fileRef = AF08AB2A838E04B3A82E4DDE /* lc_stubs.m */; };
 /* End PBXBuildFile section */
 
+/* Begin PBXContainerItemProxy section */
+		020BE4040407BEAA76D36FF8 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = DC1CFE917A5A8D82B4D59B17 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 8509AEBD770E788D750301D8;
+			remoteInfo = LiveProcess;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		289BE724B996973BA347BFA4 /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				9A5C245098A0B794DF8AD2D3 /* LiveProcess.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
 /* Begin PBXFileReference section */
+		01598D8C3157C003BF8BE000 /* litehook.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = litehook.h; sourceTree = "<group>"; };
+		01FCC8A0A1DC02B34298AC5A /* UIKitPrivate.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = UIKitPrivate.h; sourceTree = "<group>"; };
+		0D03675A2FC3091C90FC6DA3 /* LiveProcess.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = LiveProcess.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		20E43C5EFC117BA9496E2076 /* LCMachOUtils.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = LCMachOUtils.m; sourceTree = "<group>"; };
+		30687AF26FDE207EAA6A9C1C /* Tweaks.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = Tweaks.h; sourceTree = "<group>"; };
+		348820D9578FA717AD7BDC8C /* LCBootstrap.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = LCBootstrap.m; sourceTree = "<group>"; };
 		402461789C0C4022DEAC5FB2 /* SileoPayload */ = {isa = PBXFileReference; lastKnownFileType = folder; name = SileoPayload; path = Resources/SileoPayload; sourceTree = SOURCE_ROOT; };
+		4A6C8FBF3E1C969A8E1B0E5B /* LCMachOUtils.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = LCMachOUtils.h; sourceTree = "<group>"; };
+		4DA7777AD6EB41293932E25E /* LCSharedUtils.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = LCSharedUtils.h; sourceTree = "<group>"; };
+		4E09B15E6D6C52341285ED4A /* utils.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = utils.m; sourceTree = "<group>"; };
 		60EBDA51C6D4FABB83305A6C /* SBHost.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = SBHost.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		64FAD775F0948A80F61E6838 /* dyld_cache_format.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = dyld_cache_format.h; sourceTree = "<group>"; };
+		6C90273A428E72E55932B200 /* main.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = main.m; sourceTree = "<group>"; };
 		771F56D484B3326888B9D3F7 /* fishhook.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = fishhook.h; sourceTree = "<group>"; };
+		877058D91E78CADCFAFE30CE /* GuestHost.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = GuestHost.m; sourceTree = "<group>"; };
+		8D7DCC2C4D6756B2B79EF5AC /* dyld_bypass_validation.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = dyld_bypass_validation.h; sourceTree = "<group>"; };
 		98C9CCA4FDBA979E3295B3E1 /* mach_excServer.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = mach_excServer.h; sourceTree = "<group>"; };
+		9974D546729604E8C126ABAB /* SBGuestDyldHooks.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = SBGuestDyldHooks.m; sourceTree = "<group>"; };
 		AB83AC17698C0B92E80B2B5C /* main.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = main.m; sourceTree = "<group>"; };
+		AF08AB2A838E04B3A82E4DDE /* lc_stubs.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = lc_stubs.m; sourceTree = "<group>"; };
+		B4B653655ED4411EB4B824F2 /* LCSharedUtils.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = LCSharedUtils.m; sourceTree = "<group>"; };
+		BDF462C69575462939A88B2F /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		C4CCBBAE8875D12F0F35CD9B /* FoundationPrivate.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = FoundationPrivate.h; sourceTree = "<group>"; };
+		CEA1112EBF301A1811469FC8 /* fixup-chains.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "fixup-chains.h"; sourceTree = "<group>"; };
+		D626825D496A51DC0DB0748B /* utils.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = utils.h; sourceTree = "<group>"; };
+		F0E98004B3F5691F69E934A7 /* LiveProcess.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = LiveProcess.entitlements; sourceTree = "<group>"; };
+		F8585804342E315FA3D8736D /* litehook.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = litehook.c; sourceTree = "<group>"; };
+		FFF52669820A12F95EA43A43 /* GuestHost.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = GuestHost.h; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -28,9 +92,46 @@
 			path = Resources;
 			sourceTree = "<group>";
 		};
+		30C65108AE955F1DBE97AE86 /* litehook */ = {
+			isa = PBXGroup;
+			children = (
+				3C8C551DC08FD0CC3E84005F /* external */,
+				E5B22E619D8397F89CF76553 /* src */,
+			);
+			path = litehook;
+			sourceTree = "<group>";
+		};
+		3C8C551DC08FD0CC3E84005F /* external */ = {
+			isa = PBXGroup;
+			children = (
+				5DF1AC29C8DB435C833F30D0 /* include */,
+			);
+			path = external;
+			sourceTree = "<group>";
+		};
+		4BF29B502C75D16F2901E394 /* LiveProcess */ = {
+			isa = PBXGroup;
+			children = (
+				BDF462C69575462939A88B2F /* Info.plist */,
+				F0E98004B3F5691F69E934A7 /* LiveProcess.entitlements */,
+				6C90273A428E72E55932B200 /* main.m */,
+			);
+			path = LiveProcess;
+			sourceTree = "<group>";
+		};
+		5DF1AC29C8DB435C833F30D0 /* include */ = {
+			isa = PBXGroup;
+			children = (
+				64FAD775F0948A80F61E6838 /* dyld_cache_format.h */,
+				CEA1112EBF301A1811469FC8 /* fixup-chains.h */,
+			);
+			path = include;
+			sourceTree = "<group>";
+		};
 		718A81A756B83FDB3A7485BA /* Products */ = {
 			isa = PBXGroup;
 			children = (
+				0D03675A2FC3091C90FC6DA3 /* LiveProcess.appex */,
 				60EBDA51C6D4FABB83305A6C /* SBHost.app */,
 			);
 			name = Products;
@@ -39,6 +140,7 @@
 		990CFDE1CAB9D183E7A9F828 = {
 			isa = PBXGroup;
 			children = (
+				4BF29B502C75D16F2901E394 /* LiveProcess */,
 				203CB92C09930A7BCD30AF23 /* Resources */,
 				A6032A9AF7D1E96933C3AD18 /* Sources */,
 				718A81A756B83FDB3A7485BA /* Products */,
@@ -49,25 +151,77 @@
 			isa = PBXGroup;
 			children = (
 				771F56D484B3326888B9D3F7 /* fishhook.h */,
+				FFF52669820A12F95EA43A43 /* GuestHost.h */,
+				877058D91E78CADCFAFE30CE /* GuestHost.m */,
 				98C9CCA4FDBA979E3295B3E1 /* mach_excServer.h */,
 				AB83AC17698C0B92E80B2B5C /* main.m */,
+				D10D9A5FD6A1ABFFCCD610DB /* LC */,
+				30C65108AE955F1DBE97AE86 /* litehook */,
 			);
 			path = Sources;
+			sourceTree = "<group>";
+		};
+		D10D9A5FD6A1ABFFCCD610DB /* LC */ = {
+			isa = PBXGroup;
+			children = (
+				8D7DCC2C4D6756B2B79EF5AC /* dyld_bypass_validation.h */,
+				C4CCBBAE8875D12F0F35CD9B /* FoundationPrivate.h */,
+				AF08AB2A838E04B3A82E4DDE /* lc_stubs.m */,
+				348820D9578FA717AD7BDC8C /* LCBootstrap.m */,
+				4A6C8FBF3E1C969A8E1B0E5B /* LCMachOUtils.h */,
+				20E43C5EFC117BA9496E2076 /* LCMachOUtils.m */,
+				4DA7777AD6EB41293932E25E /* LCSharedUtils.h */,
+				B4B653655ED4411EB4B824F2 /* LCSharedUtils.m */,
+				9974D546729604E8C126ABAB /* SBGuestDyldHooks.m */,
+				30687AF26FDE207EAA6A9C1C /* Tweaks.h */,
+				01FCC8A0A1DC02B34298AC5A /* UIKitPrivate.h */,
+				D626825D496A51DC0DB0748B /* utils.h */,
+				4E09B15E6D6C52341285ED4A /* utils.m */,
+			);
+			path = LC;
+			sourceTree = "<group>";
+		};
+		E5B22E619D8397F89CF76553 /* src */ = {
+			isa = PBXGroup;
+			children = (
+				F8585804342E315FA3D8736D /* litehook.c */,
+				01598D8C3157C003BF8BE000 /* litehook.h */,
+			);
+			path = src;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
+		8509AEBD770E788D750301D8 /* LiveProcess */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 1E126BF30EE04401228F38FA /* Build configuration list for PBXNativeTarget "LiveProcess" */;
+			buildPhases = (
+				10021EC8BCFF7A74154F761F /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = LiveProcess;
+			packageProductDependencies = (
+			);
+			productName = LiveProcess;
+			productReference = 0D03675A2FC3091C90FC6DA3 /* LiveProcess.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
 		B58B7C518E7037C0BF17A44A /* SBHost */ = {
 			isa = PBXNativeTarget;
 			buildConfigurationList = 1EDBB204CEE09196C179750B /* Build configuration list for PBXNativeTarget "SBHost" */;
 			buildPhases = (
 				B864A6C69DE677B179E723F7 /* Sources */,
 				3356DBFB1009E179884E6312 /* Resources */,
+				289BE724B996973BA347BFA4 /* Embed Foundation Extensions */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				A30DB16BB48DBF8E4B46C0FA /* PBXTargetDependency */,
 			);
 			name = SBHost;
 			packageProductDependencies = (
@@ -85,6 +239,14 @@
 				BuildIndependentTargetsInParallel = YES;
 				LastUpgradeCheck = 1430;
 				TargetAttributes = {
+					8509AEBD770E788D750301D8 = {
+						DevelopmentTeam = YOUR_TEAM_ID;
+						ProvisioningStyle = Automatic;
+					};
+					B58B7C518E7037C0BF17A44A = {
+						DevelopmentTeam = YOUR_TEAM_ID;
+						ProvisioningStyle = Manual;
+					};
 				};
 			};
 			buildConfigurationList = 0E30DC76649AFF7CA4EE8CFC /* Build configuration list for PBXProject "SBHost" */;
@@ -102,6 +264,7 @@
 			projectRoot = "";
 			targets = (
 				B58B7C518E7037C0BF17A44A /* SBHost */,
+				8509AEBD770E788D750301D8 /* LiveProcess */,
 			);
 		};
 /* End PBXProject section */
@@ -118,22 +281,53 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
+		10021EC8BCFF7A74154F761F /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A92F596802305A03A279F160 /* LCBootstrap.m in Sources */,
+				CF2CA1A57478456051AB79E7 /* LCMachOUtils.m in Sources */,
+				D11B08E3FE25023F08F5DEE7 /* LCSharedUtils.m in Sources */,
+				74D62CC13AE2A560B096148E /* SBGuestDyldHooks.m in Sources */,
+				F8A4001B9E18A66AFEFA3876 /* lc_stubs.m in Sources */,
+				133E10504FF5DD10B14F19C9 /* litehook.c in Sources */,
+				DC5EA4998135FAEA37275A1F /* main.m in Sources */,
+				3E38DF6F1C928F7B9EAF0882 /* utils.m in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		B864A6C69DE677B179E723F7 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				97995565B011497C1DF65108 /* GuestHost.m in Sources */,
+				6501AE308EE9252A8FF14FE1 /* LCBootstrap.m in Sources */,
+				50F0678CD297843423C8F0C6 /* LCMachOUtils.m in Sources */,
+				3B19D061EE54187BE8CF544B /* LCSharedUtils.m in Sources */,
+				B971B4C58EC34FF02A846535 /* SBGuestDyldHooks.m in Sources */,
+				63A767AA1CF57AAA0DBD53EC /* lc_stubs.m in Sources */,
+				C7698BBBD6BDC01F44C3F6E6 /* litehook.c in Sources */,
 				C925E3052BF8EEEC2BA03A8E /* main.m in Sources */,
+				3592E985B55F16CEA952B5CF /* utils.m in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		A30DB16BB48DBF8E4B46C0FA /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 8509AEBD770E788D750301D8 /* LiveProcess */;
+			targetProxy = 020BE4040407BEAA76D36FF8 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
 		5A6349A1CCE6DDF033B81EAF /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
-				CODE_SIGN_ENTITLEMENTS = entitlements.plist;
+				CODE_SIGN_ENTITLEMENTS = entitlements_device.plist;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				ENABLE_DEBUG_DYLIB = NO;
 				INFOPLIST_FILE = AppInfo.plist;
@@ -144,6 +338,7 @@
 				);
 				OTHER_LDFLAGS = "-Wl,-export_dynamic -Wl,-u,_MSHookFunction -Wl,-u,_MSHookMessageEx -Wl,-u,_MSFindSymbol -Wl,-u,_MSGetImageByName";
 				PRODUCT_BUNDLE_IDENTIFIER = com.test.sbhost;
+				PROVISIONING_PROFILE_SPECIFIER = "YOUR_PROVISIONING_PROFILE";
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = 1;
 			};
@@ -153,7 +348,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
-				CODE_SIGN_ENTITLEMENTS = entitlements.plist;
+				CODE_SIGN_ENTITLEMENTS = entitlements_device.plist;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				ENABLE_DEBUG_DYLIB = NO;
 				INFOPLIST_FILE = AppInfo.plist;
@@ -164,10 +359,45 @@
 				);
 				OTHER_LDFLAGS = "-Wl,-export_dynamic -Wl,-u,_MSHookFunction -Wl,-u,_MSHookMessageEx -Wl,-u,_MSFindSymbol -Wl,-u,_MSGetImageByName";
 				PRODUCT_BUNDLE_IDENTIFIER = com.test.sbhost;
+				PROVISIONING_PROFILE_SPECIFIER = "YOUR_PROVISIONING_PROFILE";
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = 1;
 			};
 			name = Release;
+		};
+		C8E7D4194AE1767FE70D2656 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = LiveProcess/LiveProcess.entitlements;
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_STYLE = Automatic;
+				ENABLE_DEBUG_DYLIB = NO;
+				INFOPLIST_FILE = LiveProcess/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
+				PRODUCT_BUNDLE_IDENTIFIER = com.test.sbhost.LiveProcess;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+		CF32CCDDD7F7CE97348A4767 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = LiveProcess/LiveProcess.entitlements;
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_STYLE = Automatic;
+				ENABLE_DEBUG_DYLIB = NO;
+				INFOPLIST_FILE = LiveProcess/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
+				PRODUCT_BUNDLE_IDENTIFIER = com.test.sbhost.LiveProcess;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
 		};
 		D06B580CD5E305A721778CBC /* Debug */ = {
 			isa = XCBuildConfiguration;
@@ -202,8 +432,11 @@
 				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_STYLE = Manual;
 				COPY_PHASE_STRIP = NO;
 				DEBUG_INFORMATION_FORMAT = dwarf;
+				DEVELOPMENT_TEAM = YOUR_TEAM_ID;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_TESTABILITY = YES;
 				GCC_C_LANGUAGE_STANDARD = gnu11;
@@ -264,8 +497,11 @@
 				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_STYLE = Manual;
 				COPY_PHASE_STRIP = NO;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DEVELOPMENT_TEAM = YOUR_TEAM_ID;
 				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				GCC_C_LANGUAGE_STANDARD = gnu11;
@@ -294,6 +530,15 @@
 			buildConfigurations = (
 				D06B580CD5E305A721778CBC /* Debug */,
 				DAFF3E64C0890CD3BC1D21FA /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		1E126BF30EE04401228F38FA /* Build configuration list for PBXNativeTarget "LiveProcess" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				CF32CCDDD7F7CE97348A4767 /* Debug */,
+				C8E7D4194AE1767FE70D2656 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;

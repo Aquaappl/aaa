@@ -1,0 +1,272 @@
+//
+//  main.m
+//  LiveProcess (SBHost)
+//
+//  A separate-process app extension that runs a guest app (Sileo) and hands its UI back to the
+//  SBHost host process, which hosts the guest's scene fullscreen.
+//
+//  Ported and adapted from LiveContainer's LiveProcess/main.m (Apache-2.0; see LICENSE upstream).
+//  Differences from upstream:
+//    * SBHost keeps the guest runtime sources (LCBootstrap etc.) compiled directly into the
+//      extension target instead of a shared framework.
+//    * The guest payload ships inside the host bundle as `SileoPayload`; the extension copies it
+//      into its own container so no cross-process security-scoped bookmark is needed.
+//    * No SideStore/XPC server support.
+//
+#import <dlfcn.h>
+#import <UIKit/UIKit.h>
+#import <objc/runtime.h>
+#import <mach-o/dyld.h>
+#import <os/log.h>
+
+#import "../Sources/LC/utils.h"
+#import "../Sources/LC/Tweaks.h"
+#import "../Sources/LC/FoundationPrivate.h"
+
+@interface LiveProcessHandler : NSObject<NSExtensionRequestHandling>
+@end
+@implementation LiveProcessHandler
+static NSExtensionContext *extensionContext;
+static NSDictionary *retrievedAppInfo;
++ (NSExtensionContext *)extensionContext {
+    return extensionContext;
+}
+
++ (NSDictionary *)retrievedAppInfo {
+    return retrievedAppInfo;
+}
+
+- (void)beginRequestWithExtensionContext:(NSExtensionContext *)context {
+    extensionContext = context;
+    retrievedAppInfo = [context.inputItems.firstObject userInfo];
+    SBHGuestLogf("handler: beginRequest appInfo=%@", retrievedAppInfo);
+    // Return control to LiveProcessMain
+    CFRunLoopStop(CFRunLoopGetMain());
+}
+@end
+
+extern int LiveContainerMain(int argc, char *argv[]);
+static char **_envp, **_apple = NULL;
+
+// Copy the guest payload shipped in the host bundle into this extension's container so the guest
+// runtime can load it from $LC_HOME_PATH/Documents/Applications. Returns the destination path.
+static NSString *SBHInstallGuestPayload(NSString *appName) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *home = [NSString stringWithUTF8String:getenv("HOME") ?: "/tmp"];
+    NSString *appsDir = [home stringByAppendingPathComponent:@"Documents/Applications"];
+    NSString *appPath = [appsDir stringByAppendingPathComponent:appName];
+    [fm createDirectoryAtPath:appsDir withIntermediateDirectories:YES attributes:nil error:nil];
+
+    // The extension lives at Host.app/PlugIns/LiveProcess.appex; the payload is at Host.app/SileoPayload.
+    NSURL *appexURL = NSBundle.mainBundle.bundleURL;
+    NSURL *hostURL = appexURL.URLByDeletingLastPathComponent.URLByDeletingLastPathComponent;
+    NSString *payloadPath = [hostURL URLByAppendingPathComponent:@"SileoPayload"].path;
+
+    if (![fm fileExistsAtPath:payloadPath]) {
+        SBHGuestLogf("payload: not found at %@", payloadPath);
+        return appPath;
+    }
+    // Always re-copy so a rebuilt payload can never leave a stale guest binary behind.
+    [fm removeItemAtPath:appPath error:nil];
+    NSError *error = nil;
+    if (![fm copyItemAtPath:payloadPath toPath:appPath error:&error]) {
+        SBHGuestLogf("payload: copy failed %@", error.localizedDescription);
+    } else {
+        SBHGuestLogf("payload: copied %@ -> %@", payloadPath, appPath);
+    }
+    return appPath;
+}
+
+// Guest apps (and the Swift runtime) write diagnostics such as `Fatal error: ...` to stderr. As an
+// app extension we have no console attached, so tee stderr into the unified log (public) where
+// idevicesyslog can read it.
+static void SBHRedirectStderrToOSLog(void) {
+    int fds[2];
+    if (pipe(fds) != 0) {
+        return;
+    }
+    dup2(fds[1], STDERR_FILENO);
+    close(fds[1]);
+    int readFd = fds[0];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        char buffer[1024];
+        ssize_t count;
+        while ((count = read(readFd, buffer, sizeof(buffer) - 1)) > 0) {
+            buffer[count] = '\0';
+            os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT, "[SBHStderr] %{public}s", buffer);
+        }
+    });
+}
+
+// Diagnostic: log window lifecycle so we can see whether the guest's storyboard window is ever
+// created and made key/visible in this process.
+static IMP o_window_makeKeyAndVisible;
+static BOOL h_wantsApplicationBehaviorAsExtension(id self, SEL _cmd) {
+    return YES;
+}
+static void h_window_makeKeyAndVisible(UIWindow *self, SEL _cmd) {
+    if (getenv("SBHOST_GUEST_PROBE")) {
+        SBHGuestLogf("probe: makeKeyAndVisible win=%s scene=%s root=%s",
+                     NSStringFromClass([self class]).UTF8String,
+                     self.windowScene ? NSStringFromClass([self.windowScene class]).UTF8String : "nil",
+                     self.rootViewController ? NSStringFromClass([self.rootViewController class]).UTF8String : "nil");
+    }
+    ((void (*)(id, SEL))o_window_makeKeyAndVisible)(self, _cmd);
+}
+static void SBHInstallWindowProbe(void) {
+    Class windowClass = NSClassFromString(@"UIWindow");
+    if (windowClass && getenv("SBHOST_GUEST_PROBE")) {
+        Method makeKey = class_getInstanceMethod(windowClass, @selector(makeKeyAndVisible));
+        if (makeKey) {
+            o_window_makeKeyAndVisible = method_getImplementation(makeKey);
+            method_setImplementation(makeKey, (IMP)h_window_makeKeyAndVisible);
+        }
+    }
+    // LiveContainer's TweakLoader injects this into the guest: without it UIKit treats the guest's
+    // UIApplication as a pure extension and skips the normal application/window lifecycle, so the
+    // guest's own window (loaded from UIMainStoryboardFile) never appears and apps that check
+    // UIApplication.shared.windows (e.g. Sileo) abort.
+    Class appClass = NSClassFromString(@"UIApplication");
+    SEL wantsSel = sel_registerName("_wantsApplicationBehaviorAsExtension");
+    Method wantsMethod = class_getClassMethod(appClass, wantsSel);
+    if (wantsMethod) {
+        method_setImplementation(wantsMethod, (IMP)h_wantsApplicationBehaviorAsExtension);
+        SBHGuestLogf("fix: overrode _wantsApplicationBehaviorAsExtension -> YES");
+    } else if (class_addMethod(object_getClass(appClass), wantsSel, (IMP)h_wantsApplicationBehaviorAsExtension, "B@:")) {
+        SBHGuestLogf("fix: added _wantsApplicationBehaviorAsExtension -> YES");
+    } else {
+        SBHGuestLogf("fix: could not install _wantsApplicationBehaviorAsExtension");
+    }
+}
+
+int LiveProcessMain(int argc, char *argv[]) {
+    SBHRedirectStderrToOSLog();
+    SBHInstallWindowProbe();
+    // Let NSExtensionContext initialize, once it's done it will call CFRunLoopStop
+    CFRunLoopRun();
+    // Ensure app info is delivered
+    NSDictionary *appInfo = LiveProcessHandler.retrievedAppInfo;
+    if (!appInfo) {
+        SBHGuestLogf("liveprocess: no app info delivered");
+        return 1;
+    }
+
+    NSString *customPayloadDylib = appInfo[@"customPayloadDylib"];
+    if (customPayloadDylib) {
+        void *handle = dlopen(customPayloadDylib.fileSystemRepresentation, RTLD_LAZY);
+        NSString *customPayloadEntry = appInfo[@"customPayloadEntry"];
+        if (handle && customPayloadEntry) {
+            int (*payloadEntry)(int, char **, char **, char **) = dlsym(handle, customPayloadEntry.UTF8String);
+            if (payloadEntry) {
+                return payloadEntry(argc, argv, _envp, _apple);
+            }
+        }
+    }
+
+    SBHGuestLogf("liveprocess: appInfo=%@", appInfo);
+    // Keep our own home so the guest runs entirely inside this extension's container.
+    setenv("LP_HOME_PATH", getenv("HOME") ?: "/tmp", 1);
+    const char *overrideHomePath = [appInfo[@"lcHomePath"] fileSystemRepresentation];
+    setenv("LC_HOME_PATH", overrideHomePath ?: (getenv("HOME") ?: "/tmp"), 1);
+    // iOS 26+ cannot use the dyld lib-validation bypass; the guest runs without a JIT certificate.
+    setenv("SBHOST_SKIP_CERT_CHECK", "1", 1);
+
+    // Pass selected app info to user defaults (LiveContainerMain reads these).
+    NSUserDefaults *lcUserDefaults = NSUserDefaults.standardUserDefaults;
+    [lcUserDefaults setObject:appInfo[@"hostUrlScheme"] forKey:@"hostUrlScheme"];
+    [lcUserDefaults setObject:appInfo[@"launchAppUrlScheme"] forKey:@"launchAppUrlScheme"];
+    [lcUserDefaults setObject:appInfo[@"selected"] forKey:@"selected"];
+    [lcUserDefaults setObject:appInfo[@"selectedContainer"] forKey:@"selectedContainer"];
+
+    NSString *appName = appInfo[@"selected"];
+    if (appName.length) {
+        NSString *appPath = SBHInstallGuestPayload(appName);
+        // Tell the guest loader which SDK the guest binary was built with. The process main
+        // executable is the extension (built with the iOS 27 SDK), so without this UIKit would
+        // refuse the guest's legacy (non-UIScene) lifecycle. See SBGuestDyldHooks.m.
+        NSString *exeName = [NSDictionary dictionaryWithContentsOfFile:[appPath stringByAppendingPathComponent:@"Info.plist"]][@"CFBundleExecutable"]
+            ?: appName.stringByDeletingPathExtension;
+        uint32_t guestSDKVersion = SBHGuestAppSDKVersionAtPath([appPath stringByAppendingPathComponent:exeName].fileSystemRepresentation);
+        SBHGuestLogf("liveprocess: guest=%s sdk=%#x", exeName.UTF8String, guestSDKVersion);
+
+        NSMutableDictionary *guestInfo = [@{
+            @"LCDataUUID": appInfo[@"selectedContainer"] ?: @"SileoData",
+            @"LCOrignalBundleIdentifier": @"org.coolstar.SileoStore",
+        } mutableCopy];
+        if (guestSDKVersion) {
+            guestInfo[@"spoofSDKVersion"] = @(guestSDKVersion);
+        }
+        [guestInfo writeToFile:[appPath stringByAppendingPathComponent:@"LCAppInfo.plist"] atomically:YES];
+
+        NSString *container = [[getenv("LC_HOME_PATH") ? @(getenv("LC_HOME_PATH")) : @""
+            stringByAppendingPathComponent:@"Documents/Data/Application"]
+            stringByAppendingPathComponent:appInfo[@"selectedContainer"] ?: @"SileoData"];
+        [NSFileManager.defaultManager createDirectoryAtPath:[container stringByAppendingPathComponent:@"Library/Preferences"] withIntermediateDirectories:YES attributes:nil error:nil];
+        [NSFileManager.defaultManager createDirectoryAtPath:[container stringByAppendingPathComponent:@"Documents"] withIntermediateDirectories:YES attributes:nil error:nil];
+    }
+
+    // Diagnostic: the guest app's bundle swap happens inside LiveContainerMain -> invokeAppMain.
+    // Poll quickly from a background thread to catch whether the swap / main-storyboard load took
+    // effect in this process before the guest's own window check runs.
+    if (getenv("SBHOST_GUEST_PROBE")) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            for (int i = 0; i < 150; i++) {
+                usleep(1 * 1000);
+                NSBundle *mainBundle = NSBundle.mainBundle;
+                NSDictionary *info = mainBundle.infoDictionary;
+                id app = [NSClassFromString(@"UIApplication") performSelector:@selector(sharedApplication)];
+                NSArray *windows = [app performSelector:@selector(windows)];
+                NSMutableString *desc = [NSMutableString string];
+                for (id w in windows) {
+                    id rootVC = [w performSelector:@selector(rootViewController)];
+                    [desc appendFormat:@"%s/%s ", NSStringFromClass([w class]).UTF8String, rootVC ? NSStringFromClass([rootVC class]).UTF8String : "nil"];
+                }
+                SBHGuestLogf("probe[%d]: main=%s sb=%s scene=%d win=%lu [%s]", i,
+                             mainBundle.bundleIdentifier.UTF8String ?: "(nil)",
+                             [info[@"UIMainStoryboardFile"] UTF8String] ?: "(nil)",
+                             info[@"UIApplicationSceneManifest"] != nil,
+                             (unsigned long)windows.count, desc.UTF8String);
+            }
+        });
+    }
+
+    return LiveContainerMain(argc, argv);
+}
+
+// this is our fake UIApplicationMain called from _xpc_objc_uimain (xpc_main)
+__attribute__((visibility("default")))
+int UIApplicationMain(int argc, char * argv[], NSString * principalClassName, NSString * delegateClassName) {
+    return LiveProcessMain(argc, argv);
+}
+
+// NSExtensionMain will load UIKit and call UIApplicationMain, so we need to redirect it to our fake one
+static void* (*orig_dlopen)(void* dyldApiInstancePtr, const char* path, int mode);
+static void* hook_dlopen(void* dyldApiInstancePtr, const char* path, int mode) {
+    const char *UIKitFrameworkPath = "/System/Library/Frameworks/UIKit.framework/UIKit";
+    if(path && !strncmp(path, UIKitFrameworkPath, strlen(UIKitFrameworkPath))) {
+        // switch back to original dlopen
+        performHookDyldApi("dlopen", 2, (void**)&orig_dlopen, orig_dlopen);
+        return RTLD_MAIN_ONLY;
+    } else {
+        __attribute__((musttail)) return orig_dlopen(dyldApiInstancePtr, path, mode);
+    }
+}
+
+// Extension entry point
+int NSExtensionMain(int argc, char *argv[], char *envp[], char *apple[]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wundeclared-selector"
+    Class decoderClass = NSClassFromString(@"NSXPCDecoder");
+    SEL validateSel = @selector(_validateAllowedClass:forKey:allowingInvocations:);
+    if (decoderClass && [decoderClass instancesRespondToSelector:validateSel]) {
+        method_setImplementation(class_getInstanceMethod(decoderClass, validateSel), (IMP)hook_do_nothing);
+    }
+#pragma clang diagnostic pop
+    // hook dlopen UIKit
+    performHookDyldApi("dlopen", 2, (void**)&orig_dlopen, hook_dlopen);
+    // call the real one
+    _envp = envp;
+    _apple = apple;
+    int (*orig_NSExtensionMain)(int argc, char * argv[]) = dlsym(RTLD_NEXT, "NSExtensionMain");
+    return orig_NSExtensionMain(argc, argv);
+}

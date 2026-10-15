@@ -26,6 +26,7 @@
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 #import <objc/runtime.h>
+#import <os/log.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -80,6 +81,9 @@ void SBHGuestLogf(const char *format, ...) {
         return;
     }
     write(STDERR_FILENO, line, (size_t)len);
+    // Also surface via the unified log with public visibility so the diagnostics are readable from
+    // idevicesyslog (NSLog would redact the dynamic string as <private>).
+    os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT, "[SBHGuest] %{public}s", message);
 
     const char *tmpDir = getenv("TMPDIR");
     if (!tmpDir) {

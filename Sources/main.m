@@ -22,8 +22,23 @@
 #include <sys/mount.h>
 #include <dirent.h>
 #include "fishhook.c"
+#import "GuestHost.h"
 
 typedef int (*SBSystemAppMain_t)(int, char**, char**);
+
+// ---------- LiveProcess extension (Phase 2) ----------
+// NSExtension private API used to spawn the separate-process guest. Declared locally so this file
+// does not pull in the guest-runtime headers (whose SecTask declarations would clash).
+@interface NSExtension : NSObject
++ (instancetype)extensionWithIdentifier:(NSString *)identifier error:(NSError **)error;
+- (void)beginExtensionRequestWithInputItems:(NSArray *)items completion:(void (^)(NSUUID *identifier))callback;
+- (int)pidForRequestIdentifier:(NSUUID *)identifier;
+- (void)_kill:(int)signal;
+- (void)setRequestCancellationBlock:(void (^)(NSUUID *uuid, NSError *error))callback;
+- (void)setRequestInterruptionBlock:(void (^)(NSUUID *uuid))callback;
+@property (nonatomic, strong, readwrite) NSArray *preferredLanguages;
+@end
+static NSString *const kSBHLiveProcessExtensionIdentifier = @"com.test.sbhost.LiveProcess";
 
 
 // last-resort: survive deliberate traps (bs_set_crash_log_message + brk) inside SB init
@@ -960,6 +975,13 @@ static void sblc_bind(UIWindowScene* ws) {
         });
     }
     sblc_bind(ws);
+    if (getenv("SBHOST_GUEST_AUTOLAUNCH")) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            NSString* err = nil;
+            BOOL ok = [[SBHGuestHost shared] launchOrResumeInWindowScene:ws error:&err];
+            CLOG("[lc] guest autolaunch ok=%d err=%s", ok, err.UTF8String ?: "(nil)");
+        });
+    }
     // bind SB's own windows to our (active, composited) scene as soon as they exist
     for (int i = 1; i <= 20; i++) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(i * 0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -985,7 +1007,18 @@ static void sblc_bind(UIWindowScene* ws) {
     CLOG("[min] didFinishLaunching; scenes=%lu windows=%lu", (unsigned long)app.connectedScenes.count, (unsigned long)app.windows.count);
     return YES;
 }
-- (void)applicationDidBecomeActive:(UIApplication*)app { CLOG("[min] didBecomeActive; scenes=%lu windows=%lu", (unsigned long)app.connectedScenes.count, (unsigned long)app.windows.count); }
+- (void)applicationDidBecomeActive:(UIApplication*)app {
+    CLOG("[min] didBecomeActive; scenes=%lu windows=%lu", (unsigned long)app.connectedScenes.count, (unsigned long)app.windows.count);
+    if (getenv("SBHOST_GUEST_AUTOLAUNCH")) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            UIWindowScene* ws = nil;
+            for (UIScene* s in app.connectedScenes) { if ([s isKindOfClass:[UIWindowScene class]]) { ws = (UIWindowScene*)s; break; } }
+            NSString* err = nil;
+            BOOL ok = [[SBHGuestHost shared] launchOrResumeInWindowScene:ws error:&err];
+            CLOG("[min] guest autolaunch ok=%d err=%s", ok, err.UTF8String ?: "(nil)");
+        });
+    }
+}
 - (UISceneConfiguration*)application:(UIApplication*)app configurationForConnectingSceneSession:(UISceneSession*)s options:(UISceneConnectionOptions*)o {
     UISceneConfiguration* c = [[UISceneConfiguration alloc] initWithName:@"min" sessionRole:s.role];
     c.delegateClass = NSClassFromString(@"SBLCSceneDelegate");
@@ -3320,6 +3353,31 @@ static UIView* sbh_iconview_at(UIView* root, CGPoint pt) {
     return sbh_ancestor(hit, @"SBIconView");
 }
 static id sbh_icv_icon(UIView* icv) { @try { return ((id(*)(id,SEL))objc_msgSend)(icv, sel_registerName("icon")); } @catch (NSException* e) { return nil; } }
+static NSString* sbh_icon_bundle_id(id icon) {
+    if (!icon) return nil;
+    for (NSString* sel in @[@"applicationBundleIdentifier", @"bundleIdentifier", @"applicationIdentifier"]) {
+        SEL s = sel_registerName(sel.UTF8String);
+        if ([icon respondsToSelector:s]) {
+            @try { id v = ((id(*)(id,SEL))objc_msgSend)(icon, s); if ([v isKindOfClass:[NSString class]] && [v length]) return v; } @catch (NSException* e) {}
+        }
+    }
+    // SBApplicationIcon -> SBApplication -> bundleIdentifier
+    SEL appSel = sel_registerName("application");
+    if ([icon respondsToSelector:appSel]) {
+        @try {
+            id app = ((id(*)(id,SEL))objc_msgSend)(icon, appSel);
+            if (app && [app respondsToSelector:sel_registerName("bundleIdentifier")]) {
+                id v = ((id(*)(id,SEL))objc_msgSend)(app, sel_registerName("bundleIdentifier"));
+                if ([v isKindOfClass:[NSString class]]) return v;
+            }
+        } @catch (NSException* e) {}
+    }
+    return nil;
+}
+static BOOL sbh_bundle_is_sileo(NSString* bundleId) {
+    if (!bundleId) return NO;
+    return [bundleId isEqualToString:@"org.coolstar.SileoStore"] || [bundleId hasSuffix:@"SileoStore"] || [bundleId hasSuffix:@".Sileo"];
+}
 static id sbh_lv_model(UIView* lv) { @try { return ((id(*)(id,SEL))objc_msgSend)(lv, sel_registerName("model")); } @catch (NSException* e) { return nil; } }
 static void sbh_strip_drag_interactions(UIView* v) {
     Class di = NSClassFromString(@"UIDragInteraction");
@@ -3373,6 +3431,20 @@ static void sbh_strip_drag_interactions(UIView* v) {
         g_dv_srcIconView = nil; g_dv_srcList = nil; g_dv_srcModel = nil; g_dv_srcIcon = nil;
         @try { [hv setNeedsLayout]; [hv layoutIfNeeded]; } @catch (NSException* e) {}
     }
+}
+- (void)sbhHomeTap:(UITapGestureRecognizer*)g {
+    UIView* hv = g.view;
+    CGPoint pt = [g locationInView:hv];
+    UIView* icv = sbh_iconview_at(hv, pt);
+    if (!icv) { CLOG("[guest] tap: no icon at %.0f,%.0f", pt.x, pt.y); return; }
+    id icon = sbh_icv_icon(icv);
+    NSString* bundleId = sbh_icon_bundle_id(icon);
+    CLOG("[guest] tap icon bundle=%s", bundleId.UTF8String ?: "(nil)");
+    if (!sbh_bundle_is_sileo(bundleId)) return;
+    UIWindowScene* windowScene = hv.window.windowScene;
+    NSString* error = nil;
+    BOOL ok = [[SBHGuestHost shared] launchOrResumeInWindowScene:windowScene error:&error];
+    CLOG("[guest] launchOrResume ok=%d err=%s", ok, error.UTF8String ?: "(nil)");
 }
 - (void)sbhMoveIcon:(id)icon toPoint:(CGPoint)ptInHv {
     UIView* lv = g_dv_srcList; id model = g_dv_srcModel;
@@ -3481,6 +3553,13 @@ static void sbh_strip_drag_interactions(UIView* v) {
     self.window = w;
     [w makeKeyAndVisible];
     CLOG("[show] host scene window visible before SpringBoard model/layout");
+    if (getenv("SBHOST_MINIMAL") && getenv("SBHOST_GUEST_AUTOLAUNCH")) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            NSString* err = nil;
+            BOOL ok = [[SBHGuestHost shared] launchOrResumeInWindowScene:(UIWindowScene*)scene error:&err];
+            CLOG("[show] minimal guest autolaunch ok=%d err=%s", ok, err.UTF8String ?: "(nil)");
+        });
+    }
     if (getenv("SBHOST_SBHOME")) {
         CLOG("[sbhome] loading SpringBoard frameworks");
         dlopen("/System/Library/PrivateFrameworks/SpringBoardHome.framework/SpringBoardHome", RTLD_NOW|RTLD_GLOBAL);
@@ -3919,7 +3998,16 @@ static void sbh_strip_drag_interactions(UIView* v) {
                 lp.minimumPressDuration = 0.4;
                 lp.allowableMovement = 1e9;
                 [hv addGestureRecognizer:lp];
-                CLOG("[sbhome] long-press gesture added");
+                UITapGestureRecognizer* tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(sbhHomeTap:)];
+                [hv addGestureRecognizer:tap];
+                CLOG("[sbhome] long-press + tap gestures added");
+                if (getenv("SBHOST_GUEST_AUTOLAUNCH")) {
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        NSString* err = nil;
+                        BOOL ok = [[SBHGuestHost shared] launchOrResumeInWindowScene:hv.window.windowScene error:&err];
+                        CLOG("[guest] autolaunch ok=%d err=%s", ok, err.UTF8String ?: "(nil)");
+                    });
+                }
                 // Our custom long-press drag needs to win over SpringBoard's native UIDragInteraction.
                 sbh_strip_drag_interactions(hv);
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -4290,12 +4378,44 @@ static void sbh_fix_bundle(void) {
     Method m2 = class_getInstanceMethod(nsc, sel_registerName("infoDictionary"));
     if (m2) { o_infodict = method_getImplementation(m2); method_setImplementation(m2, (IMP)h_infodict); CLOG("[fx] swizzled infoDictionary"); }
 }
+// ---------- LiveProcess extension spawn test (Phase 2 bring-up) ----------
+// Verifies that the separate-process guest extension can be discovered and spawned, and reports its
+// pid, before any scene hosting is wired in.
+static int SBHExtensionSpawnTest(void) {
+    @autoreleasepool {
+        CLOG("[ext-test] resolving extension %s", kSBHLiveProcessExtensionIdentifier.UTF8String);
+        NSError *error = nil;
+        id extension = [NSClassFromString(@"NSExtension") extensionWithIdentifier:kSBHLiveProcessExtensionIdentifier error:&error];
+        CLOG("[ext-test] extension=%p error=%s", extension, error.localizedDescription.UTF8String ?: "(nil)");
+        if (!extension) {
+            return 2;
+        }
+        NSExtensionItem *item = [NSExtensionItem new];
+        item.userInfo = @{
+            @"selected": @"Sileo.app",
+            @"selectedContainer": @"SileoData",
+            @"hostUrlScheme": @"sbhost",
+        };
+        __block int childPid = -1;
+        [extension beginExtensionRequestWithInputItems:@[item] completion:^(NSUUID *identifier) {
+            childPid = [extension pidForRequestIdentifier:identifier];
+            CLOG("[ext-test] request uuid=%s pid=%d", identifier.UUIDString.UTF8String, childPid);
+        }];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            CLOG("[ext-test] final pid=%d", childPid);
+        });
+        CFRunLoopRun();
+    }
+    return 0;
+}
+
 int main(int argc, char** argv, char** envp) {
     // LiveContainer guest mode: run a guest app (e.g. Sileo) instead of the SpringBoard host UI.
     if (getenv("SBHOST_GUEST")) {
         extern int SBHRunGuestApp(const char *appName, const char *containerUUID, int argc, char *argv[]);
         return SBHRunGuestApp(getenv("SBHOST_GUEST_APP"), getenv("SBHOST_GUEST_CONTAINER"), argc, argv);
     }
+    if (getenv("SBHOST_EXT_TEST")) return SBHExtensionSpawnTest();
     if (getenv("SBHOST_FIXBUNDLE")) sbh_fix_bundle();
     if (getenv("SBHOST_SHOW2")) { sbh_fix_bundle(); sbh_install_exc_port(); sbh_start_hb(); sbh_show2_run(); return 0; }
     if (getenv("SBHOST_SHOW")) { CLOG("[show] entering UIApplicationMain"); sbh_install_exc_port(); sbh_start_hb(); _dyld_register_func_for_add_image(sbh_patch_springboard_image); if (getenv("SBHOST_FBSHACK")) { sbh_hook_fbs_callout(); sbh_guard_nil_arrays(); } UIApplicationMain(argc, argv, nil, @"SBHShowDelegate"); return 0; }

@@ -2,6 +2,11 @@ name: SBHost
 options:
   bundleIdPrefix: com.test
   createIntermediateGroups: true
+settings:
+  base:
+    DEVELOPMENT_TEAM: YOUR_TEAM_ID
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGN_IDENTITY: "Apple Development"
 targets:
   SBHost:
     type: application
@@ -17,6 +22,10 @@ targets:
       - path: Resources/SileoPayload
         type: folder
         buildPhase: resources
+    dependencies:
+      - target: LiveProcess
+        embed: true
+        codeSign: true
     scheme:
       configVariants: []
     settings:
@@ -25,5 +34,28 @@ targets:
         INFOPLIST_FILE: AppInfo.plist
         OTHER_LDFLAGS: "-Wl,-export_dynamic -Wl,-u,_MSHookFunction -Wl,-u,_MSHookMessageEx -Wl,-u,_MSFindSymbol -Wl,-u,_MSGetImageByName"
         TARGETED_DEVICE_FAMILY: "1"
-        CODE_SIGN_ENTITLEMENTS: entitlements.plist
+        CODE_SIGN_ENTITLEMENTS: entitlements_device.plist
+        PROVISIONING_PROFILE_SPECIFIER: YOUR_PROVISIONING_PROFILE
         ENABLE_DEBUG_DYLIB: NO
+  LiveProcess:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: LiveProcess
+      - path: Sources/LC
+        excludes:
+          - "Tweaks"
+          - "dyld_bypass_validation.m"
+      - path: Sources/litehook/src
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.test.sbhost.LiveProcess
+        INFOPLIST_FILE: LiveProcess/Info.plist
+        CODE_SIGN_ENTITLEMENTS: LiveProcess/LiveProcess.entitlements
+        CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_IDENTITY: "Apple Development"
+        TARGETED_DEVICE_FAMILY: "1"
+        SKIP_INSTALL: YES
+        ENABLE_DEBUG_DYLIB: NO
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks"
