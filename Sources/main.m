@@ -3066,6 +3066,41 @@ static void sbh_install_icon_image_seam(void) {
     sbh_iic_install(c, "cachedImageForIcon:imageAppearance:options:", (IMP)sbh_iic_c);
     CLOG("[icon-image] cache seam installed (%d selectors)", g_sbh_iic_n);
 }
+static IMP g_sbh_iciv_seticon_orig = NULL;
+// Applied at SBIconImageView configuration time (not a tick later) so the icon never flashes as an
+// un-masked / un-glassed square on launch. The view is SpringBoard's own; we only supply the icon
+// image cache and the Clear (Liquid Glass) style configuration it is missing.
+static void sbh_iciv_seticon(id self, SEL c, id icon, id loc, BOOL animated) {
+    if (g_sbh_icon_image_cache) {
+        SEL sic = sel_registerName("setIconImageCache:");
+        if ([self respondsToSelector:sic]) @try { ((void(*)(id,SEL,id))objc_msgSend)(self, sic, g_sbh_icon_image_cache); } @catch (NSException* e) {}
+        id owner = [self respondsToSelector:sel_registerName("iconView")] ? ((id(*)(id,SEL))objc_msgSend)(self, sel_registerName("iconView")) : nil;
+        if (owner && [owner respondsToSelector:sic]) @try { ((void(*)(id,SEL,id))objc_msgSend)(owner, sic, g_sbh_icon_image_cache); } @catch (NSException* e) {}
+        Class sc = NSClassFromString(@"SBHIconImageStyleConfiguration");
+        SEL cs = sel_registerName("clearLightStyleConfiguration");
+        id cfg = (sc && [sc respondsToSelector:cs]) ? ((id(*)(id,SEL))objc_msgSend)((id)sc, cs) : nil;
+        if (cfg) {
+            SEL setOvr = sel_registerName("setOverrideIconImageStyleConfiguration:");
+            if ([self respondsToSelector:setOvr]) @try { ((void(*)(id,SEL,id))objc_msgSend)(self, setOvr, cfg); } @catch (NSException* e) {}
+            if (owner && [owner respondsToSelector:setOvr]) @try { ((void(*)(id,SEL,id))objc_msgSend)(owner, setOvr, cfg); } @catch (NSException* e) {}
+        }
+    }
+    if (g_sbh_iciv_seticon_orig) ((void(*)(id,SEL,id,id,BOOL))g_sbh_iciv_seticon_orig)(self, c, icon, loc, animated);
+    @try {
+        typedef struct { CGSize size; double scale; double cr; } III2;
+        III2 ii2; memset(&ii2, 0, sizeof(ii2));
+        if ([self respondsToSelector:sel_registerName("iconImageInfo")]) ii2 = ((III2(*)(id,SEL))objc_msgSend)(self, sel_registerName("iconImageInfo"));
+        UIView* v = (UIView*)self;
+        if (ii2.cr > 0.5) { v.layer.cornerRadius = (CGFloat)ii2.cr; v.layer.cornerCurve = kCACornerCurveContinuous; v.layer.masksToBounds = YES; }
+    } @catch (NSException* e) {}
+}
+static void sbh_hook_icon_image_view(void) {
+    static int done = 0; if (done) return; done = 1;
+    Class c = NSClassFromString(@"SBIconImageView");
+    if (!c) { CLOG("[icon-image] SBIconImageView missing"); return; }
+    swizzleAny(c, "setIcon:location:animated:", (IMP)sbh_iciv_seticon, &g_sbh_iciv_seticon_orig);
+    CLOG("[icon-image] hooked SBIconImageView setIcon:location:animated: orig=%p", g_sbh_iciv_seticon_orig);
+}
 static IMP g_sbh_ls_ws_installed_orig = NULL;
 static IMP g_sbh_ls_ws_install_orig = NULL;
 static IMP g_sbh_ls_proxy_isinstalled_orig = NULL;
@@ -3142,6 +3177,7 @@ static NSURL* sbh_install_sileo_fakefs_bundle(void) {
     CLOG("[sileo-fakefs] fake path=/Applications/Sileo.app storage=%s",physical.path.UTF8String);
     sbh_install_sileo_icon_data_hooks();
     sbh_install_icon_image_seam();
+    sbh_hook_icon_image_view();
     sbh_install_ls_workspace_shim();
     return physical;
 }
@@ -3620,30 +3656,44 @@ static NSURL* sbh_install_sileo_fakefs_bundle(void) {
                                 ? ((id(*)(id,SEL))objc_msgSend)(imageView, cacheSel) : nil;
                             CLOG("[auto-observe]  imageView cache=%s", cache ? class_getName([cache class]) : "-");
                             if (!cache && g_sbh_icon_image_cache) {
+                                // The stock image view is created with no icon image cache, so it never
+                                // resolves artwork. Hand it the real cache owned by SBIconController's
+                                // icon manager, apply the icon's own continuous corner radius, apply the
+                                // iOS 26/27 "Clear" (Liquid Glass) icon style, then ask the view to re-pull
+                                // the image. No SBIconView is constructed here; all views are SpringBoard's.
                                 SEL sicv = sel_registerName("setIconImageCache:");
-                                if (class_getInstanceMethod([child class], sicv)) {
-                                    @try { ((void(*)(id,SEL,id))objc_msgSend)(child, sicv, g_sbh_icon_image_cache); CLOG("[auto-observe]  set child iconImageCache=%p", g_sbh_icon_image_cache); }
-                                    @catch (NSException* e) { CLOG("[auto-observe]  set child cache threw %s", e.reason.UTF8String); }
+                                if (class_getInstanceMethod([child class], sicv))
+                                    @try { ((void(*)(id,SEL,id))objc_msgSend)(child, sicv, g_sbh_icon_image_cache); } @catch (NSException* e) {}
+                                if (class_getInstanceMethod([imageView class], sicv))
+                                    @try { ((void(*)(id,SEL,id))objc_msgSend)(imageView, sicv, g_sbh_icon_image_cache); } @catch (NSException* e) {}
+
+                                typedef struct { CGSize size; double scale; double cr; } SBHSIII2;
+                                SBHSIII2 ii2; memset(&ii2, 0, sizeof(ii2));
+                                if (class_getInstanceMethod([imageView class], sel_registerName("iconImageInfo")))
+                                    ii2 = ((SBHSIII2(*)(id,SEL))objc_msgSend)(imageView, sel_registerName("iconImageInfo"));
+                                UIView* iv2 = (UIView*)imageView;
+                                if (ii2.cr > 0.5) {
+                                    iv2.layer.cornerRadius = (CGFloat)ii2.cr;
+                                    iv2.layer.cornerCurve = kCACornerCurveContinuous;
+                                    iv2.layer.masksToBounds = YES;
                                 }
-                                if (class_getInstanceMethod([imageView class], sicv)) {
-                                    @try { ((void(*)(id,SEL,id))objc_msgSend)(imageView, sicv, g_sbh_icon_image_cache); CLOG("[auto-observe]  set imageView iconImageCache"); }
-                                    @catch (NSException* e) { CLOG("[auto-observe]  set imageView cache threw %s", e.reason.UTF8String); }
+
+                                Class sc = NSClassFromString(@"SBHIconImageStyleConfiguration");
+                                SEL cs = sel_registerName("clearLightStyleConfiguration");
+                                id cfg = (sc && [sc respondsToSelector:cs]) ? ((id(*)(id,SEL))objc_msgSend)((id)sc, cs) : nil;
+                                if (cfg) {
+                                    SEL setOvr = sel_registerName("setOverrideIconImageStyleConfiguration:");
+                                    if ([child respondsToSelector:setOvr]) @try { ((void(*)(id,SEL,id))objc_msgSend)(child, setOvr, cfg); } @catch (NSException* e) {}
+                                    if ([imageView respondsToSelector:setOvr]) @try { ((void(*)(id,SEL,id))objc_msgSend)(imageView, setOvr, cfg); } @catch (NSException* e) {}
                                 }
+
                                 @try { [child setNeedsLayout]; [child layoutIfNeeded]; } @catch (NSException* e) {}
-                                // Force the native image view to pull the (now-seamed) image.
-                                @try { ((void(*)(id,SEL,BOOL))objc_msgSend)(imageView, sel_registerName("updateImageAnimated:"), NO); CLOG("[auto-observe]  updateImageAnimated"); } @catch (NSException* e) { CLOG("[auto-observe]  updateImageAnimated threw %s", e.reason.UTF8String); }
-                                @try { id loc = ((id(*)(id,SEL))objc_msgSend)(imageView, sel_registerName("location")); ((void(*)(id,SEL,id,id,BOOL))objc_msgSend)(imageView, sel_registerName("setIcon:location:animated:"), displayedIcon, loc, NO); CLOG("[auto-observe]  setIcon:location:animated: loc=%s", loc ? [(NSString*)loc UTF8String] : "-"); } @catch (NSException* e) { CLOG("[auto-observe]  setIcon threw %s", e.reason.UTF8String); }
-                                @try {
-                                    id curIcon = ((id(*)(id,SEL))objc_msgSend)(imageView, sel_registerName("icon"));
-                                    long cv = ((long(*)(id,SEL))objc_msgSend)(imageView, sel_registerName("contentVisibility"));
-                                    BOOL can = ((BOOL(*)(id,SEL))objc_msgSend)(imageView, sel_registerName("canUpdateImage"));
-                                    BOOL sdl = ((BOOL(*)(id,SEL))objc_msgSend)(imageView, sel_registerName("shouldDisplayImageLayer"));
-                                    BOOL idl = ((BOOL(*)(id,SEL))objc_msgSend)(imageView, sel_registerName("isDisplayingImageLayer"));
-                                    CLOG("[auto-observe]  dbg icon=%s cv=%ld canUpdate=%d shouldLayer=%d isLayer=%d", curIcon?class_getName([curIcon class]):"-", cv, (int)can, (int)sdl, (int)idl);
-                                } @catch (NSException* e) { CLOG("[auto-observe]  dbg threw %s", e.reason.UTF8String); }
+                                @try { ((void(*)(id,SEL,BOOL))objc_msgSend)(imageView, sel_registerName("updateImageAnimated:"), NO); } @catch (NSException* e) {}
+                                @try { id loc = ((id(*)(id,SEL))objc_msgSend)(imageView, sel_registerName("location"));
+                                       ((void(*)(id,SEL,id,id,BOOL))objc_msgSend)(imageView, sel_registerName("setIcon:location:animated:"), displayedIcon, loc, NO); } @catch (NSException* e) {}
+                                CLOG("[auto-observe]  applied cache+squircle+glass to SBIconView (%s)", displayedBundleID.UTF8String ?: "-");
                                 cache = class_getInstanceMethod([imageView class], cacheSel)
                                     ? ((id(*)(id,SEL))objc_msgSend)(imageView, cacheSel) : nil;
-                                CLOG("[auto-observe]  imageView cache after set=%s", cache ? class_getName([cache class]) : "-");
                             }
                             if (cache && displayedIcon && [cache respondsToSelector:sel_registerName("imageForIcon:")]) {
                                 @try { UIImage* ci = ((UIImage*(*)(id,SEL,id))objc_msgSend)(cache, sel_registerName("imageForIcon:"), displayedIcon);
