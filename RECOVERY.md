@@ -243,3 +243,17 @@ Goal: make Sileo see a real Procursus (rootless) bootstrap and use its tools.
   not work. Running the tools in-process (dylib-ifying `dpkg` and calling its `main()`, the same
   trick used for Sileo itself) is the only remaining route; maintainer scripts that need `/bin/sh`
   would still fail. This is documented as a sandbox limitation, not a missing feature.
+
+## Session 69 — linux-support PoC state (busybox run blocked)
+The PoC reaches `SBHShowLaunchPlaceholder` and dies during the guest-stack argv copy
+(`+[SBHLinuxRuntime launch:argv:envp:onOutput:]` → `_platform_memmove` SIGBUS at the mapping tail).
+Root cause chain:
+1. The argv/stack block was placed past the ELF span but the allocation only covered `span+0x1000`
+   (fixed: `span+0x40000+0x1000`).
+2. After that fix the run still died before `SBHAnimateGuestIn`; the placeholder window was created
+   but its content is only populated at show time, and `guest_trampoline` switches sp to the guest
+   stack via inline asm — the exact crash point needs a debugger run (`SBHOST_WAIT_DEBUG=1` +
+   lldb) because the app dies before writing the post-entry log lines.
+Next step: attach lldb at the trampoline and single-step into busybox `_start` to see whether the
+svc exception port fires (the EXC_MASK_SOFTWARE port is installed on the process, and the Mach
+reply path was verified to work in isolation).
