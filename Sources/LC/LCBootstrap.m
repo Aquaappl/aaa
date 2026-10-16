@@ -989,9 +989,19 @@ static int SBHRunGuestAppInternal(const char *appName, const char *containerUUID
             NSString *payload = [lcMainBundle.bundlePath stringByAppendingPathComponent:@"SileoPayload"];
             if ([fm fileExistsAtPath:payload]) {
                 NSError *e = nil;
-                if ([fm fileExistsAtPath:appPath]) [fm removeItemAtPath:appPath error:nil];
-                [fm copyItemAtPath:payload toPath:appPath error:&e];
-                SBHG_LOG("copied payload -> %s err=%s", appPath.UTF8String, e.localizedDescription.UTF8String ?: "(nil)");
+                // Only copy when the destination is missing or stale: copying the ~5.7MB payload on
+                // every launch blocked the main thread for seconds and made launches feel unstable.
+                NSString *payloadBin = [payload stringByAppendingPathComponent:@"Sileo"];
+                NSString *destBin = [appPath stringByAppendingPathComponent:@"Sileo"];
+                NSNumber *payloadSize = [fm attributesOfItemAtPath:payloadBin error:nil][NSFileSize];
+                NSNumber *destSize = [fm attributesOfItemAtPath:destBin error:nil][NSFileSize];
+                if (payloadSize && destSize && [payloadSize isEqualToNumber:destSize]) {
+                    SBHG_LOG("payload already current (Sileo=%llu bytes); skipping copy", payloadSize.unsignedLongLongValue);
+                } else {
+                    if ([fm fileExistsAtPath:appPath]) [fm removeItemAtPath:appPath error:nil];
+                    [fm copyItemAtPath:payload toPath:appPath error:&e];
+                    SBHG_LOG("copied payload -> %s err=%s", appPath.UTF8String, e.localizedDescription.UTF8String ?: "(nil)");
+                }
             } else {
                 SBHG_LOG("payload not found at %s", payload.UTF8String);
             }

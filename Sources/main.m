@@ -23,6 +23,7 @@
 #include <dirent.h>
 #include "fishhook.c"
 #import "GuestHost.h"
+#import "SBHStatusBar.h"
 
 typedef int (*SBSystemAppMain_t)(int, char**, char**);
 
@@ -2918,6 +2919,7 @@ static NSURL* g_sbh_sileo_virtual_url = nil;
 static id g_sbh_sileo_application = nil;
 static id g_sbh_icon_image_cache = nil;
 static id g_sbh_rfc = nil;
+static UIView* g_sbh_homeView = nil;   // the SpringBoard home view (SBRootFolderView) we gesture on
 static id g_sbh_model = nil;
 static NSArray* g_sbh_extra_apps = nil;   // real system apps shown alongside Sileo (for move/folder)
 // Build SBApplication instances for a few real, installed system apps so the home screen has more
@@ -3402,9 +3404,34 @@ static UIView* sbh_ancestor(UIView* v, NSString* cls) {
     for (UIView* p = v; p; p = p.superview) if ([p isKindOfClass:c]) return p;
     return nil;
 }
+// Icon lookup by geometry, not by hit testing: SpringBoard's SBIconViews can have
+// userInteractionEnabled = NO (the list view takes the touches), so -hitTest: never returns them.
 static UIView* sbh_iconview_at(UIView* root, CGPoint pt) {
-    UIView* hit = [root hitTest:pt withEvent:nil];
-    return sbh_ancestor(hit, @"SBIconView");
+    Class icvClass = NSClassFromString(@"SBIconView");
+    if (!root || !icvClass) return nil;
+    UIView* found = nil;
+    NSMutableArray* stack = [NSMutableArray arrayWithObject:root];
+    while (stack.count) {
+        UIView* v = stack.lastObject;
+        [stack removeLastObject];
+        if ([v isKindOfClass:icvClass] && !v.hidden && v.alpha > 0.01) {
+            CGPoint p = [root convertPoint:pt toView:v];
+            // Small tolerance so taps that land just outside the icon (labels, gaps between icons)
+            // still open the app, like SpringBoard's own slop.
+            if (CGRectContainsPoint(CGRectInset(v.bounds, -10.0, -10.0), p)) found = v;
+        }
+        [stack addObjectsFromArray:v.subviews];
+    }
+    if (!found) {
+        UIView* hit = [root hitTest:pt withEvent:nil];
+        if (hit) {
+            Class icv = icvClass;
+            for (UIView* p = hit; p; p = p.superview) {
+                if ([p isKindOfClass:icv]) { found = p; break; }
+            }
+        }
+    }
+    return found;
 }
 static id sbh_icv_icon(UIView* icv) { @try { return ((id(*)(id,SEL))objc_msgSend)(icv, sel_registerName("icon")); } @catch (NSException* e) { return nil; } }
 static NSString* sbh_icon_bundle_id(id icon) {
@@ -3437,6 +3464,64 @@ static void sbh_strip_drag_interactions(UIView* v) {
     Class di = NSClassFromString(@"UIDragInteraction");
     for (id it in [v.interactions copy]) if (di && [it isKindOfClass:di]) [v removeInteraction:it];
     for (UIView* sv in v.subviews) sbh_strip_drag_interactions(sv);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Icon taps: a touch at an icon's centre is delivered to the SBIconView itself, and the tap
+// recogniser on the home view above it does not win there (verified on device:
+// `hit=SBIconView underHv=1`). Every SBIconView therefore gets its own tap recogniser — added when
+// it moves into a window, plus a sweep over the icons that are already placed.
+// ---------------------------------------------------------------------------------------------
+@interface SBHIconTapGesture : UITapGestureRecognizer
+@end
+@implementation SBHIconTapGesture
+@end
+
+static __weak id g_sbh_scene_delegate = nil;
+
+static void sbh_augment_icon_view(UIView* icv) {
+    if (!icv || !g_sbh_scene_delegate) return;
+    for (UIGestureRecognizer* g in icv.gestureRecognizers) {
+        if ([g isKindOfClass:[SBHIconTapGesture class]]) return;
+    }
+    SBHIconTapGesture* t = [[SBHIconTapGesture alloc] initWithTarget:g_sbh_scene_delegate action:@selector(sbhIconTap:)];
+    t.cancelsTouchesInView = NO;
+    [icv addGestureRecognizer:t];
+    CLOG("[sbhome] icon tap gesture added to %s", class_getName([icv class]));
+}
+
+static void sbh_augment_all_icon_views(UIView* rootView) {
+    Class icvClass = NSClassFromString(@"SBIconView");
+    if (!rootView || !icvClass) return;
+    NSMutableArray* stack = [NSMutableArray arrayWithObject:rootView];
+    int n = 0;
+    while (stack.count) {
+        UIView* v = stack.lastObject; [stack removeLastObject];
+        if ([v isKindOfClass:icvClass]) { sbh_augment_icon_view(v); n++; }
+        [stack addObjectsFromArray:v.subviews];
+    }
+    if (n) CLOG("[sbhome] icon sweep: %d icon views", n);
+}
+
+static IMP o_icv_didMove;
+static void h_icv_didMove(UIView* self, SEL _cmd) {
+    if (o_icv_didMove) ((void(*)(id,SEL))o_icv_didMove)(self, _cmd);
+    if (g_sbh_scene_delegate && self.window) sbh_augment_icon_view(self);
+}
+static void sbh_install_icon_tap_hook(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Class icv = NSClassFromString(@"SBIconView");
+        if (!icv) { CLOG("[sbhome] no SBIconView for icon tap hook"); return; }
+        Method m = class_getInstanceMethod(icv, sel_registerName("didMoveToWindow"));
+        if (m) {
+            o_icv_didMove = method_getImplementation(m);
+            method_setImplementation(m, (IMP)h_icv_didMove);
+            CLOG("[sbhome] SBIconView didMoveToWindow hooked");
+        } else {
+            CLOG("[sbhome] SBIconView didMoveToWindow missing");
+        }
+    });
 }
 
 @implementation SBHShowSceneDelegate
@@ -3486,11 +3571,18 @@ static void sbh_strip_drag_interactions(UIView* v) {
         @try { [hv setNeedsLayout]; [hv layoutIfNeeded]; } @catch (NSException* e) {}
     }
 }
-- (void)sbhHomeTap:(UITapGestureRecognizer*)g {
-    UIView* hv = g.view;
+- (void)sbhIconTap:(UITapGestureRecognizer*)g {
+    UIView* icv = g.view;
+    NSString* bundleId = sbh_icon_bundle_id(sbh_icv_icon(icv));
+    CLOG("[guest] icon-tap bundle=%s", bundleId.UTF8String ?: "(nil)");
+    if (!sbh_bundle_is_sileo(bundleId)) return;
+    extern void SBHGuestInProcLaunchOrResume(UIWindowScene* scene, UIWindow* homeWindow, UIView* iconView);
+    SBHGuestInProcLaunchOrResume(icv.window.windowScene, icv.window, icv);
+}
+- (void)sbhHomeTap:(UITapGestureRecognizer*)g {    UIView* hv = g.view;
     CGPoint pt = [g locationInView:hv];
     UIView* icv = sbh_iconview_at(hv, pt);
-    if (!icv) { CLOG("[guest] tap: no icon at %.0f,%.0f", pt.x, pt.y); return; }
+    if (!icv) { UIView* hit = [hv hitTest:pt withEvent:nil]; CLOG("[guest] tap: no icon at %.0f,%.0f (hit=%s)", pt.x, pt.y, hit?class_getName([hit class]):"nil"); return; }
     id icon = sbh_icv_icon(icv);
     NSString* bundleId = sbh_icon_bundle_id(icon);
     CLOG("[guest] tap icon bundle=%s", bundleId.UTF8String ?: "(nil)");
@@ -3597,7 +3689,7 @@ static void sbh_strip_drag_interactions(UIView* v) {
     } else {
         w = [[UIWindow alloc] initWithFrame:CGRectMake(0,0,402,874)];
     }
-    UIViewController* root = [[UIViewController alloc] init];
+    UIViewController* root = [[SBHStatusBarHostVC alloc] init];
     root.view.backgroundColor = nil;   // let the SpringBoard home view show through
     {
         // Wallpaper behind the home view: the Clear (glass) icons sample this backdrop.
@@ -4040,6 +4132,7 @@ static void sbh_strip_drag_interactions(UIView* v) {
             hv.autoresizingMask = UIViewAutoresizingFlexibleWidth|UIViewAutoresizingFlexibleHeight;
             [root.view addSubview:hv];
             g_sbh_rfc = rfc;
+            g_sbh_homeView = hv;
             // Wire the real SBHIconManager as the root folder controller's delegate so SpringBoard's
             // own drag manager handles the drop (reorder) and folder creation.
             if (nativeIconManager && rfc && [rfc respondsToSelector:sel_registerName("setDelegate:")]) {
@@ -4061,6 +4154,14 @@ static void sbh_strip_drag_interactions(UIView* v) {
                 [hv addGestureRecognizer:lp];
                 UITapGestureRecognizer* tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(sbhHomeTap:)];
                 [hv addGestureRecognizer:tap];
+                // Icon taps land on the SBIconView itself, so give every icon its own recogniser.
+                g_sbh_scene_delegate = self;
+                sbh_install_icon_tap_hook();
+                for (int i = 1; i <= 5; i++) {
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(i * 2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        sbh_augment_all_icon_views(g_sbh_homeView ?: root.view);
+                    });
+                }
                 CLOG("[sbhome] long-press + tap gestures added");
                 if (getenv("SBHOST_GUEST_AUTOLAUNCH")) {
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -4314,6 +4415,92 @@ static void sbh_strip_drag_interactions(UIView* v) {
     self.window = w;
     [w makeKeyAndVisible];
     CLOG("[show] scene window shown %p", w);
+    if (getenv("SBHOST_SBHOME")) {
+        // The replica draws its own status bar (the system one is hidden by SBHStatusBarHostVC).
+        // Never let a status-bar problem take the whole home down.
+        @try {
+            [SBHReplicaStatusBar installInView:root.view];
+            CLOG("[show] replica status bar installed on home view");
+        } @catch (NSException* e) {
+            CLOG("[show] replica status bar failed: %s", e.reason.UTF8String);
+        }
+        // Home bar / app switcher strip (single tap = home, double tap = running apps).
+        extern void SBHGuestUIInstallHomeBar(UIWindowScene* scene);
+        @try { SBHGuestUIInstallHomeBar((UIWindowScene*)scene); CLOG("[show] home bar installed"); }
+        @catch (NSException* e) { CLOG("[show] home bar failed: %s", e.reason.UTF8String); }
+    }
+    if (getenv("SBHOST_ICON_DEBUG")) {
+        // Diagnostic: tint every icon's *hit* rect (icon bounds plus the tap slop) so the effective
+        // touch area can be judged on screen.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            Class icvClass = NSClassFromString(@"SBIconView");
+            NSMutableArray* stack = [NSMutableArray arrayWithObject:root.view];
+            int n = 0;
+            while (stack.count) {
+                UIView* v = stack.lastObject; [stack removeLastObject];
+                if (icvClass && [v isKindOfClass:icvClass] && v.superview) {
+                    CGRect r = [v convertRect:CGRectInset(v.bounds, -10.0, -10.0) toView:v.superview];
+                    UIView* dbg = [[UIView alloc] initWithFrame:r];
+                    dbg.backgroundColor = [UIColor colorWithRed:1.0 green:0.1 blue:0.1 alpha:0.18];
+                    dbg.layer.borderColor = [UIColor colorWithRed:1.0 green:0.1 blue:0.1 alpha:0.85].CGColor;
+                    dbg.layer.borderWidth = 1.0;
+                    dbg.userInteractionEnabled = NO;
+                    [v.superview insertSubview:dbg aboveSubview:v];
+                    n++;
+                }
+                [stack addObjectsFromArray:v.subviews];
+            }
+            CLOG("[icon-debug] tinted %d icon hit rects", n);
+        });
+    }
+    if (getenv("SBHOST_DUMP_ICONVIEWS")) {
+        // Diagnostic: list every SBIconView (frame in the home view + bundle id) so tap geometry can
+        // be checked without a device tap.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            Class icvClass = NSClassFromString(@"SBIconView");
+            NSMutableArray* stack = [NSMutableArray arrayWithObject:root.view];
+            while (stack.count) {
+                UIView* v = stack.lastObject; [stack removeLastObject];
+                if (icvClass && [v isKindOfClass:icvClass]) {
+                    id icon = sbh_icv_icon(v);
+                    CGRect f = [v convertRect:v.bounds toView:root.view];
+                    // Who actually receives a touch at the icon centre, and is the gesture view (hv)
+                    // an ancestor of the icon?
+                    CGPoint centre = CGPointMake(CGRectGetMidX(f), CGRectGetMidY(f));
+                    UIView* hit = [root.view hitTest:centre withEvent:nil];
+                    BOOL underHv = NO;
+                    for (UIView* p = v; p; p = p.superview) { if (p == g_sbh_homeView) { underHv = YES; break; } }
+                    CLOG("[iconviews] %s frame=%.0f,%.0f,%.0f,%.0f bundle=%s interaction=%d hit=%s underHv=%d",
+                         class_getName([v class]), f.origin.x, f.origin.y, f.size.width, f.size.height,
+                         (sbh_icon_bundle_id(icon) ?: @"-").UTF8String, (int)v.userInteractionEnabled,
+                         hit ? class_getName([hit class]) : "nil", (int)underHv);
+                }
+                [stack addObjectsFromArray:v.subviews];
+            }
+        });
+    }
+    if (getenv("SBHOST_TAP_AT")) {
+        // Diagnostic: run the tap path at a given point (e.g. "195,784") without a device tap.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            NSString* spec = [NSString stringWithUTF8String:getenv("SBHOST_TAP_AT")];
+            NSArray* parts = [spec componentsSeparatedByString:@","];
+            if (parts.count == 2) {
+                CGPoint pt = CGPointMake([parts[0] doubleValue], [parts[1] doubleValue]);
+                UIView* hv2 = nil;
+                for (UIView* sv in root.view.subviews) { if ([NSStringFromClass([sv class]) hasPrefix:@"SBRootFolderView"] || [sv isKindOfClass:[UIScrollView class]]) { hv2 = sv; break; } }
+                UIView* icv = sbh_iconview_at(root.view, pt);
+                CLOG("[tap-at] pt=%.0f,%.0f iconview=%s bundle=%s", pt.x, pt.y,
+                     icv ? class_getName([icv class]) : "nil",
+                     (sbh_icon_bundle_id(sbh_icv_icon(icv)) ?: @"-").UTF8String);
+                if (icv && sbh_bundle_is_sileo(sbh_icon_bundle_id(sbh_icv_icon(icv)))) {
+                    extern void SBHGuestInProcLaunchOrResume(UIWindowScene* scene, UIWindow* homeWindow, UIView* iconView);
+                    SBHGuestInProcLaunchOrResume((UIWindowScene*)self.window.windowScene, self.window, icv);
+                    CLOG("[tap-at] guest launch requested");
+                }
+                (void)hv2;
+            }
+        });
+    }
     if (getenv("SBHOST_GUEST_AUTOLAUNCH") && !getenv("SBHOST_GUEST_APEX")) {
         extern void SBHGuestInProcLaunchOrResume(UIWindowScene* scene, UIWindow* homeWindow, UIView* iconView);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -4333,7 +4520,7 @@ static void sbh_strip_drag_interactions(UIView* v) {
 - (BOOL)application:(UIApplication*)app didFinishLaunchingWithOptions:(NSDictionary*)o {
     CLOG("[show] didFinishLaunching class=%@", NSStringFromClass([app class]));
     self.win = [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 402, 874)];
-    UIViewController* root = [[UIViewController alloc] init];
+    UIViewController* root = [[SBHStatusBarHostVC alloc] init];
     self.win.rootViewController = root;
     [self.win makeKeyAndVisible];
     CLOG("[show] window shown %p bounds=%.0fx%.0f", self.win, self.win.bounds.size.width, self.win.bounds.size.height);

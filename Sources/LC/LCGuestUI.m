@@ -37,22 +37,35 @@ static UIWindow *g_homeWindow = nil;      // host home window, restored by the o
 static UIWindowScene *g_hostScene = nil;
 static BOOL g_guestVisible = NO;
 static __weak UIView *g_launchIconView = nil;   // icon the guest was opened from (for the zoom)
+static UIWindow *g_launchWindow = nil;          // opaque "launching" placeholder
+static UIImageView *g_launchIconImageView = nil;
+static UIActivityIndicatorView *g_launchSpinner = nil;
+static UILabel *g_launchLabel = nil;
+static UIView *g_switcherContent = nil;         // content view of the prepared switcher window
+static UIWindow *g_switcherWindow = nil;        // app switcher
+static UIImage *g_guestIconImage = nil;         // icon image shown in the switcher
+static NSString *g_guestDisplayName = @"Sileo";
+static BOOL g_guestBackgrounded = NO;           // hidden through the switcher's close button
+
+static void SBHGuestUIReturnHome(void);
+static void SBHGuestUIShowAppSwitcher(void);
+static void SBHHideAppSwitcher(void);
+static void SBHShowLaunchPlaceholder(UIWindowScene *scene, UIImage *icon, NSString *name);
+static void SBHHideLaunchPlaceholder(void);
+static void SBHPreparePlaceholderWindow(void);
+static void SBHPrepareSwitcherWindow(void);
+static UIImage *SBHRenderIconImage(UIView *iconView);
+static void SBHGuestUIShow(UIWindowScene *scene);
+static void SBHInstallOverlay(UIWindowScene *scene);
+static void SBHAnimateGuestIn(UIWindowScene *scene, UIView *iconView);
 
 // ---------------------------------------------------------------------------------------------
 // Home-bar overlay
 //
-// The overlay window sits above the guest so its bar is always reachable, but every touch outside
-// the bar must fall through to the guest window below.
+// The overlay is a *small* window that only covers the home-indicator strip at the bottom centre,
+// so it can never swallow touches meant for the guest UI. (An earlier full-screen overlay with a
+// pass-through hitTest did swallow them.)
 // ---------------------------------------------------------------------------------------------
-@interface SBHHomeBarRootView : UIView
-@end
-@implementation SBHHomeBarRootView
-- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
-    UIView *hit = [super hitTest:point withEvent:event];
-    return (hit == self) ? nil : hit;   // nothing of ours here -> let the guest window handle it
-}
-@end
-
 static void SBHGuestUIReturnHome(void);   // fwd
 static void SBHScheduleAutoSequence(void); // fwd
 static void SBHInstallWindowsOrderHook(void); // fwd
@@ -60,40 +73,140 @@ static void SBHInstallWindowsOrderHook(void); // fwd
 @interface SBHHomeBarTarget : NSObject
 @end
 @implementation SBHHomeBarTarget
-+ (void)tap:(id)sender { (void)sender; SBHGuestUIReturnHome(); }
++ (void)tap:(id)sender { (void)sender; if (g_guestWindow && !g_guestBackgrounded && g_guestVisible) SBHGuestUIReturnHome(); }
++ (void)doubleTap:(id)sender { (void)sender; SBHGuestUIShowAppSwitcher(); }
 @end
+
+@interface SBHAppSwitcherTarget : NSObject
+@end
+@implementation SBHAppSwitcherTarget
++ (void)dismissSwitcher:(id)sender { (void)sender; SBHHideAppSwitcher(); }
++ (void)selectCard:(id)sender {
+    (void)sender;
+    SBHHideAppSwitcher();
+    if (!g_guestWindow) return;
+    g_guestBackgrounded = NO;
+    if (g_homeWindow) g_homeWindow.hidden = NO;
+    SBHAnimateGuestIn(g_hostScene, g_launchIconView);
+}
++ (void)closeCard:(id)sender {
+    (void)sender;
+    if (g_guestWindow) { g_guestWindow.hidden = YES; g_guestBackgrounded = YES; }
+    if (g_homeWindow) [g_homeWindow makeKeyAndVisible];
+    SBHHideAppSwitcher();
+    GUI_LOG("switcher: guest moved to the background");
+}
+@end
+
+// Public: install the home bar / switcher strip as soon as the host home exists, so the switcher
+// is reachable from the home screen too.
+void SBHGuestUIInstallHomeBar(UIWindowScene *scene) {
+    if (scene) g_hostScene = scene;
+    SBHInstallOverlay(scene);
+    if (g_overlayWindow) g_overlayWindow.hidden = NO;
+    SBHPreparePlaceholderWindow();
+    SBHPrepareSwitcherWindow();
+}
+
+// Windows created long after launch never render in this host, so the launch placeholder and the
+// app switcher are created here (hidden) and only populated/shown later.
+static void SBHPreparePlaceholderWindow(void) {
+    if (g_launchWindow) return;
+    CGSize screen = [UIScreen mainScreen].bounds.size;
+    UIWindow *w = [[UIWindow alloc] init];
+    w.frame = CGRectMake(0, 0, screen.width, screen.height);
+    if (g_hostScene) w.windowScene = g_hostScene;
+    w.windowLevel = UIWindowLevelAlert + 5;
+    w.backgroundColor = [UIColor blackColor];
+    UIViewController *vc = [UIViewController new];
+    vc.view = [[UIView alloc] initWithFrame:w.bounds];
+    vc.view.backgroundColor = [UIColor blackColor];
+    w.rootViewController = vc;
+
+    CGFloat top = screen.height * 0.30;
+    UIImageView *iv = [[UIImageView alloc] initWithFrame:CGRectMake((screen.width - 120.0) / 2.0, top, 120.0, 120.0)];
+    iv.contentMode = UIViewContentModeScaleAspectFit;
+    iv.layer.cornerRadius = 26.0;
+    iv.layer.cornerCurve = kCACornerCurveContinuous;
+    iv.clipsToBounds = YES;
+    iv.hidden = YES;
+    [vc.view addSubview:iv];
+    UIActivityIndicatorView *sp = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleLarge];
+    sp.color = [UIColor colorWithWhite:1.0 alpha:0.75];
+    sp.frame = CGRectMake((screen.width - 37.0) / 2.0, top + 148.0, 37.0, 37.0);
+    [vc.view addSubview:sp];
+    UILabel *label = [[UILabel alloc] initWithFrame:CGRectMake(0, top + 196.0, screen.width, 22.0)];
+    label.textAlignment = NSTextAlignmentCenter;
+    label.textColor = [UIColor colorWithWhite:1.0 alpha:0.85];
+    label.font = [UIFont systemFontOfSize:15.0 weight:UIFontWeightMedium];
+    [vc.view addSubview:label];
+
+    g_launchIconImageView = iv;
+    g_launchSpinner = sp;
+    g_launchLabel = label;
+    w.hidden = YES;
+    g_launchWindow = w;
+    GUI_LOG("placeholder: window prepared");
+}
+
+static void SBHPrepareSwitcherWindow(void) {
+    if (g_switcherWindow) return;
+    CGSize screen = [UIScreen mainScreen].bounds.size;
+    UIWindow *w = [[UIWindow alloc] init];
+    w.frame = CGRectMake(0, 0, screen.width, screen.height);
+    if (g_hostScene) w.windowScene = g_hostScene;
+    w.windowLevel = UIWindowLevelAlert + 20;
+    w.backgroundColor = [UIColor clearColor];
+    UIViewController *vc = [UIViewController new];
+    vc.view = [[UIView alloc] initWithFrame:w.bounds];
+    vc.view.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.72];
+    w.rootViewController = vc;
+    w.hidden = YES;
+    g_switcherWindow = w;
+    g_switcherContent = vc.view;
+    GUI_LOG("switcher: window prepared");
+}
 
 static void SBHInstallOverlay(UIWindowScene *scene) {
     if (g_overlayWindow) return;
+    // The hit area is the home-indicator strip itself: full width, 34pt tall, entirely below the
+    // guest's own tab bar (whose bottom edge is the 34pt safe-area inset), so it is easy to hit
+    // without stealing taps from the guest UI. SBHOST_BAR_DEBUG=1 tints it for inspection.
+    CGSize screen = [UIScreen mainScreen].bounds.size;
+    CGFloat hitW = screen.width;
+    CGFloat hitH = 34.0;
+    BOOL debugTint = getenv("SBHOST_BAR_DEBUG") != NULL;
     UIWindow *w = [[UIWindow alloc] init];
+    w.frame = CGRectMake(0, screen.height - hitH, hitW, hitH);
     if (scene) w.windowScene = scene;
     w.windowLevel = UIWindowLevelAlert + 10;
     w.backgroundColor = [UIColor clearColor];
+
     UIViewController *vc = [UIViewController new];
-    SBHHomeBarRootView *root = [[SBHHomeBarRootView alloc] initWithFrame:[UIScreen mainScreen].bounds];
-    root.backgroundColor = [UIColor clearColor];
-    root.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    vc.view = root;
+    vc.view = [[UIView alloc] initWithFrame:w.bounds];
+    vc.view.backgroundColor = debugTint ? [UIColor colorWithRed:1.0 green:0.1 blue:0.1 alpha:0.28] : [UIColor clearColor];
+    if (debugTint) {
+        vc.view.layer.borderColor = [UIColor colorWithRed:1.0 green:0.1 blue:0.1 alpha:0.9].CGColor;
+        vc.view.layer.borderWidth = 1.0;
+    }
     w.rootViewController = vc;
+    UITapGestureRecognizer *singleTap = [[UITapGestureRecognizer alloc] initWithTarget:[SBHHomeBarTarget class] action:@selector(tap:)];
+    UITapGestureRecognizer *doubleTap = [[UITapGestureRecognizer alloc] initWithTarget:[SBHHomeBarTarget class] action:@selector(doubleTap:)];
+    doubleTap.numberOfTapsRequired = 2;
+    [singleTap requireGestureRecognizerToFail:doubleTap];
+    [vc.view addGestureRecognizer:singleTap];
+    [vc.view addGestureRecognizer:doubleTap];
 
-    // Touch target is deliberately larger than the drawn bar (44pt tall), lifted off the bottom
-    // edge so it does not fight the system home indicator.
-    UIView *hit = [[UIView alloc] initWithFrame:CGRectMake(0, root.bounds.size.height - 68, root.bounds.size.width, 44)];
-    hit.autoresizingMask = UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleWidth;
-    hit.backgroundColor = [UIColor clearColor];
-    [hit addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:[SBHHomeBarTarget class] action:@selector(tap:)]];
-    [root addSubview:hit];
-
-    UIView *bar = [[UIView alloc] initWithFrame:CGRectMake((root.bounds.size.width - 140) / 2.0,
-                                                          root.bounds.size.height - 32, 140, 6)];
-    bar.autoresizingMask = UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin;
-    bar.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.45];
+    UIView *bar = [[UIView alloc] initWithFrame:CGRectMake((hitW - 140.0) / 2.0, hitH - 14.0, 140.0, 6.0)];
+    bar.backgroundColor = [UIColor colorWithWhite:1.0 alpha:debugTint ? 0.9 : 0.5];
     bar.layer.cornerRadius = 3.0;
     bar.userInteractionEnabled = NO;
-    [root addSubview:bar];
+    [vc.view addSubview:bar];
 
     g_overlayWindow = w;
-    GUI_LOG("overlay: installed window=%p level=%g", w, (double)w.windowLevel);
+    GUI_LOG("overlay: installed window=%p level=%g frame=%.0f,%.0f,%.0f,%.0f bar=%.0f,%.0f debugTint=%d",
+            w, (double)w.windowLevel, w.frame.origin.x, w.frame.origin.y, w.frame.size.width, w.frame.size.height,
+            bar.frame.origin.x, bar.frame.origin.y, (int)debugTint);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -134,28 +247,39 @@ static BOOL SBHIconFrameInWindow(UIView *iconView, UIWindow *window, CGRect *out
 static void SBHAnimateGuestIn(UIWindowScene *scene, UIView *iconView) {
     UIWindow *g = g_guestWindow;
     if (!g) return;
+    CGSize screen = [UIScreen mainScreen].bounds.size;
     if (scene && !g.windowScene) g.windowScene = scene;
     if (g_overlayWindow) {
         if (scene && !g_overlayWindow.windowScene) g_overlayWindow.windowScene = scene;
-        g_overlayWindow.hidden = YES;   // appears with the guest, after the zoom
+        g_overlayWindow.hidden = NO;    // always available (single tap = home, double = switcher)
     }
 
-    CGPoint targetCenter = CGPointMake(g.bounds.size.width / 2.0, g.bounds.size.height / 2.0);
+    // Keep the window itself at the screen geometry: transforming a UIWindow makes UIKit rewrite its
+    // bounds (that is how the guest window ended up 2701x12648 and the screen went black). The zoom
+    // is applied to the content view instead.
+    g.transform = CGAffineTransformIdentity;
+    g.bounds = CGRectMake(0, 0, screen.width, screen.height);
+    g.center = CGPointMake(screen.width / 2.0, screen.height / 2.0);
+    g.alpha = 1.0;
+    g.hidden = NO;
+    [g makeKeyAndVisible];
+
+    UIView *content = g.rootViewController.view;
+    CGPoint targetCenter = CGPointMake(screen.width / 2.0, screen.height / 2.0);
     CGRect iconFrame = CGRectZero;
     BOOL haveIcon = SBHIconFrameInWindow(iconView, g, &iconFrame);
-    CGFloat startScaleX = haveIcon ? iconFrame.size.width / g.bounds.size.width : 0.92;
-    CGFloat startScaleY = haveIcon ? iconFrame.size.height / g.bounds.size.height : 0.92;
+    CGFloat startScaleX = haveIcon ? iconFrame.size.width / screen.width : 0.92;
+    CGFloat startScaleY = haveIcon ? iconFrame.size.height / screen.height : 0.92;
     CGPoint startCenter = haveIcon ? CGPointMake(CGRectGetMidX(iconFrame), CGRectGetMidY(iconFrame)) : targetCenter;
     CGFloat startRadius = haveIcon ? SBHIconCornerRadius(iconView) : 0;
 
-    g.hidden = NO;
-    g.alpha = haveIcon ? 1.0 : 0.0;
-    g.layer.masksToBounds = YES;
-    g.layer.cornerCurve = kCACornerCurveContinuous;
-    g.layer.cornerRadius = startRadius;
-    g.transform = CGAffineTransformMakeScale(startScaleX, startScaleY);
-    g.center = startCenter;
-    [g makeKeyAndVisible];
+    if (content) {
+        content.layer.masksToBounds = YES;
+        content.layer.cornerCurve = kCACornerCurveContinuous;
+        content.layer.cornerRadius = startRadius;
+        content.transform = CGAffineTransformMakeScale(startScaleX, startScaleY);
+        content.center = startCenter;
+    }
 
     g_launchIconView = iconView;
     double dur = 0.5 * SBHAnimScale();
@@ -163,20 +287,22 @@ static void SBHAnimateGuestIn(UIWindowScene *scene, UIView *iconView) {
             startScaleX, startScaleY, startRadius, dur);
     [UIView animateWithDuration:dur delay:0 usingSpringWithDamping:0.86 initialSpringVelocity:0.35
                         options:UIViewAnimationOptionCurveEaseOut animations:^{
-        g.transform = CGAffineTransformIdentity;
-        g.center = targetCenter;
-        g.alpha = 1.0;
-        g.layer.cornerRadius = 0;
+        if (content) {
+            content.transform = CGAffineTransformIdentity;
+            content.center = targetCenter;
+            content.layer.cornerRadius = 0;
+        }
         if (iconView) { iconView.alpha = 0.0; iconView.transform = CGAffineTransformMakeScale(1.15, 1.15); }
     } completion:^(BOOL finished) {
-        g.layer.masksToBounds = NO;
-        if (iconView) { iconView.transform = CGAffineTransformIdentity; }
-        if (g_overlayWindow) {
-            g_overlayWindow.hidden = NO;
-            g_overlayWindow.alpha = 0.0;
-            [UIView animateWithDuration:0.15 * SBHAnimScale() animations:^{ g_overlayWindow.alpha = 1.0; }];
+        if (content) {
+            content.layer.masksToBounds = NO;
+            content.layer.cornerRadius = 0;
+            content.transform = CGAffineTransformIdentity;
+            content.bounds = CGRectMake(0, 0, screen.width, screen.height);
+            content.center = targetCenter;
         }
-        GUI_LOG("anim: open done");
+        if (iconView) iconView.transform = CGAffineTransformIdentity;
+        GUI_LOG("anim: open done frame=%.0f,%.0f,%.0f,%.0f", g.frame.origin.x, g.frame.origin.y, g.frame.size.width, g.frame.size.height);
     }];
     g_guestVisible = YES;
 }
@@ -188,41 +314,43 @@ void SBHGuestUIShow(UIWindowScene *scene) {
 static void SBHGuestUIReturnHome(void) {
     UIWindow *g = g_guestWindow;
     if (!g) return;
+    CGSize screen = [UIScreen mainScreen].bounds.size;
     g_guestVisible = NO;
-    if (g_overlayWindow) {
-        [UIView animateWithDuration:0.12 * SBHAnimScale() animations:^{ g_overlayWindow.alpha = 0.0; }];
-    }
     if (g_homeWindow) [g_homeWindow makeKeyAndVisible];   // revealed as the guest shrinks
 
+    UIView *content = g.rootViewController.view;
     UIView *iconView = g_launchIconView;
     CGRect iconFrame = CGRectZero;
     BOOL haveIcon = SBHIconFrameInWindow(iconView, g, &iconFrame);
-    CGFloat endScaleX = haveIcon ? iconFrame.size.width / g.bounds.size.width : 0.92;
-    CGFloat endScaleY = haveIcon ? iconFrame.size.height / g.bounds.size.height : 0.92;
+    CGFloat endScaleX = haveIcon ? iconFrame.size.width / screen.width : 0.92;
+    CGFloat endScaleY = haveIcon ? iconFrame.size.height / screen.height : 0.92;
     CGPoint endCenter = haveIcon ? CGPointMake(CGRectGetMidX(iconFrame), CGRectGetMidY(iconFrame))
-                                 : CGPointMake(g.bounds.size.width / 2.0, g.bounds.size.height / 2.0);
+                                 : CGPointMake(screen.width / 2.0, screen.height / 2.0);
     CGFloat endRadius = haveIcon ? SBHIconCornerRadius(iconView) : 0;
 
-    g.layer.masksToBounds = YES;
-    g.layer.cornerCurve = kCACornerCurveContinuous;
+    if (content) {
+        content.layer.masksToBounds = YES;
+        content.layer.cornerCurve = kCACornerCurveContinuous;
+    }
     double dur = 0.34 * SBHAnimScale();
     GUI_LOG("anim: close to %s (dur %.2fs)", haveIcon ? "icon" : "center", dur);
     [UIView animateWithDuration:dur delay:0 options:UIViewAnimationOptionCurveEaseInOut animations:^{
-        g.transform = CGAffineTransformMakeScale(endScaleX, endScaleY);
-        g.center = endCenter;
-        g.alpha = 0.0;
-        g.layer.cornerRadius = endRadius;
+        if (content) {
+            content.transform = CGAffineTransformMakeScale(endScaleX, endScaleY);
+            content.center = endCenter;
+            content.layer.cornerRadius = endRadius;
+        }
         if (iconView) iconView.alpha = 1.0;
     } completion:^(BOOL finished) {
         g.hidden = YES;
-        g.transform = CGAffineTransformIdentity;
-        g.center = CGPointMake(g.bounds.size.width / 2.0, g.bounds.size.height / 2.0);
-        g.alpha = 1.0;
-        g.layer.cornerRadius = 0;
-        g.layer.masksToBounds = NO;
-        if (g_overlayWindow) g_overlayWindow.hidden = YES;
+        if (content) {
+            content.transform = CGAffineTransformIdentity;
+            content.layer.cornerRadius = 0;
+            content.layer.masksToBounds = NO;
+            content.bounds = CGRectMake(0, 0, screen.width, screen.height);
+            content.center = CGPointMake(screen.width / 2.0, screen.height / 2.0);
+        }
         if (iconView) {
-            // land the icon with a small bounce, like SpringBoard
             iconView.transform = CGAffineTransformMakeScale(1.12, 1.12);
             [UIView animateWithDuration:0.28 * SBHAnimScale() delay:0 usingSpringWithDamping:0.55
                   initialSpringVelocity:0.6 options:0 animations:^{
@@ -378,8 +506,15 @@ int SBHGuestUIDriverStart(NSBundle *appBundle, NSString *appName) {
         }
 
         SBHInstallOverlay(scene);
+        SBHHideLaunchPlaceholder();
         SBHAnimateGuestIn(scene, g_launchIconView);
         SBHScheduleAutoSequence();
+        if (getenv("SBHOST_SWITCHER_AT")) {
+            // Diagnostic: open the app switcher without a device double-tap.
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                SBHGuestUIShowAppSwitcher();
+            });
+        }
         GUI_LOG("driver: guest UI up window=%p root=%s", window,
                 window.rootViewController ? class_getName([window.rootViewController class]) : "(nil)");
     }
@@ -502,9 +637,12 @@ static void SBHScheduleAutoSequence(void) {
 static IMP o_app_windows;
 static NSArray *h_app_windows(UIApplication *self, SEL _cmd) {
     NSArray *w = o_app_windows ? ((NSArray *(*)(id, SEL))o_app_windows)(self, _cmd) : @[];
-    if (g_guestWindow) {
-        NSMutableArray *m = [NSMutableArray arrayWithObject:g_guestWindow];
-        if (g_overlayWindow) [m addObject:g_overlayWindow];
+    // Reorder, do not filter: Sileo only needs its window first, and dropping the other windows from
+    // this list made UIKit stop rendering them (the app switcher window never appeared).
+    if (g_guestWindow && w.count && [w containsObject:g_guestWindow] && w.firstObject != g_guestWindow) {
+        NSMutableArray *m = [w mutableCopy];
+        [m removeObject:g_guestWindow];
+        [m insertObject:g_guestWindow atIndex:0];
         return m;
     }
     return w;
@@ -516,6 +654,138 @@ static void SBHInstallWindowsOrderHook(void) {
         if (m) { o_app_windows = method_getImplementation(m); method_setImplementation(m, (IMP)h_app_windows); }
         GUI_LOG("windows-hook: installed=%d", m != NULL);
     });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Launch placeholder
+//
+// The guest load (dlopen + bundle load) blocks the main thread for about a second. Showing the app
+// icon on an opaque window first makes the wait look like iOS's launch image instead of a freeze.
+// ---------------------------------------------------------------------------------------------
+static UIImage *SBHRenderIconImage(UIView *iconView) {
+    if (!iconView) return nil;
+    CGRect b = iconView.bounds;
+    if (b.size.width < 2 || b.size.height < 2) return nil;
+    @try {
+        UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithSize:b.size];
+        return [r imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+            [iconView drawViewHierarchyInRect:b afterScreenUpdates:NO];
+        }];
+    } @catch (NSException *e) {
+        return nil;
+    }
+}
+
+static void SBHShowLaunchPlaceholder(UIWindowScene *scene, UIImage *icon, NSString *name) {
+    SBHPreparePlaceholderWindow();
+    if (!g_launchWindow) return;
+    if (scene && !g_launchWindow.windowScene) g_launchWindow.windowScene = scene;
+    g_launchIconImageView.image = icon;
+    g_launchIconImageView.hidden = (icon == nil);
+    g_launchLabel.text = name.length ? name : @"起動中…";
+    [g_launchSpinner startAnimating];
+    g_launchWindow.alpha = 1.0;
+    g_launchWindow.hidden = NO;
+    GUI_LOG("placeholder: shown (%s)", (name ?: @"-").UTF8String);
+}
+
+static void SBHHideLaunchPlaceholder(void) {
+    if (!g_launchWindow || g_launchWindow.hidden) return;
+    [g_launchSpinner stopAnimating];
+    g_launchWindow.hidden = YES;
+    GUI_LOG("placeholder: hidden");
+}
+
+static void SBHGuestUIShowAppSwitcher(void) {
+    SBHPrepareSwitcherWindow();
+    if (!g_switcherWindow || !g_switcherContent) return;
+    if (!g_switcherWindow.hidden) return;   // already on screen
+
+    for (UIView *v in [g_switcherContent.subviews copy]) [v removeFromSuperview];
+    CGSize screen = [UIScreen mainScreen].bounds.size;
+    BOOL debugColors = getenv("SBHOST_SWITCHER_DEBUG") != NULL;
+    g_switcherContent.backgroundColor = debugColors ? [UIColor colorWithRed:0.1 green:0.25 blue:0.95 alpha:0.6]
+                                                    : [UIColor colorWithWhite:0.0 alpha:0.72];
+
+    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(0, 64.0, screen.width, 28.0)];
+    title.text = @"実行中のアプリ";
+    title.textAlignment = NSTextAlignmentCenter;
+    title.textColor = debugColors ? [UIColor redColor] : [UIColor whiteColor];
+    title.font = [UIFont systemFontOfSize:19.0 weight:UIFontWeightSemibold];
+    [g_switcherContent addSubview:title];
+
+    UILabel *hint = [[UILabel alloc] initWithFrame:CGRectMake(0, 96.0, screen.width, 20.0)];
+    hint.text = @"カードをタップで切り替え / × でバックグラウンドへ";
+    hint.textAlignment = NSTextAlignmentCenter;
+    hint.textColor = [UIColor colorWithWhite:1.0 alpha:0.55];
+    hint.font = [UIFont systemFontOfSize:12.5];
+    [g_switcherContent addSubview:hint];
+
+    if (g_guestWindow) {
+        CGFloat cardW = 220.0, cardH = 300.0;
+        UIView *card = [[UIView alloc] initWithFrame:CGRectMake((screen.width - cardW) / 2.0, 160.0, cardW, cardH)];
+        card.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.12];
+        card.layer.cornerRadius = 22.0;
+        card.layer.cornerCurve = kCACornerCurveContinuous;
+        card.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.25].CGColor;
+        card.layer.borderWidth = 1.0;
+        [g_switcherContent addSubview:card];
+
+        UIImageView *iv = [[UIImageView alloc] initWithImage:g_guestIconImage];
+        iv.frame = CGRectMake((cardW - 104.0) / 2.0, 34.0, 104.0, 104.0);
+        iv.contentMode = UIViewContentModeScaleAspectFit;
+        iv.layer.cornerRadius = 23.0;
+        iv.layer.cornerCurve = kCACornerCurveContinuous;
+        iv.clipsToBounds = YES;
+        if (!g_guestIconImage) iv.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.2];
+        [card addSubview:iv];
+
+        UILabel *name = [[UILabel alloc] initWithFrame:CGRectMake(0, 152.0, cardW, 26.0)];
+        name.text = g_guestDisplayName;
+        name.textAlignment = NSTextAlignmentCenter;
+        name.textColor = [UIColor whiteColor];
+        name.font = [UIFont systemFontOfSize:19.0 weight:UIFontWeightSemibold];
+        [card addSubview:name];
+
+        UILabel *state = [[UILabel alloc] initWithFrame:CGRectMake(0, 180.0, cardW, 20.0)];
+        state.text = g_guestBackgrounded ? @"バックグラウンド" : @"実行中";
+        state.textAlignment = NSTextAlignmentCenter;
+        state.textColor = g_guestBackgrounded ? [UIColor colorWithWhite:1.0 alpha:0.6]
+                                              : [UIColor colorWithRed:0.4 green:0.85 blue:0.5 alpha:1.0];
+        state.font = [UIFont systemFontOfSize:13.0];
+        [card addSubview:state];
+
+        UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
+        close.frame = CGRectMake(cardW - 40.0, 8.0, 32.0, 32.0);
+        [close setTitle:@"×" forState:UIControlStateNormal];
+        [close setTitleColor:[UIColor colorWithWhite:1.0 alpha:0.8] forState:UIControlStateNormal];
+        close.titleLabel.font = [UIFont systemFontOfSize:20.0 weight:UIFontWeightMedium];
+        [close addTarget:[SBHAppSwitcherTarget class] action:@selector(closeCard:) forControlEvents:UIControlEventTouchUpInside];
+        [card addSubview:close];
+
+        [card addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:[SBHAppSwitcherTarget class] action:@selector(selectCard:)]];
+    } else {
+        UILabel *empty = [[UILabel alloc] initWithFrame:CGRectMake(0, 200.0, screen.width, 24.0)];
+        empty.text = @"実行中のアプリはありません";
+        empty.textAlignment = NSTextAlignmentCenter;
+        empty.textColor = [UIColor colorWithWhite:1.0 alpha:0.7];
+        empty.font = [UIFont systemFontOfSize:15.0];
+        [g_switcherContent addSubview:empty];
+    }
+
+    UITapGestureRecognizer *bgTap = [[UITapGestureRecognizer alloc] initWithTarget:[SBHAppSwitcherTarget class] action:@selector(dismissSwitcher:)];
+    [g_switcherContent addGestureRecognizer:bgTap];
+
+    g_switcherWindow.alpha = 1.0;
+    g_switcherWindow.hidden = NO;
+    GUI_LOG("switcher: shown (guest=%d backgrounded=%d) subviews=%lu", g_guestWindow != nil, (int)g_guestBackgrounded,
+            (unsigned long)g_switcherContent.subviews.count);
+}
+
+static void SBHHideAppSwitcher(void) {
+    if (!g_switcherWindow || g_switcherWindow.hidden) return;
+    g_switcherWindow.hidden = YES;
+    GUI_LOG("switcher: hidden");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -531,16 +801,20 @@ void SBHGuestInProcLaunchOrResume(UIWindowScene *scene, UIWindow *homeWindow, UI
     extern int SBHRunGuestAppUI(const char *appName, const char *containerUUID, int argc, char *argv[]);
     GUI_LOG("tap: loading guest in-process (icon=%s)", iconView ? class_getName([iconView class]) : "-");
     g_launchIconView = iconView;
-    // Let the icon react to the tap before the (blocking) guest load starts, so the tap does not
-    // feel dead for the ~1 s the dlopen takes.
+    g_guestBackgrounded = NO;
+    g_guestIconImage = SBHRenderIconImage(iconView);
     if (iconView) {
         [UIView animateWithDuration:0.12 animations:^{ iconView.transform = CGAffineTransformMakeScale(0.88, 0.88); }];
     }
+    // Opaque launch placeholder: the load below blocks the main thread, so show the icon (like iOS's
+    // launch image) instead of a frozen screen.
+    SBHShowLaunchPlaceholder(scene, g_guestIconImage, g_guestDisplayName);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.16 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         int rc = SBHRunGuestAppUI("Sileo.app", "SileoData", 1, NULL);
         GUI_LOG("tap: SBHRunGuestAppUI returned %d (running=%d)", rc, SBHGuestUIIsRunning());
-        if (!SBHGuestUIIsRunning() && iconView) {
-            [UIView animateWithDuration:0.2 animations:^{ iconView.transform = CGAffineTransformIdentity; }];
+        if (!SBHGuestUIIsRunning()) {
+            SBHHideLaunchPlaceholder();
+            if (iconView) [UIView animateWithDuration:0.2 animations:^{ iconView.transform = CGAffineTransformIdentity; }];
         }
     });
 }

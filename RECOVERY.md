@@ -148,3 +148,60 @@ launch (no mode env) defaults to the replica home so the whole flow can be drive
 
 
 
+
+## Session 67 — replica status bar + durable workspace
+### Replica status bar (home screen)
+`Sources/SBHStatusBar.{h,m}`:
+- `SBHStatusBarHostVC` is the root view controller of the host's home windows and returns
+  `prefersStatusBarHidden = YES`, so the *system* status bar is hidden on the home screen. The guest
+  keeps the system bar because its window is key while Sileo is on screen.
+- `SBHReplicaStatusBar` draws the SpringBoard-style bar at the top of the home view: time (left,
+  `NSDateFormatter` short style, follows the 12/24-hour setting), cellular bars, Wi-Fi and battery
+  (right). Battery data comes from `UIDevice` battery monitoring (level, charging state — green plus
+  a bolt while charging); the network icons come from `getifaddrs()` (an up `en*` / `pdp_ip*`
+  interface carrying IPv4). It refreshes every second and never takes touches.
+
+Two crashes were hit and fixed while bringing this up (each aborted the whole app):
+- `nw_path_monitor_t` was held in an `assign` property, so ARC released the freshly created monitor
+  and the next call SIGSEGV'd inside `nw_path_monitor_set_update_handler`
+  (`SBHost-…120125.ips`). The Network.framework monitor was dropped entirely for `getifaddrs()`.
+- `SBHReplicaStatusBar` installation is now wrapped in `@try` so a status-bar problem can never take
+  the home down.
+Verified on device: the home shows only the replica bar (time / cellular / Wi-Fi / battery, charging)
+and the guest shows Sileo fullscreen with the system bar plus the home-bar overlay.
+
+### Durable workspace (after a server restart wiped the temp directory)
+The working copy and build output now live outside iCloud under `~/Library/Developer/`:
+- `sbhost-src` — git working copy (sources, Sileo payload, DerivedData). Build with
+  `xcodegen generate && xcodebuild -project SBHost.xcodeproj -scheme SBHost -configuration Debug \
+  -destination id=<UDID> -derivedDataPath DerivedData -allowProvisioningUpdates build`.
+- `sbhost-backup.git` — bare repo used as a `git push` backup target.
+- `sbhost-evidence/` — device screenshots, crash logs and the payload recovered from the device.
+The Documents copy is iCloud-managed: after a reboot its files can be "dataless" and reads stall
+("Operation canceled"), which also makes `git` hang. `killall bird` plus a direct read
+(`cat file > /dev/null`) materialises files one by one; `brctl download` alone was not enough on a
+slow link. The Sileo payload can be recovered from the device instead of iCloud with
+`devicectl device copy from --domain-type appDataContainer --source Documents/Applications`.
+Signing from the agent's background session fails with `errSecInternalComponent` because the login
+keychain is only unlocked in the GUI session; `security unlock-keychain -p …` followed by
+`security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k …` unlocks it for the
+background session too.
+
+## Session 67 (cont.) — tap handling, home-bar overlay, replica status bar verified
+Icon taps (the Sileo icon on the home):
+- The first attempt used `-hitTest:` on the home view; SpringBoard's icon views do not take touches
+  that way, so taps were missed. It was replaced by a geometry walk over the view tree
+  (`sbh_iconview_at`, ±10pt slop).
+- On device that still only worked *around* the icons: the touch at an icon's centre is delivered to
+  the `SBIconView` itself (`hit=SBIconView underHv=1`) and the tap recogniser on the home view does
+  not win there. Every `SBIconView` now gets its own `SBHIconTapGesture` (installed by a
+  `didMoveToWindow` hook plus sweeps at 2…10s), which calls `sbhIconTap:` → `SBHGuestInProcLaunchOrResume`
+  with the tapped icon as the animation origin. Verified on device by the user.
+Home-bar overlay:
+- It used to be a **full-screen** window at `UIWindowLevelAlert+10` whose pass-through `hitTest:`
+  did not work: it swallowed every touch, so the guest UI was dead and only the bar area reacted.
+  It is now a **small window covering only the home-indicator strip** (full width × 34pt at the
+  bottom, i.e. below the guest's own tab bar), with the 140×6 bar drawn inside it.
+- `SBHOST_BAR_DEBUG=1` tints that strip red; `SBHOST_ICON_DEBUG=1` tints each icon's hit rect;
+  `SBHOST_TAP_AT="x,y"` runs the tap path at a point without a device tap; `SBHOST_DUMP_ICONVIEWS=1`
+  logs every icon view (frame, bundle id, hit view, whether it is under the gesture view).
