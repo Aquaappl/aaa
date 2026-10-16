@@ -24,6 +24,7 @@
 #include "fishhook.c"
 #import "GuestHost.h"
 #import "SBHStatusBar.h"
+#import "SBHLinuxRuntime.h"
 
 typedef int (*SBSystemAppMain_t)(int, char**, char**);
 
@@ -4857,6 +4858,16 @@ int main(int argc, char** argv, char** envp) {
         return SBHRunGuestApp(getenv("SBHOST_GUEST_APP"), getenv("SBHOST_GUEST_CONTAINER"), argc, argv);
     }
     if (getenv("SBHOST_EXT_TEST")) return SBHExtensionSpawnTest();
+    if (getenv("SBHOST_LINUX_TEST")) {
+        @autoreleasepool {
+            NSString *busybox = [[NSBundle mainBundle] pathForResource:@"busybox" ofType:nil inDirectory:@"LinuxBinaries"];
+            if (!busybox) { CLOG("[linux] no bundled busybox"); return 2; }
+            CLOG("[linux] busybox at %s", busybox.UTF8String);
+            [SBHLinuxRuntime setRootPath:[NSString stringWithFormat:@"%s/Documents/fakefs", NSHomeDirectory()]];
+            [SBHLinuxRuntime launch:busybox argv:@[@"busybox", @"ls", @"/"] envp:@{@"PATH": @"/usr/bin:/bin"} onOutput:nil];
+        }
+        return 0;
+    }
     if (getenv("SBHOST_FIXBUNDLE")) sbh_fix_bundle();
     if (getenv("SBHOST_SHOW2")) { sbh_fix_bundle(); sbh_install_exc_port(); sbh_start_hb(); sbh_show2_run(); return 0; }
     if (getenv("SBHOST_SHOW")) { CLOG("[show] entering UIApplicationMain"); sbh_install_exc_port(); sbh_start_hb(); sbh_install_bs_trace(); _dyld_register_func_for_add_image(sbh_patch_springboard_image); if (getenv("SBHOST_FBSHACK")) { sbh_hook_fbs_callout(); sbh_guard_nil_arrays(); } UIApplicationMain(argc, argv, nil, @"SBHShowDelegate"); return 0; }

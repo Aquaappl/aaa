@@ -25,6 +25,9 @@ targets:
       - path: Resources/ProcursusBootstrap
         type: folder
         buildPhase: resources
+      - path: Resources/LinuxBinaries
+        type: folder
+        buildPhase: resources
     dependencies:
       - target: LiveProcess
         embed: true
