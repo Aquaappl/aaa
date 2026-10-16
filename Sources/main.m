@@ -3498,8 +3498,8 @@ static void sbh_strip_drag_interactions(UIView* v) {
     // Phase 3 (in-process guest UI) is the working path; the LiveProcess.appex scene-hosting path
     // (Phase 2) is kept for reference and needs SBHOST_GUEST_APEX=1.
     if (!getenv("SBHOST_GUEST_APEX")) {
-        extern void SBHGuestInProcLaunchOrResume(UIWindowScene* scene, UIWindow* homeWindow);
-        SBHGuestInProcLaunchOrResume(hv.window.windowScene, hv.window);
+        extern void SBHGuestInProcLaunchOrResume(UIWindowScene* scene, UIWindow* homeWindow, UIView* iconView);
+        SBHGuestInProcLaunchOrResume(hv.window.windowScene, hv.window, icv);
         return;
     }
     UIWindowScene* windowScene = hv.window.windowScene;
@@ -4315,10 +4315,10 @@ static void sbh_strip_drag_interactions(UIView* v) {
     [w makeKeyAndVisible];
     CLOG("[show] scene window shown %p", w);
     if (getenv("SBHOST_GUEST_AUTOLAUNCH") && !getenv("SBHOST_GUEST_APEX")) {
-        extern void SBHGuestInProcLaunchOrResume(UIWindowScene* scene, UIWindow* homeWindow);
+        extern void SBHGuestInProcLaunchOrResume(UIWindowScene* scene, UIWindow* homeWindow, UIView* iconView);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             CLOG("[show] inproc guest autolaunch (window=%p)", w);
-            SBHGuestInProcLaunchOrResume((UIWindowScene*)scene, w);
+            SBHGuestInProcLaunchOrResume((UIWindowScene*)scene, w, nil);
             CLOG("[show] inproc guest autolaunch done");
         });
     }

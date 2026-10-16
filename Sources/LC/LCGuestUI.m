@@ -36,6 +36,7 @@ static UIWindow *g_overlayWindow = nil;
 static UIWindow *g_homeWindow = nil;      // host home window, restored by the overlay
 static UIWindowScene *g_hostScene = nil;
 static BOOL g_guestVisible = NO;
+static __weak UIView *g_launchIconView = nil;   // icon the guest was opened from (for the zoom)
 
 // ---------------------------------------------------------------------------------------------
 // Home-bar overlay
@@ -106,30 +107,130 @@ BOOL SBHGuestUIIsRunning(void) {
     return g_guestWindow != nil;
 }
 
-void SBHGuestUIShow(UIWindowScene *scene) {
-    if (!g_guestWindow) return;
-    if (scene && !g_guestWindow.windowScene) g_guestWindow.windowScene = scene;
-    g_guestWindow.hidden = NO;
-    [g_guestWindow makeKeyAndVisible];
+// ---------------------------------------------------------------------------------------------
+// Stock-like open/close animation
+//
+// The guest window is zoomed from (and back into) the tapped icon's frame, with the icon's corner
+// radius morphing into the screen corners, while the icon itself fades out (open) or bounces back
+// (close) — the same shape of transition SpringBoard uses. `SBHOST_ANIM_SLOW=1` stretches the
+// durations so the transition can be captured mid-flight.
+// ---------------------------------------------------------------------------------------------
+static double SBHAnimScale(void) { return getenv("SBHOST_ANIM_SLOW") ? 6.0 : 1.0; }
+static CGFloat SBHIconCornerRadius(UIView *iconView) {
+    CGFloat side = MIN(iconView.bounds.size.width, iconView.bounds.size.height);
+    return side > 1 ? side * 0.2237 : 0;
+}
+
+// Frame of the tapped icon in the guest window's coordinate space (both windows are full screen in
+// the same scene, so the conversion is exact).
+static BOOL SBHIconFrameInWindow(UIView *iconView, UIWindow *window, CGRect *outFrame) {
+    if (!iconView || !iconView.window || !window) return NO;
+    CGRect frame = [iconView convertRect:iconView.bounds toView:window];
+    if (frame.size.width < 2 || frame.size.height < 2) return NO;
+    *outFrame = frame;
+    return YES;
+}
+
+static void SBHAnimateGuestIn(UIWindowScene *scene, UIView *iconView) {
+    UIWindow *g = g_guestWindow;
+    if (!g) return;
+    if (scene && !g.windowScene) g.windowScene = scene;
     if (g_overlayWindow) {
         if (scene && !g_overlayWindow.windowScene) g_overlayWindow.windowScene = scene;
-        g_overlayWindow.hidden = NO;
+        g_overlayWindow.hidden = YES;   // appears with the guest, after the zoom
     }
+
+    CGPoint targetCenter = CGPointMake(g.bounds.size.width / 2.0, g.bounds.size.height / 2.0);
+    CGRect iconFrame = CGRectZero;
+    BOOL haveIcon = SBHIconFrameInWindow(iconView, g, &iconFrame);
+    CGFloat startScaleX = haveIcon ? iconFrame.size.width / g.bounds.size.width : 0.92;
+    CGFloat startScaleY = haveIcon ? iconFrame.size.height / g.bounds.size.height : 0.92;
+    CGPoint startCenter = haveIcon ? CGPointMake(CGRectGetMidX(iconFrame), CGRectGetMidY(iconFrame)) : targetCenter;
+    CGFloat startRadius = haveIcon ? SBHIconCornerRadius(iconView) : 0;
+
+    g.hidden = NO;
+    g.alpha = haveIcon ? 1.0 : 0.0;
+    g.layer.masksToBounds = YES;
+    g.layer.cornerCurve = kCACornerCurveContinuous;
+    g.layer.cornerRadius = startRadius;
+    g.transform = CGAffineTransformMakeScale(startScaleX, startScaleY);
+    g.center = startCenter;
+    [g makeKeyAndVisible];
+
+    g_launchIconView = iconView;
+    double dur = 0.5 * SBHAnimScale();
+    GUI_LOG("anim: open from %s (scale %.2fx%.2f radius %.1f dur %.2fs)", haveIcon ? "icon" : "center",
+            startScaleX, startScaleY, startRadius, dur);
+    [UIView animateWithDuration:dur delay:0 usingSpringWithDamping:0.86 initialSpringVelocity:0.35
+                        options:UIViewAnimationOptionCurveEaseOut animations:^{
+        g.transform = CGAffineTransformIdentity;
+        g.center = targetCenter;
+        g.alpha = 1.0;
+        g.layer.cornerRadius = 0;
+        if (iconView) { iconView.alpha = 0.0; iconView.transform = CGAffineTransformMakeScale(1.15, 1.15); }
+    } completion:^(BOOL finished) {
+        g.layer.masksToBounds = NO;
+        if (iconView) { iconView.transform = CGAffineTransformIdentity; }
+        if (g_overlayWindow) {
+            g_overlayWindow.hidden = NO;
+            g_overlayWindow.alpha = 0.0;
+            [UIView animateWithDuration:0.15 * SBHAnimScale() animations:^{ g_overlayWindow.alpha = 1.0; }];
+        }
+        GUI_LOG("anim: open done");
+    }];
     g_guestVisible = YES;
-    GUI_LOG("show: guest window=%p visible (level=%g)", g_guestWindow, (double)g_guestWindow.windowLevel);
+}
+
+void SBHGuestUIShow(UIWindowScene *scene) {
+    SBHAnimateGuestIn(scene, nil);
 }
 
 static void SBHGuestUIReturnHome(void) {
-    if (!g_guestWindow) return;
-    g_guestWindow.hidden = YES;
+    UIWindow *g = g_guestWindow;
+    if (!g) return;
     g_guestVisible = NO;
-    if (g_overlayWindow) g_overlayWindow.hidden = YES;
-    if (g_homeWindow) {
-        [g_homeWindow makeKeyAndVisible];
-        GUI_LOG("home: guest hidden, home window=%p key again (guest still alive)", g_homeWindow);
-    } else {
-        GUI_LOG("home: guest hidden but no home window captured");
+    if (g_overlayWindow) {
+        [UIView animateWithDuration:0.12 * SBHAnimScale() animations:^{ g_overlayWindow.alpha = 0.0; }];
     }
+    if (g_homeWindow) [g_homeWindow makeKeyAndVisible];   // revealed as the guest shrinks
+
+    UIView *iconView = g_launchIconView;
+    CGRect iconFrame = CGRectZero;
+    BOOL haveIcon = SBHIconFrameInWindow(iconView, g, &iconFrame);
+    CGFloat endScaleX = haveIcon ? iconFrame.size.width / g.bounds.size.width : 0.92;
+    CGFloat endScaleY = haveIcon ? iconFrame.size.height / g.bounds.size.height : 0.92;
+    CGPoint endCenter = haveIcon ? CGPointMake(CGRectGetMidX(iconFrame), CGRectGetMidY(iconFrame))
+                                 : CGPointMake(g.bounds.size.width / 2.0, g.bounds.size.height / 2.0);
+    CGFloat endRadius = haveIcon ? SBHIconCornerRadius(iconView) : 0;
+
+    g.layer.masksToBounds = YES;
+    g.layer.cornerCurve = kCACornerCurveContinuous;
+    double dur = 0.34 * SBHAnimScale();
+    GUI_LOG("anim: close to %s (dur %.2fs)", haveIcon ? "icon" : "center", dur);
+    [UIView animateWithDuration:dur delay:0 options:UIViewAnimationOptionCurveEaseInOut animations:^{
+        g.transform = CGAffineTransformMakeScale(endScaleX, endScaleY);
+        g.center = endCenter;
+        g.alpha = 0.0;
+        g.layer.cornerRadius = endRadius;
+        if (iconView) iconView.alpha = 1.0;
+    } completion:^(BOOL finished) {
+        g.hidden = YES;
+        g.transform = CGAffineTransformIdentity;
+        g.center = CGPointMake(g.bounds.size.width / 2.0, g.bounds.size.height / 2.0);
+        g.alpha = 1.0;
+        g.layer.cornerRadius = 0;
+        g.layer.masksToBounds = NO;
+        if (g_overlayWindow) g_overlayWindow.hidden = YES;
+        if (iconView) {
+            // land the icon with a small bounce, like SpringBoard
+            iconView.transform = CGAffineTransformMakeScale(1.12, 1.12);
+            [UIView animateWithDuration:0.28 * SBHAnimScale() delay:0 usingSpringWithDamping:0.55
+                  initialSpringVelocity:0.6 options:0 animations:^{
+                iconView.transform = CGAffineTransformIdentity;
+            } completion:nil];
+        }
+        GUI_LOG("anim: close done (guest still alive, window hidden)");
+    }];
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -277,7 +378,7 @@ int SBHGuestUIDriverStart(NSBundle *appBundle, NSString *appName) {
         }
 
         SBHInstallOverlay(scene);
-        SBHGuestUIShow(scene);
+        SBHAnimateGuestIn(scene, g_launchIconView);
         SBHScheduleAutoSequence();
         GUI_LOG("driver: guest UI up window=%p root=%s", window,
                 window.rootViewController ? class_getName([window.rootViewController class]) : "(nil)");
@@ -323,6 +424,54 @@ static void SBHCaptureWindow(UIWindow *w, NSString *name) {
     }
 }
 
+// Finds the icon view for a bundle identifier inside a window's view tree (used by the auto
+// sequence so the resume animation starts from the real Sileo icon, like a tap would).
+static UIView *SBHFindIconViewForBundleInView(UIView *root, NSString *needle) {
+    if (!root || !needle) return nil;
+    NSMutableArray *stack = [NSMutableArray arrayWithObject:root];
+    while (stack.count) {
+        UIView *v = stack.lastObject;
+        [stack removeLastObject];
+        if ([NSStringFromClass([v class]) containsString:@"SBIconView"]) {
+            NSString *bid = nil;
+            @try {
+                id icon = [v valueForKey:@"icon"];
+                for (NSString *key in @[@"applicationBundleIdentifier", @"bundleIdentifier", @"applicationIdentifier"]) {
+                    @try {
+                        id value = [icon valueForKey:key];
+                        if ([value isKindOfClass:[NSString class]] && [value length]) { bid = value; break; }
+                    } @catch (NSException *e) {}
+                }
+                if (!bid) {
+                    @try {
+                        id app = [icon valueForKey:@"application"];
+                        id value = [app valueForKey:@"bundleIdentifier"];
+                        if ([value isKindOfClass:[NSString class]]) bid = value;
+                    } @catch (NSException *e) {}
+                }
+            } @catch (NSException *e) {}
+            if (bid.length && [bid rangeOfString:needle].location != NSNotFound) return v;
+        }
+        [stack addObjectsFromArray:v.subviews];
+    }
+    return nil;
+}
+
+static UIView *SBHFindIconViewForBundle(NSString *needle) {
+    NSMutableArray *roots = [NSMutableArray array];
+    if (g_homeWindow) [roots addObject:g_homeWindow];
+    if (g_hostScene) [roots addObjectsFromArray:g_hostScene.windows];
+    [roots addObjectsFromArray:[UIApplication sharedApplication].windows];
+    NSMutableSet *seen = [NSMutableSet set];
+    for (UIWindow *w in roots) {
+        if (!w || [seen containsObject:w]) continue;
+        [seen addObject:w];
+        UIView *found = SBHFindIconViewForBundleInView(w, needle);
+        if (found) return found;
+    }
+    return nil;
+}
+
 static void SBHScheduleAutoSequence(void) {
     if (!getenv("SBHOST_GUEST_AUTOSEQ")) return;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -333,8 +482,10 @@ static void SBHScheduleAutoSequence(void) {
         SBHCaptureWindow(g_homeWindow, @"seq2_home");
     });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(14 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        GUI_LOG("autoseq: 3) re-tap Sileo icon (resume)");
-        SBHGuestUIShow(nil);
+        // Use the real Sileo icon view as the animation origin, like a real tap would.
+        UIView *iconView = SBHFindIconViewForBundle(@"Sileo");
+        GUI_LOG("autoseq: 3) re-tap Sileo icon (resume, icon=%s)", iconView ? class_getName([iconView class]) : "-");
+        SBHAnimateGuestIn(nil, iconView);
         SBHCaptureWindow(g_guestWindow, @"seq3_resume");
         GUI_LOG("autoseq: done");
     });
@@ -370,15 +521,26 @@ static void SBHInstallWindowsOrderHook(void) {
 // ---------------------------------------------------------------------------------------------
 // Entry point used by the host (SpringBoard replica icon tap)
 // ---------------------------------------------------------------------------------------------
-void SBHGuestInProcLaunchOrResume(UIWindowScene *scene, UIWindow *homeWindow) {
+void SBHGuestInProcLaunchOrResume(UIWindowScene *scene, UIWindow *homeWindow, UIView *iconView) {
     SBHGuestUISetHomeWindow(homeWindow);
     if (SBHGuestUIIsRunning()) {
-        GUI_LOG("tap: resuming in-process guest");
-        SBHGuestUIShow(scene);
+        GUI_LOG("tap: resuming in-process guest (icon=%s)", iconView ? class_getName([iconView class]) : "-");
+        SBHAnimateGuestIn(scene, iconView);
         return;
     }
     extern int SBHRunGuestAppUI(const char *appName, const char *containerUUID, int argc, char *argv[]);
-    GUI_LOG("tap: loading guest in-process");
-    int rc = SBHRunGuestAppUI("Sileo.app", "SileoData", 1, NULL);
-    GUI_LOG("tap: SBHRunGuestAppUI returned %d (running=%d)", rc, SBHGuestUIIsRunning());
+    GUI_LOG("tap: loading guest in-process (icon=%s)", iconView ? class_getName([iconView class]) : "-");
+    g_launchIconView = iconView;
+    // Let the icon react to the tap before the (blocking) guest load starts, so the tap does not
+    // feel dead for the ~1 s the dlopen takes.
+    if (iconView) {
+        [UIView animateWithDuration:0.12 animations:^{ iconView.transform = CGAffineTransformMakeScale(0.88, 0.88); }];
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.16 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        int rc = SBHRunGuestAppUI("Sileo.app", "SileoData", 1, NULL);
+        GUI_LOG("tap: SBHRunGuestAppUI returned %d (running=%d)", rc, SBHGuestUIIsRunning());
+        if (!SBHGuestUIIsRunning() && iconView) {
+            [UIView animateWithDuration:0.2 animations:^{ iconView.transform = CGAffineTransformIdentity; }];
+        }
+    });
 }

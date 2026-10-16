@@ -139,5 +139,12 @@ backgrounded by the system while hidden, and package installs still cannot work 
 Sileo itself reports "パッケージを利用できません" / Installation Error, which is its normal
 behaviour on a non-jailbroken device). The appex path in `GuestHost.m` remains for reference.
 
+Transitions (Session 66 follow-up): opening the guest zooms its window from the tapped icon's frame
+(scale + corner-radius morph with a spring, icon fades out), closing shrinks it back into the icon
+and bounces the icon, and the home-bar overlay fades in/out with the guest. A tap first gives the
+icon a short press effect while the guest loads (the dlopen blocks the main thread for ~1 s).
+`SBHOST_ANIM_SLOW=1` stretches the durations so the transition can be captured mid-flight; a plain
+launch (no mode env) defaults to the replica home so the whole flow can be driven from the device.
+
 
 
