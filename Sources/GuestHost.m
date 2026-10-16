@@ -137,6 +137,11 @@ static void SBHHostLogf(NSString *format, ...) {
 @property (nonatomic, assign) BOOL launching;
 @end
 
+// Set once the hosted scene is on screen; the watchdog below only dumps threads when it is not.
+static BOOL g_guestScenePresented = NO;
+// Implemented in main.m: PC + frame-pointer walk of every thread, written to stderr/sbhost.log.
+extern void dump_threads_pc(void);
+
 @implementation SBHGuestHost
 
 + (instancetype)shared {
@@ -246,6 +251,21 @@ static void SBHHostLogf(NSString *format, ...) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         [self setUpAppPresenterOffMain];
     });
+    // Watchdog: if the scene never makes it on screen, dump every thread once so the hang site is
+    // visible in sbhost.log (the hosting call blocks inside BoardServices/FrontBoard).
+    static int s_armed = 0;
+    if (s_armed < 2) {
+        s_armed++;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12 * NSEC_PER_SEC)),
+                       dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            if (!g_guestScenePresented) {
+                SBHHostLogf(@"watchdog: scene not presented after 12s - dumping threads");
+                dump_threads_pc();
+            } else {
+                SBHHostLogf(@"watchdog: scene presented (ok)");
+            }
+        });
+    }
 }
 
 - (void)setUpAppPresenterOffMain {
@@ -356,6 +376,7 @@ static void SBHHostLogf(NSString *format, ...) {
 
     [self installHomeOverlay];
     [self showGuestWindow];
+    g_guestScenePresented = YES;
     SBHHostLogf(@"guest scene hosted fullscreen");
 }
 

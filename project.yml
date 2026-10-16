@@ -47,6 +47,7 @@ targets:
         excludes:
           - "Tweaks"
           - "dyld_bypass_validation.m"
+          - "LCGuestUI.m"
       - path: Sources/litehook/src
     settings:
       base:

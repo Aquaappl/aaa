@@ -1112,6 +1112,60 @@ static id h_wsc(id s, SEL c, id ep, id q, id cq, id ws) {
     return s;
 }
 
+// ---------------------------------------------------------------------------------------------
+// BoardServices tracing + frontboard lookup redirect (SBHOST_BS_TRACE=1 / SBHOST_EP_REAL_FB=1)
+//
+// Our Info.plist declares `com.apple.frontboard` in BSServiceDomains with a *local* mach name
+// (com.test.sbhost.frontboard) so that SpringBoard's in-process server code can register its
+// listeners (without the declaration BoardServices asserts in
+// +[BSServiceConnectionListener _listenerWithManager:configuration:handler:]).  The same
+// declaration makes every *client* lookup in that domain resolve to our own process, which never
+// answers, so FrontBoard's scene-hosting client call blocks forever in mach_msg.
+//
+// SBHOST_EP_REAL_FB=1 rewrites frontboard endpoint lookups to the real system mach name
+// (com.apple.frontboard.systemappservices) so client calls reach frontboardd while listener
+// registration keeps using the declared (local) domain.
+// ---------------------------------------------------------------------------------------------
+static IMP o_bs_listener_mgr, o_bs_ep_lookup;
+static id h_bs_listener_mgr(id cls, SEL c, id mgr, id cfg, id handler) {
+    NSString* d = nil; NSString* s = nil;
+    @try { d = [cfg valueForKey:@"domain"]; } @catch (NSException* e) {}
+    @try { s = [cfg valueForKey:@"service"]; } @catch (NSException* e) {}
+    CLOG("[bs] listener domain=%s service=%s cfg=%s",
+         [[d description] UTF8String] ?: "-", [[s description] UTF8String] ?: "-",
+         [[cfg description] UTF8String] ?: "-");
+    if (o_bs_listener_mgr) return ((id(*)(id,SEL,id,id,id))o_bs_listener_mgr)(cls, c, mgr, cfg, handler);
+    return nil;
+}
+static id h_bs_ep_lookup(id cls, SEL c, id domain, id service, id instance) {
+    NSString* dom = [domain isKindOfClass:[NSString class]] ? domain : nil;
+    if (dom && [dom isEqualToString:@"com.apple.frontboard"] && getenv("SBHOST_EP_REAL_FB")) {
+        static IMP o_mach;
+        Class ec = NSClassFromString(@"BSServiceConnectionEndpoint");
+        SEL machSel = sel_registerName("endpointForMachName:service:instance:");
+        if (!o_mach) { Method m = class_getClassMethod(ec, machSel); if (m) o_mach = method_getImplementation(m); }
+        if (o_mach) {
+            id r = ((id(*)(id,SEL,id,id,id))o_mach)(ec, machSel, @"com.apple.frontboard.systemappservices", service, instance);
+            CLOG("[bs] lookup(REDIRECT) service=%s -> %s", [[service description] UTF8String] ?: "-", r ? class_getName([r class]) : "nil");
+            return r;
+        }
+    }
+    id r = o_bs_ep_lookup ? ((id(*)(id,SEL,id,id,id))o_bs_ep_lookup)(cls, c, domain, service, instance) : nil;
+    CLOG("[bs] lookup domain=%s service=%s instance=%s -> %s",
+         [[domain description] UTF8String] ?: "-", [[service description] UTF8String] ?: "-",
+         [[instance description] UTF8String] ?: "-", r ? class_getName([r class]) : "nil");
+    return r;
+}
+static void sbh_install_bs_trace(void) {
+    if (!getenv("SBHOST_BS_TRACE") && !getenv("SBHOST_EP_REAL_FB")) return;
+    dlopen("/System/Library/PrivateFrameworks/BoardServices.framework/BoardServices", RTLD_NOW | RTLD_GLOBAL);
+    Class lc = NSClassFromString(@"BSServiceConnectionListener");
+    if (lc) swizzleCls(lc, "_listenerWithManager:configuration:handler:", (IMP)h_bs_listener_mgr, &o_bs_listener_mgr);
+    Class ec = NSClassFromString(@"BSServiceConnectionEndpoint");
+    if (ec) swizzleCls(ec, "_endpointForDomain:service:instance:", (IMP)h_bs_ep_lookup, &o_bs_ep_lookup);
+    CLOG("[bs] trace installed listener=%p endpoint=%p", (__bridge void*)lc, (__bridge void*)ec);
+}
+
 // BSServiceConnectionEndpoint: never fatal — synthesize an endpoint when the real daemon owns the service
 static IMP o_endpointForDSI;
 static id h_endpointForDSI(id cls, SEL c, id domain, id service, id instance) {
@@ -3441,6 +3495,11 @@ static void sbh_strip_drag_interactions(UIView* v) {
     NSString* bundleId = sbh_icon_bundle_id(icon);
     CLOG("[guest] tap icon bundle=%s", bundleId.UTF8String ?: "(nil)");
     if (!sbh_bundle_is_sileo(bundleId)) return;
+    if (getenv("SBHOST_GUEST_INPROC")) {
+        extern void SBHGuestInProcLaunchOrResume(UIWindowScene* scene, UIWindow* homeWindow);
+        SBHGuestInProcLaunchOrResume(hv.window.windowScene, hv.window);
+        return;
+    }
     UIWindowScene* windowScene = hv.window.windowScene;
     NSString* error = nil;
     BOOL ok = [[SBHGuestHost shared] launchOrResumeInWindowScene:windowScene error:&error];
@@ -4253,6 +4312,14 @@ static void sbh_strip_drag_interactions(UIView* v) {
     self.window = w;
     [w makeKeyAndVisible];
     CLOG("[show] scene window shown %p", w);
+    if (getenv("SBHOST_GUEST_INPROC") && getenv("SBHOST_GUEST_AUTOLAUNCH")) {
+        extern void SBHGuestInProcLaunchOrResume(UIWindowScene* scene, UIWindow* homeWindow);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            CLOG("[show] inproc guest autolaunch (window=%p)", w);
+            SBHGuestInProcLaunchOrResume((UIWindowScene*)scene, w);
+            CLOG("[show] inproc guest autolaunch done");
+        });
+    }
 }
 @end
 
@@ -4270,6 +4337,12 @@ static void sbh_strip_drag_interactions(UIView* v) {
     CLOG("[show] window shown %p bounds=%.0fx%.0f", self.win, self.win.bounds.size.width, self.win.bounds.size.height);
     return YES;
 }
+// Forward lifecycle events to an in-process guest delegate (Phase 3). No-op until a guest is up.
+extern void SBHGuestUIForwardLifecycle(const char* selectorName);
+- (void)applicationDidBecomeActive:(UIApplication*)app { SBHGuestUIForwardLifecycle("applicationDidBecomeActive:"); }
+- (void)applicationWillResignActive:(UIApplication*)app { SBHGuestUIForwardLifecycle("applicationWillResignActive:"); }
+- (void)applicationDidEnterBackground:(UIApplication*)app { SBHGuestUIForwardLifecycle("applicationDidEnterBackground:"); }
+- (void)applicationWillEnterForeground:(UIApplication*)app { SBHGuestUIForwardLifecycle("applicationWillEnterForeground:"); }
 @end
 static void sbh_show_run(void) {
     UIWindow* w = [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 402, 874)];
@@ -4410,6 +4483,12 @@ static int SBHExtensionSpawnTest(void) {
 }
 
 int main(int argc, char** argv, char** envp) {
+    if (getenv("SBHOST_LOG_RESET")) {
+        const char* t = getenv("TMPDIR"); if (!t) t = "/tmp";
+        char p[512]; snprintf(p, sizeof(p), "%s/sbhost.log", t);
+        int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0) { const char* hdr = "[log] truncated by SBHOST_LOG_RESET\n"; ssize_t w = write(fd, hdr, strlen(hdr)); (void)w; close(fd); }
+    }
     // LiveContainer guest mode: run a guest app (e.g. Sileo) instead of the SpringBoard host UI.
     if (getenv("SBHOST_GUEST")) {
         extern int SBHRunGuestApp(const char *appName, const char *containerUUID, int argc, char *argv[]);
@@ -4418,7 +4497,7 @@ int main(int argc, char** argv, char** envp) {
     if (getenv("SBHOST_EXT_TEST")) return SBHExtensionSpawnTest();
     if (getenv("SBHOST_FIXBUNDLE")) sbh_fix_bundle();
     if (getenv("SBHOST_SHOW2")) { sbh_fix_bundle(); sbh_install_exc_port(); sbh_start_hb(); sbh_show2_run(); return 0; }
-    if (getenv("SBHOST_SHOW")) { CLOG("[show] entering UIApplicationMain"); sbh_install_exc_port(); sbh_start_hb(); _dyld_register_func_for_add_image(sbh_patch_springboard_image); if (getenv("SBHOST_FBSHACK")) { sbh_hook_fbs_callout(); sbh_guard_nil_arrays(); } UIApplicationMain(argc, argv, nil, @"SBHShowDelegate"); return 0; }
+    if (getenv("SBHOST_SHOW")) { CLOG("[show] entering UIApplicationMain"); sbh_install_exc_port(); sbh_start_hb(); sbh_install_bs_trace(); _dyld_register_func_for_add_image(sbh_patch_springboard_image); if (getenv("SBHOST_FBSHACK")) { sbh_hook_fbs_callout(); sbh_guard_nil_arrays(); } UIApplicationMain(argc, argv, nil, @"SBHShowDelegate"); return 0; }
     if (getenv("SBHOST_SHOW2")) { sbh_install_exc_port(); sbh_show2_run(); return 0; }
     if (getenv("SBHOST_SHOW")) {            // plain foreground app, no SBHost machinery
         CLOG("[show] entering UIApplicationMain"); WW("[show] entering UIApplicationMain\n");

@@ -53,3 +53,91 @@ Host env for the guest path: `SBHOST_SHOW=1 SBHOST_FIXBUNDLE=1 SBHOST_FAKEFS=/va
 
 Not done / limitations: compression libs in the payload are stubs (no package operations); the extension links the no-op `lc_stubs.m` guest hooks (not the full TweakLoader `UIKit+GuestHooks`); no packaging/deb work.
 
+## Session 66 — Phase 2 root cause: frontboard workspace endpoint injection
+The "BoardServices hang" is now fully explained. `GuestHost` runs a 12 s watchdog that calls
+`dump_threads_pc()` (main.m) when the scene never appears; the dump gives the whole chain:
+
+```
+SBHost  -[SBHGuestHost setUpAppPresenterOffMain]
+FrontBoard  -[FBProcessManager registerProcessForAuditToken:]
+FrontBoard  -[FBProcessManager _reallyRegisterProcessForHandle:]
+FrontBoard  -[FBProcessManager _bootstrapProcessWithHandle:synchronously:error:]
+FrontBoard  -[FBProcess bootstrapWithDelegate:] / -[FBProcess _bootstrapAndExec]
+FrontBoard  -[FBWorkspace _noteProcessBootstrapped:withHandle:assertion:outgoingEndpointPromise:]
+FrontBoard  -[FBWorkspaceDomain endpointInjectorTargetingProcess:]
+FrontBoard  -[FBWorkspaceDomain _listenerEndpoint]
+BoardServices  -[BSServiceConnectionListener endpoint] + 176
+BoardServices  +[BSServiceConnectionEndpoint _endpointForDomain:service:instance:] + 1152  <- brk #1 (assert)
+```
+
+`_endpointForDomain:service:instance:` traps on its "no endpoint found for domain/service/instance"
+assert. The lookup fails because the host's `AppInfo.plist` declares `com.apple.frontboard` in
+`BSServiceDomains` with a local mach name (`com.test.sbhost.frontboard`): that declaration is what
+lets the in-process SpringBoard replica create its own listeners (with *no* domains declared,
+`SBIconController`'s widget-metrics listener traps in
+`+[BSServiceConnectionListener _listenerWithManager:configuration:handler:]` and the app is killed
+by the `scene-create` watchdog — verified crash report `SBHost-…093634.ips`), but it also replaces
+the system domain resolution for that domain, so FrontBoard's workspace-endpoint injection can no
+longer resolve the endpoint it needs. Details that matter for anyone revisiting this:
+
+- The failing call is a *direct* (non-`objc_msgSend`) call inside BoardServices, so swizzling
+  `+[_endpointForDomain:service:instance:]` / `-[BSServiceConnectionListener endpoint]` never fires
+  (`[swzc] NO method …` — those selectors are not ObjC methods on the runtime class).
+- The trap is not delivered to the host's `EXC_MASK_BREAKPOINT` port here (no `[exc] BRK` line); the
+  thread sits at the `brk`, which is why a sampler reports `BoardServices+0x460a0` forever.
+- `SBHOST_EP_REAL_FB=1` (redirect frontboard lookups to `com.apple.frontboard.systemappservices`)
+  and `SBHOST_SKIP_RBS_REGISTER=1` were both tried on device; neither unblocks it.
+- Removing `BSServiceDomains` entirely breaks the replica (see above), so the two requirements
+  conflict inside one process.
+
+Conclusion: cross-process scene hosting is not reachable from this sideloaded host. The Phase 2
+code stays in the tree (`LiveProcess/`, `Sources/GuestHost.{h,m}`, host plist wiring) but is opt-in;
+the working path is Phase 3 below.
+
+## Session 66 — Phase 3: in-process guest UI (the working path)
+Env: `SBHOST_GUEST_INPROC=1` (plus `SBHOST_SKIP_CERT_CHECK=1` for headless runs; the icon-tap path
+sets that itself). The guest is loaded by the same `LCBootstrap` code as Phase 1; instead of jumping
+into its `main()`, `invokeAppMain` calls `SBHGuestUIDriverStart(bundle, appName)` (in
+`Sources/LC/LCGuestUI.m`), which:
+
+1. finds the guest's `UIApplicationDelegate` (`Sileo.SileoAppDelegate` by name, then an image scan
+   for classes whose image is the guest executable),
+2. builds the window from the guest's `UIMainStoryboardFile` (`Main`) — Sileo's delegate asserts the
+   storyboard's `UITabBarController` exists before it runs,
+3. attaches that window to the host's `UIWindowScene` (`UIWindowLevelNormal + 100`) and calls
+   `willFinishLaunching` → `didFinishLaunchingWithOptions` → `applicationDidFinishLaunching` →
+   `applicationDidBecomeActive` on the guest delegate,
+4. installs the home-bar overlay (`UIWindowLevelAlert + 10`): a 140×6 bar with a 44 pt touch target
+   whose `hitTest:` lets every other touch fall through to the guest. Tapping it hides the guest
+   window and re-keys the host home window; tapping the Sileo icon again just shows the guest window
+   again — the guest keeps running in-process, so its state survives,
+5. forwards the host delegate's lifecycle notifications (`didBecomeActive`, `willResignActive`,
+   `didEnterBackground`, `willEnterForeground`) to the guest delegate.
+
+Two guest/host compatibility hooks were needed (both in `LCGuestUI.m`, installed when the driver
+starts):
+- `-[UIApplication windows]` reports the guest window (then the overlay) first: Sileo's
+  `FeaturedViewController.windowCheck()` asserts
+  `UIApplication.shared.windows.first?.rootViewController as? UITabBarController` and calls
+  `fatalError("Invalid Storyboard")` otherwise; in this host the SpringBoard replica's window would
+  be first. It also keeps Sileo's theme observer from iterating the host's windows.
+- `-valueForUndefinedKey:` returns nil (logged) and `-[NSException raise]` logs its reason. Sileo's
+  tab-bar code reads `_badge` from `_UITabButton` via KVC; that private ivar no longer exists on
+  iOS 27, so the `NSUnknownKeyException` aborted the whole host (`SBHost-…101754.ips`).
+
+Device evidence (iPhone 16e, iOS 27, 24A5390f; `SBHOST_GUEST_AUTOLAUNCH=1 SBHOST_GUEST_AUTOSEQ=1`):
+`driver: found Sileo.SileoAppDelegate`, `driver: storyboard=Main root=Sileo.TabBarController`,
+`driver: applicationDidFinishLaunching ok`, `driver: guest UI up window=… root=Sileo.TabBarController`;
+the autosequence then captures `seq1_guest.png` (real Sileo Featured tab, fullscreen),
+`seq2_home.png` (SpringBoard replica home after tapping the overlay) and `seq3_resume.png` (Sileo
+back with its state intact), and the host process stays alive (`kvc-guard: _UITabButton
+-valueForUndefinedKey:_badge -> nil` is the only KVC complaint).
+
+Known limitations of this path: the guest runs inside the host process, so it shares `UIApplication`
+and `Bundle.main` (the host swaps the main bundle to the guest, as in Phase 1), it cannot be
+backgrounded by the system while hidden, and package installs still cannot work (no dpkg/root;
+Sileo itself reports "パッケージを利用できません" / Installation Error, which is its normal
+behaviour on a non-jailbroken device). The appex path in `GuestHost.m` remains for reference.
+
+
+

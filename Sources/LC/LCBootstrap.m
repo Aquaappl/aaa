@@ -33,6 +33,10 @@ bool isLiveProcess = false;
 bool isSharedBundle = false;
 bool isSideStore = false;
 bool sideStoreExist = false;
+// SBHost Phase 3: when true, invokeAppMain() drives the guest's UI in-process instead of calling
+// the guest's main() (see LCGuestUI.m).
+bool g_sbhInProcUIDriver = false;
+static int SBHRunGuestAppInternal(const char *appName, const char *containerUUID, int argc, char *argv[], bool inProcUI);
 
 @implementation NSUserDefaults(LiveContainer)
 + (instancetype)lcUserDefaults {
@@ -646,6 +650,16 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
 
     // Go!
     NSLog(@"[LCBootstrap] jumping to main %p", appMain);
+    if (g_sbhInProcUIDriver) {
+        // SBHost Phase 3: instead of running the guest's UIApplicationMain (which would take over
+        // the whole process), drive the guest's UIApplicationDelegate inside the host's own app.
+        // The driver lives in LCGuestUI.m, which is only linked into the host app (the appex has
+        // no UIApplication), so resolve it dynamically.
+        int (*driverStart)(NSBundle *, NSString *) = (int (*)(NSBundle *, NSString *))dlsym(RTLD_DEFAULT, "SBHGuestUIDriverStart");
+        if (!driverStart) return @"guest UI driver is not linked into this binary";
+        int rc = driverStart(appBundle, selectedApp);
+        return [NSString stringWithFormat:@"guest UI driver returned %d", rc];
+    }
     int ret;
     if(!is32bit) {
         argv[0] = (char *)appExecPath;
@@ -942,7 +956,21 @@ static void SBHScheduleGuestUIProbe(void) {
 }
 
 int SBHRunGuestApp(const char *appName, const char *containerUUID, int argc, char *argv[]) {
+    return SBHRunGuestAppInternal(appName, containerUUID, argc, argv, false);
+}
+
+// Same as SBHRunGuestApp, but the guest's UI is driven inside this (host) process instead of
+// running the guest's UIApplicationMain. Returns 0 when the driver returned (guest UI is up).
+int SBHRunGuestAppUI(const char *appName, const char *containerUUID, int argc, char *argv[]) {
+    // The in-process path is entered from the running host (icon tap), where no certificate
+    // password/JIT set-up exists; the guest is already signed by this app's certificate.
+    setenv("SBHOST_SKIP_CERT_CHECK", "1", 0);
+    return SBHRunGuestAppInternal(appName, containerUUID, argc, argv, true);
+}
+
+static int SBHRunGuestAppInternal(const char *appName, const char *containerUUID, int argc, char *argv[], bool inProcUI) {
     @autoreleasepool {
+        g_sbhInProcUIDriver = inProcUI;
         lcUserDefaults = [NSUserDefaults standardUserDefaults];
         lcMainBundle = [NSBundle mainBundle];
         isLiveProcess = false;
