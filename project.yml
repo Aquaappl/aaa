@@ -22,6 +22,9 @@ targets:
       - path: Resources/SileoPayload
         type: folder
         buildPhase: resources
+      - path: Resources/ProcursusBootstrap
+        type: folder
+        buildPhase: resources
     dependencies:
       - target: LiveProcess
         embed: true

@@ -2,3 +2,4 @@ recovery/
 build/
 *.xcuserstate
 xcuserdata/
+Resources/ProcursusBootstrap/

@@ -24,6 +24,11 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import "Tweaks.h"
+#import "fishhook.h"
+#include <spawn.h>
+#include <sys/stat.h>
+#include <dlfcn.h>
+#include "../litehook/src/litehook.h"
 
 #define GUI_LOG(...) SBHGuestLogf(__VA_ARGS__)
 
@@ -53,6 +58,7 @@ static void SBHHideAppSwitcher(void);
 static void SBHShowLaunchPlaceholder(UIWindowScene *scene, UIImage *icon, NSString *name);
 static void SBHHideLaunchPlaceholder(void);
 static void SBHPreparePlaceholderWindow(void);
+static void SBHInstallSpawnHook(void);
 static void SBHPrepareSwitcherWindow(void);
 static UIImage *SBHRenderIconImage(UIView *iconView);
 static void SBHGuestUIShow(UIWindowScene *scene);
@@ -159,7 +165,7 @@ static void SBHPrepareSwitcherWindow(void) {
     w.backgroundColor = [UIColor clearColor];
     UIViewController *vc = [UIViewController new];
     vc.view = [[UIView alloc] initWithFrame:w.bounds];
-    vc.view.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.72];
+    vc.view.backgroundColor = [UIColor clearColor];   // the sheet brings its own dimming
     w.rootViewController = vc;
     w.hidden = YES;
     g_switcherWindow = w;
@@ -505,6 +511,7 @@ int SBHGuestUIDriverStart(NSBundle *appBundle, NSString *appName) {
             GUI_LOG("driver: launch callback threw %s", e.reason.UTF8String);
         }
 
+        SBHInstallSpawnHook();
         SBHInstallOverlay(scene);
         SBHHideLaunchPlaceholder();
         SBHAnimateGuestIn(scene, g_launchIconView);
@@ -696,96 +703,177 @@ static void SBHHideLaunchPlaceholder(void) {
     GUI_LOG("placeholder: hidden");
 }
 
+// A sheet with a list of the running apps (the user asked for a list, not cards).
+@interface SBHAppListViewController : UIViewController <UITableViewDataSource, UITableViewDelegate>
+@end
+
+@implementation SBHAppListViewController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"実行中のアプリ";
+    self.view.backgroundColor = [UIColor systemBackgroundColor];
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+                                                                                           target:self action:@selector(done)];
+    UITableView *tv = [[UITableView alloc] initWithFrame:self.view.bounds style:UITableViewStyleInsetGrouped];
+    tv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    tv.dataSource = self;
+    tv.delegate = self;
+    tv.rowHeight = 68.0;
+    [self.view addSubview:tv];
+}
+- (void)done { [self dismissViewControllerAnimated:YES completion:nil]; }
+
+- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)section {
+    return g_guestWindow ? 1 : 0;
+}
+- (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    static NSString *ident = @"guest";
+    UITableViewCell *cell = [tv dequeueReusableCellWithIdentifier:ident];
+    if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:ident];
+    cell.imageView.image = g_guestIconImage;
+    if (!cell.imageView.image) {
+        cell.imageView.image = [UIImage systemImageNamed:@"app.fill"];
+    }
+    cell.imageView.layer.cornerRadius = 12.0;
+    cell.imageView.layer.cornerCurve = kCACornerCurveContinuous;
+    cell.imageView.clipsToBounds = YES;
+    cell.textLabel.text = g_guestDisplayName;
+    cell.detailTextLabel.text = g_guestBackgrounded ? @"バックグラウンド" : @"実行中";
+    cell.detailTextLabel.textColor = g_guestBackgrounded ? [UIColor secondaryLabelColor] : [UIColor systemGreenColor];
+    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    return cell;
+}
+- (NSString *)tableView:(UITableView *)tv titleForHeaderInSection:(NSInteger)section {
+    return @"タップで切り替え / 左スワイプでバックグラウンドへ";
+}
+- (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tv deselectRowAtIndexPath:indexPath animated:YES];
+    [SBHAppSwitcherTarget selectCard:nil];
+}
+- (UISwipeActionsConfiguration *)tableView:(UITableView *)tv trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UIContextualAction *close = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleDestructive
+                                                                        title:@"バックグラウンド"
+                                                                      handler:^(UIContextualAction *action, UIView *src, void (^completion)(BOOL)) {
+        [SBHAppSwitcherTarget closeCard:nil];
+        completion(YES);
+    }];
+    return [UISwipeActionsConfiguration configurationWithActions:@[close]];
+}
+@end
+
 static void SBHGuestUIShowAppSwitcher(void) {
     SBHPrepareSwitcherWindow();
-    if (!g_switcherWindow || !g_switcherContent) return;
-    if (!g_switcherWindow.hidden) return;   // already on screen
+    UIWindow *w = g_switcherWindow;
+    if (!w || !w.rootViewController) return;
+    if (w.rootViewController.presentedViewController) return;   // already showing
+    w.hidden = NO;
+    w.alpha = 1.0;
 
-    for (UIView *v in [g_switcherContent.subviews copy]) [v removeFromSuperview];
-    CGSize screen = [UIScreen mainScreen].bounds.size;
-    BOOL debugColors = getenv("SBHOST_SWITCHER_DEBUG") != NULL;
-    g_switcherContent.backgroundColor = debugColors ? [UIColor colorWithRed:0.1 green:0.25 blue:0.95 alpha:0.6]
-                                                    : [UIColor colorWithWhite:0.0 alpha:0.72];
-
-    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(0, 64.0, screen.width, 28.0)];
-    title.text = @"実行中のアプリ";
-    title.textAlignment = NSTextAlignmentCenter;
-    title.textColor = debugColors ? [UIColor redColor] : [UIColor whiteColor];
-    title.font = [UIFont systemFontOfSize:19.0 weight:UIFontWeightSemibold];
-    [g_switcherContent addSubview:title];
-
-    UILabel *hint = [[UILabel alloc] initWithFrame:CGRectMake(0, 96.0, screen.width, 20.0)];
-    hint.text = @"カードをタップで切り替え / × でバックグラウンドへ";
-    hint.textAlignment = NSTextAlignmentCenter;
-    hint.textColor = [UIColor colorWithWhite:1.0 alpha:0.55];
-    hint.font = [UIFont systemFontOfSize:12.5];
-    [g_switcherContent addSubview:hint];
-
-    if (g_guestWindow) {
-        CGFloat cardW = 220.0, cardH = 300.0;
-        UIView *card = [[UIView alloc] initWithFrame:CGRectMake((screen.width - cardW) / 2.0, 160.0, cardW, cardH)];
-        card.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.12];
-        card.layer.cornerRadius = 22.0;
-        card.layer.cornerCurve = kCACornerCurveContinuous;
-        card.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.25].CGColor;
-        card.layer.borderWidth = 1.0;
-        [g_switcherContent addSubview:card];
-
-        UIImageView *iv = [[UIImageView alloc] initWithImage:g_guestIconImage];
-        iv.frame = CGRectMake((cardW - 104.0) / 2.0, 34.0, 104.0, 104.0);
-        iv.contentMode = UIViewContentModeScaleAspectFit;
-        iv.layer.cornerRadius = 23.0;
-        iv.layer.cornerCurve = kCACornerCurveContinuous;
-        iv.clipsToBounds = YES;
-        if (!g_guestIconImage) iv.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.2];
-        [card addSubview:iv];
-
-        UILabel *name = [[UILabel alloc] initWithFrame:CGRectMake(0, 152.0, cardW, 26.0)];
-        name.text = g_guestDisplayName;
-        name.textAlignment = NSTextAlignmentCenter;
-        name.textColor = [UIColor whiteColor];
-        name.font = [UIFont systemFontOfSize:19.0 weight:UIFontWeightSemibold];
-        [card addSubview:name];
-
-        UILabel *state = [[UILabel alloc] initWithFrame:CGRectMake(0, 180.0, cardW, 20.0)];
-        state.text = g_guestBackgrounded ? @"バックグラウンド" : @"実行中";
-        state.textAlignment = NSTextAlignmentCenter;
-        state.textColor = g_guestBackgrounded ? [UIColor colorWithWhite:1.0 alpha:0.6]
-                                              : [UIColor colorWithRed:0.4 green:0.85 blue:0.5 alpha:1.0];
-        state.font = [UIFont systemFontOfSize:13.0];
-        [card addSubview:state];
-
-        UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
-        close.frame = CGRectMake(cardW - 40.0, 8.0, 32.0, 32.0);
-        [close setTitle:@"×" forState:UIControlStateNormal];
-        [close setTitleColor:[UIColor colorWithWhite:1.0 alpha:0.8] forState:UIControlStateNormal];
-        close.titleLabel.font = [UIFont systemFontOfSize:20.0 weight:UIFontWeightMedium];
-        [close addTarget:[SBHAppSwitcherTarget class] action:@selector(closeCard:) forControlEvents:UIControlEventTouchUpInside];
-        [card addSubview:close];
-
-        [card addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:[SBHAppSwitcherTarget class] action:@selector(selectCard:)]];
-    } else {
-        UILabel *empty = [[UILabel alloc] initWithFrame:CGRectMake(0, 200.0, screen.width, 24.0)];
-        empty.text = @"実行中のアプリはありません";
-        empty.textAlignment = NSTextAlignmentCenter;
-        empty.textColor = [UIColor colorWithWhite:1.0 alpha:0.7];
-        empty.font = [UIFont systemFontOfSize:15.0];
-        [g_switcherContent addSubview:empty];
+    SBHAppListViewController *list = [SBHAppListViewController new];
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:list];
+    nav.modalPresentationStyle = UIModalPresentationPageSheet;
+    if (@available(iOS 15.0, *)) {
+        UISheetPresentationController *sheet = nav.sheetPresentationController;
+        if (sheet) {
+            sheet.detents = @[UISheetPresentationControllerDetent.mediumDetent, UISheetPresentationControllerDetent.largeDetent];
+            sheet.prefersGrabberVisible = YES;
+            sheet.preferredCornerRadius = 26.0;
+        }
     }
-
-    UITapGestureRecognizer *bgTap = [[UITapGestureRecognizer alloc] initWithTarget:[SBHAppSwitcherTarget class] action:@selector(dismissSwitcher:)];
-    [g_switcherContent addGestureRecognizer:bgTap];
-
-    g_switcherWindow.alpha = 1.0;
-    g_switcherWindow.hidden = NO;
-    GUI_LOG("switcher: shown (guest=%d backgrounded=%d) subviews=%lu", g_guestWindow != nil, (int)g_guestBackgrounded,
-            (unsigned long)g_switcherContent.subviews.count);
+    [w.rootViewController presentViewController:nav animated:YES completion:nil];
+    GUI_LOG("switcher: sheet presented (guest=%d backgrounded=%d)", g_guestWindow != nil, (int)g_guestBackgrounded);
 }
 
 static void SBHHideAppSwitcher(void) {
-    if (!g_switcherWindow || g_switcherWindow.hidden) return;
-    g_switcherWindow.hidden = YES;
+    if (!g_switcherWindow) return;
+    UIViewController *host = g_switcherWindow.rootViewController;
+    if (host.presentedViewController) {
+        [host dismissViewControllerAnimated:YES completion:^{ g_switcherWindow.hidden = YES; }];
+    } else {
+        g_switcherWindow.hidden = YES;
+    }
     GUI_LOG("switcher: hidden");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Procursus bootstrap support
+//
+// The bootstrap is deployed into the fakefs at <container>/Documents/fakefs/var/jb (the host maps
+// /var/jb there for file APIs), and Sileo only sees it as a rootless bootstrap when
+// /var/jb/.procursus_strapped exists - which the fakefs provides. Sileo then spawns its tools as
+// /var/jb/usr/bin/dpkg etc. through posix_spawn, which the fakefs cannot intercept (a child process
+// has no access to our hooks), so posix_spawn is rewritten here:
+//   * /var/jb/<x> -> <fakefs root>/var/jb/<x>
+//   * DPKG_ADMINDIR and PATH are pointed at the mapped prefix
+//   * the "run as root" persona attributes are dropped (a sandboxed app cannot take uid 0; the
+//     tools then run as the app user inside the container).
+// ---------------------------------------------------------------------------------------------
+extern const char *SBHFakefsRoot(void);
+
+static int (*o_posix_spawn)(pid_t *, const char *, const posix_spawn_file_actions_t *,
+                            const posix_spawnattr_t *, char *const[], char *const[]);
+
+static int h_posix_spawn(pid_t *pid, const char *path, const posix_spawn_file_actions_t *fileActions,
+                         const posix_spawnattr_t *attr, char *const argv[], char *const envp[]) {
+    const char *root = SBHFakefsRoot();
+    char mapped[1024];
+    const char *usePath = path;
+    if (root && root[0] && path && strncmp(path, "/var/jb/", 8) == 0) {
+        snprintf(mapped, sizeof(mapped), "%s%s", root, path);
+        struct stat st;
+        if (stat(mapped, &st) == 0) usePath = mapped;
+    }
+
+    char prefix[1024];
+    snprintf(prefix, sizeof(prefix), "%s/var/jb", root ? root : "");
+    char pathVar[1400], adminVar[1200];
+    snprintf(pathVar, sizeof(pathVar), "PATH=%s/usr/bin:%s/usr/sbin:%s/bin:%s/usr/local/bin", prefix, prefix, prefix, prefix);
+    snprintf(adminVar, sizeof(adminVar), "DPKG_ADMINDIR=%s/Library/dpkg", prefix);
+
+    int n = 0;
+    while (envp && envp[n]) n++;
+    char **newEnv = calloc((size_t)n + 3, sizeof(char *));
+    int k = 0;
+    for (int i = 0; i < n; i++) {
+        if (strncmp(envp[i], "PATH=", 5) == 0) continue;
+        if (strncmp(envp[i], "DPKG_ADMINDIR=", 14) == 0) continue;
+        newEnv[k++] = envp[i];
+    }
+    newEnv[k++] = pathVar;
+    newEnv[k++] = adminVar;
+    newEnv[k] = NULL;
+
+    posix_spawnattr_t fresh;
+    posix_spawnattr_init(&fresh);
+    errno = 0;
+    int status = o_posix_spawn ? o_posix_spawn(pid, usePath, fileActions, &fresh, argv, newEnv) : -1;
+    int savedErrno = errno;
+    GUI_LOG("spawn: %s -> %s status=%d errno=%d(%s) pid=%d", path ?: "-", usePath, status, savedErrno,
+            strerror(savedErrno), pid ? *pid : -1);
+    free(newEnv);
+    return status;
+}
+
+extern void *SBHSym(const char *name);
+extern void litehook_rebind_symbol(const mach_header_u *targetHeader, void *replacee, void *replacement,
+                                   bool (*exceptionFilter)(const mach_header_u *header));
+
+static void SBHInstallSpawnHook(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        // fishhook cannot rebind chained-fixup binaries (it returned 0 here), so use litehook, the
+        // same mechanism the host already uses for other symbols.
+        // The original must come from dlsym (litehook only rewrites symbol *references*, so dlsym
+        // still returns the real implementation); SBHSym() returned NULL here.
+        o_posix_spawn = (int (*)(pid_t *, const char *, const posix_spawn_file_actions_t *,
+                                 const posix_spawnattr_t *, char *const[], char *const[]))dlsym(RTLD_DEFAULT, "posix_spawn");
+        if (!o_posix_spawn || (void *)o_posix_spawn == (void *)h_posix_spawn) {
+            o_posix_spawn = (int (*)(pid_t *, const char *, const posix_spawn_file_actions_t *,
+                                     const posix_spawnattr_t *, char *const[], char *const[]))SBHSym("posix_spawn");
+        }
+        litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)posix_spawn, (void *)h_posix_spawn, NULL);
+        GUI_LOG("spawn hook: orig=%p fakefsRoot=%s", o_posix_spawn, SBHFakefsRoot() ?: "-");
+    });
 }
 
 // ---------------------------------------------------------------------------------------------

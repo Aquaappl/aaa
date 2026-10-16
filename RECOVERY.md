@@ -205,3 +205,41 @@ Home-bar overlay:
 - `SBHOST_BAR_DEBUG=1` tints that strip red; `SBHOST_ICON_DEBUG=1` tints each icon's hit rect;
   `SBHOST_TAP_AT="x,y"` runs the tap path at a point without a device tap; `SBHOST_DUMP_ICONVIEWS=1`
   logs every icon view (frame, bundle id, hit view, whether it is under the gesture view).
+
+## Session 68 — app switcher sheet + Procursus bootstrap
+### App switcher (home bar double-tap)
+The bar (single tap = home) now also opens an app switcher on double tap: a
+`UISheetPresentationController` sheet (medium/large detents) containing a table list of the running
+guest(s) — icon, name, state ("実行中"/"バックグラウンド"), tap to bring it forward, swipe to send it
+to the background, Done to dismiss. The bar/switcher windows are created when the home is built and
+only shown later, because windows created long after launch never render in this host.
+
+### Procursus bootstrap
+Goal: make Sileo see a real Procursus (rootless) bootstrap and use its tools.
+- The bootstrap (`https://apt.procurs.us/bootstraps/1900/bootstrap-iphoneos-arm64.tar.zst`, 19.8MB →
+  111MB) is deployed **inside the app bundle** as `Resources/ProcursusBootstrap` (git-ignored) and
+  linked into the fakefs at `<container>/Documents/fakefs/var/jb` on launch. It cannot live only in
+  the data container: devicectl reinstalls recreate that container, which silently lost it.
+  Absolute `/var/jb` symlinks were rewritten to relative ones and symlinks dereferenced for the
+  upload (devicectl refuses `..` in link targets).
+- Detection markers: `.procursus_strapped` (rootless) and `.installed_dopamine` (Procursus
+  bootstrap) — Sileo checks both with `URL(...).exists` before it will use `/var/jb` paths.
+- Fixes needed for the fakefs to work at all (both silent before):
+  1. `sbh_fakefs_init` is a constructor and ran before main() applied the default `SBHOST_FAKEFS`,
+     so the prefix list was empty (`prefixes=0`). It is now called again after the env is final.
+  2. The mapping check used `r_fstatat`, which never resolves on this OS (`real fstatat = 0x0`), so
+     `sbh_fake` always fell back to the real path. It now probes with the dlsym-resolved `stat`.
+- The `__interpose` table in main.m is not applied by dyld for the main executable, so the common C
+  file APIs (`stat`, `lstat`, `access`, `fopen`, `open`, `openat`, `unlink`, `mkdir`, `opendir`,
+  `readlink`) are now rebound explicitly with **litehook** (fishhook cannot handle chained fixups and
+  returned 0). `-[NSURL checkResourceIsReachableAndReturnError:]` is swizzled too.
+- Sileo spawns its tools through `posix_spawn`; that call is intercepted with litehook and rewritten:
+  `/var/jb/<x>` → `<fakefs>/var/jb/<x>`, `DPKG_ADMINDIR`/`PATH` pointed at the mapped prefix, and the
+  "run as root" persona attributes dropped (a sandboxed app cannot take uid 0).
+- **Result / hard blocker**: with the fixes above Sileo *does* detect the bootstrap (the log shows
+  `[fs] map /var/jb/.installed_dopamine` and `/var/jb/.procursus_strapped`), but every spawned tool
+  fails with **`status=1` (EPERM)** — the iOS sandbox does not allow a sideloaded app to execute
+  other binaries. `rm/mkdir/chown/chmod/dpkg/apt` therefore cannot run, so package installation does
+  not work. Running the tools in-process (dylib-ifying `dpkg` and calling its `main()`, the same
+  trick used for Sileo itself) is the only remaining route; maintainer scripts that need `/bin/sh`
+  would still fail. This is documented as a sandbox limitation, not a missing feature.

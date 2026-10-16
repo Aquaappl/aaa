@@ -2474,6 +2474,12 @@ static int sbh_load_tweaks(void) {
 #include <sys/mount.h>
 
 static char  g_fakefs_root[512];
+// Resolved in sbh_fakefs_rebind_c(); used by sbh_fake to test whether a mapped path exists. The
+// __interpose originals (r_fstatat) never resolve on this OS, which silently disabled the mapping.
+static int (*g_fakefs_real_stat)(const char*, struct stat*);
+// Exposed to the guest side (LCGuestUI.m): the real directory the fakefs maps into, e.g.
+// <app container>/Documents/fakefs. `/var/jb/...` becomes <root>/var/jb/... for spawned tools.
+const char *SBHFakefsRoot(void) { return g_fakefs_root; }
 static char  g_fakefs_prefixes[16][256];
 static int   g_fakefs_n = 0;
 
@@ -2494,7 +2500,20 @@ static const char* sbh_fake(const char* path, char* buf, size_t n) {
         if (L && strncmp(path, g_fakefs_prefixes[i], L) == 0) {
             snprintf(buf, n, "%s%s", g_fakefs_root, path);
             struct stat st;
-            if (r_fstatat && r_fstatat(AT_FDCWD, buf, &st, 0) == 0) return buf;
+            int probe = -1;
+            if (g_fakefs_real_stat) probe = g_fakefs_real_stat(buf, &st);
+            else if (r_fstatat) probe = r_fstatat(AT_FDCWD, buf, &st, 0);
+            if (probe == 0) {
+                if (strstr(path, "jb") || strstr(path, "procursus") || strstr(path, "dopamine")) {
+                    static int nlog = 0;
+                    if (nlog < 40) { nlog++; CLOG("[fs] map %s -> %s", path, buf); }
+                }
+                return buf;
+            }
+            if (strstr(path, "procursus") || strstr(path, "dopamine")) {
+                static int nlog2 = 0;
+                if (nlog2 < 20) { nlog2++; CLOG("[fs] MISS %s (looked for %s)", path, buf); }
+            }
             return path;                 // not present in the fake tree -> use the real one
         }
     }
@@ -2554,6 +2573,114 @@ static int sbh_fs_renameat(int a, const char* o, int b2, const char* nn) {
 }
 
 
+
+// ============ bundled Procursus bootstrap =====================================================
+// The app data container is recreated on every install, so the bootstrap ships inside the app
+// bundle and is linked into the fakefs as <fakefs>/var/jb on first launch.
+static void sbh_link_bundled_bootstrap(void) {
+    if (!g_fakefs_n) return;
+    NSString *src = [[[NSBundle mainBundle] bundlePath] stringByAppendingPathComponent:@"ProcursusBootstrap"];
+    NSString *dst = [NSString stringWithFormat:@"%s/var/jb", g_fakefs_root];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (![fm fileExistsAtPath:src]) { CLOG("[fs] no bundled bootstrap at %s", src.UTF8String); return; }
+    if ([fm fileExistsAtPath:dst]) { CLOG("[fs] bootstrap already present at %s", dst.UTF8String); return; }
+    [fm createDirectoryAtPath:[NSString stringWithFormat:@"%s/var", g_fakefs_root] withIntermediateDirectories:YES attributes:nil error:nil];
+    NSError *e = nil;
+    BOOL linked = [fm createSymbolicLinkAtPath:dst withDestinationPath:src error:&e];
+    if (!linked) {
+        CLOG("[fs] symlink failed (%s); copying", e.localizedDescription.UTF8String ?: "-");
+        e = nil;
+        [fm copyItemAtPath:src toPath:dst error:&e];
+    }
+    CLOG("[fs] bootstrap linked=%d dst=%s src=%s err=%s", (int)linked, dst.UTF8String, src.UTF8String,
+         e.localizedDescription.UTF8String ?: "-");
+}
+
+// ============ fakefs C API rebinding (litehook) ===============================================
+// The __interpose table above is not applied by dyld for the main executable, so the common C file
+// APIs are rebound explicitly. This is what makes /var/jb (and the SpringBoard prefixes) resolve for
+// Swift/Foundation code that talks to stat()/access()/fopen() directly.
+#include "litehook/src/litehook.h"
+
+static int (*o_stat)(const char*, struct stat*);
+static int (*o_lstat)(const char*, struct stat*);
+static int (*o_access)(const char*, int);
+static FILE* (*o_fopen)(const char*, const char*);
+static int (*o_open)(const char*, int, ...);
+static int (*o_openat)(int, const char*, int, ...);
+static int (*o_unlink)(const char*);
+static int (*o_mkdir)(const char*, mode_t);
+static DIR* (*o_opendir)(const char*);
+static ssize_t (*o_readlink)(const char*, char*, size_t);
+
+static int h_stat(const char* p, struct stat* st) {
+    char b[1024]; const char* q = sbh_fake(p, b, sizeof(b));
+    return o_stat ? o_stat(q, st) : (errno = ENOSYS, -1);
+}
+static int h_lstat(const char* p, struct stat* st) {
+    char b[1024]; const char* q = sbh_fake(p, b, sizeof(b));
+    return o_lstat ? o_lstat(q, st) : (errno = ENOSYS, -1);
+}
+static int h_access(const char* p, int m) {
+    char b[1024]; const char* q = sbh_fake(p, b, sizeof(b));
+    return o_access ? o_access(q, m) : (errno = ENOSYS, -1);
+}
+static FILE* h_fopen(const char* p, const char* mode) {
+    char b[1024]; const char* q = sbh_fake(p, b, sizeof(b));
+    return o_fopen ? o_fopen(q, mode) : NULL;
+}
+static int h_open(const char* p, int flags, ...) {
+    mode_t m = 0; if (flags & O_CREAT) { va_list a; va_start(a, flags); m = va_arg(a, int); va_end(a); }
+    char b[1024]; const char* q = sbh_fake(p, b, sizeof(b));
+    return o_open ? o_open(q, flags, m) : (errno = ENOSYS, -1);
+}
+static int h_openat(int fd, const char* p, int flags, ...) {
+    mode_t m = 0; if (flags & O_CREAT) { va_list a; va_start(a, flags); m = va_arg(a, int); va_end(a); }
+    char b[1024]; const char* q = sbh_fake(p, b, sizeof(b));
+    return o_openat ? o_openat(fd, q, flags, m) : (errno = ENOSYS, -1);
+}
+static int h_unlink(const char* p) {
+    char b[1024]; const char* q = sbh_fake(p, b, sizeof(b));
+    return o_unlink ? o_unlink(q) : (errno = ENOSYS, -1);
+}
+static int h_mkdir(const char* p, mode_t m) {
+    char b[1024]; const char* q = sbh_fake(p, b, sizeof(b));
+    return o_mkdir ? o_mkdir(q, m) : (errno = ENOSYS, -1);
+}
+static DIR* h_opendir(const char* p) {
+    char b[1024]; const char* q = sbh_fake(p, b, sizeof(b));
+    return o_opendir ? o_opendir(q) : NULL;
+}
+static ssize_t h_readlink(const char* p, char* out, size_t n) {
+    char b[1024]; const char* q = sbh_fake(p, b, sizeof(b));
+    return o_readlink ? o_readlink(q, out, n) : (errno = ENOSYS, -1);
+}
+
+static void sbh_fakefs_rebind_c(void) {
+    if (!g_fakefs_n) return;
+    o_stat = dlsym(RTLD_DEFAULT, "stat");
+    g_fakefs_real_stat = o_stat;
+    o_lstat = dlsym(RTLD_DEFAULT, "lstat");
+    o_access = dlsym(RTLD_DEFAULT, "access");
+    o_fopen = dlsym(RTLD_DEFAULT, "fopen");
+    o_open = dlsym(RTLD_DEFAULT, "open");
+    o_openat = dlsym(RTLD_DEFAULT, "openat");
+    o_unlink = dlsym(RTLD_DEFAULT, "unlink");
+    o_mkdir = dlsym(RTLD_DEFAULT, "mkdir");
+    o_opendir = dlsym(RTLD_DEFAULT, "opendir");
+    o_readlink = dlsym(RTLD_DEFAULT, "readlink");
+    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)stat, (void *)h_stat, NULL);
+    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)lstat, (void *)h_lstat, NULL);
+    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)access, (void *)h_access, NULL);
+    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)fopen, (void *)h_fopen, NULL);
+    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)open, (void *)h_open, NULL);
+    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)openat, (void *)h_openat, NULL);
+    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)unlink, (void *)h_unlink, NULL);
+    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)mkdir, (void *)h_mkdir, NULL);
+    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)opendir, (void *)h_opendir, NULL);
+    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)readlink, (void *)h_readlink, NULL);
+    CLOG("[fs] C rebinds installed (stat=%p access=%p fopen=%p open=%p)", o_stat, o_access, o_fopen, o_open);
+}
 
 // ============ resolve the ORIGINAL address of a symbol (interpose gives no other way) =========
 // Parses the dyld export trie of the image that defines the symbol. Works for shared-cache images.
@@ -2664,6 +2791,9 @@ static void* sbh_sym(const char* n) {
     return p;
 }
 
+// Exposed to the guest side (LCGuestUI.m) so it can resolve real implementations too.
+void *SBHSym(const char *name) { return sbh_sym(name); }
+
 static void sbh_fakefs_init(void) __attribute__((constructor));
 static void sbh_fakefs_init(void) {
     const char* pre = getenv("SBHOST_FAKEFS");
@@ -2674,10 +2804,17 @@ static void sbh_fakefs_init(void) {
         char tmp[512]; snprintf(tmp, sizeof(tmp), "%s", pre);
         for (char* t = strtok(tmp, ","); t && g_fakefs_n < 16; t = strtok(NULL, ","))
             snprintf(g_fakefs_prefixes[g_fakefs_n++], 256, "%s", t);
-        int hasApplicationsPrefix = 0;
-        for (int i = 0; i < g_fakefs_n; i++) if (!strcmp(g_fakefs_prefixes[i], "/Applications")) hasApplicationsPrefix = 1;
+        int hasApplicationsPrefix = 0, hasJB = 0;
+        for (int i = 0; i < g_fakefs_n; i++) {
+            if (!strcmp(g_fakefs_prefixes[i], "/Applications")) hasApplicationsPrefix = 1;
+            if (!strcmp(g_fakefs_prefixes[i], "/var/jb")) hasJB = 1;
+        }
         if (!hasApplicationsPrefix && g_fakefs_n < 16)
             snprintf(g_fakefs_prefixes[g_fakefs_n++], 256, "/Applications");
+        // The Procursus bootstrap always lives in the fakefs (deployed by hand); map it regardless of
+        // how the host was launched so Sileo's rootless detection sees it.
+        if (!hasJB && g_fakefs_n < 16)
+            snprintf(g_fakefs_prefixes[g_fakefs_n++], 256, "/var/jb");
     }
     r_openat      = sbh_sym("openat");
     r_faccessat   = sbh_sym("faccessat");
@@ -2690,6 +2827,7 @@ static void sbh_fakefs_init(void) {
     r_renameat    = sbh_sym("renameat");
     CLOG("[fs] fakefs root=%s prefixes=%d", g_fakefs_root, g_fakefs_n);
     for (int i = 0; i < g_fakefs_n; i++) CLOG("[fs]   prefix %s", g_fakefs_prefixes[i]);
+    sbh_fakefs_rebind_c();
 }
 
 
@@ -2752,6 +2890,17 @@ static id h_dict_file(id s, SEL c, NSString* path) {
 static id h_arr_file(id s, SEL c, NSString* path) {
     return ((id(*)(id,SEL,NSString*))o_arr_file)(s, c, sbh_map_path(path)); }
 
+static BOOL h_url_reachable(NSURL* self, SEL _cmd, NSError** err) {
+    const char* p = self.fileSystemRepresentation;
+    if (!p) return NO;
+    char b[1024];
+    const char* q = sbh_fake(p, b, sizeof(b));
+    struct stat st;
+    if (stat(q, &st) == 0) return YES;
+    if (err) *err = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileNoSuchFileError userInfo:nil];
+    return NO;
+}
+
 static void sbh_fakefs_objc_init(void) {
     if (!g_fakefs_n) return;
     Class fm = [NSFileManager class];
@@ -2767,6 +2916,7 @@ static void sbh_fakefs_objc_init(void) {
     swizzleCls([NSData class],        "dataWithContentsOfFile:options:error:",   (IMP)h_data_file_opt, &o_data_file_opt);
     swizzleCls([NSDictionary class],  "dictionaryWithContentsOfFile:",           (IMP)h_dict_file,     &o_dict_file);
     swizzleCls([NSArray class],       "arrayWithContentsOfFile:",                (IMP)h_arr_file,      &o_arr_file);
+    swizzle([NSURL class], "checkResourceIsReachableAndReturnError:", (IMP)h_url_reachable, NULL);
     CLOG("[fx] objc fakefs installed");
 }
 
@@ -4689,10 +4839,17 @@ int main(int argc, char** argv, char** envp) {
         if (!any) {
             setenv("SBHOST_SHOW", "1", 0);
             setenv("SBHOST_FIXBUNDLE", "1", 0);
-            setenv("SBHOST_FAKEFS", "/var/mobile/Library/SpringBoard,/Applications", 0);
+            setenv("SBHOST_FAKEFS", "/var/mobile/Library/SpringBoard,/Applications,/var/jb", 0);
             setenv("SBHOST_SBHOME", "1", 0);
             setenv("SBHOST_NATIVE_ICON_CONTROLLER", "1", 0);
         }
+    }
+    // The fakefs constructor ran before this point, so it may have seen no SBHOST_FAKEFS. Re-init
+    // now that the env is final (also resolves the real symbols, which fail very early).
+    if (getenv("SBHOST_FAKEFS")) {
+        sbh_fakefs_init();
+        sbh_fakefs_objc_init();
+        sbh_link_bundled_bootstrap();
     }
     // LiveContainer guest mode: run a guest app (e.g. Sileo) instead of the SpringBoard host UI.
     if (getenv("SBHOST_GUEST")) {
