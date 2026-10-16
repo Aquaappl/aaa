@@ -3495,7 +3495,9 @@ static void sbh_strip_drag_interactions(UIView* v) {
     NSString* bundleId = sbh_icon_bundle_id(icon);
     CLOG("[guest] tap icon bundle=%s", bundleId.UTF8String ?: "(nil)");
     if (!sbh_bundle_is_sileo(bundleId)) return;
-    if (getenv("SBHOST_GUEST_INPROC")) {
+    // Phase 3 (in-process guest UI) is the working path; the LiveProcess.appex scene-hosting path
+    // (Phase 2) is kept for reference and needs SBHOST_GUEST_APEX=1.
+    if (!getenv("SBHOST_GUEST_APEX")) {
         extern void SBHGuestInProcLaunchOrResume(UIWindowScene* scene, UIWindow* homeWindow);
         SBHGuestInProcLaunchOrResume(hv.window.windowScene, hv.window);
         return;
@@ -4312,7 +4314,7 @@ static void sbh_strip_drag_interactions(UIView* v) {
     self.window = w;
     [w makeKeyAndVisible];
     CLOG("[show] scene window shown %p", w);
-    if (getenv("SBHOST_GUEST_INPROC") && getenv("SBHOST_GUEST_AUTOLAUNCH")) {
+    if (getenv("SBHOST_GUEST_AUTOLAUNCH") && !getenv("SBHOST_GUEST_APEX")) {
         extern void SBHGuestInProcLaunchOrResume(UIWindowScene* scene, UIWindow* homeWindow);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             CLOG("[show] inproc guest autolaunch (window=%p)", w);

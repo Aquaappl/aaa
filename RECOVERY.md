@@ -95,9 +95,9 @@ code stays in the tree (`LiveProcess/`, `Sources/GuestHost.{h,m}`, host plist wi
 the working path is Phase 3 below.
 
 ## Session 66 — Phase 3: in-process guest UI (the working path)
-Env: `SBHOST_GUEST_INPROC=1` (plus `SBHOST_SKIP_CERT_CHECK=1` for headless runs; the icon-tap path
-sets that itself). The guest is loaded by the same `LCBootstrap` code as Phase 1; instead of jumping
-into its `main()`, `invokeAppMain` calls `SBHGuestUIDriverStart(bundle, appName)` (in
+The in-process path is the default for the Sileo icon tap (`SBHOST_GUEST_APEX=1` selects the blocked
+Phase 2 appex path instead). The guest is loaded by the same `LCBootstrap` code as Phase 1; instead
+of jumping into its `main()`, `invokeAppMain` calls `SBHGuestUIDriverStart(bundle, appName)` (in
 `Sources/LC/LCGuestUI.m`), which:
 
 1. finds the guest's `UIApplicationDelegate` (`Sileo.SileoAppDelegate` by name, then an image scan
