@@ -4491,6 +4491,22 @@ int main(int argc, char** argv, char** envp) {
         int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fd >= 0) { const char* hdr = "[log] truncated by SBHOST_LOG_RESET\n"; ssize_t w = write(fd, hdr, strlen(hdr)); (void)w; close(fd); }
     }
+    // Plain launch (no SBHost mode env): default to the SpringBoard-replica home, from which the
+    // Sileo icon launches the in-process guest. SBHOST_SBMAIN=1 keeps the older
+    // "run SpringBoard's own main in-process" experiment.
+    {
+        const char* modes[] = { "SBHOST_SHOW", "SBHOST_SHOW2", "SBHOST_GUEST", "SBHOST_EXT_TEST",
+                                "SBHOST_MINIMAL", "SBHOST_SBMAIN", "SBHOST_JIT26", NULL };
+        bool any = false;
+        for (int i = 0; modes[i]; i++) { if (getenv(modes[i])) { any = true; break; } }
+        if (!any) {
+            setenv("SBHOST_SHOW", "1", 0);
+            setenv("SBHOST_FIXBUNDLE", "1", 0);
+            setenv("SBHOST_FAKEFS", "/var/mobile/Library/SpringBoard,/Applications", 0);
+            setenv("SBHOST_SBHOME", "1", 0);
+            setenv("SBHOST_NATIVE_ICON_CONTROLLER", "1", 0);
+        }
+    }
     // LiveContainer guest mode: run a guest app (e.g. Sileo) instead of the SpringBoard host UI.
     if (getenv("SBHOST_GUEST")) {
         extern int SBHRunGuestApp(const char *appName, const char *containerUUID, int argc, char *argv[]);
