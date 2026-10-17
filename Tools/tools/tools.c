@@ -11,6 +11,17 @@
 //
 
 #include <string.h>
+#include <stdlib.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+/* In-process bridge API from the host binary (hostapp links Contacts
+ * the bridge; these resolve at dlopen time against the app's exports). */
+extern int SBHExecBridgePosixSpawn(pid_t *pid, const char *path,
+                                   const void *file_actions, const void *attr,
+                                   char *const argv[], char *const envp[]);
+extern int SBHExecBridgeWaitPid(pid_t pid, int *status, int options);
 
 /* dash (Procursus's /bin/sh; sources vendored from dash-0.5.12) */
 extern int dash_main(int argc, char **argv);
@@ -25,4 +36,22 @@ __attribute__((visibility("default")))
 int dash_entry(int argc, char **argv, char **envp) {
     (void)envp;
     return dash_main(argc, argv);
+}
+
+/* system() is marked unavailable in the iOS SDK headers; the tool code is compiled with
+ * -Dsystem=sbh_system, which routes through the in-process bridge: spawn /var/jb/bin/sh -c
+ * (the dash dylib) and wait for it. Return convention: wait-status (like libc system). */
+__attribute__((visibility("default")))
+int sbh_system(const char *command) {
+    if (!command || !command[0]) return 1 << 8;
+    char *cargv[4] = { "sh", "-c", (char *)command, NULL };
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    pid_t pid = -1;
+    int r = SBHExecBridgePosixSpawn(&pid, "/var/jb/bin/sh", &fa, NULL, cargv, NULL);
+    posix_spawn_file_actions_destroy(&fa);
+    if (r != 0) return -1;
+    int st = 0;
+    SBHExecBridgeWaitPid(pid, &st, 0);
+    return st;
 }

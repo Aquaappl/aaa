@@ -93,6 +93,7 @@ targets:
     sources:
       - path: Tools/tools
       - path: Tools/dash-src
+      - path: Tools/md5-src
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.test.sbhost.SBHTools
@@ -101,6 +102,7 @@ targets:
         PROVISIONING_PROFILE_SPECIFIER: YOUR_PROVISIONING_PROFILE
         GCC_PREPROCESSOR_DEFINITIONS: "$(inherited) HAVE_CONFIG_H=1 SMALL=1 SHELL=1 _DARWIN_C_SOURCE=1"
         OTHER_CFLAGS: "$(inherited) -fvisibility=hidden -fcommon -Wno-implicit-function-declaration -Wno-visibility -include config.h"
-        HEADER_SEARCH_PATHS: "$(inherited) $(SRCROOT)/Tools/dash-src"
+        HEADER_SEARCH_PATHS: "$(inherited) $(SRCROOT)/Tools/dash-src $(SRCROOT)/Tools/md5-src"
+        OTHER_LDFLAGS: "$(inherited) -undefined dynamic_lookup"
         SKIP_INSTALL: YES
         LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"

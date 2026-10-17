@@ -37,6 +37,7 @@ extern kern_return_t mach_vm_protect(vm_map_t target, mach_vm_address_t address,
 #import <errno.h>
 #import <os/log.h>
 #import <dlfcn.h>
+#import <mach-o/dyld.h>
 // Not in the public SDK headers: code-signing status query + the DEBUGGED flag.
 #define CS_OPS_STATUS 0
 #define CS_DEBUGGED 0x10000000
@@ -105,10 +106,33 @@ typedef struct {
 static const char *kElfFail = NULL;
 
 static BOOL sbh_linux_load_elf(const char *path, uint64_t *entryOut, NSString **error) {
+    // Two-stage load: if the file is a Mach-O wrapper produced by SBHElfPackager, its
+    // embedded ELF starts at the offset recorded in the load commands (we locate the
+    // "\x7fELF" magic inside the file and pass through to that point).
     FILE *f = fopen(path, "rb");
     if (!f) { *error = [NSString stringWithFormat:@"open %s: %s", path, strerror(errno)]; return NO; }
     uint8_t hdr[64];
     if (fread(hdr, 1, 64, f) != 64) { fclose(f); *error = @"short ELF header"; return NO; }
+    uint32_t machMagic = hdr[0] | (hdr[1] << 8) | (hdr[2] << 16) | ((uint32_t)hdr[3] << 24);
+    long elfSkip = 0;
+    if (machMagic == 0xFEEDFACF) {
+        // Mach-O wrapper: ncmds at offset 16, walk load commands to find the segment covering
+        // the embedded ELF (least non-empty fileoff after the header) — the ELF magic is there.
+        fseek(f, 0, SEEK_SET);
+        uint8_t mh[32];
+        if (fread(mh, 1, 32, f) != 32) { fclose(f); *error = @"short Mach-O header"; return NO; }
+        // simply scan the first few pages for the ELF magic (the packer places it at page E)
+        for (long probeOff = 4096; probeOff < 0x10000; probeOff += 4096) {
+            fseek(f, probeOff, SEEK_SET);
+            uint8_t magic4[4];
+            if (fread(magic4, 1, 4, f) != 4) break;
+            if (memcmp(magic4, "\x7f""ELF", 4) == 0) { elfSkip = probeOff; break; }
+        }
+        if (!elfSkip) { fclose(f); *error = @"no ELF payload found in the Mach-O wrapper"; return NO; }
+        LinuxLog(@"elf: Mach-O wrapper detected, ELF offset=%ld", elfSkip);
+    }
+    if (fseek(f, elfSkip, SEEK_SET) != 0) { fclose(f); *error = @"seek ELF offset failed"; return NO; }
+    if (fread(hdr, 1, 64, f) != 64) { fclose(f); *error = @"short ELF header (wrapper)"; return NO; }
     if (memcmp(hdr, "\x7f""ELF", 4) != 0 || hdr[4] != 2 || hdr[5] != 1) {
         fclose(f); *error = @"not ELF64 LE"; return NO;
     }
@@ -135,7 +159,7 @@ static BOOL sbh_linux_load_elf(const char *path, uint64_t *entryOut, NSString **
     uint64_t minVa = UINT64_MAX, maxVa = 0;
     for (uint16_t i = 0; i < e_phnum; i++) {
         Elf64Phdr ph;
-        fseek(f, (long)(e_phoff + i * e_phentsize), SEEK_SET);
+        fseek(f, elfSkip + (long)(e_phoff + i * e_phentsize), SEEK_SET);
         if (fread(&ph, 1, sizeof(ph), f) != sizeof(ph)) { fclose(f); *error = @"bad phdr"; return NO; }
         if (ph.p_type != 1) continue;   // PT_LOAD
         if (ph.p_vaddr < minVa) minVa = ph.p_vaddr;
@@ -143,95 +167,144 @@ static BOOL sbh_linux_load_elf(const char *path, uint64_t *entryOut, NSString **
     }
     if (minVa == UINT64_MAX) { fclose(f); *error = @"no PT_LOAD"; return NO; }
     uint64_t span = maxVa - minVa;
-    mach_vm_address_t addr = 0;
     void *region = mmap(NULL, span + 0x40000 + 0x1000,
                         PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (region == MAP_FAILED) {
         *error = [NSString stringWithFormat:@"mmap failed: %s", strerror(errno)];
         return NO;
     }
-    kern_return_t kr = KERN_SUCCESS;
-    addr = (mach_vm_address_t)region;
-    g_guestBase = (uint8_t *)addr;
+    g_guestBase = (uint8_t *)region;
     g_guestSize = span + 0x40000;   // extra 256 KiB tail: guest stack, not covered by PT_LOAD
     LinuxLog(@"elf: region allocated %p size=%#llx", g_guestBase, g_guestSize);
-    static int (*jit_protect)(int) = NULL;
-    if (!jit_protect) jit_protect = (int (*)(int))dlsym(RTLD_DEFAULT, "pthread_jit_write_protect_np");
-    static BOOL (*jit_supported)(void) = NULL;
-    if (!jit_supported) jit_supported = (BOOL (*)(void))dlsym(RTLD_DEFAULT, "pthread_jit_write_protect_supported_np");
-    LinuxLog(@"elf: jit MAP_JIT unavailable in sandbox; using VM_PROT_EXECUTE per segment");
-    // AMFI "Invalid Page" means executing unsigned anon memory is denied; the supported escape is
-    // CS_DEBUGGED (a debugger attached to the process makes pages executable). Wait briefly for
-    // the debugger so a dev run works; without one we fall through and the entry will fault with
-    // a clear CODESIGNING termination (the honest result).
-    {
-        int csflags = 0;
-        csops(getpid(), 0, &csflags, sizeof(csflags));
-        BOOL debugged = (csflags & CS_DEBUGGED) != 0;
-        LinuxLog(@"wxx: CS_DEBUGGED=%d csflags=%#x", (int)debugged, csflags);
-        if (!debugged) {
-            for (int i = 0; i < 40 && !debugged; i++) {
-                usleep(250000);
-                csops(getpid(), 0, &csflags, sizeof(csflags));
-                debugged = (csflags & CS_DEBUGGED) != 0;
-            }
-            LinuxLog(@"wxx: after wait CS_DEBUGGED=%d", (int)debugged);
-        }
-    }
 
-    // (the W^X probe runs after the region is mapped, see below)
-    //  a) pthread_jit_write_protect_supported_np() — needs dynamic-codesigning
-    //  b) plain VM_PROT_EXECUTE on anon memory (a dev-signed app used to get this)
-    //  c) shm alias mapping (RW window + RX window over the same pages; macOS-style, iOS unknown)
-    {
-        static int (*jitProtect)(int) = NULL;
-        static BOOL (*jitSupported)(void) = NULL;
-        if (!jitProtect) jitProtect = (int (*)(int))dlsym(RTLD_DEFAULT, "pthread_jit_write_protect_np");
-        if (!jitSupported) jitSupported = (BOOL (*)(void))dlsym(RTLD_DEFAULT, "pthread_jit_write_protect_supported_np");
-        LinuxLog(@"wxx: pthread_jit_write_protect_np=%p supported=%d", jitProtect, jitSupported ? jitSupported() : -1);
-        // probe (b): try to flip one page of our region to RX while the process is the caller
-        uint8_t *probe = (uint8_t *)g_guestBase;
-        kern_return_t pkr = mach_vm_protect(mach_task_self(), (mach_vm_address_t)probe, 0x4000,
-                                            FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
-        LinuxLog(@"wxx: anon RWX protect -> kr=%u (%s)", pkr,
-                 pkr == KERN_SUCCESS ? "allowed" : "denied");
-        if (pkr == KERN_SUCCESS) g_wxx_mode = 1;         // plain RWX works
-        else if (jitProtect && jitSupported && jitSupported()) g_wxx_mode = 2;  // MAP_JIT dance
-        else g_wxx_mode = 0;
-        LinuxLog(@"wxx: mode=%d", g_wxx_mode);
+    // Detect a team-signed Mach-O wrapper (SBHElfPackager) → file-backed exec pages.
+    // No anon RX needed at all: the CodeDirectory covers [0..coff) including the embedded
+    // ELF, and the kernel validates each page on first map (AMFI-cleared because ours).
+    int wrapperFd = -1;
+    BOOL wrapperSigned = NO;
+    { FILE *fe = fopen(path, "rb");
+      if (fe) { uint8_t m4h[4]; if (fread(m4h, 1, 4, fe) == 4 && memcmp(m4h, "\xCF\xFA\xED\xFE", 4) == 0) wrapperSigned = YES; fclose(fe); } }
+    LinuxLog(@"elf: wrapperSigned=%d path=%s", wrapperSigned, path);
+
+    if (wrapperSigned) {
+        // dlopen-based load: third-party apps cannot mmap(MAP_FIXED) file-backed exec pages
+        // (EPERM probed), but dlopen CAN (probe verified: Documents team-signed => 0x106424240).
+        // After dlopen the pages are pristine v-node backed (our packer emits NO fixups/rebase
+        // info at all), so we can vm_remap them into the linked VA span at 0x400000.
+        LinuxLog(@"elf: dlopen-based map (wrapper)");
+        void *dlh = dlopen(path, RTLD_NOW);
+        if (!dlh) {
+            LinuxLog(@"elf: dlopen failed: %s", dlerror());
+            *error = @"dlopen wrapper failed";
+            fclose(f); return NO;
+        }
+        // find the loaded image base by name
+        uint32_t n = _dyld_image_count();
+        void *imgBase = NULL; uint64_t imgSize = 0;
+        for (uint32_t i = 0; i < n; i++) {
+            const char *nm = _dyld_get_image_name(i);
+            if (nm && strcmp(nm, path) == 0) { imgBase = (void*)_dyld_get_image_header(i); break; }
+        }
+        if (!imgBase) { *error = @"dlopen image not found in _dyld list"; fclose(f); return NO; }
+        LinuxLog(@"elf: dlopen image base=%p", imgBase);
+
+        size_t imgSize2 = 0;
+        { // image size via __TEXT segment vmsize
+          struct mach_header_64 *h2 = (struct mach_header_64*)imgBase;
+          uint8_t *lp = (uint8_t*)h2 + sizeof(*h2);
+          for (uint32_t c = 0; c < h2->ncmds; c++) {
+              struct segment_command_64 *sc = (struct segment_command_64*)lp;
+              if (sc->cmd == LC_SEGMENT_64 && strcmp(sc->segname, "__TEXT") == 0) { imgSize2 = sc->vmsize; }
+              lp += sc->cmdsize;
+          }
+        }
+        size_t imgFileLen = elfSkip + 0;  // beyond this the reserved-blob area lives (unmapped)
+
+        // gather the ELF PT_LOADs once more (still have h/f from the reader above)
+        struct { uint64_t offset, vaddr, filesz, memsz; uint32_t flags; } segs[16]; uint32_t nSegs = 0;
+        fseek(f, elfSkip + (long)(e_phoff), SEEK_SET);
+        for (uint32_t i = 0; i < e_phnum; i++) {
+            Elf64Phdr ph;
+            if (fread(&ph, 1, sizeof(ph), f) != sizeof(ph)) break;
+            if (ph.p_type != 1) continue;
+            segs[nSegs].offset = ph.p_offset; segs[nSegs].vaddr = ph.p_vaddr;
+            segs[nSegs].filesz = ph.p_filesz; segs[nSegs].memsz = ph.p_memsz;
+            segs[nSegs].flags = ph.p_flags; nSegs++;
+        }
+        LinuxLog(@"elf: PT_LOADs=%u (will vm_remap at 0x%llx)", nSegs, (unsigned long long)minVa);
+
+        // reserve the linked span at EXACT VA minVa (non-PIE requires absolute placement)
+        uint64_t span2 = maxVa - minVa;
+        mach_vm_address_t linkedAddr = (mach_vm_address_t)minVa;
+        kern_return_t akr = mach_vm_allocate(mach_task_self(), &linkedAddr, span2 + 0x10000, 0 /* FIXED hint */);
+        if (akr != KERN_SUCCESS || linkedAddr != (mach_vm_address_t)minVa) {
+            LinuxLog(@"elf: reserve at %#llx FAILED kr=%u (addr=%p)", (unsigned long long)minVa, akr, (void*)linkedAddr);
+            *error = @"cannot reserve linked VA span";
+            fclose(f); return NO;
+        }
+        LinuxLog(@"elf: linked span reserved at %p size=%#llx", (void*)linkedAddr, (unsigned long long)(span2 + 0x10000));
+
+        long page = (long)sysconf(_SC_PAGESIZE);
+        for (uint32_t i = 0; i < nSegs; i++) {
+            uint64_t vaOff = segs[i].vaddr - minVa;         // 0x0 / 0x11d2d0
+            long deltaSeg = (long)(vaOff % page);           // in-page gap
+            uint64_t srcOff = (uint64_t)elfSkip + segs[i].offset - deltaSeg; // pristine source start (page aligned)
+            mach_vm_address_t srcAddr2 = (mach_vm_address_t)((uint8_t*)imgBase + srcOff);
+            mach_vm_address_t dstAddr = (mach_vm_address_t)minVa + vaOff - deltaSeg;
+            size_t mapLen = ((size_t)segs[i].filesz + deltaSeg + page - 1) & ~((size_t)page - 1);
+            mach_vm_size_t remapSize = mapLen;
+            mach_vm_address_t dstCopy = dstAddr;
+            kern_return_t rkr = vm_remap(mach_task_self(), &dstCopy, remapSize, 0, TRUE,
+                                         mach_task_self(), srcAddr2, FALSE /*copy*/,
+                                         VM_PROT_READ | VM_PROT_EXECUTE, VM_PROT_READ | VM_PROT_EXECUTE,
+                                         VM_INHERIT_COPY);
+            if (rkr == KERN_SUCCESS) {
+                LinuxLog(@"elf: vm_remap seg %u va=%#llx -> %p ok", i, (unsigned long long)segs[i].vaddr, (void*)dstAddr);
+            } else {
+                LinuxLog(@"elf: vm_remap seg %u FAILED kr=%u", i, rkr);
+            }
+            // bss tail (memsz - filesz): the Linux loader zeroes it inside the same mapped
+            // pages; memset achieves that in-process (the remap's tail beyond filesz holds
+            // reserved-blob bytes, memset overwrites exactly the bss range).
+            if (segs[i].memsz > segs[i].filesz) {
+                uint64_t bssOff = vaOff + segs[i].filesz;
+                size_t bssLen = segs[i].memsz - segs[i].filesz;
+                memset((uint8_t*)minVa + bssOff, 0, bssLen);
+                LinuxLog(@"elf: bss zeroed seg %u off=%#llx len=%zx", i, (unsigned long long)bssOff, bssLen);
+            }
+        }
+        LinuxLog(@"elf: file-backed mapping done (dlopen+vm_remap)");
+        LinuxLog(@"elf: unsigned file - debugging-only path");
     }
     LinuxLog(@"elf: mapped span=%#llx at base=%p (linux va %#llx..%#llx)", span, g_guestBase, minVa, maxVa);
 
     for (uint16_t i = 0; i < e_phnum; i++) {
         Elf64Phdr ph;
-        fseek(f, (long)(e_phoff + i * e_phentsize), SEEK_SET);
+        fseek(f, elfSkip + (long)(e_phoff + i * e_phentsize), SEEK_SET);
         if (fread(&ph, 1, sizeof(ph), f) != sizeof(ph)) continue;
-        if (ph.p_type != 1) continue;   // PT_LOAD
+        if (ph.p_type != 1) continue;
         uint8_t *dst = g_guestBase + (ph.p_vaddr - minVa);
         uint64_t zeroLen = ph.p_memsz;
         if ((uint64_t)dst + zeroLen > (uint64_t)g_guestBase + g_guestSize)
             zeroLen = (uint64_t)g_guestBase + g_guestSize - (uint64_t)dst;
-        if (zeroLen) memset(dst, 0, (size_t)zeroLen);
-        if (ph.p_filesz) {
-            fseek(f, (long)ph.p_offset, SEEK_SET);
-            if (fread(dst, 1, (size_t)ph.p_filesz, f) != ph.p_filesz) {
-                fclose(f); *error = @"short segment read"; return NO;
+        if (!wrapperSigned && zeroLen) memset(dst, 0, (size_t)zeroLen);
+        if (!wrapperSigned) {
+            if (ph.p_filesz) {
+                fseek(f, elfSkip + (long)ph.p_offset, SEEK_SET);
+                if (fread(dst, 1, (size_t)ph.p_filesz, f) != ph.p_filesz) {
+                    fclose(f); *error = @"short segment read"; return NO;
+                }
             }
+            // pre-activated W^X (debugger only)
+            kern_return_t pkr = mach_vm_protect(mach_task_self(), (mach_vm_address_t)dst, ph.p_memsz + 0x1000,
+                            FALSE, (ph.p_flags & 1) ? (VM_PROT_READ|VM_PROT_EXECUTE) : (VM_PROT_READ|VM_PROT_WRITE));
+            LinuxLog(@"elf: protect %p flags=%#llx -> kr=%u (anon path)", dst, (unsigned long long)ph.p_flags, pkr);
         }
-        kern_return_t pkr;
-        if ((ph.p_flags & 1) && g_wxx_mode == 1) {
-            pkr = mach_vm_protect(mach_task_self(), (mach_vm_address_t)dst, ph.p_memsz + 0x1000,
-                            FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
-        } else {
-            pkr = mach_vm_protect(mach_task_self(), (mach_vm_address_t)dst, ph.p_memsz + 0x1000,
-                            FALSE, VM_PROT_READ | VM_PROT_WRITE);
-        }
-        LinuxLog(@"elf: protect %p flags=%#llx -> kr=%u", dst, (unsigned long long)ph.p_flags, pkr);
         LinuxLog(@"elf: load off=%#llx va=%#llx -> %p filesz=%#llx memsz=%#llx",
                  ph.p_offset, ph.p_vaddr, dst, ph.p_filesz, ph.p_memsz);
     }
+    if (wrapperFd >= 0) close(wrapperFd);
     fclose(f);
-    // stay writable here; the guest thread flips to RX in the trampoline
     *entryOut = (uint64_t)(g_guestBase + (e_entry - minVa));
     LinuxLog(@"elf: entry -> %p", (void *)*entryOut);
     return YES;

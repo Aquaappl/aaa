@@ -81,6 +81,9 @@ typedef struct {
     char **argv;
     int argc;
     char **envp;
+    // isolated guest bookkeeping: the dlopen handle to dlclose at reap
+    void *guestHandle;
+    char *guestCopy;
     // shadow file actions
     EBAction *actions;
     int nActions;
@@ -116,6 +119,12 @@ static int   (*o_execvp)(const char *, char *const[]);
 
 // Registered programs: logical path -> main fn
 static NSMutableDictionary<NSString *, NSValue *> *g_registered;
+
+// Isolated programs: logical path -> symbol name. Each spawn of an isolated guest copies
+// the tool dylib to a fresh temp file and dlopen()s it, so guest globals (dpkg's option
+// tables, dash's state) are private per "process" - the in-process substitute for fork().
+static NSMutableDictionary<NSString *, NSString *> *g_isolated;
+static NSString *g_toolsPath;      // SBHTools binary path (copy source)
 
 // Fakefs root (extern from main.m); "/var/jb/..." maps here for real file access.
 extern const char *SBHFakefsRoot(void);
@@ -280,6 +289,7 @@ static void *runnerMain(void *arg) {
 static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_actions_t *fa,
                        const posix_spawnattr_t *attr, char *const argv[], char *const envp[]) {
     NSString *key = [NSString stringWithUTF8String:path ?: "(null)"];
+    EBProc *p = NULL;   // filled by either spawn path below
     NSValue *fn = [g_registered objectForKey:key];
     // Fallback: registered under the fakefs-absolute path.
     if (!fn) {
@@ -290,6 +300,94 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
         }
     }
     if (!fn) {
+        // Isolated guest: copy the tool dylib to a fresh path and dlopen it so the guest's
+        // globals start clean (the "conflicting actions" pollution between dpkg and
+        // dpkg-query in one process is exactly what this cures).
+        NSString *sym = [g_isolated objectForKey:key];
+        if (sym && g_toolsPath) {
+            NSString *copy = [NSTemporaryDirectory()
+                stringByAppendingPathComponent:[NSString stringWithFormat:@"SBHGUEST-%d.dylib", (int)g_nextPid]];
+            NSError *ce = nil;
+            [[NSFileManager defaultManager] removeItemAtPath:copy error:nil];
+            if (![[NSFileManager defaultManager] copyItemAtPath:g_toolsPath toPath:copy error:&ce]) {
+                EBLOG(@"guest copy failed %@ err=%@", copy, ce.localizedDescription);
+                if (pid) *pid = -1;
+                errno = EIO;
+                return EIO;
+            }
+            chmod(copy.fileSystemRepresentation, 0700);
+            void *h = dlopen(copy.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
+            const char *de = dlerror();
+            if (!h) {
+                EBLOG(@"guest dlopen %@ failed: %s", copy, de ?: "-");
+                [[NSFileManager defaultManager] removeItemAtPath:copy error:nil];
+                if (pid) *pid = -1;
+                errno = ENOEXEC;
+                return ENOEXEC;
+            }
+            void *mainFn = dlsym(h, sym.UTF8String);
+            if (!mainFn) {
+                EBLOG(@"guest symbol %@ missing", sym);
+                dlclose(h);
+                [[NSFileManager defaultManager] removeItemAtPath:copy error:nil];
+                if (pid) *pid = -1;
+                errno = ENOENT;
+                return ENOENT;
+            }
+            // the real posix_spawn returns before the child starts; the fresh copy's file must
+            // stay until the guest exits, so keep it referenced and do not preload it away
+            EBLOG(@"isolated guest %@ copy=%p (globals fresh)", key, copy);
+            p = (EBProc *)calloc(1, sizeof(EBProc));
+            p->vpid = g_nextPid++;
+            pthread_mutex_init(&p->lock, NULL);
+            pthread_cond_init(&p->cond, NULL);
+            pthread_mutex_init(&p->applyLock, NULL);
+            pthread_cond_init(&p->applyCond, NULL);
+            p->appliedFlag = 0;
+            p->mainFn = mainFn;
+            p->guestHandle = h;
+            p->guestCopy = strdup(copy.fileSystemRepresentation);
+            p->path = strdup(path ?: "");
+            int n = 0; while (argv && argv[n]) n++;
+            p->argc = n;
+            p->argv = (char **)calloc((size_t)n + 1, sizeof(char *));
+            for (int i = 0; i < n; i++) p->argv[i] = strdup(argv[i] ?: "");
+            p->envp = buildGuestEnv(envp);
+            pthread_mutex_lock(&g_faLock);
+            NSMutableArray<NSValue *> *shadow = [g_faShadow objectForKey:[NSValue valueWithPointer:(void *)fa]];
+            if (shadow) { [g_faShadow removeObjectForKey:[NSValue valueWithPointer:(void *)fa]]; shadow = [shadow copy]; }
+            pthread_mutex_unlock(&g_faLock);
+            if (shadow.count) {
+                p->nActions = (int)shadow.count;
+                p->actions = (EBAction *)calloc((size_t)shadow.count, sizeof(EBAction));
+                for (unsigned i = 0; i < shadow.count; i++) {
+                    EBAction stored;
+                    [shadow[i] getValue:&stored];
+                    p->actions[i] = stored;
+                }
+            }
+            pthread_mutex_lock(&g_procsLock);
+            [g_procs addObject:[NSValue valueWithPointer:p]];
+            pthread_mutex_unlock(&g_procsLock);
+            if (pthread_create(&p->thread, NULL, runnerMain, p) == 0) {
+                p->hasThread = 1;
+            } else {
+                EBLOG(@"pthread_create failed for %@", key);
+                pthread_mutex_lock(&g_procsLock);
+                [g_procs removeObject:[NSValue valueWithPointer:p]];
+                pthread_mutex_unlock(&g_procsLock);
+                free(p->argv); free(p->envp); free(p->path); free(p->actions); free(p);
+                if (pid) *pid = -1;
+                errno = EAGAIN;
+                return EAGAIN;
+            }
+            pthread_mutex_lock(&p->applyLock);
+            while (!p->appliedFlag) pthread_cond_wait(&p->applyCond, &p->applyLock);
+            pthread_mutex_unlock(&p->applyLock);
+            EBLOG(@"spawn (isolated) %@ -> proc %d argc=%d actions=%d", key, p->vpid, p->argc, p->nActions);
+            if (pid) *pid = p->vpid;
+            return 0;
+        }
         // Not converted (yet): honest fallback to the real spawn, which the sandbox denies.
         errno = 0;
         posix_spawnattr_t fresh;
@@ -299,7 +397,8 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
         return st;
     }
 
-    EBProc *p = (EBProc *)calloc(1, sizeof(EBProc));
+    // Non-isolated registered guest: direct main pointer from the registry.
+    p = (EBProc *)calloc(1, sizeof(EBProc));
     p->vpid = g_nextPid++;
     pthread_mutex_init(&p->lock, NULL);
     pthread_cond_init(&p->cond, NULL);
@@ -634,6 +733,34 @@ static void SBHExecBridgeLoadBundledTools(void) {
         SBHExecBridgeRegister("/var/jb/usr/bin/dash", dash ?: sh);
         EBLOG(@"tools loaded: sh=%p dash=%p", sh, dash);
     }
+    // dpkg family (converted from source 1.22.6 into the same dylib)
+    void *mDpkg   = dlsym(h, "dpkg_main");
+    void *mDpkgDeb    = dlsym(h, "dpkg_deb_main");
+    void *mDpkgQuery  = dlsym(h, "dpkg_query_main");
+    void *mDpkgTrig   = dlsym(h, "dpkg_trigger_main");
+    void *mDpkgSplit  = dlsym(h, "dpkg_split_main");
+    if (mDpkg) {
+        SBHExecBridgeRegister("/bin/dpkg", mDpkg);
+        SBHExecBridgeRegister("/usr/bin/dpkg", mDpkg);
+        SBHExecBridgeRegister("/var/jb/usr/bin/dpkg", mDpkg);
+    }
+    if (mDpkgDeb) {
+        SBHExecBridgeRegister("/usr/bin/dpkg-deb", mDpkgDeb);
+        SBHExecBridgeRegister("/var/jb/usr/bin/dpkg-deb", mDpkgDeb);
+    }
+    if (mDpkgQuery) {
+        SBHExecBridgeRegister("/usr/bin/dpkg-query", mDpkgQuery);
+        SBHExecBridgeRegister("/var/jb/usr/bin/dpkg-query", mDpkgQuery);
+    }
+    if (mDpkgTrig) {
+        SBHExecBridgeRegister("/usr/bin/dpkg-trigger", mDpkgTrig);
+        SBHExecBridgeRegister("/var/jb/usr/bin/dpkg-trigger", mDpkgTrig);
+    }
+    if (mDpkgSplit) {
+        SBHExecBridgeRegister("/usr/bin/dpkg-split", mDpkgSplit);
+        SBHExecBridgeRegister("/var/jb/usr/bin/dpkg-split", mDpkgSplit);
+    }
+    EBLOG(@"dpkg registered: dpkg=%p deb=%p query=%p trig=%p split=%p", mDpkg, mDpkgDeb, mDpkgQuery, mDpkgTrig, mDpkgSplit);
 }
 
 int SBHExecBridgeActiveCount(void) {    pthread_mutex_lock(&g_procsLock);

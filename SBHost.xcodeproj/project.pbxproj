@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		00BDB2B2EB492FC9384E2366 /* md5.c in Sources */ = {isa = PBXBuildFile; fileRef = B667A5AF8A624884AB8AA960 /* md5.c */; };
 		0364E19CB7BB830685D8DE30 /* token.h in Headers */ = {isa = PBXBuildFile; fileRef = E6650506718D3F8D1CB7392F /* token.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		0380BBBA2FA729A881F0F284 /* token_vars.h in Headers */ = {isa = PBXBuildFile; fileRef = 23B042FFE83112FFCC692A13 /* token_vars.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		053155B1096F17C16E1DCF84 /* SBHProbeTool.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = 5D6408A0BA303C408A01F2E5 /* SBHProbeTool.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
@@ -39,10 +40,12 @@
 		436A75889C9DC3A4B5AC8E67 /* main.c in Sources */ = {isa = PBXBuildFile; fileRef = 64FDB81417BC7AC6993A799A /* main.c */; };
 		4417451E0B46E274222C4476 /* bltin.h in Headers */ = {isa = PBXBuildFile; fileRef = 27807E15672F434932D44719 /* bltin.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		46F26B4AE3F80DD9268EBD52 /* input.h in Headers */ = {isa = PBXBuildFile; fileRef = 22C1398DC3A3A2D5B5A9BB5D /* input.h */; settings = {ATTRIBUTES = (Public, ); }; };
+		48E035F6D181B98CE0C5B29A /* SBHElfPackager.m in Sources */ = {isa = PBXBuildFile; fileRef = 82E64496CBC40838307F9BD9 /* SBHElfPackager.m */; };
 		4BCDF46A45557B96AD785E4A /* ProcursusBootstrap in Resources */ = {isa = PBXBuildFile; fileRef = 47CAACACE4C6523DE289CC56 /* ProcursusBootstrap */; };
 		4DCC8614BE27BA92725AAA85 /* LinuxBinaries in Resources */ = {isa = PBXBuildFile; fileRef = 1D2A17AF0AA94F9E8A52D5CD /* LinuxBinaries */; };
 		4E98CD89E04BC38E0AF134AA /* miscbltin.c in Sources */ = {isa = PBXBuildFile; fileRef = 5849F122DDD636A1298C712C /* miscbltin.c */; };
 		50F0678CD297843423C8F0C6 /* LCMachOUtils.m in Sources */ = {isa = PBXBuildFile; fileRef = 20E43C5EFC117BA9496E2076 /* LCMachOUtils.m */; };
+		513798EC83A7BCFFE1C75D3A /* SBHCSigner.m in Sources */ = {isa = PBXBuildFile; fileRef = DEAA211A49F769FC7B22B430 /* SBHCSigner.m */; };
 		544AC0CB8CA2B97F7D7C7F58 /* mystring.h in Headers */ = {isa = PBXBuildFile; fileRef = 7713E899C5AE3A09CEA4DF67 /* mystring.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		563B1823C33CD62EB0FCBA95 /* redir.h in Headers */ = {isa = PBXBuildFile; fileRef = 8031E34264E739BCB31E1616 /* redir.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		60FDBC102BD59ACF9A6C23B5 /* input.c in Sources */ = {isa = PBXBuildFile; fileRef = 1D672CB67D5AE13332ECCA73 /* input.c */; };
@@ -91,6 +94,7 @@
 		D87D4877B1478EF96035CAE7 /* nodes.c in Sources */ = {isa = PBXBuildFile; fileRef = DCB3584778F6D843DF20B592 /* nodes.c */; };
 		D9F07C90D444FA257F64F743 /* mystring.c in Sources */ = {isa = PBXBuildFile; fileRef = DCB51EF5569427AC5C351B43 /* mystring.c */; };
 		DB0B5DEDF082F2ECBD209D44 /* LCGuestUI.m in Sources */ = {isa = PBXBuildFile; fileRef = 51CB65571A032F30111FF42B /* LCGuestUI.m */; };
+		DBB0A7DD4DC1E557A9C9C716 /* md5.h in Headers */ = {isa = PBXBuildFile; fileRef = C00787521E9C3544B19BD84F /* md5.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		DC5EA4998135FAEA37275A1F /* main.m in Sources */ = {isa = PBXBuildFile; fileRef = 6C90273A428E72E55932B200 /* main.m */; };
 		E125A25473A87F4895E9EF87 /* expand.h in Headers */ = {isa = PBXBuildFile; fileRef = B5276C1E066EF8CFD34DAB91 /* expand.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		E495DDBA3C6F9C4751D2517E /* error.c in Sources */ = {isa = PBXBuildFile; fileRef = 0E1F3A722748067BD74D45B4 /* error.c */; };
@@ -212,6 +216,7 @@
 		7C1539F4EBA37197A608A8DB /* expand.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = expand.c; sourceTree = "<group>"; };
 		7EAFBD20B0139DBCD32A70B9 /* memalloc.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = memalloc.c; sourceTree = "<group>"; };
 		8031E34264E739BCB31E1616 /* redir.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = redir.h; sourceTree = "<group>"; };
+		82E64496CBC40838307F9BD9 /* SBHElfPackager.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = SBHElfPackager.m; sourceTree = "<group>"; };
 		82F9CBAF71A58D02D6C341A6 /* SBHLinuxRuntime.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = SBHLinuxRuntime.h; sourceTree = "<group>"; };
 		863251D847260A811AB2725B /* var.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = var.c; sourceTree = "<group>"; };
 		877058D91E78CADCFAFE30CE /* GuestHost.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = GuestHost.m; sourceTree = "<group>"; };
@@ -230,13 +235,16 @@
 		AF08AB2A838E04B3A82E4DDE /* lc_stubs.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = lc_stubs.m; sourceTree = "<group>"; };
 		B4B653655ED4411EB4B824F2 /* LCSharedUtils.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = LCSharedUtils.m; sourceTree = "<group>"; };
 		B5276C1E066EF8CFD34DAB91 /* expand.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = expand.h; sourceTree = "<group>"; };
+		B667A5AF8A624884AB8AA960 /* md5.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = md5.c; sourceTree = "<group>"; };
 		BB6D4BF03A33F1D9ACB5E590 /* arith_yacc.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = arith_yacc.h; sourceTree = "<group>"; };
 		BDF462C69575462939A88B2F /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		C00787521E9C3544B19BD84F /* md5.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = md5.h; sourceTree = "<group>"; };
 		C314053E84FC1A93244DBDA6 /* system.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = system.c; sourceTree = "<group>"; };
 		C4CCBBAE8875D12F0F35CD9B /* FoundationPrivate.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = FoundationPrivate.h; sourceTree = "<group>"; };
 		C8417057596C3369479277A9 /* SBHStatusBar.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = SBHStatusBar.h; sourceTree = "<group>"; };
 		C987F28F0D0B1842EFF93AB0 /* mail.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = mail.h; sourceTree = "<group>"; };
 		CA4604C0C842FD0A32A3B509 /* alias.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = alias.c; sourceTree = "<group>"; };
+		CC15D5CFD694E5DB618C7D07 /* SBHElfPackager.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = SBHElfPackager.h; sourceTree = "<group>"; };
 		CDA9546A6DAC476B2B82D236 /* options.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = options.h; sourceTree = "<group>"; };
 		CEA1112EBF301A1811469FC8 /* fixup-chains.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "fixup-chains.h"; sourceTree = "<group>"; };
 		D35A3AFC60A168F45CDBDD47 /* options.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = options.c; sourceTree = "<group>"; };
@@ -244,6 +252,7 @@
 		DCB3584778F6D843DF20B592 /* nodes.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = nodes.c; sourceTree = "<group>"; };
 		DCB51EF5569427AC5C351B43 /* mystring.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = mystring.c; sourceTree = "<group>"; };
 		DD4CD01401492230DA22E721 /* eval.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = eval.h; sourceTree = "<group>"; };
+		DEAA211A49F769FC7B22B430 /* SBHCSigner.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = SBHCSigner.m; sourceTree = "<group>"; };
 		E07F413A14B9224AE11AD501 /* ProbeTool.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = ProbeTool.c; sourceTree = "<group>"; };
 		E163D51A06D5E994CCB820F5 /* cd.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = cd.c; sourceTree = "<group>"; };
 		E48FC5A33F3189DA924948EB /* cd.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = cd.h; sourceTree = "<group>"; };
@@ -257,6 +266,7 @@
 		F49F4863DA079A23C38B3FBF /* main.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = main.h; sourceTree = "<group>"; };
 		F4E37EF3B78FD27FB9516271 /* shell.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = shell.h; sourceTree = "<group>"; };
 		F8585804342E315FA3D8736D /* litehook.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = litehook.c; sourceTree = "<group>"; };
+		FB8D3FAD339885B6EA5DB953 /* SBHCSigner.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = SBHCSigner.h; sourceTree = "<group>"; };
 		FD3B7EBDF5B7A7B412AF46F0 /* exec.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = exec.c; sourceTree = "<group>"; };
 		FE9B63E4BC587678DEFBC6E7 /* nodes.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = nodes.h; sourceTree = "<group>"; };
 		FFF52669820A12F95EA43A43 /* GuestHost.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = GuestHost.h; sourceTree = "<group>"; };
@@ -416,6 +426,15 @@
 			name = Products;
 			sourceTree = "<group>";
 		};
+		88B24E9E4ACD26A07A80F269 /* md5-src */ = {
+			isa = PBXGroup;
+			children = (
+				B667A5AF8A624884AB8AA960 /* md5.c */,
+				C00787521E9C3544B19BD84F /* md5.h */,
+			);
+			path = "md5-src";
+			sourceTree = "<group>";
+		};
 		990CFDE1CAB9D183E7A9F828 = {
 			isa = PBXGroup;
 			children = (
@@ -446,6 +465,10 @@
 				877058D91E78CADCFAFE30CE /* GuestHost.m */,
 				98C9CCA4FDBA979E3295B3E1 /* mach_excServer.h */,
 				AB83AC17698C0B92E80B2B5C /* main.m */,
+				FB8D3FAD339885B6EA5DB953 /* SBHCSigner.h */,
+				DEAA211A49F769FC7B22B430 /* SBHCSigner.m */,
+				CC15D5CFD694E5DB618C7D07 /* SBHElfPackager.h */,
+				82E64496CBC40838307F9BD9 /* SBHElfPackager.m */,
 				76AFAA7557BB989A22E2282E /* SBHExecBridge.h */,
 				9A93BA2E48AE4D25077D934D /* SBHExecBridge.m */,
 				82F9CBAF71A58D02D6C341A6 /* SBHLinuxRuntime.h */,
@@ -492,6 +515,7 @@
 			isa = PBXGroup;
 			children = (
 				1FAF5A1385F44495AB3F2F5E /* dash-src */,
+				88B24E9E4ACD26A07A80F269 /* md5-src */,
 				6CC097A66110D39B79AB8F96 /* probe */,
 				5DB9F274373901FB03E5C52D /* tools */,
 			);
@@ -521,6 +545,7 @@
 				21A67ED0151CCB6CAFBEE352 /* machdep.h in Headers */,
 				14E36298E702EA4A20073B67 /* mail.h in Headers */,
 				77DEA41D720986E0AD4D2B17 /* main.h in Headers */,
+				DBB0A7DD4DC1E557A9C9C716 /* md5.h in Headers */,
 				FA8F7A632365D50BB2F40474 /* memalloc.h in Headers */,
 				71808EF9CBDA3792C96C1871 /* miscbltin.h in Headers */,
 				2E100E2F481A6DF9E17EBF63 /* myhistedit.h in Headers */,
@@ -716,6 +741,8 @@
 				50F0678CD297843423C8F0C6 /* LCMachOUtils.m in Sources */,
 				3B19D061EE54187BE8CF544B /* LCSharedUtils.m in Sources */,
 				B971B4C58EC34FF02A846535 /* SBGuestDyldHooks.m in Sources */,
+				513798EC83A7BCFFE1C75D3A /* SBHCSigner.m in Sources */,
+				48E035F6D181B98CE0C5B29A /* SBHElfPackager.m in Sources */,
 				C6C34EFC6DAD8D6C47D8D937 /* SBHExecBridge.m in Sources */,
 				AEE373BD0E9457B768409FD3 /* SBHLinuxRuntime.m in Sources */,
 				8AD63A0C7299A8E31D59D889 /* SBHStatusBar.m in Sources */,
@@ -744,6 +771,7 @@
 				A209C32A427DE300372F9CA1 /* jobs.c in Sources */,
 				F19D2C2D0FE8F9C7176FFC49 /* mail.c in Sources */,
 				436A75889C9DC3A4B5AC8E67 /* main.c in Sources */,
+				00BDB2B2EB492FC9384E2366 /* md5.c in Sources */,
 				8780415B4F8AF19ABBFA1FED /* memalloc.c in Sources */,
 				4E98CD89E04BC38E0AF134AA /* miscbltin.c in Sources */,
 				D9F07C90D444FA257F64F743 /* mystring.c in Sources */,
@@ -863,11 +891,12 @@
 				DYLIB_INSTALL_NAME_BASE = "@rpath";
 				GCC_PREPROCESSOR_DEFINITIONS = "$(inherited) HAVE_CONFIG_H=1 SMALL=1 SHELL=1 _DARWIN_C_SOURCE=1";
 				GENERATE_INFOPLIST_FILE = YES;
-				HEADER_SEARCH_PATHS = "$(inherited) $(SRCROOT)/Tools/dash-src";
+				HEADER_SEARCH_PATHS = "$(inherited) $(SRCROOT)/Tools/dash-src $(SRCROOT)/Tools/md5-src";
 				INSTALL_PATH = "$(LOCAL_LIBRARY_DIR)/Frameworks";
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
 				OTHER_CFLAGS = "$(inherited) -fvisibility=hidden -fcommon -Wno-implicit-function-declaration -Wno-visibility -include config.h";
+				OTHER_LDFLAGS = "$(inherited) -undefined dynamic_lookup";
 				PRODUCT_BUNDLE_IDENTIFIER = com.test.sbhost.SBHTools;
 				PROVISIONING_PROFILE_SPECIFIER = "YOUR_PROVISIONING_PROFILE";
 				SDKROOT = iphoneos;
@@ -1069,11 +1098,12 @@
 				DYLIB_INSTALL_NAME_BASE = "@rpath";
 				GCC_PREPROCESSOR_DEFINITIONS = "$(inherited) HAVE_CONFIG_H=1 SMALL=1 SHELL=1 _DARWIN_C_SOURCE=1";
 				GENERATE_INFOPLIST_FILE = YES;
-				HEADER_SEARCH_PATHS = "$(inherited) $(SRCROOT)/Tools/dash-src";
+				HEADER_SEARCH_PATHS = "$(inherited) $(SRCROOT)/Tools/dash-src $(SRCROOT)/Tools/md5-src";
 				INSTALL_PATH = "$(LOCAL_LIBRARY_DIR)/Frameworks";
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
 				OTHER_CFLAGS = "$(inherited) -fvisibility=hidden -fcommon -Wno-implicit-function-declaration -Wno-visibility -include config.h";
+				OTHER_LDFLAGS = "$(inherited) -undefined dynamic_lookup";
 				PRODUCT_BUNDLE_IDENTIFIER = com.test.sbhost.SBHTools;
 				PROVISIONING_PROFILE_SPECIFIER = "YOUR_PROVISIONING_PROFILE";
 				SDKROOT = iphoneos;

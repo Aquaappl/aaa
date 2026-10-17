@@ -33,6 +33,9 @@ extern char **environ;
 #import "SBHStatusBar.h"
 #import "SBHLinuxRuntime.h"
 #import "SBHExecBridge.h"
+#import "SBHCSigner.h"
+#import "SBHElfPackager.h"
+#import <CommonCrypto/CommonDigest.h>
 
 typedef int (*SBSystemAppMain_t)(int, char**, char**);
 
@@ -4882,6 +4885,7 @@ static void SBHRunBridgeProbe(const char *path, char *const argv[], const char *
     int fds[2]; if (pipe(fds) != 0) { PLOG("pipe failed"); return; }
     posix_spawn_file_actions_t fa; SBHExecBridgeFaInit(&fa);
     SBHExecBridgeFaAddDup2(&fa, fds[1], 1);
+    SBHExecBridgeFaAddDup2(&fa, fds[1], 2);   // stderr: capture guest diagnostics too
     SBHExecBridgeFaAddClose(&fa, fds[0]);
     SBHExecBridgeFaAddClose(&fa, fds[1]);
     pid_t pid = -1;
@@ -4908,6 +4912,161 @@ static void SBHRunBridgeProbe(const char *path, char *const argv[], const char *
 int main(int argc, char** argv, char** envp) {
     // Launched as a probe helper child: exit immediately, before any host machinery runs.
     for (int i = 1; i < argc; i++) { if (strcmp(argv[i], "--exit-early") == 0) { CLOG("[probe-self] exit-early ok"); return 42; } }
+    if (getenv("SBHOST_MAP_PROBE")) {
+        @autoreleasepool {
+            NSString *bp = NSBundle.mainBundle.bundlePath;
+            NSString *src = [bp stringByAppendingPathComponent:@"Frameworks/SBHProbeTool.framework/SBHProbeTool"];
+            NSData *bytes = [NSData dataWithContentsOfFile:src];
+            NSString *tmp = [NSTemporaryDirectory() stringByAppendingPathComponent:@"mapprobe.bin"];
+            [bytes writeToFile:tmp atomically:YES];
+            size_t len = bytes.length;
+            int protRX = PROT_READ | PROT_EXEC, protRW = PROT_READ | PROT_WRITE;
+            for (int round = 0; round < 6; round++) {
+                NSString *path; int prot; const char *tag;
+                switch (round) {
+                  case 0: path = src; prot = protRX; tag = "bundle/team+RX"; break;
+                  case 1: path = src; prot = protRW; tag = "bundle/team+RW"; break;
+                  case 2: path = tmp; prot = protRX; tag = "tmp/team-copy+RX"; break;
+                  case 3: path = tmp; prot = protRW; tag = "tmp/team-copy+RW"; break;
+                  case 4: path = [bp stringByAppendingPathComponent:@"Resources-AdHoc/AdHocProbe"]; prot = protRX; tag = "bundle/adhoc+RX"; break;
+                  case 5: path = [bp stringByAppendingPathComponent:@"LinuxBinaries/busybox"]; prot = protRX; tag = "bundle/ELF-unsigned+RX"; break;
+                }
+                int fd = open(path.fileSystemRepresentation, O_RDONLY);
+                if (fd < 0) { PLOG("mapprobe %-22s open failed errno=%d", tag, errno); continue; }
+                void *m = mmap(NULL, len, prot, MAP_PRIVATE, fd, 0);
+                PLOG("mapprobe %-22s prot=%#x mmap=%p %s", tag, prot, m,
+                     m == MAP_FAILED ? strerror(errno) : "OK");
+                if (m != MAP_FAILED) munmap(m, len);
+                close(fd);
+            }
+            // byte-identical check between bundle and tmp copy: size + cs-blob magic at LC_CODE_SIGNATURE offset
+            for (NSString *path in @[src, tmp]) {
+                NSData *f = [NSData dataWithContentsOfFile:path];
+                struct mach_header_64 mh; memcpy(&mh, f.bytes, sizeof(mh));
+                uint32_t coff = 0; { uint8_t *ptr = (uint8_t*)f.bytes + sizeof(mh);
+                    for (uint32_t i = 0; i < mh.ncmds; i++) {
+                        struct linkedit_data_command *led = (struct linkedit_data_command*)ptr;
+                        if (led->cmd == LC_CODE_SIGNATURE) coff = led->dataoff;
+                        ptr += led->cmdsize; } }
+                uint32_t magicAt = 0; memcpy(&magicAt, (uint8_t*)f.bytes + coff, 4);
+                unsigned char sha[32]; CC_SHA256(f.bytes, (CC_LONG)f.length, sha);
+                PLOG("bytescan len=%llu coff=%u magicAt=%#x sha=%02x%02x%02x%02x path=%@",
+                     (unsigned long long)f.length, coff, magicAt,
+                     sha[0], sha[1], sha[2], path.lastPathComponent);
+            }
+            // MAP_FIXED probing on a Documents team-signed file (into a fresh reservation)
+            {
+                NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+                NSString *dm = [docs stringByAppendingPathComponent:@"dl_probe.dylib"];
+                int fd2 = open(dm.fileSystemRepresentation, O_RDONLY);
+                if (fd2 >= 0) {
+                    struct stat st; fstat(fd2, &st);
+                    // fresh reservation (16K aligned), then MAP_FIXED over both halves
+                    for (int v = 0; v < 2; v++) {
+                        void *rsv = mmap(NULL, (size_t)st.st_blocks * 512 + 0x4000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+                        if (rsv == MAP_FAILED) { PLOG("mapprobe reservation failed"); break; }
+                        uint64_t addr = (uint64_t)rsv;
+                        if (v == 1) addr = (addr + 0x3FFF) & ~0x3FFFULL;
+                        void *m = mmap((void*)addr, (size_t)st.st_size, PROT_READ | PROT_EXEC,
+                                       MAP_FIXED | MAP_PRIVATE, fd2, 0);
+                        PLOG("mapprobe MAP_FIXED Documents addr=%p mmap=%p %s", (void*)addr, m,
+                             m == MAP_FAILED ? strerror(errno) : "OK");
+                        if (m != MAP_FAILED) munmap((void*)addr, (size_t)st.st_size);
+                    }
+                    close(fd2);
+                }
+            }
+            // dlopen attempt (data container): tmp & Documents
+            { NSString *d1 = [NSTemporaryDirectory() stringByAppendingPathComponent:@"dl_probe.dylib"];
+              NSData *c1 = [NSData dataWithContentsOfFile:src]; [c1 writeToFile:d1 atomically:NO];
+              chmod(d1.fileSystemRepresentation, 0755);
+              void *h = dlopen(d1.fileSystemRepresentation, RTLD_NOW);
+              PLOG("dlopen tmp/%s: %p %s", d1.lastPathComponent.UTF8String, h, h ? "" : dlerror());
+            }
+            { NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+              NSString *d2 = [docs stringByAppendingPathComponent:@"dl_probe.dylib"];
+              NSData *c2 = [NSData dataWithContentsOfFile:src]; [c2 writeToFile:d2 atomically:NO];
+              chmod(d2.fileSystemRepresentation, 0755);
+              void *h = dlopen(d2.fileSystemRepresentation, RTLD_NOW);
+              PLOG("dlopen Documents/%@: %p %s", d2.lastPathComponent, h, h ? "" : dlerror());
+            }
+            // statfs of both mounts (sandbox mount-level verdict shown)
+            struct statfs s1, s2;
+            statfs(src.fileSystemRepresentation, &s1);
+            statfs(tmp.fileSystemRepresentation, &s2);
+            PLOG("statfs bundle flags=%#x; tmp flags=%#x (MP_NOEXEC=%d)",
+                 s1.f_flags, s2.f_flags, (int)(s2.f_flags & MNT_NOEXEC));
+        }
+        return 0;
+    }
+    if (getenv("SBHOST_SIG_PROBE")) {
+        @autoreleasepool {
+            NSString *bp = NSBundle.mainBundle.bundlePath;
+            NSString *teamPath = [bp stringByAppendingPathComponent:@"Frameworks/SBHProbeTool.framework/SBHProbeTool"];
+            void *t = dlopen(teamPath.fileSystemRepresentation, RTLD_NOW);
+            PLOG("sigprobe team-signed dlopen=%p err=%s", t, dlerror() ?: "-");
+            NSString *adPath = [bp stringByAppendingPathComponent:@"Resources-AdHoc/AdHocProbe"];
+            void *a = dlopen(adPath.fileSystemRepresentation, RTLD_NOW);
+            PLOG("sigprobe adhoc dlopen=%p err=%s", a, dlerror() ?: "-");
+            if (a) {
+                void *fn = dlsym(a, "probe_main");
+                PLOG("sigprobe adhoc dlsym probe_main=%p", fn);
+            }
+        }
+        return 0;
+    }
+    if (getenv("SBHOST_PREBUILT")) {
+        @autoreleasepool {
+            // differential test: the SAME wrapper Mach-O, but signed on macOS by zsign
+            // (known-good signer). If this dlopens while our own signer's output does not,
+            // the bug is in our CMS/CD encoding, not in the wrapper shape.
+            NSString *bp = NSBundle.mainBundle.bundlePath;
+            NSString *src = [bp stringByAppendingPathComponent:@"LinuxBinaries/BBoxSigned.dylib"];
+            NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+            NSString *workPath = [docs stringByAppendingPathComponent:@"BBoxSigned.dylib"];
+            NSError *cerr = nil;
+            [[NSFileManager defaultManager] removeItemAtPath:workPath error:nil];
+            if (![[NSFileManager defaultManager] copyItemAtPath:src toPath:workPath error:&cerr]) {
+                PLOG("prebuilt copy failed: %@", cerr.localizedDescription); return 1;
+            }
+            void *h = dlopen(workPath.UTF8String, RTLD_NOW);
+            PLOG("prebuilt dlopen=%p err=%s", h, dlerror() ?: "-");
+            if (!h) return 2;
+            [SBHLinuxRuntime setRootPath:[NSString stringWithFormat:@"%s/Documents/fakefs", NSHomeDirectory()]];
+            [SBHLinuxRuntime launch:workPath
+                                argv:@[@"busybox", @"ls", @"/"]
+                               envp:@{@"PATH": @"/usr/bin:/bin"}
+                             onOutput:nil];
+        }
+        return 0;
+    }
+    if (getenv("SBHOST_SIGN_PROBE")) {
+        @autoreleasepool {
+            // on-device end-to-end: ELF → Mach-O wrapper (packager) → team-sign (own signer)
+            // → jump via SBHLinuxRuntime's kernel-validated file-backed pages.
+            NSString *bp = NSBundle.mainBundle.bundlePath;
+            NSString *elfPath = [bp stringByAppendingPathComponent:@"LinuxBinaries/busybox"];
+            // NB:さんの NSTemporaryDirectory() was rejected by AMFI's tmpDir restrictions; use Documents.
+            NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+            NSString *workPath = [docs stringByAppendingPathComponent:@"BBoxWrap.dylib"];
+            NSError *err = nil;
+            NSNumber *elfOff = [SBHElfPackager packElf:elfPath to:workPath error:&err];
+            if (!elfOff) { PLOG("pack failed: %@", err.localizedDescription); return 1; }
+            NSData *p12 = [NSData dataWithContentsOfFile:[bp stringByAppendingPathComponent:@"P12/devidentity.p12"]];
+            if (!p12) { PLOG("no P12 resource"); return 1; }
+            NSDictionary *signLog = [SBHCSigner signFileAt:workPath p12:p12 pass:@"7216" error:&err];
+            if (!signLog) { PLOG("sign failed: %@", err.localizedDescription); return 2; }
+            PLOG("sign ok: %@ elfOff=%@", signLog, elfOff);
+            // exec via the guest-side stack (no dlopen needed: file-backed exec pages are
+            // directly accessed by SBHLinuxRuntime through the wrapper's TeamSign).
+            [SBHLinuxRuntime setRootPath:[NSString stringWithFormat:@"%s/Documents/fakefs", NSHomeDirectory()]];
+            [SBHLinuxRuntime launch:workPath
+                                argv:@[@"busybox", @"ls", @"/"]
+                               envp:@{@"PATH": @"/usr/bin:/bin"}
+                             onOutput:nil];
+        }
+        return 0;
+    }
     if (getenv("SBHOST_LOG_RESET")) {
         const char* t = getenv("TMPDIR"); if (!t) t = "/tmp";
         char p[512]; snprintf(p, sizeof(p), "%s/sbhost.log", t);
@@ -4996,7 +5155,8 @@ int main(int argc, char** argv, char** envp) {
             }
             // ---- ExecBridge engine test: probe mains live in the SBHProbeTool framework
             // (a separate image, so litehook rebinds their exit/exec calls — exactly like the
-            // future dpkg/dash tool dylibs).
+            // future dpkg/dash tool dylibs). NOTE: probe paths set apart from the real tool
+            // paths (the bridge loader registers the real dpkg/dash entries).
             SBHExecBridgeStart();
             {
                 NSString *fw = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Frameworks/SBHProbeTool.framework/SBHProbeTool"];
@@ -5006,16 +5166,16 @@ int main(int argc, char** argv, char** envp) {
                 void *mExit  = dlsym(h, "probe_exit_main");
                 void *mExec  = dlsym(h, "probe_exec_main");
                 void *mWrite = dlsym(h, "probe_write_main");
-                SBHExecBridgeRegister("/var/jb/usr/bin/dpkg",    mProbe);
-                SBHExecBridgeRegister("/var/jb/usr/bin/exitt",   mExit);
-                SBHExecBridgeRegister("/var/jb/usr/bin/execc",   mExec);
+                SBHExecBridgeRegister("/var/jb/usr/bin/probe-dpkg", mProbe);
+                SBHExecBridgeRegister("/var/jb/usr/bin/probe-exit", mExit);
+                SBHExecBridgeRegister("/var/jb/usr/bin/probe-exec", mExec);
                 SBHExecBridgeRegister("/var/jb/usr/bin/probwr",  mWrite);
-                char *a1[] = { "dpkg", "--probe-simple", NULL };
-                SBHRunBridgeProbe("/var/jb/usr/bin/dpkg", a1, "simple");
-                char *a2[] = { "exitt", NULL };
-                SBHRunBridgeProbe("/var/jb/usr/bin/exitt", a2, "exit-hook");
-                char *a3[] = { "execc", NULL };
-                SBHRunBridgeProbe("/var/jb/usr/bin/execc", a3, "exec-hook");
+                char *a1[] = { "probe-dpkg", "--probe-simple", NULL };
+                SBHRunBridgeProbe("/var/jb/usr/bin/probe-dpkg", a1, "simple");
+                char *a2[] = { "probe-exit", NULL };
+                SBHRunBridgeProbe("/var/jb/usr/bin/probe-exit", a2, "exit-hook");
+                char *a3[] = { "probe-exec", NULL };
+                SBHRunBridgeProbe("/var/jb/usr/bin/probe-exec", a3, "exec-hook");
                 char *a4[] = { "probwr", NULL };
                 SBHRunBridgeProbe("/var/jb/usr/bin/probwr", a4, "write-hook");
                 // REAL sh: /var/jb/bin/sh is now the converted dash dylib. Fork-free scripts
@@ -5023,6 +5183,16 @@ int main(int argc, char** argv, char** envp) {
                 {
                     char *shcmd[] = { "sh", "-c", "echo dash-real: $HOME; x=hello; y=${x}world; echo vars: $y; printf 'pct=%d %s\n' 42 Bye; test -f /var/jb/usr/bin/dpkg && echo dpkg-present; exit 21", NULL };
                     SBHRunBridgeProbe("/var/jb/bin/sh", shcmd, "dash-sh");
+                }
+                // REAL dpkg: converted 1.22.6 in the same dylib. Reading the bundled db
+                // (DPKG_ADMINDIR points at <fakefs>/var/jb/Library/dpkg).
+                {
+                    char *dpkgVersion[] = { "dpkg", "--version", NULL };
+                    SBHRunBridgeProbe("/var/jb/usr/bin/dpkg", dpkgVersion, "dpkg-version");
+                    char *dpkgQuery[] = { "dpkg-query", "-W", "-f", "pkg=${Package} ver=${Version} arch=${Architecture}\n", NULL };
+                    SBHRunBridgeProbe("/var/jb/usr/bin/dpkg-query", dpkgQuery, "dpkg-query-w");
+                    char *dpkgL[] = { "dpkg", "-l", NULL };
+                    SBHRunBridgeProbe("/var/jb/usr/bin/dpkg", dpkgL, "dpkg-list");
                 }
                 PLOG("bridge probes done, active=%d", SBHExecBridgeActiveCount());
             }

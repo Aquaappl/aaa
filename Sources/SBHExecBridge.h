@@ -27,6 +27,11 @@ void SBHExecBridgeRegister(const char *path, void *mainFn);
 // guest and by tests.
 int SBHExecBridgeRunSync(const char *path, char *const argv[], char *const envp[]);
 
+// Register an isolated guest: each spawn gets a PRIVATE copy of the tool dylib (fresh
+// globals - the in-process replacement for fork()'s address-space isolation). symbol is
+// the C entry exported by SBHTools ("<tool>_main").
+void SBHExecBridgeRegisterIsolated(const char *path, const char *symbol);
+
 // Direct runner access for callers that already hold the file actions (Sileo path keeps
 // using posix_spawn, which dispatches here).
 // Direct runner access for callers inside the host binary (litehook cannot rebind calls from
