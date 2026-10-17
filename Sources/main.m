@@ -21,10 +21,18 @@
 #include <sys/stat.h>
 #include <sys/mount.h>
 #include <dirent.h>
+#include <string.h>
+#include <errno.h>
+#include <sys/wait.h>
+#include <spawn.h>
+#import <os/log.h>
 #include "fishhook.c"
+
+extern char **environ;
 #import "GuestHost.h"
 #import "SBHStatusBar.h"
 #import "SBHLinuxRuntime.h"
+#import "SBHExecBridge.h"
 
 typedef int (*SBSystemAppMain_t)(int, char**, char**);
 
@@ -101,8 +109,18 @@ __attribute__((constructor)) static void sbh_cstr_range(void) {
     }
 }
 
-static void CLOG(const char* fmt, ...) {
+// Probe logger: CLOG + os_log so the line reaches idevicesyslog even for a launched app.
+static void PLOG(const char* fmt, ...) {
     char line[768];
+    va_list ap; va_start(ap, fmt);
+    int n = vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    if (n < 0 || n >= (int)sizeof(line)) line[sizeof(line)-1] = 0;
+    write(2, line, strlen(line)); write(2, "\n", 1);
+    os_log(OS_LOG_DEFAULT, "[probe-log] %{public}s", line);
+}
+
+static void CLOG(const char* fmt, ...) {    char line[768];
     uintptr_t fp = (uintptr_t)fmt;
     if (fmt && g_cs_lo && (const char*)fp >= g_cs_lo && (const char*)fp < g_cs_hi) {
         va_list ap; va_start(ap, fmt);
@@ -4822,7 +4840,53 @@ static int SBHExtensionSpawnTest(void) {
     return 0;
 }
 
+// Probe mains for the ExecBridge engine test. Registered as fake guests so the whole
+// spawn->runner->file-actions->waitpid path is verified without any real tool dylibs yet.
+static int SBHProbeMain(int argc, char **argv, char **envp) {
+    for (int i = 0; i < argc; i++) printf("probe: argv[%d]=%s\n", i, argv[i] ?: "?");
+    const char *ad = getenv("DPKG_ADMINDIR");
+    const char *pa = getenv("PATH");
+    printf("probe: DPKG_ADMINDIR=%s\n", ad ? ad : "(null)");
+    printf("probe: PATH=%s\n", pa ? pa : "(null)");
+    fflush(stdout);
+    return 7;
+}
+static int SBHProbeExitMain(int argc, char **argv, char **envp) {
+    (void)argc; (void)argv; (void)envp;
+    printf("probe-exit: before exit\n"); fflush(stdout);
+    exit(11);   // must unwind to the runner, not kill the host
+}
+static int SBHProbeExecMain(int argc, char **argv, char **envp) {
+    (void)argc; (void)argv; (void)envp;
+    printf("probe-exec: exec-ing dpkg\n"); fflush(stdout);
+    char *nargv[] = { "dpkg", "--probe-exec", NULL };
+    execve("/var/jb/usr/bin/dpkg", nargv, envp);   // must re-enter as the dpkg probe main
+    printf("probe-exec: execve returned!\n"); fflush(stdout);
+    return 99;
+}
+static void SBHRunBridgeProbe(const char *path, char *const argv[], const char *tag) {
+    int fds[2]; if (pipe(fds) != 0) { PLOG("pipe failed"); return; }
+    posix_spawn_file_actions_t fa; SBHExecBridgeFaInit(&fa);
+    SBHExecBridgeFaAddDup2(&fa, fds[1], 1);
+    SBHExecBridgeFaAddClose(&fa, fds[0]);
+    SBHExecBridgeFaAddClose(&fa, fds[1]);
+    pid_t pid = -1;
+    // Calls from within our own binary are not intercepted by litehook (it skips the source
+    // image by design), so guest dylibs must route through the bridge API directly here.
+    int r = SBHExecBridgePosixSpawn(&pid, path, &fa, NULL, argv, environ);
+    SBHExecBridgeFaDestroy(&fa);
+    close(fds[1]);
+    char buf[4096] = {0};
+    ssize_t n = read(fds[0], buf, sizeof(buf) - 1);
+    close(fds[0]);
+    int st = 0; SBHExecBridgeWaitPid(pid, &st, 0);
+    PLOG("bridge %s: spawn=%d pid=%d st=%#x code=%d out=[%s]", tag, r, (int)pid, st,
+         WEXITSTATUS(st), buf);
+}
+
 int main(int argc, char** argv, char** envp) {
+    // Launched as a probe helper child: exit immediately, before any host machinery runs.
+    for (int i = 1; i < argc; i++) { if (strcmp(argv[i], "--exit-early") == 0) { CLOG("[probe-self] exit-early ok"); return 42; } }
     if (getenv("SBHOST_LOG_RESET")) {
         const char* t = getenv("TMPDIR"); if (!t) t = "/tmp";
         char p[512]; snprintf(p, sizeof(p), "%s/sbhost.log", t);
@@ -4860,11 +4924,91 @@ int main(int argc, char** argv, char** envp) {
     if (getenv("SBHOST_EXT_TEST")) return SBHExtensionSpawnTest();
     if (getenv("SBHOST_LINUX_TEST")) {
         @autoreleasepool {
+            // ---- Process-model probes (decide the ExecBridge design) ----
+            // 1) fork(): if allowed, we get real child processes + real waitpid, and "exec"
+            //    becomes an in-child dylib dispatch. If denied, fall back to pure in-process
+            //    virtual pids (ios_system-style).
+            {
+                PLOG("fork() test...");
+                pid_t c = fork();
+                if (c == 0) { _exit(0x2A); }              // child: exit immediately with marker 42
+                if (c < 0) { PLOG("fork FAILED errno=%d (%s)", errno, strerror(errno)); }
+                else {
+                    int st = -1; pid_t w = waitpid(c, &st, 0);
+                    PLOG("fork OK pid=%d waitpid=%d st=%#x code=%d", (int)c, (int)w, st,
+                         st > 0 ? (int)WEXITSTATUS(st) : -1);
+                }
+            }
+            // 2) posix_spawn of our own SIGNED binary (a copy in Documents). If spawning a
+            //    validly-signed Mach-O is allowed, native helper processes are an option.
+            {
+                NSString *self2 = [[NSBundle mainBundle] executablePath];
+                NSString *dst = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/probe-self"];
+                [[NSFileManager defaultManager] removeItemAtPath:dst error:nil];
+                NSError *e = nil;
+                BOOL ok = [[NSFileManager defaultManager] copyItemAtPath:self2 toPath:dst error:&e];
+                PLOG("self copy ok=%d err=%@", (int)ok, e.localizedDescription);
+                if (ok) {
+                    posix_spawnattr_t attr; posix_spawnattr_init(&attr);
+                    char *cargv[] = { "probe-self", "--exit-early", NULL };
+                    extern char **environ;
+                    pid_t sp = -1;
+                    int r = posix_spawn(&sp, dst.UTF8String, NULL, &attr, cargv, environ);
+                    PLOG("posix_spawn(self) r=%d errno=%d pid=%d (%s)", r, errno, (int)sp,
+                         r == 0 ? "" : strerror(r ? errno : 0));
+                    if (r == 0) { int st = -1; waitpid(sp, &st, 0); PLOG("spawn child st=%#x", st); }
+                    [[NSFileManager defaultManager] removeItemAtPath:dst error:nil];
+                }
+            }
+            // 3) vfork(): if allowed, exec-style subprocess emulation becomes possible (the child
+            //    suspends the parent until it exits/execs, which matches `$(cmd)` semantics).
+            {
+                PLOG("vfork() test...");
+                pid_t c = vfork();
+                if (c == 0) { _exit(0x2A); }              // child: must only _exit/exec
+                if (c < 0) { PLOG("vfork FAILED errno=%d (%s)", errno, strerror(errno)); }
+                else {
+                    int st = -1; pid_t w = waitpid(c, &st, 0);
+                    PLOG("vfork OK pid=%d w=%d st=%#x code=%d", (int)c, (int)w, st,
+                         st > 0 ? (int)WEXITSTATUS(st) : -1);
+                }
+            }
+            // ---- ExecBridge engine test: probe mains live in the SBHProbeTool framework
+            // (a separate image, so litehook rebinds their exit/exec calls — exactly like the
+            // future dpkg/dash tool dylibs).
+            SBHExecBridgeStart();
+            {
+                NSString *fw = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Frameworks/SBHProbeTool.framework/SBHProbeTool"];
+                void *h = dlopen(fw.fileSystemRepresentation, RTLD_NOW);
+                PLOG("probe tool dlopen=%p path=%s err=%s", h, fw.fileSystemRepresentation, dlerror() ?: "-");
+                void *mProbe = dlsym(h, "probe_main");
+                void *mExit  = dlsym(h, "probe_exit_main");
+                void *mExec  = dlsym(h, "probe_exec_main");
+                void *mWrite = dlsym(h, "probe_write_main");
+                SBHExecBridgeRegister("/var/jb/usr/bin/dpkg",    mProbe);
+                SBHExecBridgeRegister("/var/jb/usr/bin/exitt",   mExit);
+                SBHExecBridgeRegister("/var/jb/usr/bin/execc",   mExec);
+                SBHExecBridgeRegister("/var/jb/usr/bin/probwr",  mWrite);
+                char *a1[] = { "dpkg", "--probe-simple", NULL };
+                SBHRunBridgeProbe("/var/jb/usr/bin/dpkg", a1, "simple");
+                char *a2[] = { "exitt", NULL };
+                SBHRunBridgeProbe("/var/jb/usr/bin/exitt", a2, "exit-hook");
+                char *a3[] = { "execc", NULL };
+                SBHRunBridgeProbe("/var/jb/usr/bin/execc", a3, "exec-hook");
+                char *a4[] = { "probwr", NULL };
+                SBHRunBridgeProbe("/var/jb/usr/bin/probwr", a4, "write-hook");
+                PLOG("bridge probes done, active=%d", SBHExecBridgeActiveCount());
+            }
             NSString *busybox = [[NSBundle mainBundle] pathForResource:@"busybox" ofType:nil inDirectory:@"LinuxBinaries"];
-            if (!busybox) { CLOG("[linux] no bundled busybox"); return 2; }
-            CLOG("[linux] busybox at %s", busybox.UTF8String);
-            [SBHLinuxRuntime setRootPath:[NSString stringWithFormat:@"%s/Documents/fakefs", NSHomeDirectory()]];
-            [SBHLinuxRuntime launch:busybox argv:@[@"busybox", @"ls", @"/"] envp:@{@"PATH": @"/usr/bin:/bin"} onOutput:nil];
+            if (busybox && getenv("SBHOST_LINUX_ELF")) {
+                // Foreign-ELF route (dev-only: requires CS_DEBUGGED under a debugger; a normal
+                // launch dies with CODESIGNING/Invalid Page at the guest entry).
+                CLOG("[linux] busybox at %s", busybox.UTF8String);
+                [SBHLinuxRuntime setRootPath:[NSString stringWithFormat:@"%s/Documents/fakefs", NSHomeDirectory()]];
+                [SBHLinuxRuntime launch:busybox argv:@[@"busybox", @"ls", @"/"] envp:@{@"PATH": @"/usr/bin:/bin"} onOutput:nil];
+            } else if (!busybox) {
+                CLOG("[linux] no bundled busybox");
+            }
         }
         return 0;
     }

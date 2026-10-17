@@ -25,6 +25,7 @@
 #import <objc/message.h>
 #import "Tweaks.h"
 #import "fishhook.h"
+#import "../SBHExecBridge.h"
 #include <spawn.h>
 #include <sys/stat.h>
 #include <dlfcn.h>
@@ -861,18 +862,11 @@ extern void litehook_rebind_symbol(const mach_header_u *targetHeader, void *repl
 static void SBHInstallSpawnHook(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        // fishhook cannot rebind chained-fixup binaries (it returned 0 here), so use litehook, the
-        // same mechanism the host already uses for other symbols.
-        // The original must come from dlsym (litehook only rewrites symbol *references*, so dlsym
-        // still returns the real implementation); SBHSym() returned NULL here.
-        o_posix_spawn = (int (*)(pid_t *, const char *, const posix_spawn_file_actions_t *,
-                                 const posix_spawnattr_t *, char *const[], char *const[]))dlsym(RTLD_DEFAULT, "posix_spawn");
-        if (!o_posix_spawn || (void *)o_posix_spawn == (void *)h_posix_spawn) {
-            o_posix_spawn = (int (*)(pid_t *, const char *, const posix_spawn_file_actions_t *,
-                                     const posix_spawnattr_t *, char *const[], char *const[]))SBHSym("posix_spawn");
-        }
-        litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)posix_spawn, (void *)h_posix_spawn, NULL);
-        GUI_LOG("spawn hook: orig=%p fakefsRoot=%s", o_posix_spawn, SBHFakefsRoot() ?: "-");
+        // The posix_spawn interception moved into SBHExecBridge: it does the fakefs path
+        // mapping, the env injection, the root-persona drop, AND the in-process dispatch for
+        // registered tool dylibs (the sandbox denies real posix_spawn entirely, so every
+        // spawn must be handled here).
+        SBHExecBridgeStart();
     });
 }
 

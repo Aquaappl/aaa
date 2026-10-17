@@ -37,6 +37,10 @@ extern kern_return_t mach_vm_protect(vm_map_t target, mach_vm_address_t address,
 #import <errno.h>
 #import <os/log.h>
 #import <dlfcn.h>
+// Not in the public SDK headers: code-signing status query + the DEBUGGED flag.
+#define CS_OPS_STATUS 0
+#define CS_DEBUGGED 0x10000000
+extern int csops(pid_t pid, unsigned int ops, void *userau, size_t usersize);
 
 // ---------------------------------------------------------------------------------------------
 // Logging (stderr + unified log, both readable from idevicesyslog)
@@ -156,6 +160,24 @@ static BOOL sbh_linux_load_elf(const char *path, uint64_t *entryOut, NSString **
     static BOOL (*jit_supported)(void) = NULL;
     if (!jit_supported) jit_supported = (BOOL (*)(void))dlsym(RTLD_DEFAULT, "pthread_jit_write_protect_supported_np");
     LinuxLog(@"elf: jit MAP_JIT unavailable in sandbox; using VM_PROT_EXECUTE per segment");
+    // AMFI "Invalid Page" means executing unsigned anon memory is denied; the supported escape is
+    // CS_DEBUGGED (a debugger attached to the process makes pages executable). Wait briefly for
+    // the debugger so a dev run works; without one we fall through and the entry will fault with
+    // a clear CODESIGNING termination (the honest result).
+    {
+        int csflags = 0;
+        csops(getpid(), 0, &csflags, sizeof(csflags));
+        BOOL debugged = (csflags & CS_DEBUGGED) != 0;
+        LinuxLog(@"wxx: CS_DEBUGGED=%d csflags=%#x", (int)debugged, csflags);
+        if (!debugged) {
+            for (int i = 0; i < 40 && !debugged; i++) {
+                usleep(250000);
+                csops(getpid(), 0, &csflags, sizeof(csflags));
+                debugged = (csflags & CS_DEBUGGED) != 0;
+            }
+            LinuxLog(@"wxx: after wait CS_DEBUGGED=%d", (int)debugged);
+        }
+    }
 
     // (the W^X probe runs after the region is mapped, see below)
     //  a) pthread_jit_write_protect_supported_np() — needs dynamic-codesigning

@@ -32,6 +32,9 @@ targets:
       - target: LiveProcess
         embed: true
         codeSign: true
+      - target: SBHProbeTool
+        embed: true
+        codeSign: true
     scheme:
       configVariants: []
     settings:
@@ -66,3 +69,17 @@ targets:
         SKIP_INSTALL: YES
         ENABLE_DEBUG_DYLIB: NO
         LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks"
+  SBHProbeTool:
+    type: framework
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: Tools/probe
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.test.sbhost.SBHProbeTool
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGN_STYLE: Manual
+        PROVISIONING_PROFILE_SPECIFIER: YOUR_PROVISIONING_PROFILE
+        SKIP_INSTALL: YES
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
