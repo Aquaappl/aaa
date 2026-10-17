@@ -86,3 +86,12 @@ ipc: msgget186 msgctl187 semget190 semctl191 semop193 shmget194 shmctl195
 net: socket198 connect203 sendto206 recvfrom207
 other: fallocate47 sync81 timerfd_settime86 acct89 wait4_260 prlimit64_261
        getrandom278 memfd_create279 statx291
+
+## Terminal ゲスト UI（実装計画）
+SBHTerminalViewController: ゲスト（Sileo と同じ窓管理）として、
+- 上部にテキストビュー（等幅フォント、黒背景、緑文字）
+- 下部に 1 行入力フィールド
+- リターンで SBHLinuxRuntime launch:argv: を実行（sh -c "<入力>"）
+- onOutput ブロックでビューに追記
+- ホームバー/スイッチャーと共存（同じオーバーレイ機構を再利用）
+アイコン: ホームの SBIconListView に SBHTerminalIcon（ダミーアプリ）を追加 — Settings と同じ経路。
