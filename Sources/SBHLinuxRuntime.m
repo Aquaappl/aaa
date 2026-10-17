@@ -54,6 +54,7 @@ static void LinuxLog(NSString *format, ...) {
 // provides the mapping (Documents/fakefs). We translate /<x> -> <root>/<x> when the mapped file
 // exists, so both the shipped rootfs and the host's own fakefs trees stay reachable.
 // ---------------------------------------------------------------------------------------------
+static int g_wxx_mode = 0;    // 0=none 1=plain RWX 2=MAP_JIT dance
 static char g_linux_root[1024];      // e.g. <container>/Documents/fakefs
 void SBHLinuxSetRoot(const char *root) {
     snprintf(g_linux_root, sizeof(g_linux_root), "%s", root ?: "");
@@ -139,15 +140,44 @@ static BOOL sbh_linux_load_elf(const char *path, uint64_t *entryOut, NSString **
     if (minVa == UINT64_MAX) { fclose(f); *error = @"no PT_LOAD"; return NO; }
     uint64_t span = maxVa - minVa;
     mach_vm_address_t addr = 0;
-    kern_return_t kr = mach_vm_allocate(mach_task_self(), &addr, span + 0x40000 + 0x1000,
-                                        VM_FLAGS_ANYWHERE);
-    if (kr != KERN_SUCCESS) { fclose(f); *error = [NSString stringWithFormat:@"mach_vm_allocate %u", kr]; return NO; }
+    void *region = mmap(NULL, span + 0x40000 + 0x1000,
+                        PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (region == MAP_FAILED) {
+        *error = [NSString stringWithFormat:@"mmap failed: %s", strerror(errno)];
+        return NO;
+    }
+    kern_return_t kr = KERN_SUCCESS;
+    addr = (mach_vm_address_t)region;
     g_guestBase = (uint8_t *)addr;
-    g_guestSize = span + 0x40000;   // extra 256 KiB tail: guest stack (RW), not covered by PT_LOAD
+    g_guestSize = span + 0x40000;   // extra 256 KiB tail: guest stack, not covered by PT_LOAD
+    LinuxLog(@"elf: region allocated %p size=%#llx", g_guestBase, g_guestSize);
+    static int (*jit_protect)(int) = NULL;
+    if (!jit_protect) jit_protect = (int (*)(int))dlsym(RTLD_DEFAULT, "pthread_jit_write_protect_np");
+    static BOOL (*jit_supported)(void) = NULL;
+    if (!jit_supported) jit_supported = (BOOL (*)(void))dlsym(RTLD_DEFAULT, "pthread_jit_write_protect_supported_np");
+    LinuxLog(@"elf: jit MAP_JIT unavailable in sandbox; using VM_PROT_EXECUTE per segment");
 
-    // Keep the whole mapping writable for now; the loader re-protects code pages per segment.
-    mach_vm_protect(mach_task_self(), (mach_vm_address_t)g_guestBase, g_guestSize,
-                    FALSE, VM_PROT_READ | VM_PROT_WRITE);
+    // (the W^X probe runs after the region is mapped, see below)
+    //  a) pthread_jit_write_protect_supported_np() — needs dynamic-codesigning
+    //  b) plain VM_PROT_EXECUTE on anon memory (a dev-signed app used to get this)
+    //  c) shm alias mapping (RW window + RX window over the same pages; macOS-style, iOS unknown)
+    {
+        static int (*jitProtect)(int) = NULL;
+        static BOOL (*jitSupported)(void) = NULL;
+        if (!jitProtect) jitProtect = (int (*)(int))dlsym(RTLD_DEFAULT, "pthread_jit_write_protect_np");
+        if (!jitSupported) jitSupported = (BOOL (*)(void))dlsym(RTLD_DEFAULT, "pthread_jit_write_protect_supported_np");
+        LinuxLog(@"wxx: pthread_jit_write_protect_np=%p supported=%d", jitProtect, jitSupported ? jitSupported() : -1);
+        // probe (b): try to flip one page of our region to RX while the process is the caller
+        uint8_t *probe = (uint8_t *)g_guestBase;
+        kern_return_t pkr = mach_vm_protect(mach_task_self(), (mach_vm_address_t)probe, 0x4000,
+                                            FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
+        LinuxLog(@"wxx: anon RWX protect -> kr=%u (%s)", pkr,
+                 pkr == KERN_SUCCESS ? "allowed" : "denied");
+        if (pkr == KERN_SUCCESS) g_wxx_mode = 1;         // plain RWX works
+        else if (jitProtect && jitSupported && jitSupported()) g_wxx_mode = 2;  // MAP_JIT dance
+        else g_wxx_mode = 0;
+        LinuxLog(@"wxx: mode=%d", g_wxx_mode);
+    }
     LinuxLog(@"elf: mapped span=%#llx at base=%p (linux va %#llx..%#llx)", span, g_guestBase, minVa, maxVa);
 
     for (uint16_t i = 0; i < e_phnum; i++) {
@@ -156,19 +186,10 @@ static BOOL sbh_linux_load_elf(const char *path, uint64_t *entryOut, NSString **
         if (fread(&ph, 1, sizeof(ph), f) != sizeof(ph)) continue;
         if (ph.p_type != 1) continue;   // PT_LOAD
         uint8_t *dst = g_guestBase + (ph.p_vaddr - minVa);
-        kr = mach_vm_protect(mach_task_self(), (mach_vm_address_t)dst, ph.p_memsz + 0x1000,
-                             FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
-        if (kr != KERN_SUCCESS) {
-            // W^X may refuse RWX; try RW then re-protect after the copy.
-            kr = mach_vm_protect(mach_task_self(), (mach_vm_address_t)dst, ph.p_memsz + 0x1000,
-                                 FALSE, VM_PROT_READ | VM_PROT_WRITE);
-        }
-        if (kr != KERN_SUCCESS) {
-            fclose(f);
-            *error = [NSString stringWithFormat:@"mach_vm_protect %u @%p", kr, dst];
-            return NO;
-        }
-        memset(dst, 0, (size_t)ph.p_memsz);
+        uint64_t zeroLen = ph.p_memsz;
+        if ((uint64_t)dst + zeroLen > (uint64_t)g_guestBase + g_guestSize)
+            zeroLen = (uint64_t)g_guestBase + g_guestSize - (uint64_t)dst;
+        if (zeroLen) memset(dst, 0, (size_t)zeroLen);
         if (ph.p_filesz) {
             fseek(f, (long)ph.p_offset, SEEK_SET);
             if (fread(dst, 1, (size_t)ph.p_filesz, f) != ph.p_filesz) {
@@ -176,11 +197,10 @@ static BOOL sbh_linux_load_elf(const char *path, uint64_t *entryOut, NSString **
             }
         }
         kern_return_t pkr;
-        if (ph.p_flags & 1) {
-            // Executable segment: request RX. On iOS a dev-signed (get-task-allow) process can
-            // obtain EXECUTE on anonymous memory without MAP_JIT (verified on this device).
+        if ((ph.p_flags & 1) && g_wxx_mode == 1) {
             pkr = mach_vm_protect(mach_task_self(), (mach_vm_address_t)dst, ph.p_memsz + 0x1000,
                             FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
+        } else {
             pkr = mach_vm_protect(mach_task_self(), (mach_vm_address_t)dst, ph.p_memsz + 0x1000,
                             FALSE, VM_PROT_READ | VM_PROT_WRITE);
         }
@@ -189,6 +209,7 @@ static BOOL sbh_linux_load_elf(const char *path, uint64_t *entryOut, NSString **
                  ph.p_offset, ph.p_vaddr, dst, ph.p_filesz, ph.p_memsz);
     }
     fclose(f);
+    // stay writable here; the guest thread flips to RX in the trampoline
     *entryOut = (uint64_t)(g_guestBase + (e_entry - minVa));
     LinuxLog(@"elf: entry -> %p", (void *)*entryOut);
     return YES;
@@ -735,8 +756,11 @@ static void *guest_trampoline(void *unused) {
     // argv/envp are placed on the guest stack by the PoC's simplified ABI: busybox reads them via
     // the initial stack layout (argc/argv/envp at sp), which the ELF entry expects. The stack is
     // the last page of our mapping; we build the block there.
-    uint64_t stackTop = (uint64_t)g_guestBase + g_guestSize;   // inside the RW tail
+    uint64_t stackTop = (uint64_t)g_guestBase + g_guestSize;
     uint64_t sp = stackTop - 0x2000;
+    // make the tail RW (the loader may have left it RX)
+    mach_vm_protect(mach_task_self(), (mach_vm_address_t)(stackTop - 0x40000), 0x40000,
+                    FALSE, VM_PROT_READ | VM_PROT_WRITE);
 
     NSMutableArray<NSData *> *blocks = [NSMutableArray array];
     NSMutableArray<NSNumber *> *argAddrs = [NSMutableArray array];
