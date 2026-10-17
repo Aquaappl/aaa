@@ -2,6 +2,15 @@
 // main.m - SBHost: launch the REAL SpringBoard as an app (iOS 27 simulator port)
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
+
+// SecStaticCode APIs exist on iOS but aren't in the SDK headers
+typedef struct OpaqueSecStaticCodeRef *SecStaticCodeRefI;
+extern OSStatus SecStaticCodeCreateWithPath(CFURLRef path, uint32_t flags, SecStaticCodeRefI *ref);
+extern OSStatus SecCodeCheckValidity(SecStaticCodeRefI code, uint32_t flags, void *requirement);
+extern OSStatus SecCodeCopySigningInformation(SecStaticCodeRefI code, uint32_t flags, CFDictionaryRef *info);
+extern CFStringRef SecCopyErrorMessageString(OSStatus status, void *unused);
+#define SBH_SEC_VALIDATION_FLAGS 0u
+#import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #include <dlfcn.h>
@@ -121,6 +130,38 @@ static void PLOG(const char* fmt, ...) {
     if (n < 0 || n >= (int)sizeof(line)) line[sizeof(line)-1] = 0;
     write(2, line, strlen(line)); write(2, "\n", 1);
     os_log(OS_LOG_DEFAULT, "[probe-log] %{public}s", line);
+}
+
+// SecStaticCode validation with explicit requirement (APIs not in iOS SDK headers)
+extern OSStatus SecRequirementCreateWithString(CFStringRef text, uint32_t flags, void **reqOut);
+static void SBHVerifyFileOnDevice(NSString *path, NSString *tag) {
+    NSURL *url = [NSURL fileURLWithPath:path];
+    SecStaticCodeRefI code = NULL;
+    OSStatus st = SecStaticCodeCreateWithPath((__bridge CFURLRef)url, SBH_SEC_VALIDATION_FLAGS, &code);
+    PLOG("verify[%s]: create=%d", tag.UTF8String, (int)st);
+    if (st != errSecSuccess) return;
+    void *req = NULL;
+    OSStatus rst = SecRequirementCreateWithString((__bridge CFStringRef)@"anchor apple generic",
+                                                 SBH_SEC_VALIDATION_FLAGS, &req);
+    PLOG("verify[%s]: reqCreate=%d", tag.UTF8String, (int)rst);
+    if (rst == errSecSuccess) {
+        extern OSStatus SBHSecCodeCheckValidity(SecStaticCodeRefI code, uint32_t flags, void *requirement);
+    }
+    OSStatus vst = ((OSStatus (*)(SecStaticCodeRefI, uint32_t, void *))SecCodeCheckValidity)(code, SBH_SEC_VALIDATION_FLAGS, req);
+    if (vst != errSecSuccess) {
+        NSString *msg = CFBridgingRelease(SecCopyErrorMessageString(vst, NULL));
+        PLOG("verify[%s]: validity=%d msg=%s", tag.UTF8String, (int)vst, msg.UTF8String ?: "-");
+    } else {
+        PLOG("verify[%s]: validity=OK", tag.UTF8String);
+    }
+    CFDictionaryRef info = NULL;
+    OSStatus ist = SecCodeCopySigningInformation(code, 1u /*kSecCSSigningInformation*/, &info);
+    if (ist == errSecSuccess && info) {
+        NSDictionary *idict = CFBridgingRelease(info);
+        PLOG("verify[%s]: info keys=%s", tag.UTF8String,
+             [idict.allKeys componentsJoinedByString:@", "].UTF8String);
+    }
+    CFRelease(code);
 }
 
 static void CLOG(const char* fmt, ...) {    char line[768];
@@ -5011,6 +5052,41 @@ int main(int argc, char** argv, char** envp) {
             if (a) {
                 void *fn = dlsym(a, "probe_main");
                 PLOG("sigprobe adhoc dlsym probe_main=%p", fn);
+            }
+        }
+        return 0;
+    }
+    if (getenv("SBHOST_RESIGN")) {
+        @autoreleasepool {
+            // differential: take a KNOWN-DLOPENABLE file (dl_probe / real ld-linked dylib),
+            // strip nothing, re-sign it with OUR OWN SBHCSigner over the existing reserved
+            // blob, and dlopen. If this passes, our CMS/CD encoding is fine and the wrapper
+            // Mach-O shape (not the signer) is what iOS 27 rejects.
+            NSString *bp = NSBundle.mainBundle.bundlePath;
+            NSString *src = [bp stringByAppendingPathComponent:@"LinuxBinaries/ResignTarget.dylib"];
+            NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+            NSString *workPath = [docs stringByAppendingPathComponent:@"ResignTarget.dylib"];
+            NSError *cerr = nil;
+            [[NSFileManager defaultManager] removeItemAtPath:workPath error:nil];
+            if (![[NSFileManager defaultManager] copyItemAtPath:src toPath:workPath error:&cerr]) {
+                PLOG("resign copy failed: %@", cerr.localizedDescription); return 1;
+            }
+            NSData *p12 = [NSData dataWithContentsOfFile:[bp stringByAppendingPathComponent:@"P12/devidentity.p12"]];
+            NSError *serr = nil;
+            NSDictionary *log = [SBHCSigner signFileAt:workPath p12:p12 pass:@"7216" error:&serr];
+            if (!log) { PLOG("resign sign failed: %@", serr.localizedDescription); return 2; }
+            PLOG("resign sign ok: %@", log);
+            void *h = dlopen(workPath.UTF8String, RTLD_NOW);
+            PLOG("resign dlopen=%p err=%s", h, dlerror() ?: "-");
+            // REAL validation diagnostics (SecStaticCode engine = the same validation
+            // the loader performs): also validate a PRISTINE Apple-signed control copy
+            // so failures are attributable to our re-sign.
+            {
+                NSString *ctrl = [docs stringByAppendingPathComponent:@"ControlGood.dylib"];
+                [[NSFileManager defaultManager] removeItemAtPath:ctrl error:nil];
+                [[NSFileManager defaultManager] copyItemAtPath:src toPath:ctrl error:nil];
+                SBHVerifyFileOnDevice(ctrl, @"ctrl");
+                SBHVerifyFileOnDevice(workPath, @"ours");
             }
         }
         return 0;

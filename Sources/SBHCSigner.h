@@ -28,7 +28,10 @@ NS_ASSUME_NONNULL_BEGIN
 + (nullable NSData *)buildCodeDirectoryFor:(NSData *)codeBytes
                                 identifier:(NSString *)ident
                                       team:(NSString *)team
-                           specialReqHash:(nullable NSData *)reqHash;
+                        specialSlotM1Bytes:(nullable NSData *)specM1     // Info.plist hash (slot -1)
+                        specialSlotM2Bytes:(nullable NSData *)reqHash     // requirements hash (slot -2)
+                        specialSlotM3Bytes:(nullable NSData *)specM3     // CodeResources hash (slot -3)
+                       specialSlotCount:(uint32_t)specialCount;
 + (nullable NSData *)buildCMSForCD:(NSData *)cd
                          issuerDER:(NSData *)issuerDER
                          serialDER:(NSData *)serialDER
@@ -36,6 +39,8 @@ NS_ASSUME_NONNULL_BEGIN
                          chainDERs:(NSArray<NSData *> *)chainDERs
                             keyRef:(SecKeyRef)privKey
                              error:(NSError * _Nullable * _Nullable)err;
++ (nullable NSData *)harvestRequirements:(NSData *)wholeBlob;
++ (nullable NSDictionary *)harvestCDInfo:(NSData *)wholeBlob;
 + (nonnull NSData *)buildSuperBlobCD:(NSData *)cd requirements:(nullable NSData *)req cms:(nullable NSData *)cms;
 
 @end

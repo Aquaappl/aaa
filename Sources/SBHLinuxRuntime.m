@@ -198,12 +198,18 @@ static BOOL sbh_linux_load_elf(const char *path, uint64_t *entryOut, NSString **
             *error = @"dlopen wrapper failed";
             fclose(f); return NO;
         }
-        // find the loaded image base by name
+        // find the loaded image base by name (path may be normalized differently by dyld;
+        // compare realpath first, then fall back to suffix match)
         uint32_t n = _dyld_image_count();
         void *imgBase = NULL; uint64_t imgSize = 0;
+        char pathReal[PATH_MAX]; pathReal[0]=0; realpath(path, pathReal);
         for (uint32_t i = 0; i < n; i++) {
             const char *nm = _dyld_get_image_name(i);
-            if (nm && strcmp(nm, path) == 0) { imgBase = (void*)_dyld_get_image_header(i); break; }
+            if (!nm) continue;
+            char nmReal[PATH_MAX]; nmReal[0]=0; realpath(nm, nmReal);
+            BOOL match = (pathReal[0] && strcmp(nmReal, pathReal) == 0) || strcmp(nm, path) == 0;
+            if (!match && strlen(path) >= strlen(nm) && strcmp(nm, path + strlen(path) - strlen(nm)) == 0) match = YES;
+            if (match) { imgBase = (void*)_dyld_get_image_header(i); break; }
         }
         if (!imgBase) { *error = @"dlopen image not found in _dyld list"; fclose(f); return NO; }
         LinuxLog(@"elf: dlopen image base=%p", imgBase);
@@ -236,13 +242,28 @@ static BOOL sbh_linux_load_elf(const char *path, uint64_t *entryOut, NSString **
         // reserve the linked span at EXACT VA minVa (non-PIE requires absolute placement)
         uint64_t span2 = maxVa - minVa;
         mach_vm_address_t linkedAddr = (mach_vm_address_t)minVa;
-        kern_return_t akr = mach_vm_allocate(mach_task_self(), &linkedAddr, span2 + 0x10000, 0 /* FIXED hint */);
-        if (akr != KERN_SUCCESS || linkedAddr != (mach_vm_address_t)minVa) {
+        uint64_t allocSize = (span2 + 0x10000 + 0x3FFF) & ~0x3FFFULL;   // 16K page-aligned
+        kern_return_t akr = mach_vm_allocate(mach_task_self(), &linkedAddr, allocSize, 0 /* FIXED */);
+        if (akr != KERN_SUCCESS) {
+            // ПроbE: FIXED allocation at 0x400000 rejected (kr=1). Fall back to a POSIX
+            // anonymous MAP_FIXED reservation — if the kernel refuses that too, bail.
+            LinuxLog(@"elf: reserve FIXED %#llx FAILED kr=%u; trying mmap-fallback", (unsigned long long)minVa, akr);
+            void *fb = mmap((void*)(uintptr_t)minVa, allocSize, PROT_NONE,
+                            MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+            if (fb == MAP_FAILED || (uint64_t)(uintptr_t)fb != minVa) {
+                LinuxLog(@"elf: mmap fallback FAILED (fb=%p errno=%d)", fb, errno);
+                *error = @"cannot reserve linked VA span";
+                fclose(f); return NO;
+            }
+            linkedAddr = (mach_vm_address_t)minVa;
+            LinuxLog(@"elf: mmap fallback ok");
+        }
+        else if (linkedAddr != (mach_vm_address_t)minVa) {
             LinuxLog(@"elf: reserve at %#llx FAILED kr=%u (addr=%p)", (unsigned long long)minVa, akr, (void*)linkedAddr);
             *error = @"cannot reserve linked VA span";
             fclose(f); return NO;
         }
-        LinuxLog(@"elf: linked span reserved at %p size=%#llx", (void*)linkedAddr, (unsigned long long)(span2 + 0x10000));
+        LinuxLog(@"elf: linked span reserved at %p size=%#llx", (void*)linkedAddr, (unsigned long long)((span2 + 0x10000 + 0x3FFF) & ~0x3FFFULL));
 
         long page = (long)sysconf(_SC_PAGESIZE);
         for (uint32_t i = 0; i < nSegs; i++) {
