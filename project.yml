@@ -35,6 +35,9 @@ targets:
       - target: SBHProbeTool
         embed: true
         codeSign: true
+      - target: SBHTools
+        embed: true
+        codeSign: true
     scheme:
       configVariants: []
     settings:
@@ -81,5 +84,23 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         CODE_SIGN_STYLE: Manual
         PROVISIONING_PROFILE_SPECIFIER: YOUR_PROVISIONING_PROFILE
+        SKIP_INSTALL: YES
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
+  SBHTools:
+    type: framework
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: Tools/tools
+      - path: Tools/dash-src
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.test.sbhost.SBHTools
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGN_STYLE: Manual
+        PROVISIONING_PROFILE_SPECIFIER: YOUR_PROVISIONING_PROFILE
+        GCC_PREPROCESSOR_DEFINITIONS: "$(inherited) HAVE_CONFIG_H=1 SMALL=1 SHELL=1 _DARWIN_C_SOURCE=1"
+        OTHER_CFLAGS: "$(inherited) -fvisibility=hidden -fcommon -Wno-implicit-function-declaration -Wno-visibility -include config.h"
+        HEADER_SEARCH_PATHS: "$(inherited) $(SRCROOT)/Tools/dash-src"
         SKIP_INSTALL: YES
         LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"

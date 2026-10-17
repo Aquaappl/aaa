@@ -2602,7 +2602,21 @@ static void sbh_link_bundled_bootstrap(void) {
     NSString *dst = [NSString stringWithFormat:@"%s/var/jb", g_fakefs_root];
     NSFileManager *fm = [NSFileManager defaultManager];
     if (![fm fileExistsAtPath:src]) { CLOG("[fs] no bundled bootstrap at %s", src.UTF8String); return; }
-    if ([fm fileExistsAtPath:dst]) { CLOG("[fs] bootstrap already present at %s", dst.UTF8String); return; }
+    // NOTE: fileExistsAtPath follows symlinks - a dangling /var/jb (previous install's bundle
+    // UUID) reports as nonexistent, so check the link target itself first.
+    NSString *existingTarget = [fm destinationOfSymbolicLinkAtPath:dst error:nil];
+    if (existingTarget) {
+        if ([fm fileExistsAtPath:existingTarget]) {
+            CLOG("[fs] bootstrap already present at %s -> %s", dst.UTF8String, existingTarget.UTF8String);
+            return;
+        }
+        [fm removeItemAtPath:dst error:nil];
+        CLOG("[fs] stale dangling symlink removed (old bundle)");
+    }
+    if ([fm fileExistsAtPath:dst]) {
+        CLOG("[fs] bootstrap already present at %s", dst.UTF8String);
+        return;
+    }
     [fm createDirectoryAtPath:[NSString stringWithFormat:@"%s/var", g_fakefs_root] withIntermediateDirectories:YES attributes:nil error:nil];
     NSError *e = nil;
     BOOL linked = [fm createSymbolicLinkAtPath:dst withDestinationPath:src error:&e];
@@ -4877,7 +4891,14 @@ static void SBHRunBridgeProbe(const char *path, char *const argv[], const char *
     SBHExecBridgeFaDestroy(&fa);
     close(fds[1]);
     char buf[4096] = {0};
-    ssize_t n = read(fds[0], buf, sizeof(buf) - 1);
+    size_t got = 0;
+    for (;;) {                      // read to EOF: guests write in bursts while running
+        ssize_t n = read(fds[0], buf + got, sizeof(buf) - 1 - got);
+        if (n <= 0) break;
+        got += (size_t)n;
+        if (got >= sizeof(buf) - 1) break;
+    }
+    buf[got] = 0;
     close(fds[0]);
     int st = 0; SBHExecBridgeWaitPid(pid, &st, 0);
     PLOG("bridge %s: spawn=%d pid=%d st=%#x code=%d out=[%s]", tag, r, (int)pid, st,
@@ -4997,6 +5018,12 @@ int main(int argc, char** argv, char** envp) {
                 SBHRunBridgeProbe("/var/jb/usr/bin/execc", a3, "exec-hook");
                 char *a4[] = { "probwr", NULL };
                 SBHRunBridgeProbe("/var/jb/usr/bin/probwr", a4, "write-hook");
+                // REAL sh: /var/jb/bin/sh is now the converted dash dylib. Fork-free scripts
+                // (dash's pipelines need fork(), which the sandbox denies - documented limit).
+                {
+                    char *shcmd[] = { "sh", "-c", "echo dash-real: $HOME; x=hello; y=${x}world; echo vars: $y; printf 'pct=%d %s\n' 42 Bye; test -f /var/jb/usr/bin/dpkg && echo dpkg-present; exit 21", NULL };
+                    SBHRunBridgeProbe("/var/jb/bin/sh", shcmd, "dash-sh");
+                }
                 PLOG("bridge probes done, active=%d", SBHExecBridgeActiveCount());
             }
             NSString *busybox = [[NSBundle mainBundle] pathForResource:@"busybox" ofType:nil inDirectory:@"LinuxBinaries"];

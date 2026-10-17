@@ -540,6 +540,10 @@ static int h_fa_chdir(posix_spawn_file_actions_t *a, const char *path) {
 // Install
 // ------------------------------------------------------------------------------------------
 
+// Load the bundled tool framework. Declared here so onceInit can call it (implementation
+// is after the hooks section).
+static void SBHExecBridgeLoadBundledTools(void);
+
 static void onceInit(void) {
     g_procs = [NSMutableArray array];
     g_registered = [NSMutableDictionary dictionary];
@@ -578,14 +582,16 @@ static void onceInit(void) {
     if (faClose) litehook_rebind_symbol(NULL, faClose, (void *)h_fa_close, NULL);
     if (faChdir) litehook_rebind_symbol(NULL, faChdir, (void *)h_fa_chdir, NULL);
 
+    SBHExecBridgeLoadBundledTools();
     EBLOG(@"exec bridge installed (spawn/waitpid/wait/exit/_exit/abort/getenv/execve/execvp/fa)");
 }
 
 void SBHExecBridgeStart(void) { pthread_once(&g_once, onceInit); }
 
 void SBHExecBridgeRegister(const char *path, void *mainFn) {
-    SBHExecBridgeStart();
-    if (!path || !mainFn) return;
+    // Must not re-enter SBHExecBridgeStart (the bundled-tool loader runs INSIDE onceInit,
+    // and a recursive gate on the same pthread_once aborts). Call Start() first.
+    if (!path || !mainFn || !g_registered) return;
     [g_registered setObject:[NSValue valueWithPointer:mainFn]
                      forKey:[NSString stringWithUTF8String:path]];
     EBLOG(@"registered %@ -> %p", [NSString stringWithUTF8String:path], mainFn);
@@ -613,6 +619,22 @@ void SBHExecBridgeFaAddClose(posix_spawn_file_actions_t *a, int fd) {
     h_fa_close(a, fd);
 }
 void SBHExecBridgeFaDestroy(posix_spawn_file_actions_t *a) { posix_spawn_file_actions_destroy(a); }
+
+// Tool dylibs live in embedded frameworks (CD-signed at build time, required for dlopen).
+static void SBHExecBridgeLoadBundledTools(void) {
+    NSString *fw = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Frameworks/SBHTools.framework/SBHTools"];
+    void *h = dlopen(fw.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL);
+    if (!h) { EBLOG(@"tools dlopen missing err=%s", dlerror() ?: "-"); return; }
+    typedef int (*Int3)(int, char *const[], char *const[]);
+    void *sh = dlsym(h, "sh_main");
+    void *dash = dlsym(h, "dash_entry");
+    if (sh) {
+        SBHExecBridgeRegister("/bin/sh", sh);
+        SBHExecBridgeRegister("/var/jb/bin/sh", sh);
+        SBHExecBridgeRegister("/var/jb/usr/bin/dash", dash ?: sh);
+        EBLOG(@"tools loaded: sh=%p dash=%p", sh, dash);
+    }
+}
 
 int SBHExecBridgeActiveCount(void) {    pthread_mutex_lock(&g_procsLock);
     int n = 0;
