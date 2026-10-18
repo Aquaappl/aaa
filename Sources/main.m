@@ -1419,7 +1419,7 @@ extern kern_return_t mach_vm_remap(vm_map_t, mach_vm_address_t*, mach_vm_size_t,
 #include "mach_excServer.c"
 
 struct sbh_hook { uint64_t target; uint64_t replacement; };
-#define SBH_MAXHOOKS 4
+#define SBH_MAXHOOKS 6
 static struct sbh_hook g_hooks[SBH_MAXHOOKS];
 static int g_hook_count = 0;
 static mach_port_t g_exc_port = MACH_PORT_NULL;
@@ -1561,15 +1561,111 @@ static int sbh_probe_sbmain(int argc, char** argv, char** envp) {
 }
 static void sbh_skip_sb_init(void) { /* empty: LR still holds dyld's return address */ }
 
+static void sbh_i_assert_rtn(const char*, const char*, int, const char*);
+static void sbh_i_abort(void);
+static CFTypeRef sbh_SecTaskCopyValueForEntitlement(void*, CFStringRef, CFErrorRef*);
+static bool sbh_SecTaskGetPlatformBinary(void* task);
+static int sbh_csops(int, unsigned int, void*, unsigned long);
+static int sbh_csops_audittoken(int, unsigned int, void*, unsigned long, void*);
+static CFTypeRef (*g_orig_SecTaskCopyValueForEntitlement)(void*, CFStringRef, CFErrorRef*);
+static int (*g_orig_csops)(int, unsigned int, void*, unsigned long);
+static int (*g_orig_csops_audittoken)(int, unsigned int, void*, unsigned long, void*);
 static void sbh_patch_springboard_image(const struct mach_header* mh, intptr_t slide) {
     Dl_info di; memset(&di, 0, sizeof(di));
     if (!dladdr((const void*)mh, &di) || !di.dli_fname) return;
     const char* p = strrchr(di.dli_fname, '/');
     const char* base = p ? p + 1 : di.dli_fname;
     if (strcmp(base, "SpringBoard") != 0) return;
-    /* JIT-less hook of the initialiser entry: no memory is modified at all */
-    sbh_jitless_hook((void*)((uintptr_t)mh + 0x938e24), (void*)sbh_skip_sb_init);
+    /* JIT-less hook of the SBStaticInitializer entry: no memory is modified at all.
+     * The offset moves between OS builds — pick by kern.osversion:
+     *   24A5390f (27.0 beta) → 0x938e24
+     *   24A446   (27.0.1)    → 0x944ac4   (from the crash log's symbolicated frame) */
+    uintptr_t off = 0;
+    {
+        char osv[64]; size_t osvlen = sizeof(osv);
+        int mib[2] = { CTL_KERN, KERN_OSVERSION };
+        if (sysctl(mib, 2, osv, &osvlen, NULL, 0) == 0) {
+            CLOG("[sbhome] kern.osversion=%s", osv);
+            if (strncmp(osv, "24A446", 6) == 0)        off = 0x944ac4;
+            else if (strncmp(osv, "24A5390f", 8) == 0) off = 0x938e24;
+        }
+    }
+    if (!off) off = 0x944ac4;   /* newest known build default */
 
+    // Prefer the SYMBOL entry (build-independent): the crash-log offset is a return
+    // address INSIDE the function, not its entry. dlsym finds nothing (no export), so
+    // locate the initializer's ENTRY via the image's init sections: SBStaticInitializer
+    // IS a static initializer, so its entry is listed in __init_offsets / __mod_init_func;
+    // take the largest init entry <= the known return-address offset.
+    void* sbinit = dlsym(RTLD_DEFAULT, "SBStaticInitializer");
+    if (!sbinit) {
+        { // walk the loaded image's segments/sections
+          const struct mach_header_64* h64 = (const struct mach_header_64*)mh;
+          const uint8_t* lp = (const uint8_t*)mh + sizeof(*h64);
+          uint64_t textVm = 0;   // shared-cache images have a non-zero preferred base
+          { const uint8_t* lp2 = lp;
+            for (uint32_t c = 0; c < h64->ncmds; c++) {
+                const struct segment_command_64* sc2 = (const struct segment_command_64*)lp2;
+                if (sc2->cmd == LC_SEGMENT_64 && strncmp(sc2->segname, "__TEXT", 16) == 0) { textVm = sc2->vmaddr; break; }
+                lp2 += sc2->cmdsize;
+            } }
+          uint64_t entry = 0;
+          for (uint32_t c = 0; c < h64->ncmds; c++) {
+              const struct segment_command_64* sc = (const struct segment_command_64*)lp;
+              if (sc->cmd == LC_SEGMENT_64) {
+                  const struct section_64* sec = (const struct section_64*)((const uint8_t*)sc + sizeof(*sc));
+                  for (uint32_t s = 0; s < sc->nsects; s++, sec++) {
+                      if ((strncmp(sec->sectname, "__init_offsets", 16) == 0 ||
+                           strncmp(sec->sectname, "__mod_init_func", 16) == 0) && sec->size) {
+                          // content address = mh + (section vmaddr - preferred base)
+                          const uint8_t* base = (const uint8_t*)mh + (uint64_t)(sec->addr - textVm);
+                          uint64_t cnt2 = sec->size / 4;
+                          for (uint64_t k = 0; k < cnt2; k++) {
+                              uint32_t ent; memcpy(&ent, base + k*4, 4);
+                              if (ent <= 0x944ac4 && (uint64_t)ent > (uint64_t)entry) entry = ent;
+                          }
+                      }
+                  }
+              }
+              lp += sc->cmdsize;
+          }
+          if (entry) {
+              CLOG("[sbhome] SBStaticInitializer entry=mh+%#llx (from init offsets)", (unsigned long long)entry);
+              sbinit = (void*)((uintptr_t)mh + entry);
+          }
+        }
+    }
+    if (sbinit) {
+        CLOG("[sbhome] hooking SBStaticInitializer entry=%p", sbinit);
+        sbh_jitless_hook(sbinit, (void*)sbh_skip_sb_init);
+    } else {
+        CLOG("[sbhome] SBStaticInitializer entry NOT found; offset fallback mh+%#llx", (unsigned long long)off);
+        sbh_jitless_hook((void*)((uintptr_t)mh + off), (void*)sbh_skip_sb_init);
+    }
+
+    // Belt & braces: neutralise the assert/abort path for EVERY caller (incl. later-loaded
+    // images and shared-cache code the __DATA,__interpose table can miss). HW hooks only —
+    // no memory is modified.
+    {
+        void* ar = dlsym(RTLD_DEFAULT, "__assert_rtn");
+        if (ar) sbh_jitless_hook(ar, (void*)sbh_i_assert_rtn);
+        void* ab = dlsym(RTLD_DEFAULT, "abort");
+        if (ab) sbh_jitless_hook(ab, (void*)sbh_i_abort);
+    }
+
+    // Per-image fishhook rebind for the JUST-LOADED SpringBoard image: the global
+    // rebind_symbols ran before this image existed, so its symbol tables were never
+    // patched. rebind_symbols_image patches THIS image before its initializers run.
+    {
+        struct rebinding rb2[] = {
+            { "SecTaskCopyValueForEntitlement", (void*)sbh_SecTaskCopyValueForEntitlement, (void**)&g_orig_SecTaskCopyValueForEntitlement },
+            { "SecTaskGetPlatformBinary",       (void*)sbh_SecTaskGetPlatformBinary,       NULL },
+            { "csops",                          (void*)sbh_csops,                          (void**)&g_orig_csops },
+            { "csops_audittoken",               (void*)sbh_csops_audittoken,               (void**)&g_orig_csops_audittoken },
+        };
+        int rr2 = rebind_symbols_image((void*)mh, slide, rb2, 4);
+        CLOG("[sbhome] rebind_symbols_image(SpringBoard)=%d", rr2);
+    }
 }
 static void sbh_prog(const char* fmt, ...);
 static void sbh_prog(const char* fmt, ...) {
@@ -1651,9 +1747,9 @@ static int (*g_real_getpid)(void);
 static int sbh_i_getpid(void) { WW("[interpose] getpid called\n"); return g_real_getpid ? g_real_getpid() : 1; }
 static void sbh_i_assert_rtn(const char* fn, const char* file, int line, const char* msg) {
     /* do not die: let the caller continue past the assertion when we are the ones being asserted */
+    if (g_in_assert >= 64 && g_real_assert_rtn) { g_real_assert_rtn(fn, file, line, msg); return; }
     g_in_assert++;
     write(2, "[SBHOST] assert ignored\n", 25);
-    if (g_in_assert > 4 && g_real_assert_rtn) { g_real_assert_rtn(fn, file, line, msg); }
     g_in_assert--;
     return;
 }
@@ -4950,9 +5046,13 @@ static void SBHRunBridgeProbe(const char *path, char *const argv[], const char *
          WEXITSTATUS(st), buf);
 }
 
+// Host-side snapshots (defined in LCBootstrap.m), filled at main() entry BEFORE any LC
+// hook can rewrite HOME or NSBundle.mainBundle. iOS 27.0.1 runs the LC initializers
+// earlier than 27.0 did, so the guest loader must not trust live getenv("HOME")/mainBundle.
+extern char g_sbhHostHome[1024];
+extern char g_sbhHostAppBundle[1024];
+
 int main(int argc, char** argv, char** envp) {
-    // Launched as a probe helper child: exit immediately, before any host machinery runs.
-    for (int i = 1; i < argc; i++) { if (strcmp(argv[i], "--exit-early") == 0) { CLOG("[probe-self] exit-early ok"); return 42; } }
     if (getenv("SBHOST_MAP_PROBE")) {
         @autoreleasepool {
             NSString *bp = NSBundle.mainBundle.bundlePath;

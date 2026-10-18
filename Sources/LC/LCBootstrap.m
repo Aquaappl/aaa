@@ -263,19 +263,24 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
         sleep(100);
     }
     if (!getenv("SBHOST_SKIP_CERT_CHECK") && !LCSharedUtils.certificatePassword && !isSideStore) {
-#if !TARGET_OS_SIMULATOR
-        if(@available(iOS 26.0 ,*))  {
-            return @"JITLess mode is required since iOS 26. Please set it up in settings. \nPlease go to LiveContainer settings -> tap \"Import Certificate from SideStore\" / \"Import Certificate\"";
-        }
-#endif
-        // First of all, let's check if we have JIT
-        for (int i = 0; i < 10 && !checkJITEnabled(); i++) {
+        // JIT premise: probe JIT first (CS_DEBUGGED is set when a debugger ATTACHES —
+        // e.g. lldb over the network). SBHOST_JIT_WAIT=1 extends the wait to 60s so a
+        // manual attach can land; then proceed with JIT.
+        BOOL jit = NO;
+        int waitRounds = getenv("SBHOST_JIT_WAIT") ? 600 : 10;   /* 100ms each */
+        for (int i = 0; i < waitRounds && !(jit = checkJITEnabled()); i++) {
             usleep(1000*100);
         }
-        if (!checkJITEnabled()) {
+        if (!jit) {
+#if !TARGET_OS_SIMULATOR
+            if(@available(iOS 26.0 ,*))  {
+                return @"JITLess mode is required since iOS 26. Please set it up in settings. \nPlease go to LiveContainer settings -> tap \"Import Certificate from SideStore\" / \"Import Certificate\"";
+            }
+#endif
             appError = @"JIT was not enabled. If you want to use LiveContainer without JIT, setup JITLess mode in settings.";
             return appError;
         }
+        SBHGuestLogf("JIT available (CS_DEBUGGED) - running with JIT");
     }
 
     NSFileManager *fm = NSFileManager.defaultManager;
@@ -968,17 +973,42 @@ int SBHRunGuestAppUI(const char *appName, const char *containerUUID, int argc, c
     return SBHRunGuestAppInternal(appName, containerUUID, argc, argv, true);
 }
 
+// Host-side snapshots, filled at main() entry (see main.m) before LC hooks run.
+char g_sbhHostHome[1024] = {0};
+char g_sbhHostAppBundle[1024] = {0};
+
+// Also capture at constructor time: LiveProcess.appex links this file but has no main.m,
+// and LC hooks only run later (inside invokeAppMain), so a constructor is early enough
+// for both binaries.
+__attribute__((constructor)) static void SBHHostSnapshotCtor(void) {
+    if (!g_sbhHostHome[0]) {
+        const char *h = getenv("HOME");
+        if (h) strlcpy(g_sbhHostHome, h, sizeof(g_sbhHostHome));
+    }
+    if (!g_sbhHostAppBundle[0]) {
+        char buf[1024]; uint32_t sz = sizeof(buf);
+        if (_NSGetExecutablePath(buf, &sz) == 0) {
+            // buf = <...>/SBHost.app/SBHost (or LiveProcess.appex/LiveProcess)
+            char *slash = strrchr(buf, '/');
+            if (slash) *slash = 0;
+            strlcpy(g_sbhHostAppBundle, buf, sizeof(g_sbhHostAppBundle));
+        }
+    }
+}
+
 static int SBHRunGuestAppInternal(const char *appName, const char *containerUUID, int argc, char *argv[], bool inProcUI) {
     @autoreleasepool {
+        SBHGuestLogf("snapshot: home=%s bundle=%s", g_sbhHostHome, g_sbhHostAppBundle);
         g_sbhInProcUIDriver = inProcUI;
         lcUserDefaults = [NSUserDefaults standardUserDefaults];
         lcMainBundle = [NSBundle mainBundle];
         isLiveProcess = false;
         isSideStore = false;
-        setenv("LC_HOME_PATH", getenv("HOME"), 1);
+        setenv("LC_HOME_PATH", g_sbhHostHome[0] ? g_sbhHostHome : getenv("HOME"), 1);
         lcAppUrlScheme = @"sbhost";
 
-        NSString *home = [NSString stringWithUTF8String:getenv("HOME")];
+        NSString *home = g_sbhHostHome[0] ? [NSString stringWithUTF8String:g_sbhHostHome]
+                                          : [NSString stringWithUTF8String:getenv("HOME")];
         NSString *doc = [home stringByAppendingPathComponent:@"Documents"];
         NSString *appsDir = [doc stringByAppendingPathComponent:@"Applications"];
         NSString *appNameStr = [NSString stringWithUTF8String:appName ? appName : "Sileo.app"];
@@ -986,7 +1016,11 @@ static int SBHRunGuestAppInternal(const char *appName, const char *containerUUID
         NSFileManager *fm = NSFileManager.defaultManager;
         [fm createDirectoryAtPath:appsDir withIntermediateDirectories:YES attributes:nil error:nil];
         {
-            NSString *payload = [lcMainBundle.bundlePath stringByAppendingPathComponent:@"SileoPayload"];
+            // lcMainBundle may already be the GUEST's bundle (LC hooks ran first on 27.0.1);
+            // always copy from the real host app bundle.
+            NSString *payload = g_sbhHostAppBundle[0]
+                ? [[NSString stringWithUTF8String:g_sbhHostAppBundle] stringByAppendingPathComponent:@"SileoPayload"]
+                : [lcMainBundle.bundlePath stringByAppendingPathComponent:@"SileoPayload"];
             if ([fm fileExistsAtPath:payload]) {
                 NSError *e = nil;
                 // Only copy when the destination is missing or stale: copying the ~5.7MB payload on

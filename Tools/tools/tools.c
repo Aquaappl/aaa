@@ -26,6 +26,16 @@ extern int SBHExecBridgeWaitPid(pid_t pid, int *status, int options);
 /* dash (Procursus's /bin/sh; sources vendored from dash-0.5.12) */
 extern int dash_main(int argc, char **argv);
 
+/* busybox (sources vendored from busybox-1.36.1; main renamed busybox_main).
+ * The applet name is argv[0]/argv[1] just like the standalone binary:
+ *   busybox_main(2, {"busybox","ls","/"}) runs `busybox ls /`. */
+extern int busybox_main(int argc, char **argv);
+
+__attribute__((visibility("default")))
+int busy_entry(int argc, char **argv) {
+    return busybox_main(argc, argv);
+}
+
 __attribute__((visibility("default")))
 int sh_main(int argc, char **argv, char **envp) {
     (void)envp;    // dash reads the environment through libc getenv (h_getenv covers it)
