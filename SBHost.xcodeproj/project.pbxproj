@@ -48,6 +48,7 @@
 		513798EC83A7BCFFE1C75D3A /* SBHCSigner.m in Sources */ = {isa = PBXBuildFile; fileRef = DEAA211A49F769FC7B22B430 /* SBHCSigner.m */; };
 		544AC0CB8CA2B97F7D7C7F58 /* mystring.h in Headers */ = {isa = PBXBuildFile; fileRef = 7713E899C5AE3A09CEA4DF67 /* mystring.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		563B1823C33CD62EB0FCBA95 /* redir.h in Headers */ = {isa = PBXBuildFile; fileRef = 8031E34264E739BCB31E1616 /* redir.h */; settings = {ATTRIBUTES = (Public, ); }; };
+		59DFB82EBA552202FBCC25FE /* entry.c in Sources */ = {isa = PBXBuildFile; fileRef = E75D87223DA56A37A3A48497 /* entry.c */; };
 		60FDBC102BD59ACF9A6C23B5 /* input.c in Sources */ = {isa = PBXBuildFile; fileRef = 1D672CB67D5AE13332ECCA73 /* input.c */; };
 		6391D73552247E302AC6D4B9 /* error.h in Headers */ = {isa = PBXBuildFile; fileRef = 3BDB89120C1743A8C5A88E53 /* error.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		63A767AA1CF57AAA0DBD53EC /* lc_stubs.m in Sources */ = {isa = PBXBuildFile; fileRef = AF08AB2A838E04B3A82E4DDE /* lc_stubs.m */; };
@@ -101,6 +102,7 @@
 		E495DDBA3C6F9C4751D2517E /* error.c in Sources */ = {isa = PBXBuildFile; fileRef = 0E1F3A722748067BD74D45B4 /* error.c */; };
 		EE2333B0A5BCB3D60156E97E /* jobs.h in Headers */ = {isa = PBXBuildFile; fileRef = 0AFD81304854FC0D4A7559EC /* jobs.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		F19D2C2D0FE8F9C7176FFC49 /* mail.c in Sources */ = {isa = PBXBuildFile; fileRef = 5E2C33753FA1C4D384333E81 /* mail.c */; };
+		F24AC61683F76B8C5CE751A1 /* dpkg-shims.c in Sources */ = {isa = PBXBuildFile; fileRef = 3330BB14455D5DBC994FE97E /* dpkg-shims.c */; };
 		F25C4B888007B3743F70D4C0 /* options.h in Headers */ = {isa = PBXBuildFile; fileRef = CDA9546A6DAC476B2B82D236 /* options.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		F50628762C3C98F5F7DB3EF9 /* init.c in Sources */ = {isa = PBXBuildFile; fileRef = 12C32EC65CBE61D709BAF366 /* init.c */; };
 		F53B4E10B5979078B1B5D1D1 /* alias.c in Sources */ = {isa = PBXBuildFile; fileRef = CA4604C0C842FD0A32A3B509 /* alias.c */; };
@@ -185,6 +187,7 @@
 		2DA5E63309AE9FB142073336 /* alias.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = alias.h; sourceTree = "<group>"; };
 		30687AF26FDE207EAA6A9C1C /* Tweaks.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = Tweaks.h; sourceTree = "<group>"; };
 		3228B9030DDD8C5B7214DE65 /* parser.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = parser.h; sourceTree = "<group>"; };
+		3330BB14455D5DBC994FE97E /* dpkg-shims.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "dpkg-shims.c"; sourceTree = "<group>"; };
 		348820D9578FA717AD7BDC8C /* LCBootstrap.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = LCBootstrap.m; sourceTree = "<group>"; };
 		3BDB89120C1743A8C5A88E53 /* error.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = error.h; sourceTree = "<group>"; };
 		402461789C0C4022DEAC5FB2 /* SileoPayload */ = {isa = PBXFileReference; lastKnownFileType = folder; name = SileoPayload; path = Resources/SileoPayload; sourceTree = SOURCE_ROOT; };
@@ -261,6 +264,7 @@
 		E5493CB91339BE72B711F8B8 /* memalloc.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = memalloc.h; sourceTree = "<group>"; };
 		E58EA461FB7BFC5927766FF2 /* exec.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = exec.h; sourceTree = "<group>"; };
 		E6650506718D3F8D1CB7392F /* token.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = token.h; sourceTree = "<group>"; };
+		E75D87223DA56A37A3A48497 /* entry.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = entry.c; sourceTree = "<group>"; };
 		EBD8D0902EF77E7C6B13E5E8 /* times.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = times.c; sourceTree = "<group>"; };
 		EEBFA0D4806C281B0442DF2F /* miscbltin.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = miscbltin.h; sourceTree = "<group>"; };
 		F0E98004B3F5691F69E934A7 /* LiveProcess.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = LiveProcess.entitlements; sourceTree = "<group>"; };
@@ -400,6 +404,15 @@
 			path = LiveProcess;
 			sourceTree = "<group>";
 		};
+		4C6A34D80623124FB443D71B /* dpkg-src */ = {
+			isa = PBXGroup;
+			children = (
+				3330BB14455D5DBC994FE97E /* dpkg-shims.c */,
+				E75D87223DA56A37A3A48497 /* entry.c */,
+			);
+			path = "dpkg-src";
+			sourceTree = "<group>";
+		};
 		5DB9F274373901FB03E5C52D /* tools */ = {
 			isa = PBXGroup;
 			children = (
@@ -525,6 +538,7 @@
 			isa = PBXGroup;
 			children = (
 				1FAF5A1385F44495AB3F2F5E /* dash-src */,
+				4C6A34D80623124FB443D71B /* dpkg-src */,
 				88B24E9E4ACD26A07A80F269 /* md5-src */,
 				0B68A8CD3DA4D80E445A9B42 /* minish */,
 				6CC097A66110D39B79AB8F96 /* probe */,
@@ -773,6 +787,8 @@
 				66E0DC457215045AC52BA5C4 /* arith_yylex.c in Sources */,
 				20B35BFE3F3219749AB27BAC /* builtins.c in Sources */,
 				6D321EBBBB421D6B1E585595 /* cd.c in Sources */,
+				F24AC61683F76B8C5CE751A1 /* dpkg-shims.c in Sources */,
+				59DFB82EBA552202FBCC25FE /* entry.c in Sources */,
 				E495DDBA3C6F9C4751D2517E /* error.c in Sources */,
 				1F1A8D1310B148E08BCD4DCE /* eval.c in Sources */,
 				C3331994B7F51FB2A1735218 /* exec.c in Sources */,
@@ -908,7 +924,7 @@
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
 				OTHER_CFLAGS = "$(inherited) -fvisibility=hidden -fcommon -Wno-implicit-function-declaration -Wno-visibility -include config.h";
-				OTHER_LDFLAGS = "$(inherited) -undefined dynamic_lookup";
+				OTHER_LDFLAGS = "$(inherited) -undefined dynamic_lookup -Wl,-force_load,$(SRCROOT)/Tools/libs/libsbhdpkg.a $(SRCROOT)/Tools/libs/libdpkgDpkg.a $(SRCROOT)/Tools/libs/libdpkgCompat.a";
 				PRODUCT_BUNDLE_IDENTIFIER = com.test.sbhost.SBHTools;
 				PROVISIONING_PROFILE_SPECIFIER = "YOUR_PROVISIONING_PROFILE";
 				SDKROOT = iphoneos;
@@ -1115,7 +1131,7 @@
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
 				OTHER_CFLAGS = "$(inherited) -fvisibility=hidden -fcommon -Wno-implicit-function-declaration -Wno-visibility -include config.h";
-				OTHER_LDFLAGS = "$(inherited) -undefined dynamic_lookup";
+				OTHER_LDFLAGS = "$(inherited) -undefined dynamic_lookup -Wl,-force_load,$(SRCROOT)/Tools/libs/libsbhdpkg.a $(SRCROOT)/Tools/libs/libdpkgDpkg.a $(SRCROOT)/Tools/libs/libdpkgCompat.a";
 				PRODUCT_BUNDLE_IDENTIFIER = com.test.sbhost.SBHTools;
 				PROVISIONING_PROFILE_SPECIFIER = "YOUR_PROVISIONING_PROFILE";
 				SDKROOT = iphoneos;

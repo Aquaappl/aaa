@@ -46,6 +46,7 @@ void SBHExecBridgeFaInit(posix_spawn_file_actions_t *a);
 void SBHExecBridgeFaAddDup2(posix_spawn_file_actions_t *a, int newfd, int target);
 void SBHExecBridgeFaAddClose(posix_spawn_file_actions_t *a, int fd);
 void SBHExecBridgeFaAddOpen(posix_spawn_file_actions_t *a, int fd, const char *path, int oflag, mode_t mode);
+void SBHExecBridgeFaAddChdir(posix_spawn_file_actions_t *a, const char *path);
 void SBHExecBridgeFaDestroy(posix_spawn_file_actions_t *a);
 
 // Number of guest programs currently running (diagnostics).

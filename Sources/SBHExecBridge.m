@@ -180,27 +180,34 @@ static char **buildGuestEnv(char *const envp[]) {
     const char *root = SBHFakefsRoot();
     char prefix[1024];
     snprintf(prefix, sizeof(prefix), "%s/var/jb", root ? root : "");
-    char pathVar[1400], adminVar[1200], homeVar[1200], shellVar[1200];
-    snprintf(pathVar,  sizeof(pathVar),  "PATH=%s/usr/bin:%s/usr/sbin:%s/bin:%s/usr/local/bin", prefix, prefix, prefix, prefix);
-    snprintf(adminVar, sizeof(adminVar), "DPKG_ADMINDIR=%s/Library/dpkg", prefix);
+    char pathVar[1400], adminVar[1200], homeVar[1200], shellVar[1200], rootVar[1200];
+    snprintf(pathVar,  sizeof(pathVar),  "PATH=/var/jb/usr/bin:/var/jb/usr/sbin:/var/jb/bin:/var/jb/usr/local/bin");
+    /* Fakefs-absolute: every guest path resolves through the SBHFakefsMapPath
+     * mapping (and the bundled bootstrap fallback for reads), so dpkg and its
+     * children all see the same database no matter which real container path
+     * backs it at runtime. */
+    snprintf(adminVar, sizeof(adminVar), "DPKG_ADMINDIR=%s", "/var/jb/var/lib/dpkg");
     snprintf(homeVar,  sizeof(homeVar),  "HOME=/var/mobile");
     snprintf(shellVar, sizeof(shellVar), "SHELL=%s/bin/sh", prefix);
+    snprintf(rootVar,  sizeof(rootVar),  "DPKG_ROOT=/var/jb");
 
     int n = 0;
     while (envp && envp[n]) n++;
-    char **out = (char **)calloc((size_t)n + 6, sizeof(char *));
+    char **out = (char **)calloc((size_t)n + 7, sizeof(char *));
     int k = 0;
     for (int i = 0; i < n; i++) {
         if (strncmp(envp[i], "PATH=", 5) == 0) continue;
         if (strncmp(envp[i], "DPKG_ADMINDIR=", 14) == 0) continue;
         if (strncmp(envp[i], "HOME=", 5) == 0) continue;
         if (strncmp(envp[i], "SHELL=", 6) == 0) continue;
+        if (strncmp(envp[i], "DPKG_ROOT=", 10) == 0) continue;
         out[k++] = strdup(envp[i]);   // own every string: the record is freed at reap time
     }
     out[k++] = strdup(pathVar);
     out[k++] = strdup(adminVar);
     out[k++] = strdup(homeVar);
     out[k++] = strdup(shellVar);
+    out[k++] = strdup(rootVar);
     out[k] = NULL;
     return out;
 }
@@ -226,7 +233,10 @@ static EBSavedFd *applyActions(EBProc *p, int *nSavedOut, int *changedCwd, char 
                 *changedCwd = 1;
                 if (!getcwd(cwdBackup, 1024)) cwdBackup[0] = 0;
             }
-            chdir(a->path);
+            // Map the guest cwd through the fakefs (the raw path has no real /var/jb).
+            char cp[1024];
+            const char *cq = SBHFakefsMapPath(a->path, cp, sizeof(cp), 1);
+            if (chdir(cq) != 0) EBLOG(@"apply chdir %s -> %s errno=%d", a->path ?: "", cq, errno);
             continue;
         }
         int target = a->fd;
@@ -326,6 +336,14 @@ static void *runnerMain(void *arg) {
     }
     p->jmpArmed = 0;
 
+    // A dpkg-family guest ran in-process and reset the shared global cipaction
+    // (one deduped symbol across the four mains). Restore the caller's value so
+    // the dpkg parent's own queue switch still sees its action.
+    {
+        void (*sbhRestore)(void) = (void (*)(void))dlsym(RTLD_DEFAULT, "sbh_dpkg_cipaction_restore");
+        if (sbhRestore) sbhRestore();
+    }
+
     restoreActions(saved, nSaved, changedCwd, cwdBackup);
     finishProc(p, exitStatus);
     return NULL;                                // record is freed at reap time
@@ -342,6 +360,15 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
     NSValue *fn = [g_registered objectForKey:key];
     // Fallback: registered under the fakefs-absolute path.
     if (!fn) {
+        // Bare-name fallback: dpkg spawns its helpers ("dpkg-query", "tar", ...) with a
+        // bare command name. Resolve it against the registered bootstrap paths.
+        if (!strchr(path ?: "", '/')) {
+            static const char *cands[] = { "/var/jb/usr/bin/", "/var/jb/bin/", "/usr/bin/", "/bin/", NULL };
+            for (int i = 0; !fn && cands[i]; i++) {
+                char cand[512]; snprintf(cand, sizeof(cand), "%s%s", cands[i], path ?: "");
+                fn = [g_registered objectForKey:[NSString stringWithUTF8String:cand]];
+            }
+        }
         const char *root = SBHFakefsRoot();
         if (root && root[0] && strncmp(path ?: "", "/var/jb/", 8) == 0) {
             NSString *mapped = [NSString stringWithFormat:@"%s%s", root, path];
@@ -528,6 +555,21 @@ static int h_posix_spawnp(pid_t *pid, const char *path, const posix_spawn_file_a
     return bridgeSpawn(pid, path, fa, attr, argv, envp);
 }
 
+static EBProc *findProc(pid_t pid);
+
+// Real posix_spawn applies the file actions before returning. Our in-process
+// runners apply them asynchronously on the runner thread, so a parent that goes
+// straight to reading the (action-created) temp file would race and see it
+// missing/empty. Guests that need that ordering wait here.
+void SBHExecBridgeWaitProcApplied(pid_t pid) {
+    EBProc *p = findProc(pid);
+    if (!p) return;
+    pthread_mutex_lock(&p->applyLock);
+    while (!p->appliedFlag)
+        pthread_cond_wait(&p->applyCond, &p->applyLock);
+    pthread_mutex_unlock(&p->applyLock);
+}
+
 static EBProc *findProc(pid_t pid) {
     pthread_mutex_lock(&g_procsLock);
     EBProc *found = NULL;
@@ -697,6 +739,16 @@ static int shebangResolve(const char *path, char *const argv[], char **interpPat
 static int h_execve(const char *path, char *const argv[], char *const envp[]) {
     EBProc *p = tlsProc();
     NSValue *fn = path ? [g_registered objectForKey:[NSString stringWithUTF8String:path]] : nil;
+    if (!fn) {
+        // Bare-name fallback (scripts exec bare command names too).
+        if (!strchr(path ?: "", '/')) {
+            static const char *cands[] = { "/var/jb/usr/bin/", "/var/jb/bin/", "/usr/bin/", "/bin/", NULL };
+            for (int i = 0; !fn && cands[i]; i++) {
+                char cand[512]; snprintf(cand, sizeof(cand), "%s%s", cands[i], path ?: "");
+                fn = [g_registered objectForKey:[NSString stringWithUTF8String:cand]];
+            }
+        }
+    }
     char *interpPath = NULL;
     char **newArgv = NULL;
     if (!fn && shebangResolve(path, argv, &interpPath, &newArgv)) {
@@ -834,6 +886,9 @@ void SBHExecBridgeFaAddClose(posix_spawn_file_actions_t *a, int fd) {
 void SBHExecBridgeFaAddOpen(posix_spawn_file_actions_t *a, int fd, const char *path, int oflag, mode_t mode) {
     h_fa_open(a, fd, path, oflag, mode);
 }
+void SBHExecBridgeFaAddChdir(posix_spawn_file_actions_t *a, const char *path) {
+    h_fa_chdir(a, path);
+}
 void SBHExecBridgeFaDestroy(posix_spawn_file_actions_t *a) { posix_spawn_file_actions_destroy(a); }
 
 // Tool dylibs live in embedded frameworks (CD-signed at build time, required for dlopen).
@@ -841,6 +896,17 @@ static void SBHExecBridgeLoadBundledTools(void) {
     NSString *fw = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Frameworks/SBHTools.framework/SBHTools"];
     void *h = dlopen(fw.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL);
     if (!h) { EBLOG(@"tools dlopen missing err=%s", dlerror() ?: "-"); return; }
+    // The guest dylib lazy-binds its libc calls; redo the fakefs C rebinds now that
+    // it is loaded so stat/fopen/open/mkdir inside guests map to the fakefs too.
+    extern void SBHFakefsRebindCGuests(void);
+    SBHFakefsRebindCGuests();
+    void (*selfTest)(void) = (void (*)(void))dlsym(h, "sbh_shims_selftest");
+    if (selfTest) selfTest();
+    // The in-process guests read the PROCESS environ (their envp only reaches the
+    // exec-environment emulation), so make sure dpkg's fs config is visible to getenv.
+    setenv("DPKG_ROOT", "/var/jb", 0);
+    setenv("DPKG_ADMINDIR", "/var/jb/var/lib/dpkg", 0);
+    setenv("DPKG_DEBUG", "2047", 0);
     typedef int (*Int3)(int, char *const[], char *const[]);
     void *sh = dlsym(h, "sh_main");
     void *dash = dlsym(h, "dash_entry");
@@ -855,15 +921,19 @@ static void SBHExecBridgeLoadBundledTools(void) {
         EBLOG(@"tools loaded: sh=%p dash=%p minish=%p entry=/bin/sh->%p", sh, dash, minishFn, shEntry);
     }
     // dpkg family (converted from source 1.22.6 into the same dylib)
+    char *de = dlerror();
     void *mDpkg   = dlsym(h, "dpkg_main");
     void *mDpkgDeb    = dlsym(h, "dpkg_deb_main");
     void *mDpkgQuery  = dlsym(h, "dpkg_query_main");
     void *mDpkgTrig   = dlsym(h, "dpkg_trigger_main");
     void *mDpkgSplit  = dlsym(h, "dpkg_split_main");
+    if (!mDpkg) EBLOG(@"dpkg dlsym err=%s fw=%@", de ?: "-", fw);
     if (mDpkg) {
         SBHExecBridgeRegister("/bin/dpkg", mDpkg);
         SBHExecBridgeRegister("/usr/bin/dpkg", mDpkg);
         SBHExecBridgeRegister("/var/jb/usr/bin/dpkg", mDpkg);
+    } else {
+        mDpkg = NULL;
     }
     if (mDpkgDeb) {
         SBHExecBridgeRegister("/usr/bin/dpkg-deb", mDpkgDeb);
@@ -878,6 +948,7 @@ static void SBHExecBridgeLoadBundledTools(void) {
         SBHExecBridgeRegister("/var/jb/usr/bin/dpkg-trigger", mDpkgTrig);
     }
     if (mDpkgSplit) {
+        SBHExecBridgeRegister("/bin/dpkg-split", mDpkgSplit);
         SBHExecBridgeRegister("/usr/bin/dpkg-split", mDpkgSplit);
         SBHExecBridgeRegister("/var/jb/usr/bin/dpkg-split", mDpkgSplit);
     }
@@ -895,6 +966,16 @@ static void SBHExecBridgeLoadBundledTools(void) {
             SBHExecBridgeRegister("/var/jb/bin/busybox", mBusy);
             SBHExecBridgeRegister("/var/jb/usr/bin/busybox", mBusy);
             EBLOG(@"busybox registered: %p", mBusy);
+            // Common child helpers dpkg spawns by bare name (tar unpack chain,
+            // gzip decompress). Same multi-call binary dispatches on argv[0].
+            const char *appletNames[] = { "tar", "gzip", NULL };
+            for (int i = 0; appletNames[i]; i++) {
+                const char *dirs[] = { "/var/jb/usr/bin/", "/var/jb/bin/", "/usr/bin/", "/bin/" };
+                for (int j = 0; j < 4; j++) {
+                    char p[256]; snprintf(p, sizeof(p), "%s%s", dirs[j], appletNames[i]);
+                    SBHExecBridgeRegister(p, mBusy);
+                }
+            }
         }
     }
 }

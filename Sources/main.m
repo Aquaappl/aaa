@@ -2699,6 +2699,18 @@ static const char* sbh_fake(const char* path, char* buf, size_t n) {
 //   applyActions' fd actions, EBLOG file dump. forceCreate: with O_CREAT, always map a fakefs
 // prefix path into the fake tree even when the file does not exist yet (writes must stay local).
 const char* SBHFakefsMapPath(const char* path, char* buf, size_t n, int forceCreate) {
+    // forceCreate (write/create intent) must ALWAYS land inside the fake tree:
+    // sbh_fake may hand back the bundled-bootstrap path for directories that exist
+    // in the bundle (e.g. /var/jb/usr/bin), which is read-only — creating a file
+    // there fails. Reads keep the bootstrap fallback (needed for bundled sh, etc.).
+    if (forceCreate && path && g_fakefs_n) {
+        for (int i = 0; i < g_fakefs_n; i++) {
+            if (sbh_prefixof(path, g_fakefs_prefixes[i])) {
+                snprintf(buf, n, "%s%s", g_fakefs_root, path);
+                return buf;
+            }
+        }
+    }
     const char* q = sbh_fake(path, buf, n);
     if (q == path && (forceCreate || !g_fakefs_real_stat) && path && g_fakefs_n) {
         for (int i = 0; i < g_fakefs_n; i++) {
@@ -2836,6 +2848,20 @@ static int (*o_mkdir)(const char*, mode_t);
 static DIR* (*o_opendir)(const char*);
 static ssize_t (*o_readlink)(const char*, char*, size_t);
 
+// Write-mode mapping: fakefs-prefix paths ALWAYS resolve into the fake tree for
+// writers (create) even when the file/dir does not exist yet — otherwise dpkg's
+// fopen("w")/mkdir()/rename() on a fresh fakefs path is handed the ORIGINAL
+// /var/jb/... string to a real POSIX layer where it cannot exist.
+static const char* sbh_fake_w(const char* path, char* buf, size_t n) {
+    if (!g_fakefs_n || !path) return path;
+    for (int i = 0; i < g_fakefs_n; i++) {
+        if (!sbh_prefixof(path, g_fakefs_prefixes[i])) continue;
+        snprintf(buf, n, "%s%s", g_fakefs_root, path);
+        return buf;
+    }
+    return path;
+}
+
 static int h_stat(const char* p, struct stat* st) {
     char b[1024]; const char* q = sbh_fake(p, b, sizeof(b));
     return o_stat ? o_stat(q, st) : (errno = ENOSYS, -1);
@@ -2846,10 +2872,15 @@ static int h_lstat(const char* p, struct stat* st) {
 }
 static int h_access(const char* p, int m) {
     char b[1024]; const char* q = sbh_fake(p, b, sizeof(b));
+    if (q == p && (m & W_OK)) q = sbh_fake_w(p, b, sizeof(b));   // writability asks about the fake tree
     return o_access ? o_access(q, m) : (errno = ENOSYS, -1);
 }
 static FILE* h_fopen(const char* p, const char* mode) {
-    char b[1024]; const char* q = sbh_fake(p, b, sizeof(b));
+    char b[1024];
+    const char* q = (mode && (mode[0] == 'w' || mode[0] == 'a')) ? sbh_fake_w(p, b, sizeof(b))
+                                                                : sbh_fake(p, b, sizeof(b));
+    static int nlog = 0;
+    if (nlog < 40) { nlog++; fprintf(stderr, "[fs] fopen %s (%s) -> %s\n", p, mode, q); }
     return o_fopen ? o_fopen(q, mode) : NULL;
 }
 static int h_open(const char* p, int flags, ...) {
@@ -2877,11 +2908,11 @@ static int h_openat(int fd, const char* p, int flags, ...) {
     return o_openat ? o_openat(fd, q, flags, m) : (errno = ENOSYS, -1);
 }
 static int h_unlink(const char* p) {
-    char b[1024]; const char* q = sbh_fake(p, b, sizeof(b));
+    char b[1024]; const char* q = sbh_fake_w(p, b, sizeof(b));
     return o_unlink ? o_unlink(q) : (errno = ENOSYS, -1);
 }
 static int h_mkdir(const char* p, mode_t m) {
-    char b[1024]; const char* q = sbh_fake(p, b, sizeof(b));
+    char b[1024]; const char* q = sbh_fake_w(p, b, sizeof(b));
     return o_mkdir ? o_mkdir(q, m) : (errno = ENOSYS, -1);
 }
 static DIR* h_opendir(const char* p) {
@@ -2917,6 +2948,22 @@ static void sbh_fakefs_rebind_c(void) {
     litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)opendir, (void *)h_opendir, NULL);
     litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)readlink, (void *)h_readlink, NULL);
     CLOG("[fs] C rebinds installed (stat=%p access=%p fopen=%p open=%p)", o_stat, o_access, o_fopen, o_open);
+}
+
+// Re-runs the C-API rebinds AFTER the guest tool dylib (SBHTools) has been
+// dlopen'ed. litehook only patches the bindings of images that were loaded when
+// the rebind ran: SJHTools lazy-binds stat/fopen/open/mkdir/... on first use and
+// so would bypass this mapping for every guest that lives in that dylib (dpkg
+// failed exactly like that: fopen("/var/jb/...") went to the real libc).
+// Called with g_fakefs_prefixes already initialized by the startup rebind.
+void SBHFakefsRebindCGuests(void) {
+    static int applied = 0;
+    if (applied) return;
+    applied = 1;
+    if (!g_fakefs_n && getenv("SBHOST_FAKEFS") && getenv("HOME"))
+        sbh_fakefs_init();   // env was set but the constructor saw nothing
+    else
+        sbh_fakefs_rebind_c();
 }
 
 // ============ resolve the ORIGINAL address of a symbol (interpose gives no other way) =========

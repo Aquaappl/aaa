@@ -95,6 +95,9 @@ targets:
       - path: Tools/minish
       - path: Tools/dash-src
       - path: Tools/md5-src
+      - path: Tools/dpkg-src
+          # prebuilt dpkg .a objects are force_loaded; libdpkgDpkg.a / libdpkgCompat.a
+          # are plain links (members pulled only as needed)
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.test.sbhost.SBHTools
@@ -104,6 +107,6 @@ targets:
         GCC_PREPROCESSOR_DEFINITIONS: "$(inherited) HAVE_CONFIG_H=1 SMALL=1 SHELL=1 _DARWIN_C_SOURCE=1"
         OTHER_CFLAGS: "$(inherited) -fvisibility=hidden -fcommon -Wno-implicit-function-declaration -Wno-visibility -include config.h"
         HEADER_SEARCH_PATHS: "$(inherited) $(SRCROOT)/Tools/dash-src $(SRCROOT)/Tools/md5-src"
-        OTHER_LDFLAGS: "$(inherited) -undefined dynamic_lookup"
+        OTHER_LDFLAGS: "$(inherited) -undefined dynamic_lookup -Wl,-force_load,$(SRCROOT)/Tools/libs/libsbhdpkg.a $(SRCROOT)/Tools/libs/libdpkgDpkg.a $(SRCROOT)/Tools/libs/libdpkgCompat.a"
         SKIP_INSTALL: YES
         LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
