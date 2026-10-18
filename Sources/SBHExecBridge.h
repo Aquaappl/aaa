@@ -17,7 +17,7 @@ NS_ASSUME_NONNULL_BEGIN
 // Install the spawn/exit/wait hooks. Idempotent. Call once at host startup.
 void SBHExecBridgeStart(void);
 
-// Register an in-process implementation for an executable path (fakefs-absolute, e.g.
+// Register an in-process implementation for an executable path (bindfs-absolute, e.g.
 // "/var/jb/usr/bin/dpkg"). mainFn has C main semantics: int main(int argc, char *argv[], char *envp[]).
 // Re-registering a path replaces the previous implementation.
 void SBHExecBridgeRegister(const char *path, void *mainFn);

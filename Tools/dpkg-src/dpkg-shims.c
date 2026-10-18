@@ -156,7 +156,7 @@ void sbh_env_free(char **env) {
 // create defensively). Returns a static-ish buffer valid until the next call.
 // Temp file path under the admin tmp.ci directory (dpkg creates/manages that
 // directory while unpacking). Returns a buffer valid until the next call.
-extern const char *SBHFakefsMapPath(const char *path, char *buf, size_t n, int forceCreate);
+extern const char *SBHBindfsMapPath(const char *path, char *buf, size_t n, int forceCreate);
 const char *sbh_dpkg_tmpfile(void) {
     static char buf[512];
     static unsigned seq = 0;
@@ -175,11 +175,11 @@ const char *sbh_dpkg_tmpfile(void) {
 const char *sbh_dbg_map(const char *p) {
     static char b[4096];
     if (!p) return "(null)";
-    return SBHFakefsMapPath(p, b, sizeof(b), 1);
+    return SBHBindfsMapPath(p, b, sizeof(b), 1);
 }
 
 // dpkg's PATH probe for helper programs; several are in-process guests/applets
-// that do not exist as files in the fakefs PATH.
+// that do not exist as files in the bindfs PATH.
 int sbh_prog_bridgeable(const char *prog) {
     if (!prog) return 0;
     static const char *const known[] = {
@@ -194,7 +194,7 @@ int sbh_prog_bridgeable(const char *prog) {
 // When SBHTools is dlopen'ed, its libc references that bind lazily resolve on
 // FIRST USE. litehook's rebind only matches already-resolved pointers, so every
 // C-API symbol the guest code may touch must be forced to resolve (against the
-// real libc) BEFORE the bridge installs the fakefs rebinds. This constructor
+// real libc) BEFORE the bridge installs the bindfs rebinds. This constructor
 // runs inside dlopen, i.e. after the bridge hooks and before the rebind redo.
 __attribute__((constructor)) static void sbh_prebind_capi(void) {
     volatile int fd = open("/dev/null", O_RDONLY);
@@ -220,7 +220,7 @@ __attribute__((constructor)) static void sbh_prebind_capi(void) {
 // dylib), we DEFINE libc path-API functions right here. Because SBHTools uses
 // two-level namespace binding, every call site inside this dylib (dpkg, minish,
 // dash, busybox) binds to these definitions, while other images are unaffected.
-// Each wrapper maps the path through the host's SBHFakefsMapPath first.
+// Each wrapper maps the path through the host's SBHBindfsMapPath first.
 // ==================================================================================
 #include <stdbool.h>
 #include <stdarg.h>
@@ -235,7 +235,7 @@ static void *sh_real(const char *n) {
 }
 
 static const char *sh_map(const char *p, char *b, size_t n, int wr) {
-    return SBHFakefsMapPath(p, b, sizeof(b) < n ? n : 4096, wr);
+    return SBHBindfsMapPath(p, b, sizeof(b) < n ? n : 4096, wr);
 }
 
 static int sh_dbg_tag(const char *tag, const char *p, const char *m,

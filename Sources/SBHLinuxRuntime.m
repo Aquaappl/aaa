@@ -13,7 +13,7 @@
 //      because the sandbox forbids creating real processes.
 //
 //  Scope of the PoC: enough of the syscall surface for busybox applets (ls, echo, cat, sh -c
-//  ...) to run against the fakefs-backed root tree. Unknown syscalls return ENOSYS and are
+//  ...) to run against the bindfs-backed root tree. Unknown syscalls return ENOSYS and are
 //  logged so the surface can be grown deliberately.
 //
 
@@ -55,18 +55,18 @@ static void LinuxLog(NSString *format, ...) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Fakefs bridge: paths inside the Linux root must resolve to real container paths. The host
-// provides the mapping (Documents/fakefs). We translate /<x> -> <root>/<x> when the mapped file
-// exists, so both the shipped rootfs and the host's own fakefs trees stay reachable.
+// Bindfs bridge: paths inside the Linux root must resolve to real container paths. The host
+// provides the mapping (Documents/bindfs). We translate /<x> -> <root>/<x> when the mapped file
+// exists, so both the shipped rootfs and the host's own bindfs trees stay reachable.
 // ---------------------------------------------------------------------------------------------
 static int g_wxx_mode = 0;    // 0=none 1=plain RWX 2=MAP_JIT dance
-static char g_linux_root[1024];      // e.g. <container>/Documents/fakefs
+static char g_linux_root[1024];      // e.g. <container>/Documents/bindfs
 void SBHLinuxSetRoot(const char *root) {
     snprintf(g_linux_root, sizeof(g_linux_root), "%s", root ?: "");
 }
 const char *SBHLinuxRoot(void) { return g_linux_root; }
 
-// /proc and /dev are synthesised, everything else falls through to the fakefs mapping when the
+// /proc and /dev are synthesised, everything else falls through to the bindfs mapping when the
 // mapped path exists (so the guest sees the shipped rootfs plus the host's own fake trees).
 static bool linux_map_path(const char *path, char *out, size_t outSize) {
     if (!path || !path[0]) return false;

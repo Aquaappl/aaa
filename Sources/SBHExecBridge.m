@@ -43,8 +43,8 @@ extern char **environ;
 
 static int shebangResolve(const char *path, char *const argv[], char **interpPath, char ***outArgv);
 
-extern const char *SBHFakefsRoot(void);
-extern const char *SBHFakefsMapPath(const char *path, char *buf, size_t n, int forceCreate);
+extern const char *SBHBindfsRoot(void);
+extern const char *SBHBindfsMapPath(const char *path, char *buf, size_t n, int forceCreate);
 static char *(*o_getenv)(const char *);                    // real getenv (defined below)
 
 static void EBLOG(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
@@ -62,11 +62,11 @@ static void EBLOG(NSString *fmt, ...) {
         tried = 1;
         const char *e = o_getenv ? o_getenv("SBHOST_EBLOG") : getenv("SBHOST_EBLOG");
         if (e && e[0]) snprintf(eblogPath, sizeof(eblogPath), "%s", e);
-        else if (SBHFakefsRoot) snprintf(eblogPath, sizeof(eblogPath), "%s/eblog.txt", SBHFakefsRoot());
+        else if (SBHBindfsRoot) snprintf(eblogPath, sizeof(eblogPath), "%s/eblog.txt", SBHBindfsRoot());
     }
     if (eblogPath[0]) {
         char mp[520];
-        const char *q = SBHFakefsMapPath(eblogPath, mp, sizeof(mp), 1);
+        const char *q = SBHBindfsMapPath(eblogPath, mp, sizeof(mp), 1);
         int fd = open(q, O_WRONLY | O_CREAT | O_APPEND, 0666);
         if (fd >= 0) {
             const char *line = s.UTF8String;
@@ -156,8 +156,8 @@ static NSMutableDictionary<NSString *, NSValue *> *g_registered;
 static NSMutableDictionary<NSString *, NSString *> *g_isolated;
 static NSString *g_toolsPath;      // SBHTools binary path (copy source)
 
-// Fakefs root (extern from main.m); "/var/jb/..." maps here for real file access.
-extern const char *SBHFakefsRoot(void);
+// Bindfs root (extern from main.m); "/var/jb/..." maps here for real file access.
+extern const char *SBHBindfsRoot(void);
 
 // ------------------------------------------------------------------------------------------
 // Helpers
@@ -177,12 +177,12 @@ static void faShadowAppend(const posix_spawn_file_actions_t *a, EBAction rec) {
 // Build the guest env: caller envp (or the host environ), with the bootstrap PATH,
 // dpkg admindir, HOME and SHELL pointed into the mapped prefix.
 static char **buildGuestEnv(char *const envp[]) {
-    const char *root = SBHFakefsRoot();
+    const char *root = SBHBindfsRoot();
     char prefix[1024];
     snprintf(prefix, sizeof(prefix), "%s/var/jb", root ? root : "");
     char pathVar[1400], adminVar[1200], homeVar[1200], shellVar[1200], rootVar[1200];
     snprintf(pathVar,  sizeof(pathVar),  "PATH=/var/jb/usr/bin:/var/jb/usr/sbin:/var/jb/bin:/var/jb/usr/local/bin");
-    /* Fakefs-absolute: every guest path resolves through the SBHFakefsMapPath
+    /* Bindfs-absolute: every guest path resolves through the SBHBindfsMapPath
      * mapping (and the bundled bootstrap fallback for reads), so dpkg and its
      * children all see the same database no matter which real container path
      * backs it at runtime. */
@@ -233,9 +233,9 @@ static EBSavedFd *applyActions(EBProc *p, int *nSavedOut, int *changedCwd, char 
                 *changedCwd = 1;
                 if (!getcwd(cwdBackup, 1024)) cwdBackup[0] = 0;
             }
-            // Map the guest cwd through the fakefs (the raw path has no real /var/jb).
+            // Map the guest cwd through the bindfs (the raw path has no real /var/jb).
             char cp[1024];
-            const char *cq = SBHFakefsMapPath(a->path, cp, sizeof(cp), 1);
+            const char *cq = SBHBindfsMapPath(a->path, cp, sizeof(cp), 1);
             if (chdir(cq) != 0) EBLOG(@"apply chdir %s -> %s errno=%d", a->path ?: "", cq, errno);
             continue;
         }
@@ -250,10 +250,10 @@ static EBSavedFd *applyActions(EBProc *p, int *nSavedOut, int *changedCwd, char 
             }
         }
         if (a->type == 1) {                     // open
-            // Explicit fakefs mapping: the main executable's own open() is NOT reliably
+            // Explicit bindfs mapping: the main executable's own open() is NOT reliably
             // intercepted (direct binds), so resolve the guest path ourselves.
             char mp[1024];
-            const char *q = SBHFakefsMapPath(a->path, mp, sizeof(mp), (a->oflag & O_CREAT) != 0);
+            const char *q = SBHBindfsMapPath(a->path, mp, sizeof(mp), (a->oflag & O_CREAT) != 0);
             EBLOG(@"apply open attempt fd=%d path=%s q=%s oflag=%o", target, a->path ?: "", q, a->oflag);
             int fd = open(q, a->oflag, a->mode);
             if (fd >= 0) {
@@ -358,7 +358,7 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
     NSString *key = [NSString stringWithUTF8String:path ?: "(null)"];
     EBProc *p = NULL;   // filled by either spawn path below
     NSValue *fn = [g_registered objectForKey:key];
-    // Fallback: registered under the fakefs-absolute path.
+    // Fallback: registered under the bindfs-absolute path.
     if (!fn) {
         // Bare-name fallback: dpkg spawns its helpers ("dpkg-query", "tar", ...) with a
         // bare command name. Resolve it against the registered bootstrap paths.
@@ -369,7 +369,7 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
                 fn = [g_registered objectForKey:[NSString stringWithUTF8String:cand]];
             }
         }
-        const char *root = SBHFakefsRoot();
+        const char *root = SBHBindfsRoot();
         if (root && root[0] && strncmp(path ?: "", "/var/jb/", 8) == 0) {
             NSString *mapped = [NSString stringWithFormat:@"%s%s", root, path];
             fn = [g_registered objectForKey:mapped];
@@ -896,10 +896,10 @@ static void SBHExecBridgeLoadBundledTools(void) {
     NSString *fw = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Frameworks/SBHTools.framework/SBHTools"];
     void *h = dlopen(fw.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL);
     if (!h) { EBLOG(@"tools dlopen missing err=%s", dlerror() ?: "-"); return; }
-    // The guest dylib lazy-binds its libc calls; redo the fakefs C rebinds now that
-    // it is loaded so stat/fopen/open/mkdir inside guests map to the fakefs too.
-    extern void SBHFakefsRebindCGuests(void);
-    SBHFakefsRebindCGuests();
+    // The guest dylib lazy-binds its libc calls; redo the bindfs C rebinds now that
+    // it is loaded so stat/fopen/open/mkdir inside guests map to the bindfs too.
+    extern void SBHBindfsRebindCGuests(void);
+    SBHBindfsRebindCGuests();
     void (*selfTest)(void) = (void (*)(void))dlsym(h, "sbh_shims_selftest");
     if (selfTest) selfTest();
     // The in-process guests read the PROCESS environ (their envp only reaches the

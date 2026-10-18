@@ -799,24 +799,24 @@ static void SBHHideAppSwitcher(void) {
 // ---------------------------------------------------------------------------------------------
 // Procursus bootstrap support
 //
-// The bootstrap is deployed into the fakefs at <container>/Documents/fakefs/var/jb (the host maps
+// The bootstrap is deployed into the bindfs at <container>/Documents/bindfs/var/jb (the host maps
 // /var/jb there for file APIs), and Sileo only sees it as a rootless bootstrap when
-// /var/jb/.procursus_strapped exists - which the fakefs provides. Sileo then spawns its tools as
-// /var/jb/usr/bin/dpkg etc. through posix_spawn, which the fakefs cannot intercept (a child process
+// /var/jb/.procursus_strapped exists - which the bindfs provides. Sileo then spawns its tools as
+// /var/jb/usr/bin/dpkg etc. through posix_spawn, which the bindfs cannot intercept (a child process
 // has no access to our hooks), so posix_spawn is rewritten here:
-//   * /var/jb/<x> -> <fakefs root>/var/jb/<x>
+//   * /var/jb/<x> -> <bindfs root>/var/jb/<x>
 //   * DPKG_ADMINDIR and PATH are pointed at the mapped prefix
 //   * the "run as root" persona attributes are dropped (a sandboxed app cannot take uid 0; the
 //     tools then run as the app user inside the container).
 // ---------------------------------------------------------------------------------------------
-extern const char *SBHFakefsRoot(void);
+extern const char *SBHBindfsRoot(void);
 
 static int (*o_posix_spawn)(pid_t *, const char *, const posix_spawn_file_actions_t *,
                             const posix_spawnattr_t *, char *const[], char *const[]);
 
 static int h_posix_spawn(pid_t *pid, const char *path, const posix_spawn_file_actions_t *fileActions,
                          const posix_spawnattr_t *attr, char *const argv[], char *const envp[]) {
-    const char *root = SBHFakefsRoot();
+    const char *root = SBHBindfsRoot();
     char mapped[1024];
     const char *usePath = path;
     if (root && root[0] && path && strncmp(path, "/var/jb/", 8) == 0) {
@@ -862,7 +862,7 @@ extern void litehook_rebind_symbol(const mach_header_u *targetHeader, void *repl
 static void SBHInstallSpawnHook(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        // The posix_spawn interception moved into SBHExecBridge: it does the fakefs path
+        // The posix_spawn interception moved into SBHExecBridge: it does the bindfs path
         // mapping, the env injection, the root-persona drop, AND the in-process dispatch for
         // registered tool dylibs (the sandbox denies real posix_spawn entirely, so every
         // spawn must be handled here).
