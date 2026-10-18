@@ -92,6 +92,7 @@ targets:
     deploymentTarget: "17.0"
     sources:
       - path: Tools/tools
+      - path: Tools/minish
       - path: Tools/dash-src
       - path: Tools/md5-src
     settings:

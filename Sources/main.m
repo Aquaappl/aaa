@@ -2642,6 +2642,12 @@ const char *SBHFakefsRoot(void) { return g_fakefs_root; }
 static char  g_fakefs_prefixes[16][256];
 static int   g_fakefs_n = 0;
 
+// prefix match WITH boundary: "/var/jbfoo" must NOT match "/var/jb"
+static inline int sbh_prefixof(const char* path, const char* pre) {
+    size_t L = strlen(pre);
+    return L && strncmp(path, pre, L) == 0 && (path[L] == '/' || path[L] == 0);
+}
+
 static int (*r_openat)(int, const char*, int, ...);
 static int (*r_faccessat)(int, const char*, int, int);
 static int (*r_fstatat)(int, const char*, struct stat*, int);
@@ -2652,11 +2658,12 @@ static int (*r_mkdir)(const char*, mode_t);
 static int (*r_unlinkat)(int, const char*, int);
 static int (*r_renameat)(int, const char*, int, const char*);
 
+extern char g_sbhHostAppBundle[1024];   // snapshot from LCBootstrap.m (see main())
 static const char* sbh_fake(const char* path, char* buf, size_t n) {
     if (!g_fakefs_n || !path) return path;
     for (int i = 0; i < g_fakefs_n; i++) {
-        size_t L = strlen(g_fakefs_prefixes[i]);
-        if (L && strncmp(path, g_fakefs_prefixes[i], L) == 0) {
+        if (!sbh_prefixof(path, g_fakefs_prefixes[i])) continue;
+        {
             snprintf(buf, n, "%s%s", g_fakefs_root, path);
             struct stat st;
             int probe = -1;
@@ -2669,6 +2676,14 @@ static const char* sbh_fake(const char* path, char* buf, size_t n) {
                 }
                 return buf;
             }
+            // /var/jb miss: fall back to the bundle's (read-only) bootstrap copy, so reads
+            // of bin/lib/etc. keep working while WRITES always land in the fake tree.
+            if (strncmp(path, "/var/jb", 7) == 0 && g_sbhHostAppBundle[0]) {
+                snprintf(buf, n, "%s/ProcursusBootstrap%s", g_sbhHostAppBundle, path + 7);
+                if ((g_fakefs_real_stat ? g_fakefs_real_stat(buf, &st)
+                                        : (r_fstatat ? r_fstatat(AT_FDCWD, buf, &st, 0) : -1)) == 0)
+                    return buf;
+            }
             if (strstr(path, "procursus") || strstr(path, "dopamine")) {
                 static int nlog2 = 0;
                 if (nlog2 < 20) { nlog2++; CLOG("[fs] MISS %s (looked for %s)", path, buf); }
@@ -2678,11 +2693,37 @@ static const char* sbh_fake(const char* path, char* buf, size_t n) {
     }
     return path;
 }
+
+// Exposed so the EXEC BRIDGE (compiled into the main executable, whose own libc calls are NOT
+// reliably intercepted by litehook/interpose) can map guest paths explicitly. Callers:
+//   applyActions' fd actions, EBLOG file dump. forceCreate: with O_CREAT, always map a fakefs
+// prefix path into the fake tree even when the file does not exist yet (writes must stay local).
+const char* SBHFakefsMapPath(const char* path, char* buf, size_t n, int forceCreate) {
+    const char* q = sbh_fake(path, buf, n);
+    if (q == path && (forceCreate || !g_fakefs_real_stat) && path && g_fakefs_n) {
+        for (int i = 0; i < g_fakefs_n; i++) {
+            if (sbh_prefixof(path, g_fakefs_prefixes[i])) {
+                snprintf(buf, n, "%s%s", g_fakefs_root, path);
+                return buf;
+            }
+        }
+    }
+    return q;
+}
 static int sbh_fs_openat(int fd, const char* p, int flags, ...) {
     mode_t m = 0; if (flags & O_CREAT) { va_list a; va_start(a, flags); m = va_arg(a, int); va_end(a); }
     if (!g_fakefs_n || !r_openat) { errno = ENOSYS; return -1; }
     char b[1024]; const char* q = sbh_fake(p, b, sizeof(b));
-    if (q != p) CLOG("[fs] openat %s -> %s", p, q);
+    // O_CREAT on a not-yet-existing fakefs path MUST stay inside the fake tree: sbh_fake
+    // returns the REAL path when the mapped file doesn't exist yet, which sends new-file
+    // creation into the (read-only) bootstrap symlink. Force the mapped path for creates.
+    if (q == p) {
+        for (int i = 0; i < g_fakefs_n; i++) {
+            if (!sbh_prefixof(p, g_fakefs_prefixes[i])) continue;
+            { snprintf(b, sizeof(b), "%s%s", g_fakefs_root, p); q = b; break; }
+        }
+        if (q != p) CLOG("[fs] creat %s -> %s", p, q);
+    } else CLOG("[fs] openat %s -> %s", p, q);
     return r_openat(fd, q, flags, m);
 }
 static int sbh_fs_faccessat(int fd, const char* p, int mode, int flags) {
@@ -2738,35 +2779,44 @@ static int sbh_fs_renameat(int a, const char* o, int b2, const char* nn) {
 // bundle and is linked into the fakefs as <fakefs>/var/jb on first launch.
 static void sbh_link_bundled_bootstrap(void) {
     if (!g_fakefs_n) return;
-    NSString *src = [[[NSBundle mainBundle] bundlePath] stringByAppendingPathComponent:@"ProcursusBootstrap"];
+    // /var/jb must be a REAL directory inside the fakefs: a symlink to the (per-install,
+    // read-only) bundle breaks every write under /var/jb. Reads of missing files fall back
+    // to the bundle bootstrap inside sbh_fake(); writes land here.
     NSString *dst = [NSString stringWithFormat:@"%s/var/jb", g_fakefs_root];
     NSFileManager *fm = [NSFileManager defaultManager];
-    if (![fm fileExistsAtPath:src]) { CLOG("[fs] no bundled bootstrap at %s", src.UTF8String); return; }
-    // NOTE: fileExistsAtPath follows symlinks - a dangling /var/jb (previous install's bundle
-    // UUID) reports as nonexistent, so check the link target itself first.
-    NSString *existingTarget = [fm destinationOfSymbolicLinkAtPath:dst error:nil];
-    if (existingTarget) {
-        if ([fm fileExistsAtPath:existingTarget]) {
-            CLOG("[fs] bootstrap already present at %s -> %s", dst.UTF8String, existingTarget.UTF8String);
-            return;
-        }
-        [fm removeItemAtPath:dst error:nil];
-        CLOG("[fs] stale dangling symlink removed (old bundle)");
-    }
-    if ([fm fileExistsAtPath:dst]) {
-        CLOG("[fs] bootstrap already present at %s", dst.UTF8String);
-        return;
-    }
-    [fm createDirectoryAtPath:[NSString stringWithFormat:@"%s/var", g_fakefs_root] withIntermediateDirectories:YES attributes:nil error:nil];
     NSError *e = nil;
-    BOOL linked = [fm createSymbolicLinkAtPath:dst withDestinationPath:src error:&e];
-    if (!linked) {
-        CLOG("[fs] symlink failed (%s); copying", e.localizedDescription.UTF8String ?: "-");
-        e = nil;
-        [fm copyItemAtPath:src toPath:dst error:&e];
+    NSDictionary *attr = [fm attributesOfItemAtPath:dst error:&e];
+    if (attr && attr[NSFileType] == NSFileTypeSymbolicLink) {
+        [fm removeItemAtPath:dst error:nil];
+        attr = nil;
+        CLOG("[fs] removed /var/jb symlink (writes must live in the fakefs)");
     }
-    CLOG("[fs] bootstrap linked=%d dst=%s src=%s err=%s", (int)linked, dst.UTF8String, src.UTF8String,
-         e.localizedDescription.UTF8String ?: "-");
+    if (!attr) {
+        [fm createDirectoryAtPath:dst withIntermediateDirectories:YES attributes:nil error:nil];
+        CLOG("[fs] /var/jb = real dir (reads fall back to the bundle bootstrap)");
+    }
+    // The bridge registers /var/jb/bin/busybox (in-process busy_entry), but the SHELL's PATH
+    // search stat()s the path before exec'ing. Give the stat a real (symlink) target — the
+    // exec itself is intercepted by the bridge, so the symlink's content never runs.
+    {
+        NSString *bin = [dst stringByAppendingPathComponent:@"bin"];
+        [fm createDirectoryAtPath:bin withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString *bb = [bin stringByAppendingPathComponent:@"busybox"];
+        // Always (re)point at the CURRENT bundle: reinstalling the app changes the bundle
+        // UUID, which leaves the old symlink dangling and the shell's stat() rejects it.
+        NSString *target = [[NSString stringWithUTF8String:g_sbhHostAppBundle[0] ? g_sbhHostAppBundle
+                                : [NSBundle mainBundle].bundlePath.UTF8String]
+                            stringByAppendingPathComponent:@"libBusyBox.dylib"];
+        NSString *oldTarget = [fm destinationOfSymbolicLinkAtPath:bb error:nil];
+        if (oldTarget && ![oldTarget isEqualToString:target]) {
+            [fm removeItemAtPath:bb error:nil];
+            oldTarget = nil;
+        }
+        if (!oldTarget && [fm fileExistsAtPath:target]) {
+            [fm createSymbolicLinkAtPath:bb withDestinationPath:target error:nil];
+            CLOG("[fs] /var/jb/bin/busybox -> %s", target.UTF8String);
+        }
+    }
 }
 
 // ============ fakefs C API rebinding (litehook) ===============================================
@@ -2805,11 +2855,25 @@ static FILE* h_fopen(const char* p, const char* mode) {
 static int h_open(const char* p, int flags, ...) {
     mode_t m = 0; if (flags & O_CREAT) { va_list a; va_start(a, flags); m = va_arg(a, int); va_end(a); }
     char b[1024]; const char* q = sbh_fake(p, b, sizeof(b));
+    if (q == p && (flags & O_CREAT)) {
+        for (int i = 0; i < g_fakefs_n; i++) {
+            if (!sbh_prefixof(p, g_fakefs_prefixes[i])) continue;
+            snprintf(b, sizeof(b), "%s%s", g_fakefs_root, p); q = b; break;
+        }
+        if (q != p) CLOG("[fs] creat %s -> %s", p, q);
+    }
     return o_open ? o_open(q, flags, m) : (errno = ENOSYS, -1);
 }
 static int h_openat(int fd, const char* p, int flags, ...) {
     mode_t m = 0; if (flags & O_CREAT) { va_list a; va_start(a, flags); m = va_arg(a, int); va_end(a); }
     char b[1024]; const char* q = sbh_fake(p, b, sizeof(b));
+    if (q == p && (flags & O_CREAT)) {
+        for (int i = 0; i < g_fakefs_n; i++) {
+            if (!sbh_prefixof(p, g_fakefs_prefixes[i])) continue;
+            snprintf(b, sizeof(b), "%s%s", g_fakefs_root, p); q = b; break;
+        }
+        if (q != p) CLOG("[fs] creat %s -> %s", p, q);
+    }
     return o_openat ? o_openat(fd, q, flags, m) : (errno = ENOSYS, -1);
 }
 static int h_unlink(const char* p) {
@@ -3027,16 +3091,14 @@ static NSString* sbh_map_path(NSString* path) {
     const char* c = path.UTF8String;
     if (!c) return path;
     for (int i = 0; i < g_fakefs_n; i++) {
-        size_t L = strlen(g_fakefs_prefixes[i]);
-        if (L && strncmp(c, g_fakefs_prefixes[i], L) == 0) {
-            NSString* cand = [NSString stringWithFormat:@"%s%@", g_fakefs_root, path];
-            if ([[NSFileManager defaultManager] fileExistsAtPath:cand]) {
-                CLOG("[fx] map %s -> %s", path.UTF8String, cand.UTF8String);
-                return cand;
-            }
-            CLOG("[fx] map(miss) %s", path.UTF8String);
-            return path;
+        if (!sbh_prefixof(c, g_fakefs_prefixes[i])) continue;
+        NSString* cand = [NSString stringWithFormat:@"%s%@", g_fakefs_root, path];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:cand]) {
+            CLOG("[fx] map %s -> %s", c, cand.UTF8String);
+            return cand;
         }
+        CLOG("[fx] map(miss) %s", c);
+        return path;
     }
     return path;
 }
@@ -5046,11 +5108,12 @@ static void SBHRunBridgeProbe(const char *path, char *const argv[], const char *
          WEXITSTATUS(st), buf);
 }
 
-// Host-side snapshots (defined in LCBootstrap.m), filled at main() entry BEFORE any LC
+// Host-side snapshots (defined in LCBootstrap.m), filled at constructor time BEFORE any LC
 // hook can rewrite HOME or NSBundle.mainBundle. iOS 27.0.1 runs the LC initializers
 // earlier than 27.0 did, so the guest loader must not trust live getenv("HOME")/mainBundle.
 extern char g_sbhHostHome[1024];
 extern char g_sbhHostAppBundle[1024];
+
 
 int main(int argc, char** argv, char** envp) {
     if (getenv("SBHOST_MAP_PROBE")) {
@@ -5188,6 +5251,33 @@ int main(int argc, char** argv, char** envp) {
                 SBHVerifyFileOnDevice(ctrl, @"ctrl");
                 SBHVerifyFileOnDevice(workPath, @"ours");
             }
+        }
+        return 0;
+    }
+    if (getenv("SBHOST_BBTEST")) {
+        @autoreleasepool {
+            // fakefs must be up before the applet runs (the default init below is skipped
+            // by this early-return branch).
+            setenv("SBHOST_FAKEFS", "/var/mobile/Library/SpringBoard,/Applications,/var/jb", 1);
+            sbh_fakefs_init(); sbh_fakefs_objc_init(); sbh_link_bundled_bootstrap();
+            // busybox via the in-process bridge; route the applet's stdout to a Documents
+            // file so we can verify the actual output on the mac side.
+            NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+            NSString *outPath = [docs stringByAppendingPathComponent:@"bbout.txt"];
+            [NSFileManager.defaultManager removeItemAtPath:outPath error:nil];
+            (void)outPath;
+            // script via SBHOST_BBCMD (configurable for quick experiments)
+            const char *cmd = getenv("SBHOST_BBCMD");
+            if (!cmd) cmd = "echo hi";
+            char cmdBuf[512]; snprintf(cmdBuf, sizeof(cmdBuf), "%s", cmd);
+            char *argv[] = { (char*)"sh", (char*)"-c", cmdBuf, NULL };
+            char *envp[] = { (char*)"PATH=/bin:/usr/bin:/var/jb/bin:/var/jb/usr/bin", NULL };
+            pid_t pid = -1;
+            int r = SBHExecBridgePosixSpawn(&pid, "/bin/sh", NULL, NULL, argv, envp);
+            if (r != 0) { PLOG("bbtest: spawn failed r=%d", r); return 0; }
+            int st = 0;
+            SBHExecBridgeWaitPid(pid, &st, 0);
+            PLOG("bbtest: busybox ls -la /var/jb pid=%d status=%#x", pid, st);
         }
         return 0;
     }

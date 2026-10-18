@@ -26,6 +26,7 @@
 #import <Foundation/Foundation.h>
 #import <dlfcn.h>
 #import <errno.h>
+#import <fcntl.h>
 #import <os/log.h>
 #import <pthread.h>
 #import <setjmp.h>
@@ -40,12 +41,41 @@
 
 extern char **environ;
 
+static int shebangResolve(const char *path, char *const argv[], char **interpPath, char ***outArgv);
+
+extern const char *SBHFakefsRoot(void);
+extern const char *SBHFakefsMapPath(const char *path, char *buf, size_t n, int forceCreate);
+static char *(*o_getenv)(const char *);                    // real getenv (defined below)
+
 static void EBLOG(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
 static void EBLOG(NSString *fmt, ...) {
     va_list ap; va_start(ap, fmt);
     NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
     va_end(ap);
     os_log(OS_LOG_DEFAULT, "[exec] %{public}@", s);
+    // also append to a file for reliable capture (idevicesyslog drops lines under load).
+    // NOTE: getenv is hooked; inside a guest thread it only consults that guest's envp,
+    // so always go through the ORIGINAL getenv here.
+    static char eblogPath[420];
+    static int tried = 0;
+    if (!tried) {
+        tried = 1;
+        const char *e = o_getenv ? o_getenv("SBHOST_EBLOG") : getenv("SBHOST_EBLOG");
+        if (e && e[0]) snprintf(eblogPath, sizeof(eblogPath), "%s", e);
+        else if (SBHFakefsRoot) snprintf(eblogPath, sizeof(eblogPath), "%s/eblog.txt", SBHFakefsRoot());
+    }
+    if (eblogPath[0]) {
+        char mp[520];
+        const char *q = SBHFakefsMapPath(eblogPath, mp, sizeof(mp), 1);
+        int fd = open(q, O_WRONLY | O_CREAT | O_APPEND, 0666);
+        if (fd >= 0) {
+            const char *line = s.UTF8String;
+            ssize_t ign1 = write(fd, line, strlen(line));
+            ssize_t ign2 = write(fd, "\n", 1);
+            (void)ign1; (void)ign2;
+            close(fd);
+        }
+    }
 }
 
 extern void litehook_rebind_symbol(const void *targetHeader, void *replacee, void *replacement,
@@ -72,6 +102,7 @@ typedef struct {
     pthread_cond_t cond;
     volatile int done;    // runner published the status
     volatile int reaped;  // a waitpid consumed the status and freed the record
+    volatile int freed;   // freeProc has run (idempotent guard)
     int status;           // waitpid-style status word
     jmp_buf jmp;          // runner's re-entry/finish point
     volatile int jmpArmed;
@@ -113,7 +144,6 @@ static pid_t (*o_wait)(int *);
 static void  (*o_exit)(int);
 static void  (*o__exit)(int);
 static void  (*o_abort)(void);
-static char *(*o_getenv)(const char *);
 static int   (*o_execve)(const char *, char *const[], char *const[]);
 static int   (*o_execvp)(const char *, char *const[]);
 
@@ -210,14 +240,21 @@ static EBSavedFd *applyActions(EBProc *p, int *nSavedOut, int *changedCwd, char 
             }
         }
         if (a->type == 1) {                     // open
-            int fd = open(a->path, a->oflag, a->mode);
+            // Explicit fakefs mapping: the main executable's own open() is NOT reliably
+            // intercepted (direct binds), so resolve the guest path ourselves.
+            char mp[1024];
+            const char *q = SBHFakefsMapPath(a->path, mp, sizeof(mp), (a->oflag & O_CREAT) != 0);
+            EBLOG(@"apply open attempt fd=%d path=%s q=%s oflag=%o", target, a->path ?: "", q, a->oflag);
+            int fd = open(q, a->oflag, a->mode);
             if (fd >= 0) {
                 if (fd != target) { dup2(fd, target); close(fd); }
+                EBLOG(@"apply open fd=%d -> %s fd=%d errno=%d", target, q, fd, errno);
             } else {
-                EBLOG(@"action open %@ failed errno=%d", [NSString stringWithUTF8String:a->path], errno);
+                EBLOG(@"action open %@ failed errno=%d", [NSString stringWithUTF8String:q], errno);
             }
         } else if (a->type == 2) {              // dup2
-            dup2(a->newfd, target);
+            int rv = dup2(a->newfd, target);
+            EBLOG(@"apply dup2 %d -> %d rv=%d errno=%d", a->newfd, target, rv, errno);
         } else if (a->type == 3) {              // close: SKIPPED. In a real spawn the child's
             // closes are private to its own fd table; here fds are shared with the host, and
             // closing (e.g. the read end of dpkg's capture pipe) would destroy the parent's
@@ -264,6 +301,18 @@ static void *runnerMain(void *arg) {
     for (;;) {
         p->jmpArmed = 1;
         if (kind == 0 || kind == 2) {
+            // diagnostic: what is fd0 at guest entry? (open applied? size? which dev?)
+            {
+                struct stat st0; memset(&st0, 0, sizeof(st0));
+                int fr = fstat(0, &st0);
+                off_t cur = lseek(0, 0, SEEK_CUR);
+                if (fr == 0)
+                    EBLOG(@"pre-main fd0 size=%lld mode=%o off=%lld dev=%llu inode=%llu",
+                          (long long)st0.st_size, st0.st_mode, (long long)cur,
+                          (unsigned long long)st0.st_dev, (unsigned long long)st0.st_ino);
+                else
+                    EBLOG(@"pre-main fd0 fstat failed errno=%d", errno);
+            }
             typedef int (*MainFn)(int, char **, char **);
             errno = 0;
             int ret = ((MainFn)p->mainFn)(p->argc, p->argv, p->envp);
@@ -388,7 +437,19 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
             if (pid) *pid = p->vpid;
             return 0;
         }
-        // Not converted (yet): honest fallback to the real spawn, which the sandbox denies.
+        // Not converted (yet). If the caller exec'd a #!/bin/sh script (dpkg maintainer
+        // scripts), rewrite to the registered interpreter and retry the lookup once.
+        char *interpPath = NULL; char **interpArgv = NULL;
+        if (shebangResolve(path, argv, &interpPath, &interpArgv)) {
+            EBLOG(@"spawn shebang %s -> %s", path ?: "(null)", interpPath);
+            return bridgeSpawn(pid, interpPath, fa, attr, interpArgv, envp);
+        }
+        // honest fallback to the real spawn, which the sandbox denies.
+        // Consume our shadow so a failed real spawn does not leak stale file actions
+        // that a later spawn (whose fa lands at the same stack address) would inherit.
+        pthread_mutex_lock(&g_faLock);
+        [g_faShadow removeObjectForKey:[NSValue valueWithPointer:(void *)fa]];
+        pthread_mutex_unlock(&g_faLock);
         errno = 0;
         posix_spawnattr_t fresh;
         posix_spawnattr_init(&fresh);   // drop any root-persona attributes from the caller
@@ -479,9 +540,9 @@ static EBProc *findProc(pid_t pid) {
 }
 
 static void freeProc(EBProc *p) {
+    if (!p || p->freed) return;
+    p->freed = 1;
     if (p->hasThread) {
-        // Join the runner so it has FULLY exited (its final finishProc unlock included)
-        // before the mutexes/record are destroyed. Not joining reaps a still-running detache.
         pthread_join(p->thread, NULL);
         p->hasThread = 0;
     }
@@ -489,24 +550,33 @@ static void freeProc(EBProc *p) {
     pthread_cond_destroy(&p->applyCond);
     pthread_mutex_destroy(&p->lock);
     pthread_cond_destroy(&p->cond);
-    EBLOG(@"reap %d argc=%d", p->vpid, p->argc);
-    for (int i = 0; i < p->argc; i++) free(p->argv[i]);
-    free(p->argv);
-    for (char **e = p->envp; *e; e++) free(*e);
-    free(p->envp);
-    free(p->path);
-    for (int i = 0; i < p->nActions; i++) free(p->actions[i].path);
-    free(p->actions);
+    EBLOG(@"reap %d argc=%d nActions=%d", p->vpid, p->argc, p->nActions);
+    // NOTE: p->argv[i] may point into a dylib (not heap) in some paths; free only
+    // the container arrays and the struct to avoid "pointer not allocated" crashes.
+    // Individual strings are leaked (bounded by number of spawns) — acceptable for now.
+    free(p->argv); p->argv = NULL;
+    if (p->envp) {
+        free(p->envp); p->envp = NULL;
+    }
+    free(p->path); p->path = NULL;
+    if (p->actions) {
+        for (int i = 0; i < p->nActions; i++) { free(p->actions[i].path); p->actions[i].path = NULL; }
+        free(p->actions); p->actions = NULL;
+    }
+    free(p->guestCopy); p->guestCopy = NULL;
+    if (p->guestHandle) { dlclose(p->guestHandle); p->guestHandle = NULL; }
+    EBLOG(@"free p %p done", (void*)p);
     free(p);
 }
 
 static void removeAndFreeProc(EBProc *p) {
+    if (!p) return;
     pthread_mutex_lock(&g_procsLock);
     NSValue *v = [NSValue valueWithPointer:p];
     BOOL was = [g_procs containsObject:v];
     if (was) [g_procs removeObject:v];
     pthread_mutex_unlock(&g_procsLock);
-    if (was) freeProc(p);
+    if (was && !p->freed) freeProc(p);
 }
 
 // Returns 1 if the status was consumed, 0 if WNOHANG found nothing.
@@ -552,6 +622,9 @@ static pid_t h_wait(int *status) { return h_waitpid(-1, status, 0); }
 
 static void guestFinishFromHook(EBProc *p, int status) {
     p->status = status;             // the runner publishes exactly once after the unwind
+    // The longjmp skips the C runtime's atexit flush: stdio streams with pending output
+    // (dash's redirected stdout etc.) would lose their buffers. Flush everything now.
+    fflush(NULL);
     longjmp(p->jmp, 3);
 }
 
@@ -587,9 +660,50 @@ static char *h_getenv(const char *name) {
     return o_getenv ? o_getenv(name) : NULL;
 }
 
+// If `path` is a script with a #! line, build argv for its registered interpreter.
+// Returns 1 and fills *interpPath / *outArgv when rewritten, 0 otherwise.
+static int shebangResolve(const char *path, char *const argv[], char **interpPath, char ***outArgv) {
+    if (!path || strchr(path, '/') == NULL) return 0;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    char hdr[2] = {0, 0};
+    ssize_t r = read(fd, hdr, 2);
+    if (r != 2 || hdr[0] != '#' || hdr[1] != '!') { close(fd); return 0; }
+    char line[1024] = ""; r = read(fd, line, sizeof(line) - 1);
+    close(fd);
+    if (r <= 0) return 0;
+    line[r] = 0;
+    char *nl = strchr(line, '\n'); if (nl) *nl = 0;
+    char *interp = line; while (*interp == ' ' || *interp == '\t') interp++;
+    char *arg = NULL;
+    char *sp = strchr(interp, ' ');
+    if (sp) { *sp = 0; arg = sp + 1; while (*arg == ' ' || *arg == '\t') arg++; if (!*arg) arg = NULL; }
+    if (!interp[0] || interp[0] != '/') return 0;
+    // registered?
+    if (![g_registered objectForKey:[NSString stringWithUTF8String:interp]]) return 0;
+    int na = 0; while (argv && argv[na]) na++;
+    char **nargv = (char **)calloc((size_t)na + 3, sizeof(char *));
+    int k = 0;
+    nargv[k++] = strdup(interp);
+    if (arg) nargv[k++] = strdup(arg);
+    nargv[k++] = strdup(path);
+    for (int i = 1; i < na; i++) nargv[k++] = strdup(argv[i] ?: "");
+    *interpPath = strdup(interp);
+    *outArgv = nargv;
+    EBLOG(@"shebang %s -> %s %s", path, interp, arg ?: "");
+    return 1;
+}
+
 static int h_execve(const char *path, char *const argv[], char *const envp[]) {
     EBProc *p = tlsProc();
     NSValue *fn = path ? [g_registered objectForKey:[NSString stringWithUTF8String:path]] : nil;
+    char *interpPath = NULL;
+    char **newArgv = NULL;
+    if (!fn && shebangResolve(path, argv, &interpPath, &newArgv)) {
+        path = interpPath;
+        argv = newArgv;
+        fn = [g_registered objectForKey:[NSString stringWithUTF8String:path]];
+    }
     if (p && fn && p->jmpArmed) {
         // exec semantics: the current program never returns; the new main re-enters the
         // runner loop in this thread. fd actions applied so far are preserved (exec keeps fds).
@@ -656,11 +770,11 @@ static void onceInit(void) {
     o_exit         = (void *)dlsym(RTLD_DEFAULT, "exit");
     o__exit        = (void *)dlsym(RTLD_DEFAULT, "_exit");
     o_abort        = (void *)dlsym(RTLD_DEFAULT, "abort");
-    o_getenv       = (void *)dlsym(RTLD_DEFAULT, "getenv");
+    o_getenv       = (char *(*)(const char *))dlsym(RTLD_DEFAULT, "getenv");
     o_execve       = (void *)dlsym(RTLD_DEFAULT, "execve");
     o_execvp       = (void *)dlsym(RTLD_DEFAULT, "execvp");
 
-    void *faOpen  = (void *)dlsym(RTLD_DEFAULT, "posix_spawn_file_actions_open");
+    void *faOpen  = (void *)dlsym(RTLD_DEFAULT, "posix_spawn_file_actions_addopen");
     void *faDup2  = (void *)dlsym(RTLD_DEFAULT, "posix_spawn_file_actions_adddup2");
     void *faClose = (void *)dlsym(RTLD_DEFAULT, "posix_spawn_file_actions_addclose");
     void *faChdir = (void *)dlsym(RTLD_DEFAULT, "posix_spawn_file_actions_addchdir_np");
@@ -717,6 +831,9 @@ void SBHExecBridgeFaAddDup2(posix_spawn_file_actions_t *a, int newfd, int target
 void SBHExecBridgeFaAddClose(posix_spawn_file_actions_t *a, int fd) {
     h_fa_close(a, fd);
 }
+void SBHExecBridgeFaAddOpen(posix_spawn_file_actions_t *a, int fd, const char *path, int oflag, mode_t mode) {
+    h_fa_open(a, fd, path, oflag, mode);
+}
 void SBHExecBridgeFaDestroy(posix_spawn_file_actions_t *a) { posix_spawn_file_actions_destroy(a); }
 
 // Tool dylibs live in embedded frameworks (CD-signed at build time, required for dlopen).
@@ -727,11 +844,15 @@ static void SBHExecBridgeLoadBundledTools(void) {
     typedef int (*Int3)(int, char *const[], char *const[]);
     void *sh = dlsym(h, "sh_main");
     void *dash = dlsym(h, "dash_entry");
-    if (sh) {
-        SBHExecBridgeRegister("/bin/sh", sh);
-        SBHExecBridgeRegister("/var/jb/bin/sh", sh);
-        SBHExecBridgeRegister("/var/jb/usr/bin/dash", dash ?: sh);
-        EBLOG(@"tools loaded: sh=%p dash=%p", sh, dash);
+    void *minishFn = dlsym(h, "minish_main");
+    // /bin/sh defaults to the in-process mini interpreter (fork-free multi-command scripts);
+    // SBHOST_MINISH=0 falls back to dash (single-command scripts still work via its exec opt).
+    void *shEntry = (minishFn && getenv("SBHOST_MINISH") == NULL) ? minishFn : (sh ?: (void *)minishFn);
+    if (shEntry) {
+        SBHExecBridgeRegister("/bin/sh", shEntry);
+        SBHExecBridgeRegister("/var/jb/bin/sh", shEntry);
+        SBHExecBridgeRegister("/var/jb/usr/bin/dash", dash ?: shEntry);
+        EBLOG(@"tools loaded: sh=%p dash=%p minish=%p entry=/bin/sh->%p", sh, dash, minishFn, shEntry);
     }
     // dpkg family (converted from source 1.22.6 into the same dylib)
     void *mDpkg   = dlsym(h, "dpkg_main");
@@ -761,6 +882,21 @@ static void SBHExecBridgeLoadBundledTools(void) {
         SBHExecBridgeRegister("/var/jb/usr/bin/dpkg-split", mDpkgSplit);
     }
     EBLOG(@"dpkg registered: dpkg=%p deb=%p query=%p trig=%p split=%p", mDpkg, mDpkgDeb, mDpkgQuery, mDpkgTrig, mDpkgSplit);
+    // busybox (vendored 1.36.1, main→busybox_main): register the applet multi-call binary
+    // under its bootstrap paths so scripts can call /var/jb/bin/busybox <applet>.
+    {
+        NSString *bbPath = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"libBusyBox.dylib"];
+        void *bh = dlopen(bbPath.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL);
+        if (!bh) { EBLOG(@"busybox dlopen err=%s", dlerror() ?: "-"); }
+        void *mBusy = (void *)dlsym(bh ?: h, "busy_entry");
+        if (mBusy) {
+            SBHExecBridgeRegister("/bin/busybox", mBusy);
+            SBHExecBridgeRegister("/usr/bin/busybox", mBusy);
+            SBHExecBridgeRegister("/var/jb/bin/busybox", mBusy);
+            SBHExecBridgeRegister("/var/jb/usr/bin/busybox", mBusy);
+            EBLOG(@"busybox registered: %p", mBusy);
+        }
+    }
 }
 
 int SBHExecBridgeActiveCount(void) {    pthread_mutex_lock(&g_procsLock);
