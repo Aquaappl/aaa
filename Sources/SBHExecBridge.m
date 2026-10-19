@@ -25,7 +25,11 @@
 
 #import <Foundation/Foundation.h>
 #import <dlfcn.h>
+#import <execinfo.h>
 #import <errno.h>
+#import <dirent.h>
+#import <pwd.h>
+#import <grp.h>
 #import <fcntl.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
@@ -321,6 +325,15 @@ static EBSavedFd *applyActions(EBProc *p, int *nSavedOut, int *changedCwd, char 
             if (chdir(cq) != 0) EBLOG(@"apply chdir %s -> %s errno=%d", a->path ?: "", cq, errno);
             continue;
         }
+        // type 3 (close): do NOT save or restore the fd. A close action is private to the
+        // child's fd table; in-process the fd is shared. Saving it (dup) and restoring it
+        // later re-opens the descriptor — fatally, it re-created the pipe write end after
+        // the child finished, so a reader waiting for EOF (Sileo's dispatch read source on
+        // dpkg's stdout) blocked forever. Skip it entirely; the parent owns its own copy.
+        if (a->type == 3) {
+            EBLOG(@"skip close of fd %d for proc %d", a->fd, p->vpid);
+            continue;
+        }
         int target = a->fd;
         int already = 0;
         for (int j = 0; j < nSaved; j++) { if (saved[j].fd == target) { already = 1; break; } }
@@ -347,12 +360,6 @@ static EBSavedFd *applyActions(EBProc *p, int *nSavedOut, int *changedCwd, char 
         } else if (a->type == 2) {              // dup2
             int rv = dup2(a->newfd, target);
             EBLOG(@"apply dup2 %d -> %d rv=%d errno=%d", a->newfd, target, rv, errno);
-        } else if (a->type == 3) {              // close: SKIPPED. In a real spawn the child's
-            // closes are private to its own fd table; here fds are shared with the host, and
-            // closing (e.g. the read end of dpkg's capture pipe) would destroy the parent's
-            // only copy. Extra open fds on a guest are harmless; EOF arrives when the guest
-            // finishes and the runner restores the saved fds.
-            EBLOG(@"skip close of fd %d for proc %d", target, p->vpid);
         }
         // type 4 (inheritfd): inherited as-is, nothing to do
     }
@@ -476,7 +483,8 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
         enum { SBH_EPOCH_N = 6 };
         if (sym && g_toolsPath) {
             int slot = (1 + ((++g_epochSlot) % SBH_EPOCH_N));
-            NSString *copy = [[SBHToolsFrameworkPath() stringByDeletingLastPathComponent]
+            NSString *copy = [[[SBHToolsFrameworkPath() stringByDeletingLastPathComponent]
+                stringByDeletingLastPathComponent]
                 stringByAppendingPathComponent:
                     [NSString stringWithFormat:@"SBHToolsEpoch%d.dylib", slot]];
             void *h = dlopen(copy.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
@@ -1155,21 +1163,54 @@ static void guestFinishFromHook(EBProc *p, int status) {
 
 static void h_exit(int code) {
     EBProc *p = tlsProc();
+    {
+        Dl_info di = {0};
+        void *ra = __builtin_return_address(0);
+        dladdr(ra, &di);
+        EBLOG(@"exit(%d) tls=%p from %s+%ld", code, p,
+              di.dli_fname ?: "?", di.dli_fbase ? (long)((char *)ra - (char *)di.dli_fbase) : -1L);
+    }
     if (p && p->jmpArmed) guestFinishFromHook(p, code << 8);
+    {
+        extern int SBHGuestUIHandleExit(int code);
+        if (SBHGuestUIHandleExit(code)) return;
+    }
     if (o_exit) o_exit(code);
     _exit(code);
 }
 static void h__exit(int code) {
     EBProc *p = tlsProc();
+    {
+        Dl_info di = {0};
+        void *ra = __builtin_return_address(0);
+        dladdr(ra, &di);
+        EBLOG(@"_exit(%d) tls=%p from %s+%ld", code, p,
+              di.dli_fname ?: "?", di.dli_fbase ? (long)((char *)ra - (char *)di.dli_fbase) : -1L);
+    }
     if (p && p->jmpArmed) guestFinishFromHook(p, code << 8);
+    {
+        extern int SBHGuestUIHandleExit(int code);
+        if (SBHGuestUIHandleExit(code)) return;
+    }
     if (o__exit) o__exit(code);
 }
 
 static void h_abort(void) {
     EBProc *p = tlsProc();
+    {
+        Dl_info di = {0};
+        void *ra = __builtin_return_address(0);
+        dladdr(ra, &di);
+        EBLOG(@"abort() tls=%p from %s+%ld", p,
+              di.dli_fname ?: "?", di.dli_fbase ? (long)((char *)ra - (char *)di.dli_fbase) : -1L);
+    }
     if (p && p->jmpArmed) {
         EBLOG(@"guest abort -> proc %d", p->vpid);
         guestFinishFromHook(p, (SIGABRT << 8) | 0x80);
+    }
+    {
+        extern int SBHGuestUIHandleExit(int code);
+        if (SBHGuestUIHandleExit(128 + SIGABRT)) return;
     }
     if (o_abort) o_abort();
 }
@@ -1444,6 +1485,7 @@ void SBHExecBridgeStart(void) { pthread_once(&g_once, onceInit); }
 static long ebCountPtrInImage(const struct mach_header_64 *mh, const void *target,
                               uint32_t *sectionCount, uint64_t *slotCount) {
     if (!mh || mh->magic != MH_MAGIC_64) return -1;
+    target = ptrauth_strip(target, ptrauth_key_function_pointer);
     long hits = 0;
     uint32_t seenSections = 0;
     uint64_t seenSlots = 0;
@@ -1480,6 +1522,210 @@ static long ebCountPtrInImage(const struct mach_header_64 *mh, const void *targe
     if (sectionCount) *sectionCount = seenSections;
     if (slotCount) *slotCount = seenSlots;
     return hits;
+}
+
+// Shared-cache GOT slots can carry an authentication/discriminator encoding that defeats
+// litehook's pointer-identity match (observed for dispatch_source_create inside
+// libswiftDispatch.dylib: dlsym's address and the slot's stripped value disagree). Resolve
+// the slot by the symbol dyld actually bound to it, using the slot's own dladdr name.
+extern kern_return_t litehook_unprotect(vm_address_t addr, vm_size_t size);
+static long ebRebindByNameInImage(const struct mach_header_64 *mh, const char *nameSuffix,
+                                  void *replacement) {
+    if (!mh || mh->magic != MH_MAGIC_64) return -1;
+    long patched = 0;
+    const struct load_command *lc = (const struct load_command *)((uintptr_t)mh + sizeof(*mh));
+    for (uint32_t i = 0; i < mh->ncmds; i++, lc = (const struct load_command *)((uintptr_t)lc + lc->cmdsize)) {
+        if (lc->cmd != LC_SEGMENT_64) continue;
+        const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+        const struct section_64 *sec = (const struct section_64 *)((uintptr_t)seg + sizeof(*seg));
+        for (uint32_t s = 0; s < seg->nsects; s++, sec++) {
+            uint32_t type = sec->flags & SECTION_TYPE;
+            char segname[sizeof(sec->segname) + 1] = {0};
+            char sectname[sizeof(sec->sectname) + 1] = {0};
+            strlcpy(segname, sec->segname, sizeof(segname));
+            strlcpy(sectname, sec->sectname, sizeof(sectname));
+            bool pointerSection = type == S_NON_LAZY_SYMBOL_POINTERS || type == S_LAZY_SYMBOL_POINTERS ||
+                                  !strcmp(sectname, "__got") || !strcmp(sectname, "__auth_got") ||
+                                  !strcmp(sectname, "__la_symbol_ptr") || !strcmp(sectname, "__nl_symbol_ptr");
+            if (!pointerSection) continue;
+            unsigned long actualSize = 0;
+            void **slots = (void **)getsectiondata(mh, segname, sectname, &actualSize);
+            if (!slots) continue;
+            bool auth = !strcmp(sectname, "__auth_got");
+            for (uint64_t n = 0; n < actualSize / sizeof(void *); n++) {
+                void *raw = slots[n];
+                if (!raw) continue;
+                void *value = raw;
+                if (auth)
+                    value = ptrauth_strip(ptrauth_auth_function(raw, ptrauth_key_function_pointer, &slots[n]),
+                                          ptrauth_key_function_pointer);
+                value = ptrauth_strip(value, ptrauth_key_function_pointer);
+                Dl_info di = {0};
+                if (dladdr(value, &di) == 0 || !di.dli_sname) continue;
+                if (!strstr(di.dli_sname, nameSuffix)) continue;
+                if (litehook_unprotect((vm_address_t)&slots[n], sizeof(void *)) != KERN_SUCCESS) continue;
+                if (auth)
+                    slots[n] = ptrauth_auth_and_resign(replacement, ptrauth_key_function_pointer, 0,
+                                                       ptrauth_key_process_independent_code, &slots[n]);
+                else
+                    slots[n] = ptrauth_strip(replacement, ptrauth_key_function_pointer);
+                patched++;
+            }
+        }
+    }
+    return patched;
+}
+
+// Diagnostic: locate every GOT slot in the process that references `target`, under all
+// plausible pointer encodings (auth fp / auth asia / raw). Tells us which image actually
+// calls a shared-cache function when pointer-identity matching comes up empty.
+static void ebFindRefs(void *target, const char *label) {
+    void *st = ptrauth_strip(target, ptrauth_key_function_pointer);
+    uint32_t nimg = _dyld_image_count();
+    int found = 0;
+    for (uint32_t i = 0; i < nimg; i++) {
+        const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(i);
+        if (!mh || mh->magic != MH_MAGIC_64) continue;
+        const struct load_command *lc = (const struct load_command *)((uintptr_t)mh + sizeof(*mh));
+        for (uint32_t q = 0; q < mh->ncmds; q++, lc = (const struct load_command *)((uintptr_t)lc + lc->cmdsize)) {
+            if (lc->cmd != LC_SEGMENT_64) continue;
+            const struct segment_command_64 *sg = (const struct segment_command_64 *)lc;
+            const struct section_64 *sc = (const struct section_64 *)((uintptr_t)sg + sizeof(*sg));
+            for (uint32_t t = 0; t < sg->nsects; t++, sc++) {
+                uint32_t ty = sc->flags & SECTION_TYPE;
+                char sn[17] = {0};
+                strlcpy(sn, sc->sectname, sizeof(sn));
+                bool ps = ty == S_NON_LAZY_SYMBOL_POINTERS || ty == S_LAZY_SYMBOL_POINTERS ||
+                          !strcmp(sn, "__got") || !strcmp(sn, "__auth_got") ||
+                          !strcmp(sn, "__la_symbol_ptr") || !strcmp(sn, "__nl_symbol_ptr");
+                if (!ps) continue;
+                unsigned long sz = 0;
+                void **sl = (void **)getsectiondata(mh, sc->segname, sn, &sz);
+                if (!sl) continue;
+                for (uint64_t n = 0; n < sz / sizeof(void *); n++) {
+                    void *rv = sl[n];
+                    if (!rv) continue;
+                    void *a = ptrauth_strip(ptrauth_auth_function(rv, ptrauth_key_function_pointer, &sl[n]), ptrauth_key_function_pointer);
+                    void *b = ptrauth_strip(ptrauth_auth_function(rv, ptrauth_key_asia, &sl[n]), ptrauth_key_asia);
+                    void *c = ptrauth_strip(rv, ptrauth_key_function_pointer);
+                    if (a == st || b == st || c == st) {
+                        EBLOG(@"%s ref image[%u]=%s %s,%s idx=%llu", label, i,
+                              _dyld_get_image_name(i), sc->segname, sn, (unsigned long long)n);
+                        found++;
+                        if (found > 8) return;
+                    }
+                }
+            }
+        }
+    }
+    if (!found) EBLOG(@"%s ref: NOT FOUND", label);
+}
+
+// ------------------------------------------------------------------------------------------
+// Diagnostics: catch the death of an in-process guest when neither exit/_exit/abort fires
+// (a signal from a system image, or a clean exit taken through an unhooked path).
+// ------------------------------------------------------------------------------------------
+
+static int g_diagFd = -1;
+
+static void sbhDiagSignal(int sig, siginfo_t *info, void *uctx) {
+    (void)uctx;
+    char buf[192];
+    int n = snprintf(buf, sizeof(buf), "\n*** SBHOST SIGNAL %d addr=%p ***\n",
+                     sig, info ? info->si_addr : NULL);
+    if (g_diagFd >= 0) { ssize_t i1 = write(g_diagFd, buf, (size_t)n); (void)i1; }
+    void *bt[64];
+    int f = backtrace(bt, 64);
+    if (g_diagFd >= 0) backtrace_symbols_fd(bt, f, g_diagFd);
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void sbhDiagAtExit(void) {
+    if (g_diagFd >= 0) {
+        const char *m = "\n*** SBHOST ATEXIT ***\n";
+        ssize_t i1 = write(g_diagFd, m, strlen(m));
+        (void)i1;
+    }
+}
+
+void SBHExecBridgeInstallCrashHandlers(void) {
+    if (g_diagFd >= 0) return;
+    const char *root = SBHBindfsRoot();
+    char p[1024];
+    if (root && root[0]) snprintf(p, sizeof(p), "%s/diag.txt", root);
+    else snprintf(p, sizeof(p), "/tmp/sbhost_diag.txt");
+    char mp[1400];
+    const char *q = SBHBindfsMapPath(p, mp, sizeof(mp), 1);
+    g_diagFd = open(q, O_WRONLY | O_CREAT | O_APPEND, 0666);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = sbhDiagSignal;
+    sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+    sigaction(SIGSEGV, &sa, NULL);
+    sigaction(SIGBUS, &sa, NULL);
+    sigaction(SIGILL, &sa, NULL);
+    sigaction(SIGABRT, &sa, NULL);
+    sigaction(SIGTRAP, &sa, NULL);
+    sigaction(SIGFPE, &sa, NULL);
+    sigaction(SIGSYS, &sa, NULL);
+    atexit(sbhDiagAtExit);
+    EBLOG(@"crash handlers installed fd=%d path=%s", g_diagFd, q);
+
+    // Heartbeat: if the app vanishes with no signal and no atexit, the last beat tells us
+    // whether it was a memory kill (rss climbing), a CPU/hang kill (many beats), or an
+    // external SIGKILL right after a specific action.
+    if (getenv("SBHOST_HEARTBEAT")) {
+        static int started = 0;
+        if (!started) {
+            started = 1;
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                for (int i = 0;; i++) {
+                    struct mach_task_basic_info info;
+                    mach_msg_type_number_t cnt = MACH_TASK_BASIC_INFO_COUNT;
+                    uint64_t rssMB = 0, virtMB = 0;
+                    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
+                                  (task_info_t)&info, &cnt) == KERN_SUCCESS) {
+                        rssMB = info.resident_size >> 20;
+                        virtMB = info.virtual_size >> 20;
+                    }
+                    EBLOG(@"hb t=%d rss=%lluMB virt=%lluMB", i,
+                          (unsigned long long)rssMB, (unsigned long long)virtMB);
+                    if (i >= 1 && i <= 6) {
+                        extern void SBHBindfsRebindCNow(void);
+                        SBHBindfsRebindCNow();
+                    }
+                    sleep(1);
+                }
+            });
+        }
+    }
+}
+
+// Re-apply the process-control hooks to EVERY already-loaded image. Images dlopen'd after
+// the initial global rebind (Sileo and its Swift/system dependencies) never received them
+// because iOS does not reliably deliver the dyld add-image callback.
+static void ebRebindAllImages(const void *replacee, const void *replacement) {
+    Dl_info ri = {0};
+    if (!replacee || !replacement || dladdr(replacement, &ri) == 0) return;
+    uint32_t nimg = _dyld_image_count();
+    for (uint32_t i = 0; i < nimg; i++) {
+        const mach_header_u *mh = (const mach_header_u *)_dyld_get_image_header(i);
+        if (!mh) continue;
+        if ((const void *)mh == ri.dli_fbase) continue;     // never hook our own host image
+        litehook_rebind_symbol(mh, (void *)replacee, (void *)replacement, NULL);
+    }
+}
+
+void SBHExecBridgeRebindAllNow(void) {
+    SBHExecBridgeStart();
+    ebRebindAllImages((void *)exit, (void *)h_exit);
+    ebRebindAllImages((void *)_exit, (void *)h__exit);
+    ebRebindAllImages((void *)abort, (void *)h_abort);
+    ebRebindAllImages((void *)posix_spawn, (void *)h_posix_spawn);
+    ebRebindAllImages((void *)waitpid, (void *)h_waitpid);
+    ebRebindAllImages((void *)kill, (void *)h_kill);
+    EBLOG(@"rebind-all-now done images=%u", (unsigned)_dyld_image_count());
 }
 
 void SBHExecBridgeRebindGuestImage(void *anyAddrInGuest) {
@@ -1523,9 +1769,78 @@ void SBHExecBridgeRebindGuestImage(void *anyAddrInGuest) {
     if (o_dispatch_source_create)
         litehook_rebind_symbol((const mach_header_u *)mh, (void *)o_dispatch_source_create,
                                (void *)h_dispatch_source_create, NULL);
+    // Legacy app-delegate guests (Sileo) are dlopen'd after SBHExecBridgeStart, and the
+    // dyld add-image callback does not reliably patch dlopen'd images on this OS. Re-apply
+    // the process-control hooks here so exit/abort do not take the host down and wait/getenv
+    // see the virtual process. h_dispatch_source_create above is the one that matters for
+    // Sileo: it waits on a DISPATCH_SOURCE_TYPE_PROC semaphore for its dpkg child.
+    litehook_rebind_symbol((const mach_header_u *)mh, (void *)exit, (void *)h_exit, NULL);
+    litehook_rebind_symbol((const mach_header_u *)mh, (void *)_exit, (void *)h__exit, NULL);
+    litehook_rebind_symbol((const mach_header_u *)mh, (void *)abort, (void *)h_abort, NULL);
+    litehook_rebind_symbol((const mach_header_u *)mh, (void *)getenv, (void *)h_getenv, NULL);
+    litehook_rebind_symbol((const mach_header_u *)mh, (void *)execve, (void *)h_execve, NULL);
+    litehook_rebind_symbol((const mach_header_u *)mh, (void *)execvp, (void *)h_execvp, NULL);
+    if (o_wait)  litehook_rebind_symbol((const mach_header_u *)mh, (void *)o_wait,  (void *)h_wait,  NULL);
+    if (o_close) litehook_rebind_symbol((const mach_header_u *)mh, (void *)o_close, (void *)h_close, NULL);
 
     // Dispatch's Swift overlay may issue the process-source request from a framework image,
     // not from the NewTerm executable. Verify/repair all already-loaded call sites now.
+    // The guest's Swift runtime may pull the overlay in lazily, so make it resident first.
+    if (o_dispatch_source_create) {
+        void *sw = dlopen("/usr/lib/swift/libswiftDispatch.dylib", RTLD_NOW | RTLD_GLOBAL);
+        EBLOG(@"dispatch-source: o=%p hook=%p swiftDispatch=%p images=%u",
+              (void *)o_dispatch_source_create, (void *)h_dispatch_source_create,
+              sw, (unsigned)_dyld_image_count());
+        ebFindRefs((void *)o_dispatch_source_create, "dsc");
+        uint32_t nimg = _dyld_image_count();
+        for (uint32_t i = 0; i < nimg; i++) {
+            const char *p = _dyld_get_image_name(i);
+            if (!p) continue;
+            if (!strstr(p, "Dispatch") && !strstr(p, "Sileo") && !strstr(p, "dispatch")) continue;
+            const struct mach_header_64 *m = (const struct mach_header_64 *)_dyld_get_image_header(i);
+            long r = ebCountPtrInImage(m, (void *)o_dispatch_source_create, NULL, NULL);
+            long byName = ebRebindByNameInImage(m, "dispatch_source_create",
+                                                (void *)h_dispatch_source_create);
+            long h = ebCountPtrInImage(m, (void *)h_dispatch_source_create, NULL, NULL);
+            EBLOG(@"dispatch-source image[%u]=%s original=%ld by-name=%ld hook=%ld", i, p, r, byName, h);
+            if (strstr(p, "libswiftDispatch") || strstr(p, "/libdispatch.dylib")) {
+                const struct load_command *l2 = (const struct load_command *)((uintptr_t)m + sizeof(*m));
+                for (uint32_t q = 0; q < m->ncmds; q++, l2 = (const struct load_command *)((uintptr_t)l2 + l2->cmdsize)) {
+                    if (l2->cmd != LC_SEGMENT_64) continue;
+                    const struct segment_command_64 *sg = (const struct segment_command_64 *)l2;
+                    const struct section_64 *sc = (const struct section_64 *)((uintptr_t)sg + sizeof(*sg));
+                    for (uint32_t t = 0; t < sg->nsects; t++, sc++) {
+                        uint32_t ty = sc->flags & SECTION_TYPE;
+                        char sn[17] = {0};
+                        strlcpy(sn, sc->sectname, sizeof(sn));
+                        bool ps = ty == S_NON_LAZY_SYMBOL_POINTERS || ty == S_LAZY_SYMBOL_POINTERS ||
+                                  !strcmp(sn, "__got") || !strcmp(sn, "__auth_got") ||
+                                  !strcmp(sn, "__la_symbol_ptr") || !strcmp(sn, "__nl_symbol_ptr");
+                        if (!ps) continue;
+                        unsigned long sz = 0;
+                        void **sl = (void **)getsectiondata(m, sc->segname, sn, &sz);
+                        EBLOG(@"  swd %s,%s type=%#x size=%lu ptr=%p", sc->segname, sn, ty, sz, sl);
+                        if (sl && sz >= 3 * sizeof(void *))
+                            EBLOG(@"    first3 = %p %p %p", sl[0], sl[1], sl[2]);
+                        if (!sl) continue;
+                        int shown = 0;
+                        for (uint64_t z = 0; z < sz / sizeof(void *) && shown < 10; z++) {
+                            void *rv = sl[z];
+                            if (!rv) continue;
+                            Dl_info d1 = {0}, d2 = {0}, d3 = {0};
+                            void *v1 = ptrauth_strip(ptrauth_auth_function(rv, ptrauth_key_function_pointer, &sl[z]), ptrauth_key_function_pointer);
+                            void *v2 = ptrauth_strip(ptrauth_auth_function(rv, ptrauth_key_asia, &sl[z]), ptrauth_key_asia);
+                            void *v3 = ptrauth_strip(rv, ptrauth_key_function_pointer);
+                            dladdr(v1, &d1); dladdr(v2, &d2); dladdr(v3, &d3);
+                            EBLOG(@"    [%llu] raw=%p fp=%p(%s) asia=%p(%s) raw4=%p(%s)", z, rv, v1,
+                                  d1.dli_sname ?: "-", v2, d2.dli_sname ?: "-", v3, d3.dli_sname ?: "-");
+                            shown++;
+                        }
+                    }
+                }
+            }
+        }
+    }
     if (o_dispatch_source_create) {
         Dl_info hookInfo = {};
         const mach_header_u *hookHeader = NULL;
@@ -1537,9 +1852,8 @@ void SBHExecBridgeRebindGuestImage(void *anyAddrInGuest) {
             if (!image || image == hookHeader) continue;
             long originalRefs = ebCountPtrInImage((const struct mach_header_64 *)image,
                                                   (void *)o_dispatch_source_create, NULL, NULL);
-            if (originalRefs > 0)
-                litehook_rebind_symbol(image, (void *)o_dispatch_source_create,
-                                       (void *)h_dispatch_source_create, NULL);
+            litehook_rebind_symbol(image, (void *)o_dispatch_source_create,
+                                   (void *)h_dispatch_source_create, NULL);
             long hookedRefs = ebCountPtrInImage((const struct mach_header_64 *)image,
                                                  (void *)h_dispatch_source_create, NULL, NULL);
             if (originalRefs > 0 || hookedRefs > 0) {
@@ -1667,6 +1981,610 @@ static NSString *SBHToolsFrameworkPath(void) {
     return [bundlePath stringByAppendingPathComponent:@"Frameworks/SBHTools.framework/SBHTools"];
 }
 
+// ------------------------------------------------------------------------------------------
+// Built-in bootstrap tools.
+//
+// iOS denies process-fork outright, so the real /var/jb/usr/bin/* binaries can never be
+// executed, and the vendored busybox only carries a small applet set (no rm/cp/mv/ln/cat/ls).
+// Sileo and dpkg's maintainer scripts nonetheless spawn mkdir/chown/chmod/rm/... — those are
+// implemented natively here. Each entry runs in-process with the bindfs path mapping applied;
+// argv[0]'s basename selects the tool, exactly like a multi-call binary.
+// ------------------------------------------------------------------------------------------
+
+static const char *ebToolBase(const char *p) {
+    if (!p) return "";
+    const char *b = strrchr(p, '/');
+    return b ? b + 1 : p;
+}
+
+static const char *ebToolMap(const char *path, char *buf, size_t n) {
+    if (!path) return path;
+    return SBHBindfsMapPath(path, buf, n, 1);
+}
+
+static int ebMkdirChain(const char *mp) {
+    char tmp[2048];
+    snprintf(tmp, sizeof(tmp), "%s", mp);
+    for (char *q = tmp + 1; *q; q++) {
+        if (*q != '/') continue;
+        *q = 0;
+        mkdir(tmp, 0777);
+        *q = '/';
+    }
+    return 0;
+}
+
+static int ebRmRecurse(const char *mp, int force, int verbose) {
+    struct stat st;
+    if (lstat(mp, &st) != 0) {
+        if (force && errno == ENOENT) return 0;
+        EBLOG(@"rm: cannot remove %s: %s", mp, strerror(errno));
+        return 1;
+    }
+    if (S_ISDIR(st.st_mode)) {
+        DIR *d = opendir(mp);
+        int rc = 0;
+        if (d) {
+            struct dirent *e;
+            while ((e = readdir(d))) {
+                if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+                char child[3072];
+                snprintf(child, sizeof(child), "%s/%s", mp, e->d_name);
+                if (ebRmRecurse(child, force, verbose)) rc = 1;
+            }
+            closedir(d);
+        }
+        if (rmdir(mp) != 0) {
+            if (!(force && errno == ENOENT)) { EBLOG(@"rm: cannot remove dir %s: %s", mp, strerror(errno)); rc = 1; }
+        } else if (verbose) {
+            EBLOG(@"rm: removed directory %s", mp);
+        }
+        return rc;
+    }
+    if (unlink(mp) != 0) {
+        if (!(force && errno == ENOENT)) { EBLOG(@"rm: cannot remove %s: %s", mp, strerror(errno)); return 1; }
+        return 0;
+    }
+    if (verbose) EBLOG(@"rm: removed %s", mp);
+    return 0;
+}
+
+static int ebChmodRecurse(const char *mp, mode_t mode, int recursive) {
+    struct stat st;
+    if (lstat(mp, &st) != 0) { EBLOG(@"chmod: %s: %s", mp, strerror(errno)); return 1; }
+    int rc = 0;
+    if (chmod(mp, mode) != 0) { EBLOG(@"chmod: %s: %s", mp, strerror(errno)); rc = 1; }
+    if (recursive && S_ISDIR(st.st_mode)) {
+        DIR *d = opendir(mp);
+        if (d) {
+            struct dirent *e;
+            while ((e = readdir(d))) {
+                if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+                char child[3072];
+                snprintf(child, sizeof(child), "%s/%s", mp, e->d_name);
+                if (ebChmodRecurse(child, mode, 1)) rc = 1;
+            }
+            closedir(d);
+        }
+    }
+    return rc;
+}
+
+static int ebChownResolve(const char *spec, uid_t *uid, gid_t *gid, int *hasU, int *hasG) {
+    char buf[256];
+    snprintf(buf, sizeof(buf), "%s", spec ?: "");
+    char *colon = strchr(buf, ':');
+    if (!colon) colon = strchr(buf, '.');
+    if (colon) *colon++ = 0;
+    if (buf[0]) {
+        struct passwd *pw = getpwnam(buf);
+        if (pw) { *uid = pw->pw_uid; *hasU = 1; }
+        else { char *end = NULL; long v = strtol(buf, &end, 10); if (end && *end == 0 && end != buf) { *uid = (uid_t)v; *hasU = 1; } }
+    }
+    if (colon && colon[0]) {
+        struct group *gr = getgrnam(colon);
+        if (gr) { *gid = gr->gr_gid; *hasG = 1; }
+        else { char *end = NULL; long v = strtol(colon, &end, 10); if (end && *end == 0 && end != colon) { *gid = (gid_t)v; *hasG = 1; } }
+    }
+    return (*hasU || *hasG) ? 0 : -1;
+}
+
+static int ebChownRecurse(const char *mp, int hasU, uid_t uid, int hasG, gid_t gid, int recursive) {
+    struct stat st;
+    if (lstat(mp, &st) != 0) { EBLOG(@"chown: %s: %s", mp, strerror(errno)); return 1; }
+    // A sandboxed app cannot take another uid; when the target is not us, pretend success so
+    // Sileo's post-setup checks do not fail on an unwinnable operation.
+    if (lchown(mp, hasU ? uid : (uid_t)-1, hasG ? gid : (gid_t)-1) != 0) {
+        if (errno != EPERM) EBLOG(@"chown: %s: %s", mp, strerror(errno));
+    }
+    int rc = 0;
+    if (recursive && S_ISDIR(st.st_mode)) {
+        DIR *d = opendir(mp);
+        if (d) {
+            struct dirent *e;
+            while ((e = readdir(d))) {
+                if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+                char child[3072];
+                snprintf(child, sizeof(child), "%s/%s", mp, e->d_name);
+                if (ebChownRecurse(child, hasU, uid, hasG, gid, 1)) rc = 1;
+            }
+            closedir(d);
+        }
+    }
+    return rc;
+}
+
+static int ebCopyRecurse(const char *src, const char *dst, int force) {
+    struct stat st;
+    if (lstat(src, &st) != 0) { EBLOG(@"cp: %s: %s", src, strerror(errno)); return 1; }
+    if (S_ISLNK(st.st_mode)) {
+        char tgt[2048];
+        ssize_t n = readlink(src, tgt, sizeof(tgt) - 1);
+        if (n < 0) return 1;
+        tgt[n] = 0;
+        unlink(dst);
+        if (symlink(tgt, dst) != 0) { EBLOG(@"cp: symlink %s: %s", dst, strerror(errno)); return 1; }
+        return 0;
+    }
+    if (S_ISDIR(st.st_mode)) {
+        if (mkdir(dst, st.st_mode & 07777) != 0 && errno != EEXIST) { EBLOG(@"cp: mkdir %s: %s", dst, strerror(errno)); return 1; }
+        chmod(dst, st.st_mode & 07777);
+        DIR *d = opendir(src);
+        if (!d) return 1;
+        struct dirent *e;
+        int rc = 0;
+        while ((e = readdir(d))) {
+            if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+            char cs[3072], cd[3072];
+            snprintf(cs, sizeof(cs), "%s/%s", src, e->d_name);
+            snprintf(cd, sizeof(cd), "%s/%s", dst, e->d_name);
+            if (ebCopyRecurse(cs, cd, force)) rc = 1;
+        }
+        closedir(d);
+        return rc;
+    }
+    int in = open(src, O_RDONLY);
+    if (in < 0) { EBLOG(@"cp: open %s: %s", src, strerror(errno)); return 1; }
+    int out = open(dst, O_WRONLY | O_CREAT | (force ? O_TRUNC : O_EXCL), st.st_mode & 07777);
+    if (out < 0) { EBLOG(@"cp: create %s: %s", dst, strerror(errno)); close(in); return 1; }
+    char buf[65536];
+    ssize_t r;
+    int rc = 0;
+    while ((r = read(in, buf, sizeof(buf))) > 0) {
+        ssize_t off = 0;
+        while (off < r) {
+            ssize_t w = write(out, buf + off, (size_t)(r - off));
+            if (w <= 0) { rc = 1; break; }
+            off += w;
+        }
+        if (rc) break;
+    }
+    if (r < 0) rc = 1;
+    close(in);
+    close(out);
+    chmod(dst, st.st_mode & 07777);
+    return rc;
+}
+
+static int ebToolMain(int argc, char **argv, char **envp) {
+    (void)envp;
+    const char *tool = ebToolBase(argc > 0 ? argv[0] : "");
+    EBLOG(@"builtin tool: %@ argc=%d", @(tool), argc);
+    {
+        NSMutableString *ms = [NSMutableString string];
+        for (int i = 0; i < argc; i++) [ms appendFormat:@"[%s]", argv[i] ? argv[i] : ""];
+        EBLOG(@"  argv=%@", ms);
+    }
+
+    // ---- mkdir ----
+    if (!strcmp(tool, "mkdir")) {
+        int parents = 0, verbose = 0, rc = 0;
+        mode_t mode = 0777;
+        int i = 1;
+        for (; i < argc && argv[i][0] == '-' && argv[i][1]; i++) {
+            const char *a = argv[i];
+            if (!strcmp(a, "--")) { i++; break; }
+            if (!strncmp(a, "--mode=", 7)) { mode = (mode_t)strtol(a + 7, NULL, 8); continue; }
+            if (!strcmp(a, "-p") || !strcmp(a, "--parents")) { parents = 1; continue; }
+            if (!strcmp(a, "-v") || !strcmp(a, "--verbose")) { verbose = 1; continue; }
+            if (!strcmp(a, "-m")) { if (++i < argc) mode = (mode_t)strtol(argv[i], NULL, 8); continue; }
+            if (!strcmp(a, "-Z") || !strcmp(a, "--context")) { if (a[1] == 'Z' && i + 1 < argc && argv[i+1][0] != '-') i++; continue; }
+        }
+        for (; i < argc; i++) {
+            char mp[2048];
+            const char *m = ebToolMap(argv[i], mp, sizeof(mp));
+            EBLOG(@"  mkdir map '%s' -> '%s' (parents=%d)", argv[i], m, parents);
+            if (parents) ebMkdirChain(m);
+            if (mkdir(m, mode) != 0) {
+                if (parents && errno == EEXIST) continue;
+                EBLOG(@"mkdir: %s: %s", argv[i], strerror(errno));
+                rc = 1;
+            } else if (verbose) {
+                EBLOG(@"mkdir: created directory '%s'", argv[i]);
+            }
+        }
+        return rc;
+    }
+
+    // ---- rmdir ----
+    if (!strcmp(tool, "rmdir")) {
+        int rc = 0;
+        for (int i = 1; i < argc; i++) {
+            if (argv[i][0] == '-') continue;
+            char mp[2048];
+            const char *m = ebToolMap(argv[i], mp, sizeof(mp));
+            if (rmdir(m) != 0) { EBLOG(@"rmdir: %s: %s", argv[i], strerror(errno)); rc = 1; }
+        }
+        return rc;
+    }
+
+    // ---- rm ----
+    if (!strcmp(tool, "rm")) {
+        int recursive = 0, force = 0, verbose = 0, rc = 0;
+        int i = 1;
+        for (; i < argc; i++) {
+            const char *a = argv[i];
+            if (a[0] != '-' || !a[1]) break;
+            if (!strcmp(a, "--")) { i++; break; }
+            if (!strncmp(a, "--", 2)) {
+                if (!strcmp(a, "--recursive")) recursive = 1;
+                else if (!strcmp(a, "--force")) force = 1;
+                else if (!strcmp(a, "--verbose")) verbose = 1;
+                else if (!strcmp(a, "--dir")) recursive = 1;
+                continue;
+            }
+            for (const char *c = a + 1; *c; c++) {
+                if (*c == 'r' || *c == 'R') recursive = 1;
+                else if (*c == 'f') force = 1;
+                else if (*c == 'v') verbose = 1;
+                else if (*c == 'd') recursive = 1;
+            }
+        }
+        for (; i < argc; i++) {
+            char mp[2048];
+            const char *m = ebToolMap(argv[i], mp, sizeof(mp));
+            struct stat st;
+            if (lstat(m, &st) == 0 && S_ISDIR(st.st_mode) && !recursive) {
+                EBLOG(@"rm: cannot remove '%s': Is a directory", argv[i]);
+                rc = 1;
+                continue;
+            }
+            if (ebRmRecurse(m, force, verbose)) rc = 1;
+        }
+        return rc;
+    }
+
+    // ---- chmod ----
+    if (!strcmp(tool, "chmod")) {
+        int recursive = 0, i = 1;
+        for (; i < argc && argv[i][0] == '-' && argv[i][1]; i++) {
+            const char *a = argv[i];
+            if (!strcmp(a, "--")) { i++; break; }
+            if (!strcmp(a, "-R") || !strcmp(a, "--recursive")) recursive = 1;
+        }
+        if (i >= argc) { EBLOG(@"chmod: missing operand"); return 1; }
+        const char *modestr = argv[i++];
+        mode_t mode;
+        if (modestr[0] >= '0' && modestr[0] <= '7') {
+            mode = (mode_t)strtol(modestr, NULL, 8);
+        } else {
+            // symbolic mode ([ugoa]*[+-=][rwxX]*), applied on top of the current mode
+            mode_t cur = 0;
+            struct stat st;
+            if (i < argc) {
+                char mp[2048];
+                if (stat(ebToolMap(argv[i], mp, sizeof(mp)), &st) == 0) cur = st.st_mode & 07777;
+            }
+            const char *p = modestr;
+            while (*p) {
+                int who = 0;
+                while (strchr("ugoa", *p)) {
+                    who |= (*p == 'u') ? 4 : (*p == 'g') ? 2 : (*p == 'o') ? 1 : 7;
+                    p++;
+                }
+                if (!who) who = 7;
+                char op = (*p == '+' || *p == '-' || *p == '=') ? *p++ : '+';
+                mode_t bits = 0;
+                while (*p && *p != '+' && *p != '-' && *p != '=') {
+                    if (*p == 'r') bits |= 0444;
+                    else if (*p == 'w') bits |= 0222;
+                    else if (*p == 'x' || *p == 'X') bits |= 0111;
+                    p++;
+                }
+                mode_t m = bits;
+                if (!(who & 4)) m &= ~0700u;
+                if (!(who & 2)) m &= ~0070u;
+                if (!(who & 1)) m &= ~0007u;
+                if (op == '+') cur |= m;
+                else if (op == '-') cur &= ~m;
+                else {
+                    mode_t wm = 0;
+                    if (who & 4) wm |= 0700;
+                    if (who & 2) wm |= 0070;
+                    if (who & 1) wm |= 0007;
+                    cur = (cur & ~wm) | m;
+                }
+            }
+            mode = cur;
+        }
+        int rc = 0;
+        for (; i < argc; i++) {
+            char mp[2048];
+            const char *m = ebToolMap(argv[i], mp, sizeof(mp));
+            if (ebChmodRecurse(m, mode, recursive)) rc = 1;
+        }
+        return rc;
+    }
+
+    // ---- chown / chgrp ----
+    if (!strcmp(tool, "chown") || !strcmp(tool, "chgrp")) {
+        int recursive = 0, i = 1;
+        for (; i < argc && argv[i][0] == '-' && argv[i][1]; i++) {
+            const char *a = argv[i];
+            if (!strcmp(a, "--")) { i++; break; }
+            if (!strcmp(a, "-R") || !strcmp(a, "--recursive")) recursive = 1;
+        }
+        if (i + 1 >= argc) { EBLOG(@"chown: missing operand"); return 1; }
+        uid_t uid = 0; gid_t gid = 0; int hasU = 0, hasG = 0;
+        if (!strcmp(tool, "chgrp")) {
+            struct group *gr = getgrnam(argv[i]);
+            if (gr) { gid = gr->gr_gid; hasG = 1; }
+            else { char *end = NULL; long v = strtol(argv[i], &end, 10); if (end && *end == 0) { gid = (gid_t)v; hasG = 1; } }
+            if (!hasG) { EBLOG(@"chgrp: invalid group: %s", argv[i]); return 1; }
+        } else if (ebChownResolve(argv[i], &uid, &gid, &hasU, &hasG) != 0) {
+            EBLOG(@"chown: invalid user: %s", argv[i]);
+            return 1;
+        }
+        i++;
+        int rc = 0;
+        for (; i < argc; i++) {
+            char mp[2048];
+            const char *m = ebToolMap(argv[i], mp, sizeof(mp));
+            if (ebChownRecurse(m, hasU, uid, hasG, gid, recursive)) rc = 1;
+        }
+        return rc;
+    }
+
+    // ---- ln ----
+    if (!strcmp(tool, "ln")) {
+        int symbolic = 0, force = 0, i = 1;
+        for (; i < argc && argv[i][0] == '-' && argv[i][1]; i++) {
+            const char *a = argv[i];
+            if (!strcmp(a, "--")) { i++; break; }
+            for (const char *c = a + 1; *c; c++) {
+                if (*c == 's') symbolic = 1;
+                else if (*c == 'f') force = 1;
+            }
+        }
+        if (i + 1 >= argc) { EBLOG(@"ln: missing operand"); return 1; }
+        char tgt[2048], lnk[2048];
+        const char *t = ebToolMap(argv[i], tgt, sizeof(tgt));
+        const char *l = ebToolMap(argv[i + 1], lnk, sizeof(lnk));
+        if (force) unlink(l);
+        int rv = symbolic ? symlink(argv[i], l) : link(t, l);
+        if (rv != 0) { EBLOG(@"ln: %s: %s", argv[i + 1], strerror(errno)); return 1; }
+        return 0;
+    }
+
+    // ---- cp ----
+    if (!strcmp(tool, "cp")) {
+        int recursive = 0, force = 0, i = 1;
+        for (; i < argc && argv[i][0] == '-' && argv[i][1]; i++) {
+            const char *a = argv[i];
+            if (!strcmp(a, "--")) { i++; break; }
+            if (!strncmp(a, "--", 2)) {
+                if (!strcmp(a, "--recursive")) recursive = 1;
+                else if (!strcmp(a, "--force")) force = 1;
+                continue;
+            }
+            for (const char *c = a + 1; *c; c++) {
+                if (*c == 'r' || *c == 'R' || *c == 'a') recursive = 1;
+                else if (*c == 'f') force = 1;
+            }
+        }
+        if (i + 1 >= argc) { EBLOG(@"cp: missing operand"); return 1; }
+        char dmp[2048];
+        const char *d = ebToolMap(argv[argc - 1], dmp, sizeof(dmp));
+        struct stat dst_st;
+        int dst_is_dir = (stat(d, &dst_st) == 0 && S_ISDIR(dst_st.st_mode));
+        int rc = 0;
+        for (int k = i; k < argc - 1; k++) {
+            char smp[2048];
+            const char *s = ebToolMap(argv[k], smp, sizeof(smp));
+            struct stat st;
+            if (lstat(s, &st) != 0) { EBLOG(@"cp: %s: %s", argv[k], strerror(errno)); rc = 1; continue; }
+            if (S_ISDIR(st.st_mode) && !recursive) { EBLOG(@"cp: %s: Is a directory", argv[k]); rc = 1; continue; }
+            char final[3072];
+            if (dst_is_dir) snprintf(final, sizeof(final), "%s/%s", d, ebToolBase(argv[k]));
+            else snprintf(final, sizeof(final), "%s", d);
+            if (ebCopyRecurse(s, final, force)) rc = 1;
+        }
+        return rc;
+    }
+
+    // ---- mv ----
+    if (!strcmp(tool, "mv")) {
+        int force = 0, i = 1;
+        for (; i < argc && argv[i][0] == '-' && argv[i][1]; i++) {
+            if (!strcmp(argv[i], "--")) { i++; break; }
+            if (strchr(argv[i], 'f')) force = 1;
+        }
+        if (i + 1 >= argc) { EBLOG(@"mv: missing operand"); return 1; }
+        char dmp[2048];
+        const char *d = ebToolMap(argv[argc - 1], dmp, sizeof(dmp));
+        struct stat dst_st;
+        int dst_is_dir = (stat(d, &dst_st) == 0 && S_ISDIR(dst_st.st_mode));
+        int rc = 0;
+        for (int k = i; k < argc - 1; k++) {
+            char smp[2048];
+            const char *s = ebToolMap(argv[k], smp, sizeof(smp));
+            char final[3072];
+            if (dst_is_dir) snprintf(final, sizeof(final), "%s/%s", d, ebToolBase(argv[k]));
+            else snprintf(final, sizeof(final), "%s", d);
+            if (force) unlink(final);
+            if (rename(s, final) != 0) {
+                if (ebCopyRecurse(s, final, 1) == 0) ebRmRecurse(s, 1, 0);
+                else { EBLOG(@"mv: %s -> %s: %s", argv[k], final, strerror(errno)); rc = 1; }
+            }
+        }
+        return rc;
+    }
+
+    // ---- touch ----
+    if (!strcmp(tool, "touch")) {
+        int i = 1;
+        for (; i < argc && argv[i][0] == '-' && argv[i][1]; i++) { if (!strcmp(argv[i], "--")) { i++; break; } }
+        int rc = 0;
+        for (; i < argc; i++) {
+            char mp[2048];
+            const char *m = ebToolMap(argv[i], mp, sizeof(mp));
+            int fd = open(m, O_WRONLY | O_CREAT, 0666);
+            if (fd < 0) { EBLOG(@"touch: %s: %s", argv[i], strerror(errno)); rc = 1; continue; }
+            close(fd);
+            struct timespec times[2];
+            times[0].tv_nsec = UTIME_NOW; times[0].tv_sec = 0;
+            times[1].tv_nsec = UTIME_NOW; times[1].tv_sec = 0;
+            utimensat(AT_FDCWD, m, times, 0);
+        }
+        return rc;
+    }
+
+    // ---- install ----
+    if (!strcmp(tool, "install")) {
+        int i = 1, makeDirs = 0, rc = 0;
+        mode_t mode = 0755;
+        for (; i < argc && argv[i][0] == '-' && argv[i][1]; i++) {
+            const char *a = argv[i];
+            if (!strcmp(a, "--")) { i++; break; }
+            if (!strcmp(a, "-d") || !strcmp(a, "--directory")) { makeDirs = 1; continue; }
+            if (!strcmp(a, "-m") || !strcmp(a, "--mode")) { if (++i < argc) mode = (mode_t)strtol(argv[i], NULL, 8); continue; }
+            if (!strncmp(a, "--mode=", 7)) { mode = (mode_t)strtol(a + 7, NULL, 8); continue; }
+        }
+        if (makeDirs) {
+            for (; i < argc; i++) {
+                char mp[2048];
+                const char *m = ebToolMap(argv[i], mp, sizeof(mp));
+                if (mkdir(m, mode) != 0 && errno != EEXIST) { EBLOG(@"install: %s: %s", argv[i], strerror(errno)); rc = 1; }
+                else chmod(m, mode);
+            }
+            return rc;
+        }
+        if (i + 1 >= argc) { EBLOG(@"install: missing operand"); return 1; }
+        char dmp[2048];
+        const char *d = ebToolMap(argv[argc - 1], dmp, sizeof(dmp));
+        struct stat dst_st;
+        int dst_is_dir = (stat(d, &dst_st) == 0 && S_ISDIR(dst_st.st_mode));
+        for (int k = i; k < argc - 1; k++) {
+            char smp[2048];
+            const char *s = ebToolMap(argv[k], smp, sizeof(smp));
+            struct stat st;
+            lstat(s, &st);
+            char final[3072];
+            if (dst_is_dir) snprintf(final, sizeof(final), "%s/%s", d, ebToolBase(argv[k]));
+            else snprintf(final, sizeof(final), "%s", d);
+            if (ebCopyRecurse(s, final, 1)) rc = 1;
+            else chmod(final, mode);
+        }
+        return rc;
+    }
+
+    // ---- cat ----
+    if (!strcmp(tool, "cat")) {
+        int i = 1;
+        for (; i < argc && argv[i][0] == '-' && argv[i][1]; i++) { if (!strcmp(argv[i], "--")) { i++; break; } }
+        if (i >= argc) { // cat stdin
+            char buf[65536]; ssize_t r;
+            while ((r = read(0, buf, sizeof(buf))) > 0) {
+                ssize_t off = 0;
+                while (off < r) { ssize_t w = write(1, buf + off, (size_t)(r - off)); if (w <= 0) break; off += w; }
+            }
+            return 0;
+        }
+        int rc = 0;
+        for (; i < argc; i++) {
+            char mp[2048];
+            const char *m = ebToolMap(argv[i], mp, sizeof(mp));
+            int fd = open(m, O_RDONLY);
+            if (fd < 0) { EBLOG(@"cat: %s: %s", argv[i], strerror(errno)); rc = 1; continue; }
+            char buf[65536]; ssize_t r;
+            while ((r = read(fd, buf, sizeof(buf))) > 0) {
+                ssize_t off = 0;
+                while (off < r) { ssize_t w = write(1, buf + off, (size_t)(r - off)); if (w <= 0) break; off += w; }
+            }
+            close(fd);
+        }
+        return rc;
+    }
+
+    // ---- readlink ----
+    if (!strcmp(tool, "readlink")) {
+        int i = 1;
+        for (; i < argc && argv[i][0] == '-' && argv[i][1]; i++) { if (!strcmp(argv[i], "--")) { i++; break; } }
+        if (i >= argc) return 1;
+        char mp[2048], tgt[2048];
+        const char *m = ebToolMap(argv[i], mp, sizeof(mp));
+        ssize_t n = readlink(m, tgt, sizeof(tgt) - 1);
+        if (n < 0) return 1;
+        tgt[n] = 0;
+        write(1, tgt, (size_t)n);
+        write(1, "\n", 1);
+        return 0;
+    }
+
+    // ---- true / false / sleep / uname / whoami / id / env ----
+    if (!strcmp(tool, "true")) return 0;
+    if (!strcmp(tool, "false")) return 1;
+    if (!strcmp(tool, "sleep")) {
+        double secs = (argc > 1) ? atof(argv[1]) : 0;
+        if (secs > 0) usleep((useconds_t)(secs * 1e6));
+        return 0;
+    }
+    if (!strcmp(tool, "uname")) {
+        const char *s = "Darwin\n";
+        if (argc > 1) {
+            if (strchr(argv[1], 'm')) s = "arm64\n";
+            else if (strchr(argv[1], 's')) s = "Darwin\n";
+        }
+        write(1, s, strlen(s));
+        return 0;
+    }
+    if (!strcmp(tool, "whoami") || !strcmp(tool, "id")) {
+        const char *u = getenv("USER");
+        if (!u || !u[0]) u = "mobile";
+        write(1, u, strlen(u));
+        write(1, "\n", 1);
+        return 0;
+    }
+    if (!strcmp(tool, "env")) {
+        for (int i = 1; i < argc; i++) {
+            char *eq = strchr(argv[i], '=');
+            if (eq) { *eq = 0; setenv(argv[i], eq + 1, 1); *eq = '='; }
+        }
+        if (argc > 1 && !strchr(argv[argc - 1], '=')) return 1;
+        return 0;
+    }
+
+    EBLOG(@"builtin tool: unsupported '%@'", @(tool));
+    return 127;
+}
+
+static void SBHExecBridgeRegisterBuiltinTools(void) {
+    const char *names[] = {
+        "mkdir", "rmdir", "rm", "chmod", "chown", "chgrp", "ln", "cp", "mv",
+        "touch", "install", "cat", "readlink", "true", "false", "sleep",
+        "uname", "whoami", "id", "env", NULL
+    };
+    const char *dirs[] = { "/var/jb/usr/bin/", "/var/jb/bin/", "/usr/bin/", "/bin/" };
+    for (int i = 0; names[i]; i++) {
+        for (int j = 0; j < 4; j++) {
+            char p[256];
+            snprintf(p, sizeof(p), "%s%s", dirs[j], names[i]);
+            SBHExecBridgeRegister(p, (void *)ebToolMain);
+        }
+    }
+    EBLOG(@"registered builtin tools (mkdir/rm/chmod/chown/cp/mv/ln/install/...)");
+}
+
 static void SBHExecBridgeLoadBundledTools(void) {
     NSString *fw = SBHToolsFrameworkPath();
     void *h = dlopen(fw.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL);
@@ -1778,6 +2696,17 @@ static void SBHExecBridgeLoadBundledTools(void) {
             }
         }
     }
+    // The busybox dylib was dlopen'ed after the first bindfs C rebind; re-apply so its
+    // open/stat/opendir/... GOT slots map /var/jb like the shell's do.
+    {
+        extern void SBHBindfsRebindCNow(void);
+        SBHBindfsRebindCNow();
+        EBLOG(@"bindfs rebinds re-applied after busybox");
+    }
+    // The sandbox denies process-fork, so the real /var/jb/usr/bin tools can never run, and the
+    // vendored busybox lacks rm/cp/mv/ln/cat/ls. Sileo's setup spawns mkdir/chown/chmod/rm, so
+    // register native in-process replacements last (they must win over any applet alias).
+    SBHExecBridgeRegisterBuiltinTools();
 }
 
 int SBHExecBridgeActiveCount(void) {

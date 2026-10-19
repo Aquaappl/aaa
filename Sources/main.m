@@ -25,6 +25,7 @@ extern CFStringRef SecCopyErrorMessageString(OSStatus status, void *unused);
 #include <fcntl.h>
 #include <unistd.h>
 #include <mach-o/dyld.h>
+#include <mach-o/getsect.h>
 #include <libkern/OSCacheControl.h>
 #include <sys/sysctl.h>
 #include <sys/stat.h>
@@ -33,6 +34,7 @@ extern CFStringRef SecCopyErrorMessageString(OSStatus status, void *unused);
 #include <string.h>
 #include <errno.h>
 #include <sys/wait.h>
+#include <sys/syscall.h>
 #include <spawn.h>
 #import <os/log.h>
 #include "fishhook.c"
@@ -1709,7 +1711,9 @@ static void sbh_prog(const char* fmt, ...) {
 }
 
 static bool sbh_os_variant_has_internal_content(const char* subsystem) { return true; }
+extern int SBHGuestUIHandleExit(int code);
 static void sbh_die(const char* what) {
+    if (SBHGuestUIHandleExit(1)) return;   /* guest UI is launching: unwind instead of dying */
     sbh_prog("[prog] %s called\n", what);
     write(2, "[SBHOST] ", 9); write(2, what, strlen(what)); write(2, " called\n", 8);
     void* bt[40]; int f = backtrace(bt, 40);
@@ -1731,6 +1735,7 @@ static void sbh_assert_rtn(const char* fn, const char* file, int line, const cha
 }
 // SpringBoard's static initializers can call exit() when a precondition fails; log the caller.
 static void sbh_exit(int code) {
+    if (SBHGuestUIHandleExit(code)) return;   /* guest UI is launching: unwind instead of dying */
     char buf[192];
     int n = snprintf(buf, sizeof(buf), "[SBHOST] exit(%d) called\n", code);
     write(2, buf, n);
@@ -2666,6 +2671,10 @@ const char *SBHBindfsRoot(void) { return g_bindfs_root; }
 static char  g_bindfs_prefixes[16][256];
 static int   g_bindfs_n = 0;
 
+// Forward declaration: defined with the litehook rebinds below; used by both the
+// rebind hooks (h_*) and the __interpose shims (sbh_fs_*) to trace entry points.
+static void sbh_dbg_fs(const char* hook, const char* p, const char* q);
+
 // prefix match WITH boundary: "/var/jbfoo" must NOT match "/var/jb"
 static inline int sbh_prefixof(const char* path, const char* pre) {
     size_t L = strlen(pre);
@@ -2683,8 +2692,76 @@ static int (*r_unlinkat)(int, const char*, int);
 static int (*r_renameat)(int, const char*, int, const char*);
 
 extern char g_sbhHostAppBundle[1024];   // snapshot from LCBootstrap.m (see main())
+
+// Rootless libroot semantics: the jailbreak root (/var/jb) contains the bootstrap, but the
+// DATA containers (/var/mobile, /var/containers, /private/var/tmp) live OUTSIDE it. Guests
+// that compute rootfs(home) — Sileo does this for its database/Library paths — therefore ask
+// for "/var/jb/var/mobile/Containers/.../SileoData/...", which must resolve to the real
+// "/var/mobile/Containers/...". Strip the /var/jb prefix for those data roots.
+static const char* sbh_bind_data(const char* path, char* buf, size_t n) {
+    static const char* kDataRoots[] = {
+        "/var/jb/var/mobile", "/var/jb/var/containers", "/var/jb/var/tmp",
+        "/var/jb/private/var/mobile", "/var/jb/private/var/containers",
+        "/var/jb/private/var/tmp", NULL
+    };
+    if (!path) return NULL;
+    for (int i = 0; kDataRoots[i]; i++) {
+        if (!sbh_prefixof(path, kDataRoots[i])) continue;
+        snprintf(buf, n, "%s", path + 7);   // strip "/var/jb" -> real host path
+        return buf;
+    }
+    return NULL;
+}
+
+// Sileo switches between two layouts. With the rootless marker visible, CommandPath.prefix is
+// "/var/jb" and every path it computes carries that prefix — which only our hooks can resolve.
+// Its database goes through libsqlite3 and its files through Foundation, and NEITHER can be
+// intercepted on this OS (the dyld shared cache resolves those calls without a GOT slot, so
+// litehook rebinding and __DATA,__interpose both miss them). Those callers need paths the KERNEL
+// can resolve, so Sileo runs in the ROOTFUL layout instead: /usr/bin, /etc/apt, /var/lib/apt,
+// /Library/dpkg. The bootstrap still lives at <bindfs>/var/jb on disk; the roots below are
+// bridged into it so read-only callers see the same tree as the hooks do.
+static const char* kRootfulRoots[] = {
+    // NOTE: "/usr/lib" is deliberately absent — mapping it would shadow the system dylib paths
+    // for hooked callers. Only the tool/state subtrees the bootstrap actually owns are bridged.
+    "/usr/bin/", "/usr/sbin/", "/usr/libexec/", "/usr/share/",
+    "/bin/", "/sbin/", "/etc/", "/Library/",
+    "/var/lib/", "/var/cache/", "/var/log/", "/var/db/", NULL
+};
+static const char* sbh_bind_rootful(const char* path, char* buf, size_t n, int force) {
+    if (!g_bindfs_n || !path || path[0] != '/' || !g_bindfs_root[0]) return NULL;
+    int managed = 0;
+    for (int i = 0; kRootfulRoots[i]; i++) {
+        size_t L = strlen(kRootfulRoots[i]);
+        if (!strncmp(path, kRootfulRoots[i], L)) { managed = 1; break; }
+    }
+    if (!managed) return NULL;
+    snprintf(buf, n, "%s/var/jb%s", g_bindfs_root, path);
+    if (force) return buf;
+    struct stat st;
+    if (g_bindfs_real_stat && g_bindfs_real_stat(buf, &st) == 0) return buf;
+    return NULL;
+}
+
+// The marker that selects the rootless layout. It is hidden from every file query so Sileo
+// takes the rootful branch above; .installed_dopamine stays visible, so it still resolves
+// Jailbreak.current == .dopamine and Bootstrap.bootstrap == .procursus (tool paths, APT).
+static int sbh_hidden(const char* p) {
+    if (!p) return 0;
+    static const char* kHidden[] = {
+        "/var/jb/.procursus_strapped", "/private/var/jb/.procursus_strapped", NULL
+    };
+    for (int i = 0; kHidden[i]; i++) if (!strcmp(p, kHidden[i])) { errno = ENOENT; return 1; }
+    return 0;
+}
+
 static const char* sbh_bind(const char* path, char* buf, size_t n) {
     if (!g_bindfs_n || !path) return path;
+    // NOTE: sbh_bind_data writes into the buffer it is given and returns that same pointer;
+    // it must be the CALLER's buffer, otherwise we return a pointer into a dead stack frame
+    // and the subsequent syscall sees garbage (the data-container paths are exactly the ones
+    // Sileo uses, so this broke every /var/jb/var/mobile/... operation).
+    if (sbh_bind_data(path, buf, n)) return buf;
     for (int i = 0; i < g_bindfs_n; i++) {
         if (!sbh_prefixof(path, g_bindfs_prefixes[i])) continue;
         {
@@ -2710,6 +2787,10 @@ static const char* sbh_bind(const char* path, char* buf, size_t n) {
             return path;                 // not present in the fake tree -> use the real one
         }
     }
+    {   // rootful layout: /usr/bin, /etc/apt, /var/lib/apt, /Library/dpkg -> <bindfs>/var/jb/...
+        const char* r = sbh_bind_rootful(path, buf, n, 0);
+        if (r) return r;
+    }
     return path;
 }
 
@@ -2718,6 +2799,12 @@ static const char* sbh_bind(const char* path, char* buf, size_t n) {
 //   applyActions' fd actions, EBLOG file dump. forceCreate: with O_CREAT, always map a bindfs
 // prefix path into the fake tree even when the file does not exist yet (writes must stay local).
 const char* SBHBindfsMapPath(const char* path, char* buf, size_t n, int forceCreate) {
+    // Data containers are never inside the jailbreak root (see sbh_bind_data).
+    {
+        char db[1024];
+        const char* d = sbh_bind_data(path, db, sizeof(db));
+        if (d) { if (d != path) snprintf(buf, n, "%s", d); return buf; }
+    }
     // forceCreate (write/create intent) must ALWAYS land inside the fake tree:
     // sbh_bind may hand back the bundled-bootstrap path for directories that exist
     // in the bundle (e.g. /var/jb/usr/bin), which is read-only — creating a file
@@ -2739,10 +2826,17 @@ const char* SBHBindfsMapPath(const char* path, char* buf, size_t n, int forceCre
             }
         }
     }
+    if (q == path && path && g_bindfs_n) {
+        // Rootful tool/state paths (/usr/bin/dpkg, /var/lib/dpkg, /etc/apt) live in the same
+        // bootstrap tree; the exec bridge and spawned guests must resolve them too.
+        const char* r = sbh_bind_rootful(path, buf, n, forceCreate);
+        if (r) return r;
+    }
     return q;
 }
 static int sbh_fs_openat(int fd, const char* p, int flags, ...) {
     mode_t m = 0; if (flags & O_CREAT) { va_list a; va_start(a, flags); m = va_arg(a, int); va_end(a); }
+    sbh_dbg_fs("sbh_fs_openat", p, NULL);
     if (!g_bindfs_n || !r_openat) { errno = ENOSYS; return -1; }
     char b[1024]; const char* q = sbh_bind(p, b, sizeof(b));
     // O_CREAT on a not-yet-existing bindfs path MUST stay inside the fake tree: sbh_bind
@@ -2758,11 +2852,15 @@ static int sbh_fs_openat(int fd, const char* p, int flags, ...) {
     return r_openat(fd, q, flags, m);
 }
 static int sbh_fs_faccessat(int fd, const char* p, int mode, int flags) {
+    sbh_dbg_fs("sbh_fs_faccessat", p, NULL);
+    if (sbh_hidden(p)) return -1;
     if (!g_bindfs_n || !r_faccessat) { errno = ENOSYS; return -1; }
     char b[1024]; const char* q = sbh_bind(p, b, sizeof(b));
     return r_faccessat(fd, q, mode, flags);
 }
 static int sbh_fs_fstatat(int fd, const char* p, struct stat* st, int flags) {
+    sbh_dbg_fs("sbh_fs_fstatat", p, NULL);
+    if (sbh_hidden(p)) return -1;
     if (!g_bindfs_n || !r_fstatat) { errno = ENOSYS; return -1; }
     char b[1024]; const char* q = sbh_bind(p, b, sizeof(b));
     return r_fstatat(fd, q, st, flags);
@@ -2778,6 +2876,7 @@ static ssize_t sbh_fs_readlinkat(int fd, const char* p, char* out, size_t n) {
     return r_readlinkat(fd, q, out, n);
 }
 static DIR* sbh_fs_opendir(const char* p) {
+    sbh_dbg_fs("sbh_fs_opendir", p, NULL);
     if (!g_bindfs_n || !r_opendir) { errno = ENOSYS; return NULL; }
     char b[1024]; const char* q = sbh_bind(p, b, sizeof(b));
     if (q != p) CLOG("[fs] opendir %s -> %s", p, q);
@@ -2939,8 +3038,19 @@ static int (*o_open)(const char*, int, ...);
 static int (*o_openat)(int, const char*, int, ...);
 static int (*o_unlink)(const char*);
 static int (*o_mkdir)(const char*, mode_t);
+static int (*o_mkdirat)(int, const char*, mode_t);
+static int (*o_rmdir)(const char*);
 static DIR* (*o_opendir)(const char*);
 static ssize_t (*o_readlink)(const char*, char*, size_t);
+// AT-variants. BusyBox and other ported tools resolve paths through the *at calls on
+// Darwin; they are absent from the broken __interpose table (whose r_* originals never
+// resolve here), so they need the same litehook rebinds as the plain names.
+static int (*o_fstatat)(int, const char*, struct stat*, int);
+static int (*o_faccessat)(int, const char*, int, int);
+static int (*o_statfs)(const char*, struct statfs*);
+static ssize_t (*o_readlinkat)(int, const char*, char*, size_t);
+static int (*o_unlinkat)(int, const char*, int);
+static int (*o_renameat)(int, const char*, int, const char*);
 
 // Write-mode mapping: bindfs-prefix paths ALWAYS resolve into the fake tree for
 // writers (create) even when the file/dir does not exist yet — otherwise dpkg's
@@ -2948,31 +3058,84 @@ static ssize_t (*o_readlink)(const char*, char*, size_t);
 // /var/jb/... string to a real POSIX layer where it cannot exist.
 static const char* sbh_bind_w(const char* path, char* buf, size_t n) {
     if (!g_bindfs_n || !path) return path;
+    // See sbh_bind: the buffer passed to sbh_bind_data must be the caller's (never a local),
+    // otherwise the returned pointer dangles and the write syscall targets garbage.
+    if (sbh_bind_data(path, buf, n)) return buf;
     for (int i = 0; i < g_bindfs_n; i++) {
         if (!sbh_prefixof(path, g_bindfs_prefixes[i])) continue;
         snprintf(buf, n, "%s%s", g_bindfs_root, path);
         return buf;
     }
+    {   // rootful write: /usr/bin, /etc/apt, /var/lib/apt -> <bindfs>/var/jb/...
+        const char* r = sbh_bind_rootful(path, buf, n, 1);
+        if (r) return r;
+    }
     return path;
 }
 
+static void sbh_dbg_fs(const char* hook, const char* p, const char* q) {
+    // Focus on bindfs paths so PATH-search noise does not hide the interesting calls.
+    if (!p || !strstr(p, "var/jb")) {
+        if (!q || !strstr(q, "var/jb")) return;
+    }
+    static int n = 0;
+    if (n++ > 3000) return;
+    CLOG("[fsd] %s %s -> %s", hook, p ?: "-", q ?: "-");
+}
+// A guest that believes it created a directory (Sileo does
+// FileManager.createDirectory, whose mkdir never reaches our hooks) will then open() a file
+// inside it. Rather than let that fail with ENOENT, mirror the guest's intent: when a write
+// create is going to land on a mapped path, make sure the parent chain exists first.
+static void sbh_ensure_parent(const char* q) {
+    if (!q || !o_mkdir) return;
+    char tmp[1024];
+    snprintf(tmp, sizeof(tmp), "%s", q);
+    char* s = strrchr(tmp, '/');
+    if (!s || s == tmp) return;
+    *s = 0;
+    for (char* c = tmp + 1; *c; c++) {
+        if (*c != '/') continue;
+        *c = 0;
+        o_mkdir(tmp, 0777);
+        *c = '/';
+    }
+    o_mkdir(tmp, 0777);
+}
 static int h_stat(const char* p, struct stat* st) {
+    if (sbh_hidden(p)) return -1;
     char b[1024]; const char* q = sbh_bind(p, b, sizeof(b));
+    sbh_dbg_fs("h_stat", p, q);
+    {
+        static int n = 0;
+        if (n++ < 12 && p && strstr(p, "var/jb")) {
+            Dl_info di; const char* f = "?";
+            if (dladdr(__builtin_return_address(0), &di) && di.dli_fname) {
+                const char* s = strrchr(di.dli_fname, '/');
+                f = s ? s + 1 : di.dli_fname;
+            }
+            CLOG("[fsd] h_stat caller=%s", f);
+        }
+    }
     return o_stat ? o_stat(q, st) : (errno = ENOSYS, -1);
 }
 static int h_lstat(const char* p, struct stat* st) {
+    if (sbh_hidden(p)) return -1;
     char b[1024]; const char* q = sbh_bind(p, b, sizeof(b));
+    sbh_dbg_fs("h_lstat", p, q);
     return o_lstat ? o_lstat(q, st) : (errno = ENOSYS, -1);
 }
 static int h_access(const char* p, int m) {
+    if (sbh_hidden(p)) return -1;
     char b[1024]; const char* q = sbh_bind(p, b, sizeof(b));
     if (q == p && (m & W_OK)) q = sbh_bind_w(p, b, sizeof(b));   // writability asks about the fake tree
+    sbh_dbg_fs("h_access", p, q);
     return o_access ? o_access(q, m) : (errno = ENOSYS, -1);
 }
 static FILE* h_fopen(const char* p, const char* mode) {
     char b[1024];
     const char* q = (mode && (mode[0] == 'w' || mode[0] == 'a')) ? sbh_bind_w(p, b, sizeof(b))
                                                                 : sbh_bind(p, b, sizeof(b));
+    if (mode && (mode[0] == 'w' || mode[0] == 'a') && q != p) sbh_ensure_parent(q);
     static int nlog = 0;
     if (nlog < 40) { nlog++; fprintf(stderr, "[fs] fopen %s (%s) -> %s\n", p, mode, q); }
     return o_fopen ? o_fopen(q, mode) : NULL;
@@ -2980,18 +3143,26 @@ static FILE* h_fopen(const char* p, const char* mode) {
 static int h_open(const char* p, int flags, ...) {
     mode_t m = 0; if (flags & O_CREAT) { va_list a; va_start(a, flags); m = va_arg(a, int); va_end(a); }
     char b[1024]; const char* q = sbh_bind(p, b, sizeof(b));
-    if (q == p && (flags & O_CREAT)) {
-        for (int i = 0; i < g_bindfs_n; i++) {
-            if (!sbh_prefixof(p, g_bindfs_prefixes[i])) continue;
-            snprintf(b, sizeof(b), "%s%s", g_bindfs_root, p); q = b; break;
+    sbh_dbg_fs("h_open", p, q);
+    { static int n = 0; if (n++ < 40) {
+        Dl_info di = {0}; const char* f = "?";
+        if (dladdr(__builtin_return_address(0), &di) && di.dli_fname) {
+            const char* s = strrchr(di.dli_fname, '/'); f = s ? s + 1 : di.dli_fname;
         }
+        CLOG("[fsd] h_open %s -> %s flags=0x%x caller=%s", p ?: "-", q ?: "-", flags, f);
+    } }
+    if (q == p && (flags & O_CREAT)) {
+        q = sbh_bind_w(p, b, sizeof(b));
         if (q != p) CLOG("[fs] creat %s -> %s", p, q);
     }
+    if (q != p && (flags & O_CREAT)) sbh_ensure_parent(q);
     return o_open ? o_open(q, flags, m) : (errno = ENOSYS, -1);
 }
 static int h_openat(int fd, const char* p, int flags, ...) {
     mode_t m = 0; if (flags & O_CREAT) { va_list a; va_start(a, flags); m = va_arg(a, int); va_end(a); }
     char b[1024]; const char* q = sbh_bind(p, b, sizeof(b));
+    sbh_dbg_fs("h_openat", p, q);
+    if (fd == AT_FDCWD && q != p && (flags & O_CREAT)) sbh_ensure_parent(q);
     if (q == p && (flags & O_CREAT)) {
         for (int i = 0; i < g_bindfs_n; i++) {
             if (!sbh_prefixof(p, g_bindfs_prefixes[i])) continue;
@@ -3007,10 +3178,26 @@ static int h_unlink(const char* p) {
 }
 static int h_mkdir(const char* p, mode_t m) {
     char b[1024]; const char* q = sbh_bind_w(p, b, sizeof(b));
+    static int n = 0; if (n++ < 200) CLOG("[fsd] h_mkdir %s -> %s", p ?: "-", q ?: "-");
     return o_mkdir ? o_mkdir(q, m) : (errno = ENOSYS, -1);
+}
+// Foundation's -[NSFileManager createDirectoryAtPath:] reaches the kernel through mkdirat,
+// not mkdir — so without this the guest can never create its own directories and Sileo's
+// data tree (Library/Sileo/{Database,Downloads,Networking}) is never made.
+static int h_mkdirat(int fd, const char* p, mode_t m) {
+    if (!p || fd != AT_FDCWD) return o_mkdirat ? o_mkdirat(fd, p, m) : (errno = ENOSYS, -1);
+    char b[1024]; const char* q = sbh_bind_w(p, b, sizeof(b));
+    static int n = 0; if (n++ < 200) CLOG("[fsd] h_mkdirat %s -> %s", p ?: "-", q ?: "-");
+    return o_mkdirat ? o_mkdirat(fd, q, m) : (errno = ENOSYS, -1);
+}
+static int h_rmdir(const char* p) {
+    char b[1024]; const char* q = sbh_bind_w(p, b, sizeof(b));
+    sbh_dbg_fs("h_rmdir", p, q);
+    return o_rmdir ? o_rmdir(q) : (errno = ENOSYS, -1);
 }
 static DIR* h_opendir(const char* p) {
     char b[1024]; const char* q = sbh_bind(p, b, sizeof(b));
+    sbh_dbg_fs("h_opendir", p, q);
     return o_opendir ? o_opendir(q) : NULL;
 }
 static ssize_t h_readlink(const char* p, char* out, size_t n) {
@@ -3018,30 +3205,358 @@ static ssize_t h_readlink(const char* p, char* out, size_t n) {
     return o_readlink ? o_readlink(q, out, n) : (errno = ENOSYS, -1);
 }
 
+static int h_fstatat(int fd, const char* p, struct stat* st, int flags) {
+    char b[1024]; const char* q = sbh_bind(p, b, sizeof(b));
+    sbh_dbg_fs("h_fstatat", p, q);
+    return o_fstatat ? o_fstatat(fd, q, st, flags) : (errno = ENOSYS, -1);
+}
+static int h_faccessat(int fd, const char* p, int m, int flags) {
+    char b[1024]; const char* q = sbh_bind(p, b, sizeof(b));
+    if (q == p && (m & W_OK)) q = sbh_bind_w(p, b, sizeof(b));
+    sbh_dbg_fs("h_faccessat", p, q);
+    return o_faccessat ? o_faccessat(fd, q, m, flags) : (errno = ENOSYS, -1);
+}
+static int h_statfs(const char* p, struct statfs* st) {
+    char b[1024]; const char* q = sbh_bind(p, b, sizeof(b));
+    sbh_dbg_fs("h_statfs", p, q);
+    return o_statfs ? o_statfs(q, st) : (errno = ENOSYS, -1);
+}
+static ssize_t h_readlinkat(int fd, const char* p, char* out, size_t n) {
+    char b[1024]; const char* q = sbh_bind(p, b, sizeof(b));
+    sbh_dbg_fs("h_readlinkat", p, q);
+    return o_readlinkat ? o_readlinkat(fd, q, out, n) : (errno = ENOSYS, -1);
+}
+static int h_unlinkat(int fd, const char* p, int f) {
+    char b[1024]; const char* q = sbh_bind_w(p, b, sizeof(b));
+    return o_unlinkat ? o_unlinkat(fd, q, f) : (errno = ENOSYS, -1);
+}
+static int h_renameat(int a, const char* o, int b2, const char* nn) {
+    char bo[1024], bn[1024];
+    const char* qo = sbh_bind_w(o, bo, sizeof(bo));
+    const char* qn = sbh_bind_w(nn, bn, sizeof(bn));
+    return o_renameat ? o_renameat(a, qo, b2, qn) : (errno = ENOSYS, -1);
+}
+
+// Resolve the ORIGINAL implementation, skipping this image. The app has a
+// __DATA,__interpose table whose replacees (sbh_fs_*) are themselves broken (their r_*
+// originals are NULL), and dlsym(RTLD_DEFAULT) can hand those back — so use RTLD_NEXT,
+// which searches the images after the main executable and lands on libsystem.
+static void* sbh_real_fn(const char* name) {
+    void* p = dlsym(RTLD_NEXT, name);
+    if (!p) p = dlsym(RTLD_DEFAULT, name);
+    return p;
+}
+
 static void sbh_bindfs_rebind_c(void) {
     if (!g_bindfs_n) return;
-    o_stat = dlsym(RTLD_DEFAULT, "stat");
+    {
+        // Which image do the resolved "real" functions come from? If they land on OUR interposers
+        // instead of libsystem, the rebind replacee can never match a shared-cache GOT slot.
+        const char* nm[8] = { "stat", "open", "fopen", "opendir", "mkdir", "openat", "fstatat", "lstat" };
+        for (int i = 0; i < 8; i++) {
+            void* fn = dlsym(RTLD_NEXT, nm[i]);
+            Dl_info di = {0};
+            const char* img = "?"; const char* sym = "-";
+            if (fn && dladdr(fn, &di) && di.dli_fname) {
+                const char* s = strrchr(di.dli_fname, '/');
+                img = s ? s + 1 : di.dli_fname;
+                if (di.dli_sname) sym = di.dli_sname;
+            }
+            CLOG("[fs] fn %-9s = %p img=%s sym=%s", nm[i], fn, img, sym);
+        }
+    }
+    o_stat = sbh_real_fn("stat");
     g_bindfs_real_stat = o_stat;
-    o_lstat = dlsym(RTLD_DEFAULT, "lstat");
-    o_access = dlsym(RTLD_DEFAULT, "access");
-    o_fopen = dlsym(RTLD_DEFAULT, "fopen");
-    o_open = dlsym(RTLD_DEFAULT, "open");
-    o_openat = dlsym(RTLD_DEFAULT, "openat");
-    o_unlink = dlsym(RTLD_DEFAULT, "unlink");
-    o_mkdir = dlsym(RTLD_DEFAULT, "mkdir");
-    o_opendir = dlsym(RTLD_DEFAULT, "opendir");
-    o_readlink = dlsym(RTLD_DEFAULT, "readlink");
-    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)stat, (void *)h_stat, NULL);
-    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)lstat, (void *)h_lstat, NULL);
-    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)access, (void *)h_access, NULL);
-    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)fopen, (void *)h_fopen, NULL);
-    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)open, (void *)h_open, NULL);
-    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)openat, (void *)h_openat, NULL);
-    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)unlink, (void *)h_unlink, NULL);
-    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)mkdir, (void *)h_mkdir, NULL);
-    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)opendir, (void *)h_opendir, NULL);
-    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)readlink, (void *)h_readlink, NULL);
-    CLOG("[fs] C rebinds installed (stat=%p access=%p fopen=%p open=%p)", o_stat, o_access, o_fopen, o_open);
+    o_lstat = sbh_real_fn("lstat");
+    o_access = sbh_real_fn("access");
+    o_fopen = sbh_real_fn("fopen");
+    o_open = sbh_real_fn("open");
+    o_openat = sbh_real_fn("openat");
+    o_unlink = sbh_real_fn("unlink");
+    o_mkdir = sbh_real_fn("mkdir");
+    o_mkdirat = sbh_real_fn("mkdirat");
+    o_rmdir = sbh_real_fn("rmdir");
+    o_opendir = sbh_real_fn("opendir");
+    o_readlink = sbh_real_fn("readlink");
+    o_fstatat = sbh_real_fn("fstatat");
+    o_faccessat = sbh_real_fn("faccessat");
+    o_statfs = sbh_real_fn("statfs");
+    o_readlinkat = sbh_real_fn("readlinkat");
+    o_unlinkat = sbh_real_fn("unlinkat");
+    o_renameat = sbh_real_fn("renameat");
+    {
+        Dl_info di = {0};
+        if (o_opendir && dladdr((void *)o_opendir, &di))
+            CLOG("[fs] o_opendir=%p from %s", o_opendir, di.dli_fname ?: "?");
+    }
+    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_stat, (void *)h_stat, NULL);
+    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_lstat, (void *)h_lstat, NULL);
+    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_access, (void *)h_access, NULL);
+    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_fopen, (void *)h_fopen, NULL);
+    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_open, (void *)h_open, NULL);
+    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_openat, (void *)h_openat, NULL);
+    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_unlink, (void *)h_unlink, NULL);
+    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_mkdir, (void *)h_mkdir, NULL);
+    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_mkdirat, (void *)h_mkdirat, NULL);
+    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_rmdir, (void *)h_rmdir, NULL);
+    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_opendir, (void *)h_opendir, NULL);
+    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_readlink, (void *)h_readlink, NULL);
+    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_fstatat, (void *)h_fstatat, NULL);
+    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_faccessat, (void *)h_faccessat, NULL);
+    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_statfs, (void *)h_statfs, NULL);
+    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_readlinkat, (void *)h_readlinkat, NULL);
+    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_unlinkat, (void *)h_unlinkat, NULL);
+    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_renameat, (void *)h_renameat, NULL);
+    CLOG("[fs] C rebinds installed (stat=%p access=%p fopen=%p open=%p opendir=%p fstatat=%p faccessat=%p statfs=%p)",
+         o_stat, o_access, o_fopen, o_open, o_opendir, o_fstatat, o_faccessat, o_statfs);
+    {
+        litehook_rebind_stats_t st = {0};
+        litehook_get_rebind_stats(&st);
+        CLOG("[fs] rebind stats attempts=%llu misses=%llu registered=%llu addImage=%llu applied=%llu sectionMatches=%llu writes=%llu unprotectFailures=%llu",
+             st.attempts, st.sourceHeaderMisses, st.registered, st.addImageCallbacks,
+             st.rebindApplications, st.sectionMatches, st.writes, st.unprotectFailures);
+    }
+    // Probe: rebind open/stat per image and report which images actually carry the slot.
+    {
+        // Full scan: in which (seg,sect) does a pointer to o_stat/o_open actually live?
+        uint32_t nimg = _dyld_image_count();
+        unsigned long long mStat = 0, mOpen = 0, scanned = 0, mHStat = 0;
+        char seen[24][40]; int nSeen = 0;
+        for (uint32_t i = 0; i < nimg; i++) {
+            const struct mach_header_64* mh = (const struct mach_header_64*)_dyld_get_image_header(i);
+            if (!mh) continue;
+            const uint8_t* lcp = (const uint8_t*)mh + sizeof(struct mach_header_64);
+            for (uint32_t c = 0; c < mh->ncmds; c++) {
+                const struct load_command* lc = (const struct load_command*)lcp;
+                if (lc->cmd == LC_SEGMENT_64) {
+                    const struct segment_command_64* sg = (const struct segment_command_64*)lc;
+                    {
+                        const struct section_64* sec = (const struct section_64*)((const uint8_t*)sg + sizeof(struct segment_command_64));
+                        for (uint32_t s = 0; s < sg->nsects; s++, sec++) {
+                            if (sec->size < 8 || sec->size > (1u << 24)) continue;
+                            uint8_t* data = NULL;
+                            unsigned long sz = 0;
+                            data = getsectiondata(mh, sg->segname, sec->sectname, &sz);
+                            if (!data || sz < 8) continue;
+                            scanned += sz;
+                            unsigned long long localStat = 0, localOpen = 0, localHStat = 0;
+                            for (unsigned long k = 0; k + 8 <= sz; k += 8) {
+                                void* v = *(void**)(data + k);
+                                if (v == o_stat) { mStat++; localStat++; }
+                                else if (v == o_open) { mOpen++; localOpen++; }
+                                else if (v == (void*)h_stat) localHStat++;
+                            }
+                            if (localStat || localOpen || localHStat) {
+                                char key[40];
+                                snprintf(key, sizeof(key), "%.16s.%.16s", sg->segname, sec->sectname);
+                                int found = 0;
+                                for (int q = 0; q < nSeen; q++) if (!strcmp(seen[q], key)) { found = 1; break; }
+                                if (!found && nSeen < 24) snprintf(seen[nSeen++], 40, "%s", key);
+                            }
+                        }
+                    }
+                }
+                lcp += lc->cmdsize;
+            }
+        }
+        CLOG("[fs] fullscan: images=%u scanned=%lluMB statPts=%llu openPts=%llu hStatPts=%llu", nimg,
+             scanned >> 20, mStat, mOpen, mHStat);
+        for (int q = 0; q < nSeen; q++) CLOG("[fs]   ptr lives in %s", seen[q]);
+    }
+    {
+        // Which libsystem FS entry points do Foundation/libsqlite3 reference through a GOT slot?
+        uint32_t nimg = _dyld_image_count();
+        char seen[80][96]; int nSeen = 0;
+        for (uint32_t i = 0; i < nimg; i++) {
+            const struct mach_header_64* mh = (const struct mach_header_64*)_dyld_get_image_header(i);
+            const char* nm = _dyld_get_image_name(i);
+            if (!mh || !nm) continue;
+            const char* base = strrchr(nm, '/');
+            base = base ? base + 1 : nm;
+            if (!strstr(base, "Foundation") && !strstr(base, "sqlite") && !strstr(base, "UIKitCore")) continue;
+            const uint8_t* lcp = (const uint8_t*)mh + sizeof(struct mach_header_64);
+            for (uint32_t c = 0; c < mh->ncmds; c++) {
+                const struct load_command* lc = (const struct load_command*)lcp;
+                if (lc->cmd == LC_SEGMENT_64) {
+                    const struct segment_command_64* sg = (const struct segment_command_64*)lc;
+                    const struct section_64* sec = (const struct section_64*)((const uint8_t*)sg + sizeof(struct segment_command_64));
+                    for (uint32_t s = 0; s < sg->nsects; s++, sec++) {
+                        const char* sn = sec->sectname;
+                        if (strncmp(sn, "__got", 5) && strncmp(sn, "__auth_got", 10) &&
+                            strncmp(sn, "__la_symbol_ptr", 15) && strncmp(sn, "__nl_symbol_ptr", 15)) continue;
+                        unsigned long sz = 0;
+                        uint8_t* data = getsectiondata(mh, sg->segname, sec->sectname, &sz);
+                        if (!data) continue;
+                        for (unsigned long k = 0; k + 8 <= sz; k += 8) {
+                            void* v = *(void**)(data + k);
+                            if (!v) continue;
+                            Dl_info di = {0};
+                            if (!dladdr(v, &di) || !di.dli_sname) continue;
+                            const char* sym = di.dli_sname;
+                            if (!strstr(sym, "open") && !strstr(sym, "stat") && !strstr(sym, "mkdir") &&
+                                !strstr(sym, "access") && !strstr(sym, "readlink") && !strstr(sym, "unlink") &&
+                                !strstr(sym, "rmdir")) continue;
+                            char key[96];
+                            snprintf(key, sizeof(key), "%s: %s", base, sym);
+                            int dup = 0;
+                            for (int q = 0; q < nSeen; q++) if (!strcmp(seen[q], key)) { dup = 1; break; }
+                            if (!dup && nSeen < 80) snprintf(seen[nSeen++], 96, "%s", key);
+                        }
+                    }
+                }
+                lcp += lc->cmdsize;
+            }
+        }
+        CLOG("[fs] fs symbols referenced from Foundation/sqlite/UIKitCore (%d):", nSeen);
+        for (int q = 0; q < nSeen; q++) CLOG("[fs]   %s", seen[q]);
+    }
+    {
+        // Raw syscall: bypass every hook and ask the kernel whether /var/jb exists for real.
+        errno = 0;
+        int rfd = (int)syscall(SYS_open, "/var/jb", O_RDONLY, 0);
+        int rerr = errno;
+        CLOG("[fs] raw open(/var/jb) = %d errno=%d (%s)", rfd, rerr, strerror(rerr));
+        if (rfd >= 0) {
+            char p[PATH_MAX];
+            if (fcntl(rfd, F_GETPATH, p) == 0) CLOG("[fs] raw /var/jb -> %s", p);
+            close(rfd);
+        }
+        errno = 0;
+        int cfd = (int)syscall(SYS_open, "/var/jb/.sbh_raw", O_CREAT | O_WRONLY, 0644);
+        CLOG("[fs] raw create /var/jb/.sbh_raw = %d errno=%d (%s)", cfd, errno, strerror(errno));
+        if (cfd >= 0) { close(cfd); syscall(SYS_unlink, "/var/jb/.sbh_raw"); }
+        errno = 0;
+        int ofd = (int)syscall(SYS_open, "/var/mobile/Containers/Data/Application", O_RDONLY, 0);
+        CLOG("[fs] raw open(/var/mobile/Containers/Data/Application) = %d errno=%d (%s)", ofd, errno, strerror(errno));
+        if (ofd >= 0) close(ofd);
+    }
+    {
+        // Can the sandbox create /var/jb for real? If yes, every unhooked caller (Foundation,
+        // libsqlite3, ...) resolves /var/jb paths and the whole mapping problem disappears.
+        struct stat st;
+        errno = 0;
+        int r1 = lstat("/var/jb", &st);
+        CLOG("[fs] probe lstat(/var/jb)=%d mode=%o uid=%d gid=%d errno=%d", r1,
+             r1 == 0 ? (unsigned)st.st_mode : 0, r1 == 0 ? st.st_uid : -1,
+             r1 == 0 ? st.st_gid : -1, errno);
+        char rp[PATH_MAX]; errno = 0;
+        char* rr = realpath("/var/jb", rp);
+        CLOG("[fs] probe realpath(/var/jb)=%s errno=%d", rr ? rp : "(null)", errno);
+        errno = 0;
+        int fd = open("/var/jb/.sbh_probe", O_CREAT | O_WRONLY, 0644);
+        CLOG("[fs] probe create /var/jb/.sbh_probe = %d errno=%d (%s)", fd, errno, strerror(errno));
+        if (fd >= 0) { close(fd); unlink("/var/jb/.sbh_probe"); }
+        DIR* d = opendir("/var/jb");
+        if (d) {
+            struct dirent* e; int n = 0;
+            while ((e = readdir(d)) != NULL && n < 16) { CLOG("[fs]   /var/jb entry: %s", e->d_name); n++; }
+            closedir(d);
+        } else CLOG("[fs] probe opendir(/var/jb) failed errno=%d", errno);
+        errno = 0;
+        int sl = symlink("/var/mobile", "/var/jb/.sbh_probe_link");
+        CLOG("[fs] probe symlink in /var/jb = %d errno=%d (%s)", sl, errno, strerror(errno));
+        if (sl == 0) unlink("/var/jb/.sbh_probe_link");
+    }
+    {
+        // Dump Foundation's section layout so we can see where its pointers actually live.
+        uint32_t nimg = _dyld_image_count();
+        for (uint32_t i = 0; i < nimg; i++) {
+            const struct mach_header_64* mh = (const struct mach_header_64*)_dyld_get_image_header(i);
+            const char* nm = _dyld_get_image_name(i);
+            if (!mh || !nm) continue;
+            const char* base = strrchr(nm, '/');
+            base = base ? base + 1 : nm;
+            if (strcmp(base, "Foundation") && !strstr(base, "sqlite")) continue;
+            CLOG("[fs] image %s ncmds=%u", nm, mh->ncmds);
+            const uint8_t* lcp = (const uint8_t*)mh + sizeof(struct mach_header_64);
+            int printed = 0;
+            for (uint32_t c = 0; c < mh->ncmds; c++) {
+                const struct load_command* lc = (const struct load_command*)lcp;
+                if (lc->cmd == LC_SEGMENT_64) {
+                    const struct segment_command_64* sg = (const struct segment_command_64*)lc;
+                    const struct section_64* sec = (const struct section_64*)((const uint8_t*)sg + sizeof(struct segment_command_64));
+                    for (uint32_t s = 0; s < sg->nsects; s++, sec++) {
+                        if (printed++ < 40)
+                            CLOG("[fs]   %.16s.%.16s size=%llu", sg->segname, sec->sectname,
+                                 (unsigned long long)sec->size);
+                    }
+                }
+                lcp += lc->cmdsize;
+            }
+        }
+    }
+    {
+        // Which actual symbol do Foundation/sqlite call? Count GOT slots per candidate spelling.
+        static const char* cands[] = {
+            "open", "openat", "open$NOCANCEL", "openat$NOCANCEL", "__open_nocancel",
+            "__openat_nocancel", "guarded_open_np", "open_dprotected_np",
+            "openat_dprotected_np", "fopen_dprotected_np",
+            "mkdir", "mkdirat", "mkdir$NOCANCEL", "mkdirat$NOCANCEL",
+            "stat", "stat$INODE64", "lstat", "lstat$INODE64", "fstatat", "fstatat$INODE64",
+            "access", "access$NOCANCEL", "faccessat",
+            "unlink", "unlink$NOCANCEL", "unlinkat", "rmdir", "rmdir$NOCANCEL",
+            "opendir", "opendir$INODE64", "readdir", "readdir$INODE64",
+            "fopen", "statfs", "statfs$INODE64", "readlink", "readlinkat",
+            "getattrlist", "getattrlistbulk", "openat$NOCANCEL", "realpath"
+        };
+        enum { NC = (int)(sizeof(cands) / sizeof(cands[0])) };
+        void* addrs[NC] = {0};
+        unsigned long long counts[NC] = {0};
+        for (int i = 0; i < NC; i++) addrs[i] = dlsym(RTLD_DEFAULT, cands[i]);
+        uint32_t nimg2 = _dyld_image_count();
+        for (uint32_t i = 0; i < nimg2; i++) {
+            const struct mach_header_64* mh = (const struct mach_header_64*)_dyld_get_image_header(i);
+            if (!mh) continue;
+            const uint8_t* lcp = (const uint8_t*)mh + sizeof(struct mach_header_64);
+            for (uint32_t c = 0; c < mh->ncmds; c++) {
+                const struct load_command* lc = (const struct load_command*)lcp;
+                if (lc->cmd == LC_SEGMENT_64) {
+                    const struct segment_command_64* sg = (const struct segment_command_64*)lc;
+                    const struct section_64* sec = (const struct section_64*)((const uint8_t*)sg + sizeof(struct segment_command_64));
+                    for (uint32_t s = 0; s < sg->nsects; s++, sec++) {
+                        const char* sn = sec->sectname;
+                        if (strncmp(sn, "__got", 5) && strncmp(sn, "__auth_got", 10) &&
+                            strncmp(sn, "__la_symbol_ptr", 15) && strncmp(sn, "__nl_symbol_ptr", 15)) continue;
+                        unsigned long szs = 0;
+                        uint8_t* data = getsectiondata(mh, sg->segname, sec->sectname, &szs);
+                        if (!data) continue;
+                        for (unsigned long k = 0; k + 8 <= szs; k += 8) {
+                            void* v = *(void**)(data + k);
+                            if (!v) continue;
+                            for (int ci = 0; ci < NC; ci++) if (addrs[ci] && v == addrs[ci]) counts[ci]++;
+                        }
+                    }
+                }
+                lcp += lc->cmdsize;
+            }
+        }
+        for (int i = 0; i < NC; i++)
+            CLOG("[fs] sym %-24s = %p got=%llu", cands[i], addrs[i], counts[i]);
+    }
+    {
+        void* probes[2] = { (void*)o_open, (void*)o_stat };
+        void* repls[2]  = { (void*)h_open, (void*)h_stat };
+        const char* names[2] = { "open", "stat" };
+        for (int pi = 0; pi < 2; pi++) {
+            if (!probes[pi]) continue;
+            int hit = 0;
+            for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+                const struct mach_header* mh = _dyld_get_image_header(i);
+                if (!mh) continue;
+                litehook_rebind_stats_t before = {0}, after = {0};
+                litehook_get_rebind_stats(&before);
+                litehook_rebind_symbol((const mach_header_u*)mh, probes[pi], repls[pi], NULL);
+                litehook_get_rebind_stats(&after);
+                if (after.writes > before.writes) {
+                    const char* nm = _dyld_get_image_name(i);
+                    const char* base = nm ? strrchr(nm, '/') : NULL;
+                    if (hit < 12) CLOG("[fs] probe %s MATCH %s (+%llu)", names[pi], base ? base + 1 : (nm ?: "?"), after.writes - before.writes);
+                    hit++;
+                }
+            }
+            CLOG("[fs] probe %s matched %d images", names[pi], hit);
+        }
+    }
 }
 
 // Re-runs the C-API rebinds AFTER the guest tool dylib (SBHTools) has been
@@ -3058,6 +3573,15 @@ void SBHBindfsRebindCGuests(void) {
         sbh_bindfs_init();   // env was set but the constructor saw nothing
     else
         sbh_bindfs_rebind_c();
+}
+
+// Re-apply the registered global rebinds to every image currently loaded. The exec bridge
+// calls this right after a late dlopen (libBusyBox.dylib) so the busybox GOT entries for
+// open/stat/opendir/... are redirected too; relying on the dyld add-image callback alone
+// missed that image on iOS 27.
+void SBHBindfsRebindCNow(void) {
+    if (!g_bindfs_n) return;
+    sbh_bindfs_rebind_c();
 }
 
 // ============ resolve the ORIGINAL address of a symbol (interpose gives no other way) =========
@@ -3194,15 +3718,15 @@ static void sbh_bindfs_init(void) {
         if (!hasJB && g_bindfs_n < 16)
             snprintf(g_bindfs_prefixes[g_bindfs_n++], 256, "/var/jb");
     }
-    r_openat      = sbh_sym("openat");
-    r_faccessat   = sbh_sym("faccessat");
-    r_fstatat     = sbh_sym("fstatat");
-    r_statfs      = sbh_sym("statfs");
-    r_readlinkat  = sbh_sym("readlinkat");
-    r_opendir     = sbh_sym("opendir");
-    r_mkdir       = sbh_sym("mkdir");
-    r_unlinkat    = sbh_sym("unlinkat");
-    r_renameat    = sbh_sym("renameat");
+    r_openat      = sbh_real_fn("openat");
+    r_faccessat   = sbh_real_fn("faccessat");
+    r_fstatat     = sbh_real_fn("fstatat");
+    r_statfs      = sbh_real_fn("statfs");
+    r_readlinkat  = sbh_real_fn("readlinkat");
+    r_opendir     = sbh_real_fn("opendir");
+    r_mkdir       = sbh_real_fn("mkdir");
+    r_unlinkat    = sbh_real_fn("unlinkat");
+    r_renameat    = sbh_real_fn("renameat");
     CLOG("[fs] bindfs root=%s prefixes=%d", g_bindfs_root, g_bindfs_n);
     for (int i = 0; i < g_bindfs_n; i++) CLOG("[fs]   prefix %s", g_bindfs_prefixes[i]);
     sbh_bindfs_rebind_c();
@@ -3231,6 +3755,7 @@ static NSString* sbh_map_path(NSString* path) {
     if (!path || !g_bindfs_n) return path;
     const char* c = path.UTF8String;
     if (!c) return path;
+    if (sbh_hidden(c)) return path;
     for (int i = 0; i < g_bindfs_n; i++) {
         if (!sbh_prefixof(c, g_bindfs_prefixes[i])) continue;
         NSString* cand = [NSString stringWithFormat:@"%s%@", g_bindfs_root, path];
@@ -3241,29 +3766,89 @@ static NSString* sbh_map_path(NSString* path) {
         CLOG("[fx] map(miss) %s", c);
         return path;
     }
+    {   // rootful layout (Sileo runs with CommandPath.prefix == ""); read only when present
+        char b[1024];
+        const char* r = sbh_bind_rootful(c, b, sizeof(b), 0);
+        if (r) { CLOG("[fx] rmap %s -> %s", c, r); return [NSString stringWithUTF8String:r]; }
+    }
+    return path;
+}
+// Write intent: always land inside the fake tree, even for paths that do not exist yet.
+static NSString* sbh_map_path_w(NSString* path) {
+    if (!path || !g_bindfs_n) return path;
+    const char* c = path.UTF8String;
+    if (!c) return path;
+    if (sbh_hidden(c)) return path;
+    for (int i = 0; i < g_bindfs_n; i++) {
+        if (!sbh_prefixof(c, g_bindfs_prefixes[i])) continue;
+        return [NSString stringWithFormat:@"%s%@", g_bindfs_root, path];
+    }
+    char b[1024];
+    const char* r = sbh_bind_rootful(c, b, sizeof(b), 1);
+    if (r) return [NSString stringWithUTF8String:r];
     return path;
 }
 static IMP o_fm_contents, o_fm_exists, o_fm_existsDir, o_fm_attrs, o_fm_contentsAtPath;
+static IMP o_fm_createDir, o_fm_remove, o_fm_move, o_fm_copy, o_fm_createFile;
+static IMP o_fm_symlink, o_fm_destsym, o_fm_enumerator, o_fm_subpaths, o_fm_setattrs;
 static NSArray*  h_fm_contents(id s, SEL c, NSString* path, NSError** e) {
+    if (path && sbh_hidden(path.UTF8String)) return @[];
     return ((NSArray*(*)(id,SEL,NSString*,NSError**))o_fm_contents)(s, c, sbh_map_path(path), e); }
 static BOOL      h_fm_exists(id s, SEL c, NSString* path) {
+    if (path && sbh_hidden(path.UTF8String)) return NO;
     return ((BOOL(*)(id,SEL,NSString*))o_fm_exists)(s, c, sbh_map_path(path)); }
 static BOOL      h_fm_existsDir(id s, SEL c, NSString* path, BOOL* isDir) {
+    if (path && sbh_hidden(path.UTF8String)) { if (isDir) *isDir = NO; return NO; }
     return ((BOOL(*)(id,SEL,NSString*,BOOL*))o_fm_existsDir)(s, c, sbh_map_path(path), isDir); }
 static NSDictionary* h_fm_attrs(id s, SEL c, NSString* path, NSError** e) {
+    if (path && sbh_hidden(path.UTF8String)) return nil;
     return ((NSDictionary*(*)(id,SEL,NSString*,NSError**))o_fm_attrs)(s, c, sbh_map_path(path), e); }
 static NSData*   h_fm_contentsAtPath(id s, SEL c, NSString* path) {
+    if (path && sbh_hidden(path.UTF8String)) return nil;
     return ((NSData*(*)(id,SEL,NSString*))o_fm_contentsAtPath)(s, c, sbh_map_path(path)); }
+// Mutating operations: map to the fake tree even when the target does not exist yet, so Sileo's
+// lists/cache/deb writes never land on the (read-only, absent) rootful host paths.
+static BOOL h_fm_createDir(id s, SEL c, NSString* path, BOOL inter, NSDictionary* attr, NSError** e) {
+    return ((BOOL(*)(id,SEL,NSString*,BOOL,NSDictionary*,NSError**))o_fm_createDir)
+        (s, c, sbh_map_path_w(path), inter, attr, e); }
+static BOOL h_fm_remove(id s, SEL c, NSString* path, NSError** e) {
+    return ((BOOL(*)(id,SEL,NSString*,NSError**))o_fm_remove)(s, c, sbh_map_path_w(path), e); }
+static BOOL h_fm_move(id s, SEL c, NSString* a, NSString* b2, NSError** e) {
+    return ((BOOL(*)(id,SEL,NSString*,NSString*,NSError**))o_fm_move)
+        (s, c, sbh_map_path_w(a), sbh_map_path_w(b2), e); }
+static BOOL h_fm_copy(id s, SEL c, NSString* a, NSString* b2, NSError** e) {
+    return ((BOOL(*)(id,SEL,NSString*,NSString*,NSError**))o_fm_copy)
+        (s, c, sbh_map_path(a), sbh_map_path_w(b2), e); }
+static BOOL h_fm_createFile(id s, SEL c, NSString* path, NSData* data, NSDictionary* attr) {
+    return ((BOOL(*)(id,SEL,NSString*,NSData*,NSDictionary*))o_fm_createFile)
+        (s, c, sbh_map_path_w(path), data, attr); }
+static BOOL h_fm_symlink(id s, SEL c, NSString* path, NSString* dest, NSError** e) {
+    return ((BOOL(*)(id,SEL,NSString*,NSString*,NSError**))o_fm_symlink)
+        (s, c, sbh_map_path_w(path), dest, e); }
+static NSString* h_fm_destsym(id s, SEL c, NSString* path, NSError** e) {
+    if (path && sbh_hidden(path.UTF8String)) return nil;
+    return ((NSString*(*)(id,SEL,NSString*,NSError**))o_fm_destsym)(s, c, sbh_map_path(path), e); }
+static id h_fm_enumerator(id s, SEL c, NSString* path) {
+    return ((id(*)(id,SEL,NSString*))o_fm_enumerator)(s, c, sbh_map_path(path)); }
+static NSArray* h_fm_subpaths(id s, SEL c, NSString* path) {
+    return ((NSArray*(*)(id,SEL,NSString*))o_fm_subpaths)(s, c, sbh_map_path(path)); }
+static BOOL h_fm_setattrs(id s, SEL c, NSDictionary* attr, NSString* path, NSError** e) {
+    return ((BOOL(*)(id,SEL,NSDictionary*,NSString*,NSError**))o_fm_setattrs)
+        (s, c, attr, sbh_map_path_w(path), e); }
 static IMP o_data_file, o_data_file_opt, o_dict_file, o_arr_file;
 static id sbh_call_orig4(IMP imp, id s, SEL c, NSString* p, NSInteger o, NSError** e) {
     return ((id(*)(id,SEL,NSString*,NSInteger,NSError**))imp)(s, c, sbh_map_path(p), o, e); }
 static id h_data_file(id s, SEL c, NSString* path) {
+    if (path && sbh_hidden(path.UTF8String)) return nil;
     return ((id(*)(id,SEL,NSString*))o_data_file)(s, c, sbh_map_path(path)); }
 static id h_data_file_opt(id s, SEL c, NSString* path, NSInteger opts, NSError** e) {
+    if (path && sbh_hidden(path.UTF8String)) { if (e) *e = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileNoSuchFileError userInfo:nil]; return nil; }
     return sbh_call_orig4(o_data_file_opt, s, c, path, opts, e); }
 static id h_dict_file(id s, SEL c, NSString* path) {
+    if (path && sbh_hidden(path.UTF8String)) return nil;
     return ((id(*)(id,SEL,NSString*))o_dict_file)(s, c, sbh_map_path(path)); }
 static id h_arr_file(id s, SEL c, NSString* path) {
+    if (path && sbh_hidden(path.UTF8String)) return nil;
     return ((id(*)(id,SEL,NSString*))o_arr_file)(s, c, sbh_map_path(path)); }
 
 static BOOL h_url_reachable(NSURL* self, SEL _cmd, NSError** err) {
@@ -3292,6 +3877,19 @@ static void sbh_bindfs_objc_init(void) {
     swizzleCls([NSData class],        "dataWithContentsOfFile:options:error:",   (IMP)h_data_file_opt, &o_data_file_opt);
     swizzleCls([NSDictionary class],  "dictionaryWithContentsOfFile:",           (IMP)h_dict_file,     &o_dict_file);
     swizzleCls([NSArray class],       "arrayWithContentsOfFile:",                (IMP)h_arr_file,      &o_arr_file);
+    swizzle(fm, "createDirectoryAtPath:withIntermediateDirectories:attributes:error:", (IMP)h_fm_createDir, &o_fm_createDir);
+    if (fmReal != fm) swizzle(fmReal, "createDirectoryAtPath:withIntermediateDirectories:attributes:error:", (IMP)h_fm_createDir, NULL);
+    swizzle(fm, "removeItemAtPath:error:",        (IMP)h_fm_remove,      &o_fm_remove);
+    if (fmReal != fm) swizzle(fmReal, "removeItemAtPath:error:", (IMP)h_fm_remove, NULL);
+    swizzle(fm, "moveItemAtPath:toPath:error:",   (IMP)h_fm_move,        &o_fm_move);
+    swizzle(fm, "copyItemAtPath:toPath:error:",   (IMP)h_fm_copy,        &o_fm_copy);
+    swizzle(fm, "createFileAtPath:contents:attributes:", (IMP)h_fm_createFile, &o_fm_createFile);
+    if (fmReal != fm) swizzle(fmReal, "createFileAtPath:contents:attributes:", (IMP)h_fm_createFile, NULL);
+    swizzle(fm, "createSymbolicLinkAtPath:withDestinationPath:error:", (IMP)h_fm_symlink, &o_fm_symlink);
+    swizzle(fm, "destinationOfSymbolicLinkAtPath:error:", (IMP)h_fm_destsym, &o_fm_destsym);
+    swizzle(fm, "enumeratorAtPath:",              (IMP)h_fm_enumerator,  &o_fm_enumerator);
+    swizzle(fm, "subpathsAtPath:",                (IMP)h_fm_subpaths,    &o_fm_subpaths);
+    swizzle(fm, "setAttributes:ofItemAtPath:error:", (IMP)h_fm_setattrs, &o_fm_setattrs);
     swizzle([NSURL class], "checkResourceIsReachableAndReturnError:", (IMP)h_url_reachable, NULL);
     CLOG("[fx] objc bindfs installed");
 }

@@ -33,6 +33,23 @@
 
 #define GUI_LOG(...) SBHGuestLogf(__VA_ARGS__)
 
+#include <setjmp.h>
+static jmp_buf        g_guestExitJmp;
+static volatile int   g_guestExitArmed = 0;
+static volatile int   g_guestExitCode = 0;
+
+// Called from the global exit/_exit/abort hooks. While a guest's launch callbacks run,
+// a guest exit must unwind back to the driver instead of terminating SBHost; otherwise an
+// in-process guest (Sileo) that calls exit() would take the whole host down with it.
+int SBHGuestUIHandleExit(int code) {
+    if (!g_guestExitArmed) return 0;
+    g_guestExitArmed = 0;
+    g_guestExitCode = code;
+    GUI_LOG("driver: guest exit(%d) trapped", code);
+    longjmp(g_guestExitJmp, 1);
+    return 1;
+}
+
 // ---------------------------------------------------------------------------------------------
 // State
 // ---------------------------------------------------------------------------------------------
@@ -729,10 +746,36 @@ int SBHGuestUIDriverStart(NSBundle *appBundle, NSString *appName) {
                 (unsigned long)app.windows.count,
                 class_getName([app class]), scene ? class_getName([scene class]) : "-");
 
+        // Pre-launch wedge watch: if a guest delegate blocks inside its launch callbacks we
+        // never reach the post-launch SBHOST_THREAD_DUMP scheduler, so arm one here too.
+        if (getenv("SBHOST_THREAD_DUMP")) {
+            extern void dump_threads_pc(void);
+            double hw[] = {10, 18, 26, 36};
+            for (unsigned hi = 0; hi < sizeof(hw) / sizeof(hw[0]); hi++) {
+                double t = hw[hi];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(t * NSEC_PER_SEC)),
+                               dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                    GUI_LOG("thread-dump(pre-launch) t=%.0f", t);
+                    dump_threads_pc();
+                });
+            }
+        }
+
         Class delegateClass = SBHFindGuestDelegateClass(appBundle);
         if (!delegateClass) {
             GUI_LOG("driver: no UIApplicationDelegate found in the guest image");
             return -1;
+        }
+        // Repair the exec-bridge hooks on the guest image before any of its code runs.
+        // Scene-driven guests (NewTerm) got this in the willConnect path; legacy app-delegate
+        // guests (Sileo) never did, so their dispatch_source_create/waitpid/exit stayed native.
+        {
+            extern void SBHExecBridgeRebindGuestImage(void *anyAddrInGuest);
+            extern void SBHExecBridgeRebindAllNow(void);
+            extern void SBHExecBridgeInstallCrashHandlers(void);
+            SBHExecBridgeRebindGuestImage((__bridge void *)delegateClass);
+            SBHExecBridgeRebindAllNow();
+            SBHExecBridgeInstallCrashHandlers();
         }
 
         id delegate = [[delegateClass alloc] init];
@@ -877,6 +920,9 @@ int SBHGuestUIDriverStart(NSBundle *appBundle, NSString *appName) {
         SBHInstallGuestSafetyHooks();
 
         // UIKit's launch order.
+        int exitJumped = setjmp(g_guestExitJmp);
+        if (exitJumped == 0) {
+        g_guestExitArmed = 1;
         @try {
             if ([delegate respondsToSelector:@selector(application:willFinishLaunchingWithOptions:)]) {
                 [delegate application:app willFinishLaunchingWithOptions:@{}];
@@ -902,6 +948,10 @@ int SBHGuestUIDriverStart(NSBundle *appBundle, NSString *appName) {
             }
         } @catch (NSException *e) {
             GUI_LOG("driver: launch callback threw %s", e.reason.UTF8String);
+        }
+        g_guestExitArmed = 0;
+        } else {
+            GUI_LOG("driver: guest exit(%d) during launch trapped; host kept alive", g_guestExitCode);
         }
 
         SBHInstallSpawnHook();
