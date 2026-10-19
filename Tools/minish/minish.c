@@ -904,7 +904,34 @@ int minish_main(int argc, char **argv) {
     // interactive-ish: read stdin lines (not used by maintainer scripts)
     char line[8192];
     for (;;) {
-        if (loginShell) { fputs("$ ", stdout); fflush(stdout); }
+        if (loginShell) {
+            // The in-process "PTY" is a socketpair without tty line discipline, so the
+            // shell itself echoes typed bytes, handles CR as the line end, and supports
+            // backspace. Bytes are read/written directly (not via stdio) so the bridge's
+            // fd0/1/2 emulation sees them.
+            size_t len = 0;
+            fputs("\r$ ", stdout); fflush(stdout);
+            for (;;) {
+                char c = 0;
+                ssize_t n = read(STDIN_FILENO, &c, 1);
+                if (n <= 0) { if (len == 0) return g_status; break; }
+                if (c == '\r' || c == '\n') { write(STDOUT_FILENO, "\r\n", 2); break; }
+                if (c == 0x7f || c == 0x08) {
+                    if (len > 0) { len--; write(STDOUT_FILENO, "\b \b", 3); }
+                    continue;
+                }
+                if (len < sizeof(line) - 2) {
+                    line[len++] = c;
+                    write(STDOUT_FILENO, &c, 1);
+                }
+            }
+            if (len == 0) continue;
+            line[len] = '\n';
+            line[len + 1] = '\0';
+            runlist(line, 0, 1);
+            fflush(stdout);
+            continue;
+        }
         if (!fgets(line, sizeof(line), stdin)) break;
         runlist(line, 0, 1);
         fflush(stdout);

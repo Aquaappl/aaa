@@ -169,6 +169,10 @@ static int  (*o_posix_spawnp)(pid_t *, const char *, const posix_spawn_file_acti
                               const posix_spawnattr_t *, char *const[], char *const[]);
 static int  (*o_openpty)(int *, int *, char *, struct termios *, struct winsize *);
 static int  (*o_close)(int);
+static ssize_t (*o_read)(int, void *, size_t);
+static ssize_t (*o_write)(int, const void *, size_t);
+static ssize_t (*o_read_nocancel)(int, void *, size_t);
+static ssize_t (*o_write_nocancel)(int, const void *, size_t);
 static dispatch_source_t (*o_dispatch_source_create)(dispatch_source_type_t, uintptr_t,
                                                        unsigned long, dispatch_queue_t);
 static pid_t (*o_waitpid)(pid_t, int *, int);
@@ -711,6 +715,114 @@ static int h_close(int fd) {
     return result;
 }
 
+// ------------------------------------------------------------------------------------------
+// Fake-PTY line discipline. A socketpair has no tty semantics: CR is not a line terminator,
+// typed input is not echoed, and LF is not translated to CRLF. The in-process shell shares
+// the process fd table (fd0/1/2 were dup2'ed onto the slave), so emulate the missing
+// discipline at the read/write boundary:
+//   read(0):  '\r' -> '\n' (so line-based readers see a line end), then echo the received
+//             bytes back through the slave so they appear in NewTerm's display.
+//   write(1/2): '\n' -> "\r\n" (ONLCR) so the terminal cursor returns to column 0.
+// Raw syscall helper for entry-patched wrappers (Darwin: carry set => x0 = errno).
+static ssize_t eb_syscall(long num, long a0, long a1, long a2) {
+    register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    register long x2 __asm__("x2") = a2;
+    register long x16 __asm__("x16") = num;
+    long carry = 0;
+    __asm__ volatile("svc #0x80\n\tcset %w0, cs"
+                     : "+r"(x0), "=r"(carry)
+                     : "r"(x1), "r"(x2), "r"(x16)
+                     : "memory", "cc");
+    if (carry) { extern int *__error(void); *__error() = (int)x0; return -1; }
+    return (ssize_t)x0;
+}
+
+static ssize_t h_read_nocancel(int fd, void *buf, size_t nbyte) {
+    ssize_t got = eb_syscall(3 /* SYS_read */, fd, (long)buf, (long)nbyte);
+    if (got <= 0 || fd != 0) return got;
+    if (!atomic_load_explicit(&g_fakePtySessionActive, memory_order_relaxed)) return got;
+    char *bytes = (char *)buf;
+    for (ssize_t i = 0; i < got; i++) if (bytes[i] == '\r') bytes[i] = '\n';
+    int slave = atomic_load_explicit(&g_fakePtySlave, memory_order_relaxed);
+    if (slave >= 0) {
+        char *echo = (char *)malloc((size_t)got * 2 + 2);
+        if (echo) {
+            size_t k = 0;
+            for (ssize_t i = 0; i < got; i++) {
+                if (bytes[i] == '\n' && (i == 0 || bytes[i - 1] != '\r')) echo[k++] = '\r';
+                echo[k++] = bytes[i];
+            }
+            eb_syscall(4 /* SYS_write */, slave, (long)echo, (long)k);
+            free(echo);
+        }
+    }
+    return got;
+}
+
+static ssize_t h_write_nocancel(int fd, const void *buf, size_t nbyte) {
+    if ((fd == 1 || fd == 2) && buf && nbyte > 0 &&
+        atomic_load_explicit(&g_fakePtySessionActive, memory_order_relaxed)) {
+        const char *in = (const char *)buf;
+        char *out = (char *)malloc(nbyte * 2 + 2);
+        if (out) {
+            size_t k = 0;
+            for (size_t i = 0; i < nbyte; i++) {
+                if (in[i] == '\n' && (i == 0 || in[i - 1] != '\r')) out[k++] = '\r';
+                out[k++] = in[i];
+            }
+            ssize_t written = eb_syscall(4 /* SYS_write */, fd, (long)out, (long)k);
+            free(out);
+            return written < 0 ? written : (ssize_t)nbyte;
+        }
+    }
+    return eb_syscall(4 /* SYS_write */, fd, (long)buf, (long)nbyte);
+}
+
+static ssize_t h_read(int fd, void *buf, size_t nbyte) {
+    ssize_t got = o_read ? o_read(fd, buf, nbyte) : read(fd, buf, nbyte);
+    if (got <= 0 || fd != 0) return got;
+    if (!atomic_load_explicit(&g_fakePtySessionActive, memory_order_relaxed)) return got;
+    char *bytes = (char *)buf;
+    for (ssize_t i = 0; i < got; i++) if (bytes[i] == '\r') bytes[i] = '\n';
+    int slave = atomic_load_explicit(&g_fakePtySlave, memory_order_relaxed);
+    if (slave >= 0) {
+        // Echo with the same ONLCR translation the terminal expects.
+        char *echo = (char *)malloc((size_t)got * 2 + 2);
+        if (echo) {
+            size_t k = 0;
+            for (ssize_t i = 0; i < got; i++) {
+                if (bytes[i] == '\n' && (i == 0 || bytes[i - 1] != '\r')) echo[k++] = '\r';
+                echo[k++] = bytes[i];
+            }
+            ssize_t ign = o_write ? o_write(slave, echo, k) : write(slave, echo, k);
+            (void)ign;
+            free(echo);
+        }
+    }
+    return got;
+}
+
+static ssize_t h_write(int fd, const void *buf, size_t nbyte) {
+    if ((fd == 1 || fd == 2) &&
+        atomic_load_explicit(&g_fakePtySessionActive, memory_order_relaxed) &&
+        buf && nbyte > 0) {
+        const char *in = (const char *)buf;
+        char *out = (char *)malloc(nbyte * 2 + 2);
+        if (out) {
+            size_t k = 0;
+            for (size_t i = 0; i < nbyte; i++) {
+                if (in[i] == '\n' && (i == 0 || in[i - 1] != '\r')) out[k++] = '\r';
+                out[k++] = in[i];
+            }
+            ssize_t written = o_write ? o_write(fd, out, k) : write(fd, out, k);
+            free(out);
+            return written < 0 ? written : (ssize_t)nbyte;   // report the caller's byte count
+        }
+    }
+    return o_write ? o_write(fd, buf, nbyte) : write(fd, buf, nbyte);
+}
+
 static EBProc *findProc(pid_t pid);
 
 // Real posix_spawn applies the file actions before returning. Our in-process
@@ -1091,6 +1203,10 @@ static void onceInit(void) {
     o_posix_spawnp = (void *)dlsym(RTLD_DEFAULT, "posix_spawnp");
     o_openpty      = (void *)dlsym(RTLD_DEFAULT, "openpty");
     o_close        = (void *)dlsym(RTLD_DEFAULT, "close");
+    o_read         = (void *)dlsym(RTLD_DEFAULT, "read");
+    o_write        = (void *)dlsym(RTLD_DEFAULT, "write");
+    o_read_nocancel  = (void *)dlsym(RTLD_DEFAULT, "__read_nocancel");
+    o_write_nocancel = (void *)dlsym(RTLD_DEFAULT, "__write_nocancel");
     o_dispatch_source_create = (void *)dlsym(RTLD_DEFAULT, "dispatch_source_create");
     o_waitpid      = (void *)dlsym(RTLD_DEFAULT, "waitpid");
     o_wait         = (void *)dlsym(RTLD_DEFAULT, "wait");
@@ -1110,12 +1226,20 @@ static void onceInit(void) {
 
     EBLOG(@"spawn symbols: posix_spawn=%p posix_spawnp=%p openpty=%p close=%p addchdir_np=%p",
           o_posix_spawn, o_posix_spawnp, o_openpty, o_close, faChdir);
+    EBLOG(@"io symbols: read=%p write=%p read_nocancel=%p write_nocancel=%p",
+          o_read, o_write, o_read_nocancel, o_write_nocancel);
 
     litehook_rebind_symbol(NULL, (void *)posix_spawn, (void *)h_posix_spawn, NULL);
     if (o_posix_spawnp && (void *)o_posix_spawnp != (void *)posix_spawn)
         litehook_rebind_symbol(NULL, (void *)o_posix_spawnp, (void *)h_posix_spawnp, NULL);
     if (o_openpty) litehook_rebind_symbol(NULL, (void *)o_openpty, (void *)h_openpty, NULL);
     if (o_close) litehook_rebind_symbol(NULL, (void *)o_close, (void *)h_close, NULL);
+    if (o_read)  litehook_rebind_symbol(NULL, (void *)o_read,  (void *)h_read,  NULL);
+    if (o_write) litehook_rebind_symbol(NULL, (void *)o_write, (void *)h_write, NULL);
+    if (o_read_nocancel && o_read_nocancel != o_read)
+        litehook_rebind_symbol(NULL, (void *)o_read_nocancel, (void *)h_read, NULL);
+    if (o_write_nocancel && o_write_nocancel != o_write)
+        litehook_rebind_symbol(NULL, (void *)o_write_nocancel, (void *)h_write, NULL);
     litehook_rebind_symbol(NULL, (void *)waitpid, (void *)h_waitpid, NULL);
     if (o_kill) litehook_rebind_symbol(NULL, (void *)o_kill, (void *)h_kill, NULL);
     if (o_dispatch_source_create)
@@ -1236,6 +1360,12 @@ void SBHExecBridgeRebindGuestImage(void *anyAddrInGuest) {
         litehook_rebind_symbol((const mach_header_u *)mh, (void *)o_openpty, (void *)h_openpty, NULL);
     litehook_rebind_symbol((const mach_header_u *)mh, (void *)waitpid, (void *)h_waitpid, NULL);
     if (o_kill) litehook_rebind_symbol((const mach_header_u *)mh, (void *)o_kill, (void *)h_kill, NULL);
+    if (o_read)  litehook_rebind_symbol((const mach_header_u *)mh, (void *)o_read,  (void *)h_read,  NULL);
+    if (o_write) litehook_rebind_symbol((const mach_header_u *)mh, (void *)o_write, (void *)h_write, NULL);
+    if (o_read_nocancel && o_read_nocancel != o_read)
+        litehook_rebind_symbol((const mach_header_u *)mh, (void *)o_read_nocancel, (void *)h_read, NULL);
+    if (o_write_nocancel && o_write_nocancel != o_write)
+        litehook_rebind_symbol((const mach_header_u *)mh, (void *)o_write_nocancel, (void *)h_write, NULL);
     if (o_dispatch_source_create)
         litehook_rebind_symbol((const mach_header_u *)mh, (void *)o_dispatch_source_create,
                                (void *)h_dispatch_source_create, NULL);
@@ -1502,6 +1632,15 @@ int SBHExecBridgeActiveCount(void) {
 
 int SBHExecBridgePTYActive(void) {
     return atomic_load_explicit(&g_fakePtyMaster, memory_order_relaxed) >= 0;
+}
+
+// Test hook: write bytes into the fake PTY master (simulates NewTerm's keyboard write).
+int SBHExecBridgeRawPtyWrite(const char *bytes) {
+    int master = atomic_load_explicit(&g_fakePtyMaster, memory_order_relaxed);
+    if (master < 0 || !bytes) return -1;
+    ssize_t n = write(master, bytes, strlen(bytes));
+    EBLOG(@"raw pty write fd=%d bytes=%zd errno=%d", master, n, errno);
+    return (int)n;
 }
 
 int SBHExecBridgeRunSync(const char *path, char *const argv[], char *const envp[]) {

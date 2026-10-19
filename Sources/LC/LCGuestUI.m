@@ -88,7 +88,8 @@ static void SBHInstallGuestAppDelegateSettingsHook(Class delegateClass);
 static void SBHInstallGuestToolbarHooks(void);
 static void SBHInstallGuestHomeGestures(UIWindow *window);
 static UIView *SBHFindGuestTerminalKeyInput(UIView *view, NSUInteger depth);
-static void SBHInstallGuestActivationHooks(void);
+static void SBHInstallGuestActivationHooks(UIWindowScene *scene);
+static void SBHInstallKeyboardNotificationLogging(void);
 static void SBHInstallGuestTransitionHooks(void);
 static void SBHStartMainQueueWatch(void);
 static void SBHScheduleGuestUIProbe(void);
@@ -104,6 +105,41 @@ extern BOOL g_sbhSuppressMakeKey;
 static void SBHGuestUIReturnHome(void);   // fwd
 static void SBHScheduleAutoSequence(void); // fwd
 static void SBHInstallWindowsOrderHook(void); // fwd
+static void SBHGuestKeyboardPrepare(void);
+static void SBHGuestKeyboardToggle(void);
+static void SBHGuestKeyboardHide(void);
+static BOOL g_kbdShift, g_kbdCtrl;
+
+// Host-built on-screen keyboard for the in-process guest. The system keyboard is unreachable
+// in this host (the scene has no UIKeyboardSceneDelegate — FB never set one up), so keys are
+// injected into NewTerm's own UIKeyInput via -insertText:/ -deleteBackward.
+@interface SBHKeyboardTarget : NSObject @end
+@implementation SBHKeyboardTarget
++ (void)keyTapped:(UIButton *)button {
+    NSString *key = button.titleLabel.text ?: @"";
+    UIView *input = SBHFindGuestTerminalKeyInput(g_guestWindow, 0);
+    if (!input) { GUI_LOG("guest keyboard: TerminalKeyInput not found"); return; }
+    if ([key isEqualToString:@"Hide"]) { SBHGuestKeyboardHide(); return; }
+    if ([key isEqualToString:@"⇧"]) { g_kbdShift = !g_kbdShift; button.backgroundColor = g_kbdShift ? [UIColor colorWithWhite:0.55 alpha:1] : [UIColor colorWithWhite:0.3 alpha:1]; return; }
+    if ([key isEqualToString:@"Ctrl"]) { g_kbdCtrl = !g_kbdCtrl; button.backgroundColor = g_kbdCtrl ? [UIColor colorWithWhite:0.55 alpha:1] : [UIColor colorWithWhite:0.3 alpha:1]; return; }
+    NSString *send = key;
+    if ([key isEqualToString:@"Space"]) send = @" ";
+    else if ([key isEqualToString:@"⏎"]) send = @"\r";
+    else if ([key isEqualToString:@"Tab"]) send = @"\t";
+    else if ([key isEqualToString:@"⌫"]) {
+        ((void (*)(id, SEL))objc_msgSend)(input, @selector(deleteBackward));
+        return;
+    }
+    if (g_kbdShift && send.length == 1) { send = send.uppercaseString; g_kbdShift = NO; }
+    if (g_kbdCtrl && send.length == 1) {
+        unichar c = [send characterAtIndex:0];
+        unichar ctrl = c & 0x1f;
+        send = [NSString stringWithCharacters:&ctrl length:1];
+        g_kbdCtrl = NO;
+    }
+    ((void (*)(id, SEL, id))objc_msgSend)(input, @selector(insertText:), send);
+}
+@end
 
 @interface SBHHomeBarTarget : NSObject
 @end
@@ -168,6 +204,7 @@ void SBHGuestUIInstallHomeBar(UIWindowScene *scene) {
     if (g_overlayWindow) g_overlayWindow.hidden = NO;
     SBHPreparePlaceholderWindow();
     SBHPrepareSwitcherWindow();
+    SBHGuestKeyboardPrepare();
 }
 
 // Windows created long after launch never render in this host, so the launch placeholder and the
@@ -227,6 +264,63 @@ static void SBHPrepareSwitcherWindow(void) {
     g_switcherWindow = w;
     g_switcherContent = vc.view;
     GUI_LOG("switcher: window prepared");
+}
+
+// Host keyboard window: prepared early (windows created after launch may not render in this
+// host), shown/hidden by the NewTerm key toolbar tap.
+static UIWindow *g_kbdWindow;
+static void SBHGuestKeyboardPrepare(void) {
+    if (g_kbdWindow) return;
+    CGSize screen = [UIScreen mainScreen].bounds.size;
+    CGFloat height = 216.0;
+    UIWindow *w = [[UIWindow alloc] init];
+    w.frame = CGRectMake(0, screen.height - height, screen.width, height);
+    if (g_hostScene) w.windowScene = g_hostScene;
+    w.windowLevel = UIWindowLevelAlert + 30;
+    w.backgroundColor = [UIColor colorWithWhite:0.10 alpha:0.97];
+    UIViewController *vc = [UIViewController new];
+    vc.view = [[UIView alloc] initWithFrame:w.bounds];
+    vc.view.backgroundColor = [UIColor colorWithWhite:0.10 alpha:0.97];
+    w.rootViewController = vc;
+    NSArray<NSArray<NSString *> *> *rows = @[
+        @[@"q", @"w", @"e", @"r", @"t", @"y", @"u", @"i", @"o", @"p"],
+        @[@"a", @"s", @"d", @"f", @"g", @"h", @"j", @"k", @"l"],
+        @[@"⇧", @"z", @"x", @"c", @"v", @"b", @"n", @"m", @"⌫"],
+        @[@"Ctrl", @"Tab", @"Space", @"⏎", @"Hide"],
+    ];
+    CGFloat y = 8.0;
+    for (NSArray<NSString *> *row in rows) {
+        CGFloat gap = 6.0;
+        CGFloat kw = (screen.width - gap * (row.count + 1)) / row.count;
+        CGFloat x = gap;
+        for (NSString *title in row) {
+            UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+            b.frame = CGRectMake(x, y, kw, 44.0);
+            [b setTitle:title forState:UIControlStateNormal];
+            [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+            b.titleLabel.font = [UIFont systemFontOfSize:18.0];
+            b.backgroundColor = [UIColor colorWithWhite:0.3 alpha:1.0];
+            b.layer.cornerRadius = 6.0;
+            [b addTarget:[SBHKeyboardTarget class] action:@selector(keyTapped:)
+                forControlEvents:UIControlEventTouchUpInside];
+            [vc.view addSubview:b];
+            x += kw + gap;
+        }
+        y += 52.0;
+    }
+    w.hidden = YES;
+    g_kbdWindow = w;
+    GUI_LOG("guest keyboard: window prepared");
+}
+
+static void SBHGuestKeyboardToggle(void) {
+    SBHGuestKeyboardPrepare();
+    g_kbdWindow.hidden = !g_kbdWindow.hidden;
+    GUI_LOG("guest keyboard %s", g_kbdWindow.hidden ? "hidden" : "shown");
+}
+
+static void SBHGuestKeyboardHide(void) {
+    if (g_kbdWindow) g_kbdWindow.hidden = YES;
 }
 
 static void SBHInstallOverlay(UIWindowScene *scene) {
@@ -372,6 +466,7 @@ static void SBHAnimateGuestIn(UIWindowScene *scene, UIView *iconView) {
         GUI_LOG("anim: open done frame=%.0f,%.0f,%.0f,%.0f", g.frame.origin.x, g.frame.origin.y, g.frame.size.width, g.frame.size.height);
     }];
     g_guestVisible = YES;
+    g_guestBackgrounded = NO;
 }
 
 void SBHGuestUIShow(UIWindowScene *scene) {
@@ -385,6 +480,7 @@ static void SBHGuestUIReturnHome(void) {
     g_guestVisible = NO;
     g_guestBackgrounded = YES;
     [g endEditing:YES];
+    SBHGuestKeyboardHide();
     if (g_homeWindow) {
         g_homeWindow.hidden = NO;
         [g_homeWindow makeKeyAndVisible];
@@ -508,17 +604,19 @@ int SBHGuestUIDriverStart(NSBundle *appBundle, NSString *appName) {
         if (!getenv("SBHOST_UI_BASELINE")) {
             SBHInstallGuestSceneActivationHook();
             SBHInstallGuestTransitionHooks();
-            SBHInstallGuestActivationHooks();
         }
+        if (getenv("SBHOST_KEYBOARD_DEBUG")) SBHInstallKeyboardNotificationLogging();
         UIApplication *app = [UIApplication sharedApplication];
         UIWindowScene *scene = nil;
         for (UIScene *s in app.connectedScenes) {
             if ([s isKindOfClass:[UIWindowScene class]]) { scene = (UIWindowScene *)s; break; }
         }
         g_hostScene = scene;
-        GUI_LOG("driver: start app=%s bundle=%s scene=%p windows=%lu",
+        if (!getenv("SBHOST_UI_BASELINE")) SBHInstallGuestActivationHooks(scene);
+        GUI_LOG("driver: start app=%s bundle=%s scene=%p windows=%lu appClass=%s sceneClass=%s",
                 appName.UTF8String ?: "-", appBundle.bundlePath.UTF8String ?: "-", scene,
-                (unsigned long)app.windows.count);
+                (unsigned long)app.windows.count,
+                class_getName([app class]), scene ? class_getName([scene class]) : "-");
 
         Class delegateClass = SBHFindGuestDelegateClass(appBundle);
         if (!delegateClass) {
@@ -1149,34 +1247,59 @@ static IMP o_guestAppState;
 static IMP o_guestSceneActivationState;
 
 static NSInteger h_guestAppState(UIApplication *self, SEL _cmd) {
-    if (g_guestSceneDelegate && g_guestVisible) return UIApplicationStateActive;
+    if (g_guestWindow && g_guestVisible) return UIApplicationStateActive;
     return o_guestAppState ? ((NSInteger (*)(id, SEL))o_guestAppState)(self, _cmd)
                            : UIApplicationStateInactive;
 }
 
 static NSInteger h_guestSceneActivationState(UIScene *self, SEL _cmd) {
-    if (g_guestSceneDelegate && g_guestVisible && self == g_hostScene)
+    if (g_guestWindow && g_guestVisible && self == g_hostScene)
         return UISceneActivationStateForegroundActive;
     return o_guestSceneActivationState
         ? ((NSInteger (*)(id, SEL))o_guestSceneActivationState)(self, _cmd)
         : UISceneActivationStateUnattached;
 }
 
-static void SBHInstallGuestActivationHooks(void) {
+static void SBHInstallGuestActivationHooks(UIWindowScene *scene) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        Method appState = class_getInstanceMethod(UIApplication.class, @selector(applicationState));
+        // iOS 27's sharedApplication/scene may be Swift subclasses that override these
+        // methods; swizzle on the ACTUAL class or the replacement never runs.
+        Class appClass = [[UIApplication sharedApplication] class];
+        Method appState = class_getInstanceMethod(appClass, @selector(applicationState));
         if (appState) {
             o_guestAppState = method_getImplementation(appState);
             method_setImplementation(appState, (IMP)h_guestAppState);
         }
-        Method sceneState = class_getInstanceMethod(UIScene.class, @selector(activationState));
+        Class sceneClass = scene ? [scene class] : [UIScene class];
+        Method sceneState = class_getInstanceMethod(sceneClass, @selector(activationState));
         if (sceneState) {
             o_guestSceneActivationState = method_getImplementation(sceneState);
             method_setImplementation(sceneState, (IMP)h_guestSceneActivationState);
         }
-        GUI_LOG("guest activation hooks installed appState=%d sceneState=%d",
-                appState != NULL, sceneState != NULL);
+        GUI_LOG("guest activation hooks installed appClass=%s(%d) sceneClass=%s(%d)",
+                class_getName(appClass), appState != NULL,
+                class_getName(sceneClass), sceneState != NULL);
+    });
+}
+
+static void SBHInstallKeyboardNotificationLogging(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSArray<NSNotificationName> *names = @[UIKeyboardWillShowNotification,
+                                               UIKeyboardDidShowNotification,
+                                               UIKeyboardWillHideNotification,
+                                               UIKeyboardDidHideNotification,
+                                               UIKeyboardDidChangeFrameNotification];
+        for (NSNotificationName name in names) {
+            [[NSNotificationCenter defaultCenter] addObserverForName:name object:nil
+                                                              queue:NSOperationQueue.mainQueue
+                                                         usingBlock:^(NSNotification *note) {
+                GUI_LOG("keyboard-notify %s userInfoKeys=%s", note.name.UTF8String,
+                        [[note.userInfo.allKeys componentsJoinedByString:@","] UTF8String]);
+            }];
+        }
+        GUI_LOG("keyboard-notify observers installed");
     });
 }
 
@@ -1405,11 +1528,59 @@ static void SBHScheduleGuestUIProbe(void) {
             SEL selector = NSSelectorFromString(@"openSettings");
             if ([root respondsToSelector:selector])
                 ((void (*)(id, SEL))objc_msgSend)(root, selector);
+        } else if ([action isEqualToString:@"kbd"]) {
+            SBHGuestKeyboardToggle();
+        } else if ([action isEqualToString:@"type"]) {
+            UIView *input = SBHFindGuestTerminalKeyInput(g_guestWindow, 0);
+            [input becomeFirstResponder];
+            ((void (*)(id, SEL, id))objc_msgSend)(input, @selector(insertText:), @"echo shell-ok\r");
+            GUI_LOG("ui-probe type sent echo shell-ok");
+        } else if ([action isEqualToString:@"raw"]) {
+            extern int SBHExecBridgeRawPtyWrite(const char *bytes);
+            int wrote = SBHExecBridgeRawPtyWrite("echo raw-ok\r");
+            GUI_LOG("ui-probe raw pty write=%d", wrote);
         } else if ([action isEqualToString:@"keyboard"]) {
             UIView *input = SBHFindGuestTerminalKeyInput(g_guestWindow, 0);
             BOOL result = [input becomeFirstResponder];
             GUI_LOG("ui-probe keyboard input=%s accepted=%d first=%d",
                     input ? class_getName(input.class) : "nil", result, input.isFirstResponder);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                [input reloadInputViews];
+                UIApplication *app = [UIApplication sharedApplication];
+                NSMutableString *winList = [NSMutableString string];
+                for (UIWindow *w in app.windows) {
+                    [winList appendFormat:@" %@@%.0f%@", NSStringFromClass(w.class), (double)w.windowLevel,
+                        w.isKeyWindow ? @"(key)" : @""];
+                }
+                GUI_LOG("keyboard-diag appState=%ld sceneState=%ld guestVis=%d sceneDel=%d keyWindow=%s windows:%@",
+                        (long)app.applicationState,
+                        (long)(g_hostScene ? g_hostScene.activationState : -1),
+                        (int)g_guestVisible, g_guestSceneDelegate != nil,
+                        app.keyWindow ? class_getName(app.keyWindow.class) : "nil", winList);
+                Class impl = NSClassFromString(@"UIKeyboardImpl");
+                GUI_LOG("keyboard-diag UIKeyboardImpl class=%p alt=%p", impl,
+                        NSClassFromString(@"_UIKeyboardImpl"));
+                id kbd = nil;
+                if ([g_hostScene respondsToSelector:NSSelectorFromString(@"_keyboardSceneDelegate")])
+                    kbd = ((id (*)(id, SEL))objc_msgSend)(g_hostScene, NSSelectorFromString(@"_keyboardSceneDelegate"));
+                GUI_LOG("keyboard-diag sceneKeyboardDelegate=%s inputWindow=%s",
+                        kbd ? class_getName([kbd class]) : "nil",
+                        input.window ? class_getName(input.window.class) : "nil");
+                id active = impl ? ((id (*)(id, SEL))objc_msgSend)(impl, NSSelectorFromString(@"activeInstance")) : nil;
+                if (active) {
+                    BOOL visible = NO;
+                    if ([active respondsToSelector:NSSelectorFromString(@"isVisible")])
+                        visible = ((BOOL (*)(id, SEL))objc_msgSend)(active, NSSelectorFromString(@"isVisible"));
+                    BOOL onScreen = NO;
+                    if ([active respondsToSelector:NSSelectorFromString(@"isOnScreen")])
+                        onScreen = ((BOOL (*)(id, SEL))objc_msgSend)(active, NSSelectorFromString(@"isOnScreen"));
+                    GUI_LOG("keyboard-diag UIKeyboardImpl=%p isVisible=%d isOnScreen=%d", active, visible, onScreen);
+                } else {
+                    GUI_LOG("keyboard-diag UIKeyboardImpl activeInstance unavailable");
+                }
+                [input becomeFirstResponder];
+            });
         }
         GUI_LOG("ui-probe action=%s return", action.UTF8String);
     });
@@ -1443,9 +1614,11 @@ static void SBHInstallWindowsOrderHook(void) {
     }
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        Method m = class_getInstanceMethod([UIApplication class], @selector(windows));
+        // Same Swift-subclass caveat as applicationState: swizzle the live class.
+        Class appClass = [[UIApplication sharedApplication] class];
+        Method m = class_getInstanceMethod(appClass, @selector(windows));
         if (m) { o_app_windows = method_getImplementation(m); method_setImplementation(m, (IMP)h_app_windows); }
-        GUI_LOG("windows-hook: installed=%d", m != NULL);
+        GUI_LOG("windows-hook: installed=%d on %s", m != NULL, class_getName(appClass));
     });
 }
 
@@ -1493,18 +1666,22 @@ static void h_sendEvent(UIApplication *self, SEL _cmd, UIEvent *event) {
                                   [hitClass containsString:@"Terminal"] ||
                                   [hitClass containsString:@"HostingScrollView"];
             BOOL keyboardButton = g_guestSceneDelegate && point.y < 90.0 &&
-                                  point.x > g_guestWindow.bounds.size.width * 0.58 &&
-                                  point.x < g_guestWindow.bounds.size.width * 0.65;
-            if (!terminalCanvas && !keyboardButton) continue;
+                                  point.x > g_guestWindow.bounds.size.width * 0.70 &&
+                                  point.x < g_guestWindow.bounds.size.width * 0.78;
+            if (keyboardButton) {
+                // Toggle the host keyboard instead of relying on the system one (no
+                // UIKeyboardSceneDelegate exists for this scene).
+                SBHGuestKeyboardToggle();
+                continue;
+            }
+            if (!terminalCanvas) continue;
             UIView *input = SBHFindGuestTerminalKeyInput(g_guestWindow, 0);
             if (input) {
                 BOOL became = [input becomeFirstResponder];
-                GUI_LOG("terminal keyboard focus source=%s input=%s result=%d firstResponder=%d",
-                        keyboardButton ? "toolbar-key" : "canvas", class_getName(input.class),
-                        became, input.isFirstResponder);
+                GUI_LOG("terminal keyboard focus source=canvas input=%s result=%d firstResponder=%d",
+                        class_getName(input.class), became, input.isFirstResponder);
             } else if (getenv("SBHOST_TOUCH_DEBUG")) {
-                GUI_LOG("terminal keyboard focus requested source=%s but TerminalKeyInput not found",
-                        keyboardButton ? "toolbar-key" : "canvas");
+                GUI_LOG("terminal keyboard focus requested but TerminalKeyInput not found");
             }
         }
     }
