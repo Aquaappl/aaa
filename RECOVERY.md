@@ -257,3 +257,45 @@ Root cause chain:
 Next step: attach lldb at the trampoline and single-step into busybox `_start` to see whether the
 svc exception port fires (the EXC_MASK_SOFTWARE port is installed on the process, and the Mach
 reply path was verified to work in isolation).
+
+## Session 70 — P0 findings: guest display/input backend re-design (base HEAD 47a5f5e)
+
+Four measurements were taken before starting the Apex promotion work. Code changes: probes only
+(`SBHOST_UI_PROBE=hostfield|scenediag`, probe scheduling from the home bar, no behaviour change).
+
+1. **System keyboard is dead in the HOST process, for every window.**
+   A plain `UITextField` added to the host's own window (no guest involved) focuses
+   (`accepted=1 first=1`) and then the whole process stops: the 1.5 s follow-up block never runs,
+   the home-screen `[auto-observe]` main-queue timers stop, and even the utility-queue
+   `main-queue-watch` timer freezes. This is the same FrontBoard family seen with guest windows
+   (`FrontBoard+0x3577c` ulock wait), i.e. the keyboard-show request itself enters the synchronous
+   scene update that never completes in this replica host.
+   Consequence: the system keyboard cannot be brought back by fixing guest windows alone; only a
+   real app process (Apex/extension) can host one.
+
+2. **The scene has no keyboard-delegate API at all.**
+   `_keyboardSceneDelegate` does not exist on `UIWindowScene` on iOS 27.0.1
+   (`respondsToSelector` = 0; no such ivar in the class chain), and `UIKeyboardImpl.activeInstance`
+   is nil (`visible=0 onScreen=0`) — no keyboard was ever instantiated in the process. The earlier
+   "delegate is nil" reading was wrong: there is no such member to query.
+
+3. **The wedging call is confirmed inside UIKitCore.**
+   `dladdr` on `UIKitCore+0x6a0940` resolves to UIKitCore with a redacted symbol (private). The
+   entry-patch experiment (`SBHOST_PATCH_FB_UPDATE=1`, `litehook_hook_function` on that address)
+   fails with `kr=2` (KERN_PROTECTION_FAILURE), so the shared-cache page cannot be made writable
+   from here; this route is closed unless a different unprotect strategy is used.
+
+4. **Apex reaches the hosting controller and blocks there.**
+   With `SBHOST_GUEST_APEX=1` the extension request succeeds and the guest runs as a separate
+   process (`guest spawned pid=4275` ≠ host 4267). Progress:
+   `setUpAppPresenter start` → `got RBSProcessHandle` → `calling auditToken` →
+   `got auditToken; registering with FBProcessManager` → **blocked** in
+   `-[FBProcessManager registerProcessForAuditToken:]` (watchdog fires at 12 s).
+   With `SBHOST_SKIP_RBS_REGISTER=1` + `SBHOST_IDENTITY_BY_BUNDLE=1` the next blocker is
+   `_UISceneHostingControllerAdvancedConfiguration -initWithProcessIdentity:` (logged
+   `got scene specification`, then watchdog).
+   So the P1 work item is exactly here: get past `initWithProcessIdentity:` (or find the private
+   configuration path that avoids the FB round trip), then wire presenter activate/deactivate.
+
+Gate for P1 unchanged: presented scene within 12 s, no >250 ms main-thread block, home return and
+re-show stable. The InProc path stays the default until P5.

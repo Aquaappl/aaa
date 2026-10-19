@@ -93,6 +93,7 @@ static void SBHInstallKeyboardNotificationLogging(void);
 static void SBHInstallFBUpdatePatch(void);
 static void SBHInstallKeyboardSceneDelegate(void);
 static void SBHInstallNoSystemKeyboardHook(void);
+static void SBHInstallGuestFieldFocusHook(void);
 static unsigned long SBHKeyboardWillShowCount(void);
 static unsigned long SBHKeyboardDidShowCount(void);
 static UIView *SBHFindFirstTextInput(UIView *view, NSUInteger depth);
@@ -212,6 +213,8 @@ void SBHGuestUIInstallHomeBar(UIWindowScene *scene) {
     SBHPreparePlaceholderWindow();
     SBHPrepareSwitcherWindow();
     SBHGuestKeyboardPrepare();
+    // P0 probes (hostfield/scenediag) must run even without a guest launch.
+    if (getenv("SBHOST_UI_PROBE")) SBHScheduleGuestUIProbe();
 }
 
 // Windows created long after launch never render in this host, so the launch placeholder and the
@@ -616,6 +619,7 @@ int SBHGuestUIDriverStart(NSBundle *appBundle, NSString *appName) {
         SBHInstallFBUpdatePatch();
         SBHInstallKeyboardSceneDelegate();
         SBHInstallNoSystemKeyboardHook();
+        SBHInstallGuestFieldFocusHook();
         UIApplication *app = [UIApplication sharedApplication];
         UIWindowScene *scene = nil;
         for (UIScene *s in app.connectedScenes) {
@@ -1342,6 +1346,46 @@ static void SBHInstallNoSystemKeyboardHook(void) {
     GUI_LOG("no-syskeyboard: hook installed (orig=%p)", original);
 }
 
+// Host keyboard trigger: whenever a guest text field becomes first responder (by tap,
+// search bar focus, or programmatically), show the host keyboard. View-chain / coordinate
+// heuristics miss UISearchBar internals; the focus event itself is the reliable signal.
+static IMP o_tf_focus;
+static IMP o_tv_focus;
+static void sbh_guest_field_focused(UIView *field) {
+    if (!g_guestWindow || !g_guestVisible) return;
+    BOOL inGuest = NO;
+    for (UIView *v = field; v; v = v.superview) if (v == g_guestWindow) { inGuest = YES; break; }
+    if (!inGuest && field.window == g_guestWindow) inGuest = YES;
+    if (!inGuest) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        SBHGuestKeyboardPrepare();
+        if (g_kbdWindow) {
+            g_kbdWindow.hidden = NO;
+            GUI_LOG("guest field focus -> host keyboard shown (%s)", class_getName(field.class));
+        }
+    });
+}
+static BOOL h_tf_focus(UITextField *self, SEL _cmd) {
+    BOOL result = o_tf_focus ? ((BOOL (*)(id, SEL))o_tf_focus)(self, _cmd) : NO;
+    if (result) sbh_guest_field_focused(self);
+    return result;
+}
+static BOOL h_tv_focus(UITextView *self, SEL _cmd) {
+    BOOL result = o_tv_focus ? ((BOOL (*)(id, SEL))o_tv_focus)(self, _cmd) : NO;
+    if (result) sbh_guest_field_focused(self);
+    return result;
+}
+static void SBHInstallGuestFieldFocusHook(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Method tf = class_getInstanceMethod(UITextField.class, @selector(becomeFirstResponder));
+        if (tf) { o_tf_focus = method_getImplementation(tf); method_setImplementation(tf, (IMP)h_tf_focus); }
+        Method tv = class_getInstanceMethod(UITextView.class, @selector(becomeFirstResponder));
+        if (tv) { o_tv_focus = method_getImplementation(tv); method_setImplementation(tv, (IMP)h_tv_focus); }
+        GUI_LOG("guest field focus hook installed tf=%d tv=%d", tf != NULL, tv != NULL);
+    });
+}
+
 static void sbh_fbupdate_stub(void) {}
 static void SBHInstallFBUpdatePatch(void) {
     if (!getenv("SBHOST_PATCH_FB_UPDATE")) return;
@@ -1699,6 +1743,51 @@ static void SBHScheduleGuestUIProbe(void) {
                 GUI_LOG("ui-probe selcheck %s UIResponder=%d UITextField=%d",
                         name.UTF8String, [UIResponder instancesRespondToSelector:NSSelectorFromString(name)],
                         [UITextField instancesRespondToSelector:NSSelectorFromString(name)]);
+        } else if ([action isEqualToString:@"hostfield"]) {
+            // P0: does the SYSTEM keyboard appear for a text field in the HOST's own window?
+            // (No guest involved; the no-system-keyboard shim only covers guest-window views.)
+            UIWindow *hostWindow = g_homeWindow ?: UIApplication.sharedApplication.keyWindow;
+            UITextField *field = [[UITextField alloc] initWithFrame:CGRectMake(40, 300, 300, 40)];
+            field.placeholder = @"host-probe";
+            field.backgroundColor = [UIColor whiteColor];
+            [hostWindow.rootViewController.view addSubview:field];
+            BOOL ok = [field becomeFirstResponder];
+            GUI_LOG("ui-probe hostfield window=%s accepted=%d first=%d",
+                    hostWindow ? class_getName(hostWindow.class) : "nil", ok, field.isFirstResponder);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                BOOL keyboardWindow = NO;
+                for (UIWindow *w in UIApplication.sharedApplication.windows)
+                    if ([NSStringFromClass(w.class) containsString:@"Keyboard"]) keyboardWindow = YES;
+                GUI_LOG("ui-probe hostfield after first=%d keyboardWindow=%d willShow=%lu didShow=%lu",
+                        field.isFirstResponder, keyboardWindow, SBHKeyboardWillShowCount(), SBHKeyboardDidShowCount());
+            });
+        } else if ([action isEqualToString:@"scenediag"]) {
+            // P0: keyboard scene delegate + UIKeyboardImpl state + fb-call symbolication.
+            SEL kbdSel = NSSelectorFromString(@"_keyboardSceneDelegate");
+            id kbd = nil;
+            BOOL kbdResponds = [g_hostScene respondsToSelector:kbdSel];
+            if (kbdResponds) kbd = ((id (*)(id, SEL))objc_msgSend)(g_hostScene, kbdSel);
+            Class impl = NSClassFromString(@"UIKeyboardImpl");
+            id active = impl ? ((id (*)(id, SEL))objc_msgSend)(impl, NSSelectorFromString(@"activeInstance")) : nil;
+            BOOL visible = NO, onScreen = NO;
+            if (active) {
+                if ([active respondsToSelector:NSSelectorFromString(@"isVisible")])
+                    visible = ((BOOL (*)(id, SEL))objc_msgSend)(active, NSSelectorFromString(@"isVisible"));
+                if ([active respondsToSelector:NSSelectorFromString(@"isOnScreen")])
+                    onScreen = ((BOOL (*)(id, SEL))objc_msgSend)(active, NSSelectorFromString(@"isOnScreen"));
+            }
+            Dl_info info = {};
+            const char *symbol = "?";
+            if (dladdr((const void *)UIApplicationMain, &info) && info.dli_fbase) {
+                void *target = (void *)((uintptr_t)info.dli_fbase + 0x6a0940);
+                Dl_info targetInfo = {};
+                if (dladdr(target, &targetInfo) && targetInfo.dli_sname) symbol = targetInfo.dli_sname;
+                GUI_LOG("ui-probe scenediag fb-call=%p image=%s symbol=%s", target,
+                        info.dli_fname ? strrchr(info.dli_fname, '/') + 1 : "?", symbol);
+            }
+            GUI_LOG("ui-probe scenediag sceneKbdSel=%d delegate=%s implActive=%p visible=%d onScreen=%d",
+                    kbdResponds, kbd ? class_getName([kbd class]) : "nil", active, visible, onScreen);
         } else if ([action isEqualToString:@"synthfield"]) {
             // Does the system keyboard show for a text field inside the guest window at all?
             UITextField *field = [[UITextField alloc] initWithFrame:CGRectMake(40, 260, 300, 40)];
