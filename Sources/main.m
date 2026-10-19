@@ -84,6 +84,7 @@ static void WW(const char* msg) {
     if (fd >= 0) write(fd, msg, n);
 }
 static void sbh_log_main_pc(void);
+static BOOL sbh_guest_backend_is_apex(void);
 static void sbh_apply_debug_state(void);
 static int g_hook_count;
 static double g_t0 = 0;
@@ -1062,7 +1063,7 @@ static void sblc_bind(UIWindowScene* ws) {
         });
     }
     sblc_bind(ws);
-    if (getenv("SBHOST_GUEST_AUTOLAUNCH") && getenv("SBHOST_GUEST_APEX")) {
+    if (getenv("SBHOST_GUEST_AUTOLAUNCH") && sbh_guest_backend_is_apex()) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             NSString* err = nil;
             BOOL ok = [[SBHGuestHost shared] launchOrResumeInWindowScene:ws error:&err];
@@ -1096,7 +1097,7 @@ static void sblc_bind(UIWindowScene* ws) {
 }
 - (void)applicationDidBecomeActive:(UIApplication*)app {
     CLOG("[min] didBecomeActive; scenes=%lu windows=%lu", (unsigned long)app.connectedScenes.count, (unsigned long)app.windows.count);
-    if (getenv("SBHOST_GUEST_AUTOLAUNCH") && getenv("SBHOST_GUEST_APEX")) {
+    if (getenv("SBHOST_GUEST_AUTOLAUNCH") && sbh_guest_backend_is_apex()) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             UIWindowScene* ws = nil;
             for (UIScene* s in app.connectedScenes) { if ([s isKindOfClass:[UIWindowScene class]]) { ws = (UIWindowScene*)s; break; } }
@@ -4180,6 +4181,26 @@ static BOOL sbh_bundle_is_sileo(NSString* bundleId) {
     if (!bundleId) return NO;
     return [bundleId isEqualToString:@"org.coolstar.SileoStore"] || [bundleId hasSuffix:@"SileoStore"] || [bundleId hasSuffix:@".Sileo"];
 }
+// Guest backend selection (design doc §4.5): SBHOST_GUEST_BACKEND=apex|inproc|auto.
+// - apex: cross-process hosting (blocked in this environment — see RECOVERY.md session 70).
+// - inproc: the working in-process driver (default).
+// - auto: currently resolves to inproc because the apex attempt hangs inside
+//   _UISceneHostingController's FrontBoard round trip; the fallback reason is logged once.
+// SBHOST_GUEST_APEX=1 remains a legacy alias for apex.
+static BOOL sbh_guest_backend_is_apex(void) {
+    const char* backend = getenv("SBHOST_GUEST_BACKEND");
+    if (backend && !strcmp(backend, "apex")) return YES;
+    if (backend && !strcmp(backend, "auto")) {
+        static int logged = 0;
+        if (!logged) {
+            logged = 1;
+            CLOG("[backend] auto -> inproc (apex blocked: _UISceneHostingController init waits on FrontBoard)");
+        }
+        return NO;
+    }
+    if (backend && !strcmp(backend, "inproc")) return NO;
+    return getenv("SBHOST_GUEST_APEX") != NULL;
+}
 // In-process guest launch target selection: extend beyond Sileo to any dpkg-installed
 // guest we know how to drive (NewTerm 3's scene-based Swift UI lives in the bindfs).
 static void sbh_set_guest_target_for_bundle(NSString* bundleId) {
@@ -4338,7 +4359,7 @@ static void sbh_install_icon_tap_hook(void) {
     if (!sbh_bundle_is_sileo(bundleId) && ![bundleId hasPrefix:@"ws.hbang"] && !g_sbh_guest_catalog[bundleId]) return;
     // Phase 3 (in-process guest UI) is the working path; the LiveProcess.appex scene-hosting path
     // (Phase 2) is kept for reference and needs SBHOST_GUEST_APEX=1.
-    if (!getenv("SBHOST_GUEST_APEX")) {
+    if (!sbh_guest_backend_is_apex()) {
         extern void SBHGuestInProcLaunchOrResume(UIWindowScene* scene, UIWindow* homeWindow, UIView* iconView);
         SBHGuestInProcLaunchOrResume(hv.window.windowScene, hv.window, icv);
         return;
@@ -4455,7 +4476,7 @@ static void sbh_install_icon_tap_hook(void) {
     self.window = w;
     [w makeKeyAndVisible];
     CLOG("[show] host scene window visible before SpringBoard model/layout");
-    if (getenv("SBHOST_MINIMAL") && getenv("SBHOST_GUEST_AUTOLAUNCH") && getenv("SBHOST_GUEST_APEX")) {
+    if (getenv("SBHOST_MINIMAL") && getenv("SBHOST_GUEST_AUTOLAUNCH") && sbh_guest_backend_is_apex()) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             NSString* err = nil;
             BOOL ok = [[SBHGuestHost shared] launchOrResumeInWindowScene:(UIWindowScene*)scene error:&err];
@@ -4912,7 +4933,7 @@ static void sbh_install_icon_tap_hook(void) {
                     });
                 }
                 CLOG("[sbhome] long-press + tap gestures added");
-                if (getenv("SBHOST_GUEST_AUTOLAUNCH") && getenv("SBHOST_GUEST_APEX")) {
+                if (getenv("SBHOST_GUEST_AUTOLAUNCH") && sbh_guest_backend_is_apex()) {
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                         NSString* err = nil;
                         BOOL ok = [[SBHGuestHost shared] launchOrResumeInWindowScene:hv.window.windowScene error:&err];
@@ -5250,7 +5271,7 @@ static void sbh_install_icon_tap_hook(void) {
             }
         });
     }
-    if (getenv("SBHOST_GUEST_AUTOLAUNCH") && !getenv("SBHOST_GUEST_APEX")) {
+    if (getenv("SBHOST_GUEST_AUTOLAUNCH") && !sbh_guest_backend_is_apex()) {
         extern void SBHGuestInProcLaunchOrResume(UIWindowScene* scene, UIWindow* homeWindow, UIView* iconView);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             CLOG("[show] inproc guest autolaunch (window=%p)", w);

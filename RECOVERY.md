@@ -299,3 +299,42 @@ Four measurements were taken before starting the Apex promotion work. Code chang
 
 Gate for P1 unchanged: presented scene within 12 s, no >250 ms main-thread block, home return and
 re-show stable. The InProc path stays the default until P5.
+
+## Session 71 — P1/P4/P5 outcome (backend re-design)
+
+**P1 (Apex display): FAILED — environment blocker, precisely located.**
+- `_UISceneHostingControllerAdvancedConfiguration -initWithProcessIdentity:` blocks in the
+  FrontBoard/BSServiceConnection round trip (watchdog at 12 s; presenter thread stuck in the FB
+  wait). The legacy init (`initWithProcessIdentity:sceneSpecification:`) blocks identically.
+- `SBHOST_EP_REAL_FB=1` (redirect frontboard lookups to the real `frontboard.systemappservices`)
+  does not unblock it — the sideloaded client is not answered by frontboardd either.
+- `SBHOST_SKIP_RBS_REGISTER=1` + `SBHOST_IDENTITY_BY_BUNDLE=1` get past RBS/FBProcessManager but
+  the hosting-controller init still hangs. This matches the session-66 conclusion: cross-process
+  scene hosting is not reachable from this sideloaded host. P2/P3 (Apex input/lifecycle) are
+  therefore gated off; no further time was spent there.
+
+**P4 (InProc input cleanup): DONE (build 406-407).**
+- Keyboard target resolution is first-responder-only; the "first text field in the hierarchy"
+  fallback was removed (misdirected input). Missing responder ⇒ key dropped + one log line.
+- Focus forcing from `h_sendEvent` was removed; guest text fields are covered by the
+  `becomeFirstResponder` swizzle (which also shows the host keyboard). The terminal canvas tap
+  still routes to NewTerm's key input via the isolated capability check (`SBHIsTerminalKeyInput`,
+  the single class-name exception, commented as temporary).
+- Return semantics split: text client ⇒ delegate `textFieldShouldReturn:` then resign + hide;
+  terminal client ⇒ `\r`.
+- Terminal keys added: Esc (`\x1b`), arrows (`\x1b[A/B/C/D`), Ctrl combos, long-press backspace
+  repeat. Ignored (with log) for text clients.
+- Layout: the guest root view gets `additionalSafeAreaInsets.bottom = 280` while the host keyboard
+  is up (no synthetic keyboard notifications — they could re-enter the wedging path).
+- Verified: NewTerm shell still types/executes (`echo shell-ok` twice), main queue `pending=0`.
+
+**P5 (default switch): DONE as a flag, apex stays opt-in.**
+- `SBHOST_GUEST_BACKEND=apex|inproc|auto` parsed in one place (`sbh_guest_backend_is_apex()`);
+  `SBHOST_GUEST_APEX=1` kept as a legacy alias.
+- `auto` resolves to inproc with a single explicit reason line (apex hangs — see P1), per the
+  "no silent fallback" rule. Default remains inproc.
+
+**Still open (documented, not attempted):** system keyboard/IME in the host process (impossible
+here: the keyboard show request wedges the main thread for every window), Apex promotion until the
+hosting-controller blocker is solved (needs an entitlement-valid FB client or a different hosting
+API), and the remaining §4.4 niceties (selection handling, secure-field audit).

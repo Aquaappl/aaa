@@ -307,14 +307,17 @@ extern void dump_threads_pc(void);
     SBHHostLogf(@"got scene specification");
     _UISceneHostingController *hostingController = nil;
     if (getenv("SBHOST_LEGACY_HOSTING")) {
+        SBHHostLogf(@"legacy init: entering");
         hostingController = [[NSClassFromString(@"_UISceneHostingController") alloc] initWithProcessIdentity:identity sceneSpecification:specification];
         SBHHostLogf(@"created hosting controller (legacy init)");
     } else {
+        SBHHostLogf(@"advanced init: entering initWithProcessIdentity");
         _UISceneHostingControllerAdvancedConfiguration *configuration =
             [[NSClassFromString(@"_UISceneHostingControllerAdvancedConfiguration") alloc] initWithProcessIdentity:identity];
         SBHHostLogf(@"created advanced configuration");
         configuration.sceneSpecification = specification;
         SBHHostLogf(@"built advanced configuration");
+        SBHHostLogf(@"advanced init: entering initWithAdvancedConfiguration");
         hostingController = [[NSClassFromString(@"_UISceneHostingController") alloc] initWithAdvancedConfiguration:configuration];
         SBHHostLogf(@"created hosting controller (advanced init)");
     }

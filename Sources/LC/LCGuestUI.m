@@ -116,27 +116,57 @@ static void SBHGuestKeyboardPrepare(void);
 static void SBHGuestKeyboardToggle(void);
 static void SBHGuestKeyboardHide(void);
 static UIView *SBHGuestKeyboardInputTarget(void);
+static BOOL SBHIsTerminalKeyInput(UIView *view);
 static BOOL g_kbdShift, g_kbdCtrl;
 
 // Host-built on-screen keyboard for the in-process guest. The system keyboard is unreachable
-// in this host (the scene has no UIKeyboardSceneDelegate — FB never set one up), so keys are
-// injected into NewTerm's own UIKeyInput via -insertText:/ -deleteBackward.
+// in this host (the scene has no keyboard scene delegate — FrontBoard never created one, and
+// the show request wedges the main thread), so keys are injected into the focused responder
+// via -insertText:/ -deleteBackward. This is an explicit substitute, not an IME: conversion,
+// selection UI and secure-input semantics are out of scope.
 @interface SBHKeyboardTarget : NSObject @end
 @implementation SBHKeyboardTarget
 + (void)keyTapped:(UIButton *)button {
     NSString *key = button.titleLabel.text ?: @"";
     UIView *input = SBHGuestKeyboardInputTarget();
-    if (!input) { GUI_LOG("guest keyboard: no input target"); return; }
+    if (!input) { GUI_LOG("guest keyboard: key '%s' dropped (no focused responder)", key.UTF8String); return; }
     if ([key isEqualToString:@"Hide"]) { SBHGuestKeyboardHide(); return; }
     if ([key isEqualToString:@"⇧"]) { g_kbdShift = !g_kbdShift; button.backgroundColor = g_kbdShift ? [UIColor colorWithWhite:0.55 alpha:1] : [UIColor colorWithWhite:0.3 alpha:1]; return; }
     if ([key isEqualToString:@"Ctrl"]) { g_kbdCtrl = !g_kbdCtrl; button.backgroundColor = g_kbdCtrl ? [UIColor colorWithWhite:0.55 alpha:1] : [UIColor colorWithWhite:0.3 alpha:1]; return; }
+
+    BOOL terminal = SBHIsTerminalKeyInput(input);
     NSString *send = key;
     if ([key isEqualToString:@"Space"]) send = @" ";
-    else if ([key isEqualToString:@"⏎"]) send = @"\r";
     else if ([key isEqualToString:@"Tab"]) send = @"\t";
-    else if ([key isEqualToString:@"⌫"]) {
+    else if ([key isEqualToString:@"Esc"]) {
+        if (!terminal) { GUI_LOG("guest keyboard: Esc ignored for text client"); return; }
+        send = @"\x1b";
+    } else if ([key isEqualToString:@"←"] || [key isEqualToString:@"↑"] || [key isEqualToString:@"↓"] || [key isEqualToString:@"→"]) {
+        if (!terminal) { GUI_LOG("guest keyboard: arrow ignored for text client"); return; }
+        unichar letter = [key isEqualToString:@"←"] ? 'D' : [key isEqualToString:@"↑"] ? 'A' : [key isEqualToString:@"↓"] ? 'B' : 'C';
+        send = [NSString stringWithFormat:@"\x1b[%C", letter];
+    } else if ([key isEqualToString:@"⌫"]) {
         ((void (*)(id, SEL))objc_msgSend)(input, @selector(deleteBackward));
         return;
+    } else if ([key isEqualToString:@"⏎"]) {
+        if (terminal) {
+            send = @"\r";
+        } else {
+            // Text client: run the delegate's return handling, then dismiss the keyboard.
+            BOOL handled = NO;
+            if ([input isKindOfClass:UITextField.class]) {
+                UITextField *field = (UITextField *)input;
+                id<UITextFieldDelegate> delegate = field.delegate;
+                if ([delegate respondsToSelector:@selector(textFieldShouldReturn:)])
+                    handled = [delegate textFieldShouldReturn:field];
+            } else if ([input isKindOfClass:UITextView.class]) {
+                handled = YES;
+            }
+            [input resignFirstResponder];
+            SBHGuestKeyboardHide();
+            GUI_LOG("guest keyboard: return -> resign text client (delegate handled=%d)", handled);
+            return;
+        }
     }
     if (g_kbdShift && send.length == 1) { send = send.uppercaseString; g_kbdShift = NO; }
     if (g_kbdCtrl && send.length == 1) {
@@ -146,6 +176,38 @@ static BOOL g_kbdShift, g_kbdCtrl;
         g_kbdCtrl = NO;
     }
     ((void (*)(id, SEL, id))objc_msgSend)(input, @selector(insertText:), send);
+}
+
+// Long-press on backspace repeats deletion (terminal usability).
++ (void)backspaceHeld:(UILongPressGestureRecognizer *)gesture {
+    if (gesture.state != UIGestureRecognizerStateBegan) return;
+    if (!SBHGuestKeyboardInputTarget()) return;
+    __block BOOL stopped = NO;
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                                     dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC),
+                              120 * NSEC_PER_MSEC, 30 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(timer, ^{
+        if (stopped) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (stopped) return;
+            UIView *target = SBHGuestKeyboardInputTarget();
+            if (target) ((void (*)(id, SEL))objc_msgSend)(target, @selector(deleteBackward));
+        });
+    });
+    dispatch_resume(timer);
+    // Stop when the touch ends.
+    __weak UILongPressGestureRecognizer *weakGesture = gesture;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSTimeInterval deadline = [NSDate date].timeIntervalSince1970 + 30.0;
+        while (weakGesture && weakGesture.state != UIGestureRecognizerStateEnded &&
+               weakGesture.state != UIGestureRecognizerStateCancelled &&
+               [NSDate date].timeIntervalSince1970 < deadline) {
+            [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+        }
+        stopped = YES;
+        dispatch_source_cancel(timer);
+    });
 }
 @end
 
@@ -282,7 +344,7 @@ static UIWindow *g_kbdWindow;
 static void SBHGuestKeyboardPrepare(void) {
     if (g_kbdWindow) return;
     CGSize screen = [UIScreen mainScreen].bounds.size;
-    CGFloat height = 216.0;
+    CGFloat height = 280.0;
     UIWindow *w = [[UIWindow alloc] init];
     w.frame = CGRectMake(0, screen.height - height, screen.width, height);
     if (g_hostScene) w.windowScene = g_hostScene;
@@ -296,7 +358,8 @@ static void SBHGuestKeyboardPrepare(void) {
         @[@"q", @"w", @"e", @"r", @"t", @"y", @"u", @"i", @"o", @"p"],
         @[@"a", @"s", @"d", @"f", @"g", @"h", @"j", @"k", @"l"],
         @[@"⇧", @"z", @"x", @"c", @"v", @"b", @"n", @"m", @"⌫"],
-        @[@"Ctrl", @"Tab", @"Space", @"⏎", @"Hide"],
+        @[@"Esc", @"←", @"↑", @"↓", @"→", @"Ctrl", @"Tab", @"Hide"],
+        @[@"Space", @"⏎"],
     ];
     CGFloat y = 8.0;
     for (NSArray<NSString *> *row in rows) {
@@ -313,6 +376,12 @@ static void SBHGuestKeyboardPrepare(void) {
             b.layer.cornerRadius = 6.0;
             [b addTarget:[SBHKeyboardTarget class] action:@selector(keyTapped:)
                 forControlEvents:UIControlEventTouchUpInside];
+            if ([title isEqualToString:@"⌫"]) {
+                UILongPressGestureRecognizer *hold = [[UILongPressGestureRecognizer alloc]
+                    initWithTarget:[SBHKeyboardTarget class] action:@selector(backspaceHeld:)];
+                hold.minimumPressDuration = 0.4;
+                [b addGestureRecognizer:hold];
+            }
             [vc.view addSubview:b];
             x += kw + gap;
         }
@@ -323,14 +392,30 @@ static void SBHGuestKeyboardPrepare(void) {
     GUI_LOG("guest keyboard: window prepared");
 }
 
+// Keep the guest's input line visible: the host keyboard sits above the guest window, so the
+// guest root view gets a matching bottom safe-area inset (the keyboardLayoutGuide path cannot
+// be used because the system keyboard is not involved).
+static void SBHGuestKeyboardApplyInset(BOOL shown) {
+    if (!g_guestWindow) return;
+    UIViewController *root = g_guestWindow.rootViewController;
+    if (!root) return;
+    CGFloat bottom = shown ? 280.0 : 0.0;
+    if (root.additionalSafeAreaInsets.bottom != bottom) {
+        root.additionalSafeAreaInsets = UIEdgeInsetsMake(0, 0, bottom, 0);
+        GUI_LOG("guest keyboard inset %.0f (root=%s)", bottom, class_getName([root class]));
+    }
+}
+
 static void SBHGuestKeyboardToggle(void) {
     SBHGuestKeyboardPrepare();
     g_kbdWindow.hidden = !g_kbdWindow.hidden;
+    SBHGuestKeyboardApplyInset(!g_kbdWindow.hidden);
     GUI_LOG("guest keyboard %s", g_kbdWindow.hidden ? "hidden" : "shown");
 }
 
 static void SBHGuestKeyboardHide(void) {
     if (g_kbdWindow) g_kbdWindow.hidden = YES;
+    SBHGuestKeyboardApplyInset(NO);
 }
 
 static void SBHInstallOverlay(UIWindowScene *scene) {
@@ -1361,6 +1446,7 @@ static void sbh_guest_field_focused(UIView *field) {
         SBHGuestKeyboardPrepare();
         if (g_kbdWindow) {
             g_kbdWindow.hidden = NO;
+            SBHGuestKeyboardApplyInset(YES);
             GUI_LOG("guest field focus -> host keyboard shown (%s)", class_getName(field.class));
         }
     });
@@ -1910,8 +1996,9 @@ static UIView *SBHFindFirstTextInput(UIView *view, NSUInteger depth) {
     return nil;
 }
 
-// Current text target for the host keyboard: the active first responder when it is a guest
-// text input, otherwise the first editable field found in the guest hierarchy.
+// Current text target for the host keyboard: the active first responder only. When no
+// responder is focused the key press is dropped (with one log line) — the previous
+// "first text field found in the hierarchy" fallback caused misdirected input.
 static UIView *SBHFindGuestKeyboardTarget(void) {
     UIView *responder = nil;
     SEL frSel = NSSelectorFromString(@"_firstResponder");
@@ -1924,15 +2011,21 @@ static UIView *SBHFindGuestKeyboardTarget(void) {
         id fr = ((id (*)(id, SEL))objc_msgSend)(g_guestWindow, frSel);
         if ([fr isKindOfClass:UIView.class]) responder = fr;
     }
-    if ([responder isKindOfClass:UITextField.class] || [responder isKindOfClass:UITextView.class]) {
-        for (UIView *v = responder; v; v = v.superview)
-            if (v == g_guestWindow) return responder;
-        if (responder.window == g_guestWindow) return responder;
-    }
-    return g_guestWindow ? SBHFindFirstTextInput(g_guestWindow, 0) : nil;
+    if (!responder) return nil;
+    for (UIView *v = responder; v; v = v.superview)
+        if (v == g_guestWindow) return responder;
+    if (responder.window == g_guestWindow) return responder;
+    return nil;
 }
 
-// Keyboard input target for the host keyboard: the focused guest text field if any, else
+// Capability check for the terminal key input. NewTerm's class name is the one temporary
+// exception allowed by the design doc; keep it isolated here.
+static BOOL SBHIsTerminalKeyInput(UIView *view) {
+    const char *name = view ? class_getName(view.class) : "";
+    return name && strstr(name, "TerminalKeyInput") != NULL;
+}
+
+// Keyboard input target for the host keyboard: the focused guest responder if any, else
 // NewTerm's custom key input.
 static UIView *SBHGuestKeyboardInputTarget(void) {
     UIView *target = SBHFindGuestKeyboardTarget();
@@ -1970,27 +2063,15 @@ static void h_sendEvent(UIApplication *self, SEL _cmd, UIEvent *event) {
     }
     if (o_sendEvent) ((void (*)(id, SEL, id))o_sendEvent)(self, _cmd, event);
 
-    // NewTerm's terminal canvas receives taps, but the in-process scene does not have an
-    // independent app activation. Route canvas taps and the toolbar's key icon to its own
-    // custom UIKeyInput control after preserving NewTerm's original event handling. Guest
-    // text fields (Sileo etc.) focus locally and open the host keyboard.
+    // NewTerm's terminal canvas receives taps, but its own focus path does not reach the host
+    // keyboard. Route canvas taps to the terminal key input, and the toolbar's key icon to the
+    // keyboard toggle. Guest text fields (Sileo etc.) are handled by the becomeFirstResponder
+    // hook — no focus is forced from here.
     if (!getenv("SBHOST_UI_BASELINE") && g_guestVisible && g_guestWindow) {
         for (UITouch *touch in event.allTouches) {
             if (touch.phase != UITouchPhaseEnded || touch.window != g_guestWindow) continue;
             NSString *hitClass = touch.view ? NSStringFromClass(touch.view.class) : @"";
             CGPoint point = [touch locationInView:g_guestWindow];
-            UIView *textTarget = nil;
-            for (UIView *v = touch.view; v; v = v.superview) {
-                if ([v isKindOfClass:UITextField.class] || [v isKindOfClass:UITextView.class]) { textTarget = v; break; }
-            }
-            if (textTarget) {
-                BOOL became = [textTarget becomeFirstResponder];
-                SBHGuestKeyboardPrepare();
-                g_kbdWindow.hidden = NO;
-                GUI_LOG("guest text field tap focused %s accepted=%d keyboard shown",
-                        class_getName(textTarget.class), became);
-                continue;
-            }
             BOOL terminalCanvas = [hitClass containsString:@"DrawingView"] ||
                                   [hitClass containsString:@"Terminal"] ||
                                   [hitClass containsString:@"HostingScrollView"];
@@ -1998,8 +2079,8 @@ static void h_sendEvent(UIApplication *self, SEL _cmd, UIEvent *event) {
                                   point.x > g_guestWindow.bounds.size.width * 0.70 &&
                                   point.x < g_guestWindow.bounds.size.width * 0.78;
             if (keyboardButton) {
-                // Toggle the host keyboard instead of relying on the system one (no
-                // UIKeyboardSceneDelegate exists for this scene).
+                // Toggle the host keyboard instead of relying on the system one (the scene has
+                // no keyboard scene delegate and the show request wedges the main thread).
                 SBHGuestKeyboardToggle();
                 continue;
             }
@@ -2007,6 +2088,9 @@ static void h_sendEvent(UIApplication *self, SEL _cmd, UIEvent *event) {
             UIView *input = SBHFindGuestTerminalKeyInput(g_guestWindow, 0);
             if (input) {
                 BOOL became = [input becomeFirstResponder];
+                SBHGuestKeyboardPrepare();
+                g_kbdWindow.hidden = NO;
+                SBHGuestKeyboardApplyInset(YES);
                 GUI_LOG("terminal keyboard focus source=canvas input=%s result=%d firstResponder=%d",
                         class_getName(input.class), became, input.isFirstResponder);
             } else if (getenv("SBHOST_TOUCH_DEBUG")) {
