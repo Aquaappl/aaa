@@ -29,6 +29,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <ctype.h>
+#include <dirent.h>
 #include <string.h>
 
 #ifndef __unused
@@ -428,7 +429,30 @@ static int applyRedirs(const Redirs *rd, const char **inPath, int *fdout, int *f
 static int isBuiltin(const char *w) {
     return !strcmp(w, "echo") || !strcmp(w, "cd") || !strcmp(w, "export") || !strcmp(w, "unset") ||
            !strcmp(w, "exit") || !strcmp(w, ":") || !strcmp(w, "true") || !strcmp(w, "false") ||
-           !strcmp(w, "shift") || !strcmp(w, "set") || !strcmp(w, "return");
+           !strcmp(w, "shift") || !strcmp(w, "set") || !strcmp(w, "return") || !strcmp(w, "rm");
+}
+
+/* minish rm -r(f): recursive removal through the shims (unlink/rmdir map /var/jb
+ * to the bindfs). busybox rm cannot be used here: its raw unlinkat/rmdir bypass
+ * the C rebinds and EPERM on real paths (observed with the stale var/jb cleanup). */
+static int minish_rm_tree(const char *p) {
+    struct stat st; if (lstat(p, &st) != 0) return errno == ENOENT ? 0 : 1;
+    if (S_ISDIR(st.st_mode)) {
+        DIR *d = opendir(p);
+        if (!d) return 1;
+        struct dirent *e;
+        int rc = 0;
+        while ((e = readdir(d)) != NULL) {
+            if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+            char sub[2048]; snprintf(sub, sizeof(sub), "%s/%s", p, e->d_name);
+            rc |= minish_rm_tree(sub);
+        }
+        closedir(d);
+        if (rmdir(p) != 0) { fprintf(stderr, "sh: rm: %s: %s\n", p, strerror(errno)); rc = 1; }
+        return rc;
+    }
+    if (unlink(p) != 0) { fprintf(stderr, "sh: rm: %s: %s\n", p, strerror(errno)); return 1; }
+    return 0;
 }
 
 static int runBuiltin(char **argv, int fdout) {
@@ -436,6 +460,19 @@ static int runBuiltin(char **argv, int fdout) {
     if (!strcmp(c, "true") || !strcmp(c, ":")) return 0;
     if (!strcmp(c, "false")) return 1;
     if (!strcmp(c, "cd")) { const char *d = argv[1] ? argv[1] : "/"; if (chdir(d) != 0) { fprintf(stderr, "sh: cd: %s: %s\n", d, strerror(errno)); return 1; } return 0; }
+    if (!strcmp(c, "rm")) {
+        int force = 0, start = 1;
+        for (start = 1; argv[start] && argv[start][0] == '-' && argv[start][1]; start++) {
+            if (strcmp(argv[start], "--") == 0) { start++; break; }
+            for (const char *f = argv[start] + 1; *f; f++) if (*f == 'f') force = 1; else if (*f == 'r' || *f == 'R') ; else { fprintf(stderr, "sh: rm: -%c: unsupported flag\n", *f); return 1; }
+        }
+        if (!argv[start]) { fprintf(stderr, "sh: rm: missing operand\n"); return 1; }
+        int rc = 0;
+        for (int i = start; argv[i]; i++) {
+            if (minish_rm_tree(argv[i]) != 0 && !force) rc = 1;
+        }
+        return rc;
+    }
     if (!strcmp(c, "exit") || !strcmp(c, "return")) return argv[1] ? atoi(argv[1]) : g_status;
     if (!strcmp(c, "export")) {
         for (int i = 1; argv[i]; i++) {

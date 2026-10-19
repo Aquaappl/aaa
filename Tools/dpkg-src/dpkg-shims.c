@@ -158,10 +158,10 @@ void sbh_env_free(char **env) {
 // directory while unpacking). Returns a buffer valid until the next call.
 extern const char *SBHBindfsMapPath(const char *path, char *buf, size_t n, int forceCreate);
 const char *sbh_dpkg_tmpfile(void) {
-    static char buf[512];
     static unsigned seq = 0;
     const char *adm = getenv("DPKG_ADMINDIR");
     if (!adm || !adm[0]) adm = "/var/jb/var/lib/dpkg";
+    char buf[512];
     snprintf(buf, sizeof(buf), "%s/tmp.ci/sbh%u.%ld", adm, (unsigned)++seq, (long)getpid());
     int r1 = mkdir(adm, 0755);                            // ignore errors
     char tmpdir[480];
@@ -169,7 +169,12 @@ const char *sbh_dpkg_tmpfile(void) {
     int r2 = mkdir(tmpdir, 0755);                         // ignore errors
     if (getenv("SBHOST_MINISH_DEBUG"))
         fprintf(stderr, "SBHDBG tmpfile=%s\n", buf);
-    return buf;
+    // strdup: callers (extracthalf) hold MULTIPLE tmpfile paths across calls
+    // (member + decompressed stream); a shared static buffer aliased them, so
+    // the decompressor guest opened the dec path as ITS INPUT → empty gzip
+    // stream ("gzip: invalid magic"). Leaked by design: guest mains are
+    // short-lived and the bridge tears the process down after each run.
+    return strdup(buf);
 }
 
 const char *sbh_dbg_map(const char *p) {
@@ -323,7 +328,7 @@ int mkdir(const char *p, mode_t m) {
     const char *q = sh_map(p, b, sizeof(b), 1);
     errno = 0;
     int res = r(q, m);
-    if (res && errno != EEXIST && getenv("SBHOST_MINISH_DEBUG"))
+    if (res && (errno != EEXIST || getenv("SBHOST_MINISH_DEBUG")))
         fprintf(stderr, "SBHDBG shfail mkdir %s -> %s errno=%d (%s)\n", p, q, errno, strerror(errno));
     return res;
 }
@@ -380,7 +385,11 @@ int chown(const char *p, uid_t u, gid_t g) {
 // real fchown returns EPERM, which dpkg treats as fatal. Pretend success.
 // (chown redefinition collides with an existing shim definition below.)
 __attribute__((visibility("default")))
-int fchown(int fd, uid_t u, gid_t g) { return 0; }
+int fchown(int fd, uid_t u, gid_t g) {
+    if (getenv("SBHOST_MINISH_DEBUG"))
+        fprintf(stderr, "SBHDBG fchown invoked fd=%d uid=%d\n", fd, (int)u);
+    return 0;
+}
 __attribute__((visibility("default")))
 int lchown(const char *p, uid_t u, gid_t g) {
     static int (*r)(const char *, uid_t, gid_t);

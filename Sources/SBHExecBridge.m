@@ -189,7 +189,13 @@ static char **buildGuestEnv(char *const envp[]) {
     snprintf(adminVar, sizeof(adminVar), "DPKG_ADMINDIR=%s", "/var/jb/var/lib/dpkg");
     snprintf(homeVar,  sizeof(homeVar),  "HOME=/var/mobile");
     snprintf(shellVar, sizeof(shellVar), "SHELL=%s/bin/sh", prefix);
-    snprintf(rootVar,  sizeof(rootVar),  "DPKG_ROOT=/var/jb");
+    // Extraction root must be an ABSOLUTE "/" (the deb carries rootless var/jb/...
+    // entries); "" would resolve them relative to the guest cwd (/var/jb) and
+    // double the path (observed: /var/jb/var/jb/Applications/NewTerm.app).
+    snprintf(rootVar,  sizeof(rootVar),  "DPKG_ROOT=");
+    // NOTE: empty DPKG_ROOT is correct: dpkg joins "%s/%s" and the deb carries
+    // rootless var/jb/... paths, so ""+"/"+"var/jb" = "/var/jb". A "DPKG_ROOT=/"
+    // value produced "//var/jb..." (mkdir EPERM, observed).
 
     int n = 0;
     while (envp && envp[n]) n++;
@@ -356,10 +362,15 @@ static void *runnerMain(void *arg) {
 static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_actions_t *fa,
                        const posix_spawnattr_t *attr, char *const argv[], char *const envp[]) {
     NSString *key = [NSString stringWithUTF8String:path ?: "(null)"];
+    // Isolated paths (dpkg family) take precedence: each spawn must get a fresh
+    // dlopen'd copy, otherwise shared globals (fsys hash, pkg hash) leak across
+    // sequential runs and corrupt them (observed: 'X1...' fsys nodes + status
+    // "multiple non-coinstallable instances" on the 2nd dpkg -i in one process).
+    NSString *isolatedSym = g_isolated ? [g_isolated objectForKey:key] : nil;
     EBProc *p = NULL;   // filled by either spawn path below
-    NSValue *fn = [g_registered objectForKey:key];
+    NSValue *fn = isolatedSym ? nil : [g_registered objectForKey:key];
     // Fallback: registered under the bindfs-absolute path.
-    if (!fn) {
+    if (!isolatedSym && !fn) {
         // Bare-name fallback: dpkg spawns its helpers ("dpkg-query", "tar", ...) with a
         // bare command name. Resolve it against the registered bootstrap paths.
         if (!strchr(path ?: "", '/')) {
@@ -376,27 +387,26 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
         }
     }
     if (!fn) {
-        // Isolated guest: copy the tool dylib to a fresh path and dlopen it so the guest's
-        // globals start clean (the "conflicting actions" pollution between dpkg and
-        // dpkg-query in one process is exactly what this cures).
-        NSString *sym = [g_isolated objectForKey:key];
+        // Isolated guest: dlopen a dedicated per-slot copy of the tool dylib inside the
+        // app bundle so the guest's globals start clean (the "conflicting actions" pollution
+        // between dpkg and dpkg-query in one process is exactly what this cures).
+        // NOTE: dlopen from the app data container is denied by the sandbox (code
+        // signature invalid / EPERM), so plain copies to tmp do not work. Instead the
+        // build step places SBHToolsEpoch{1..N}.dylib copies in Frameworks/ and we
+        // rotate among them; dlclose at reap lets the next guest re-dlopen that slot
+        // as a fully fresh image, so N slots handle N concurrent guests.
+        NSString *sym = isolatedSym;
+        static int g_epochSlot = 0;
+        enum { SBH_EPOCH_N = 6 };
         if (sym && g_toolsPath) {
-            NSString *copy = [NSTemporaryDirectory()
-                stringByAppendingPathComponent:[NSString stringWithFormat:@"SBHGUEST-%d.dylib", (int)g_nextPid]];
-            NSError *ce = nil;
-            [[NSFileManager defaultManager] removeItemAtPath:copy error:nil];
-            if (![[NSFileManager defaultManager] copyItemAtPath:g_toolsPath toPath:copy error:&ce]) {
-                EBLOG(@"guest copy failed %@ err=%@", copy, ce.localizedDescription);
-                if (pid) *pid = -1;
-                errno = EIO;
-                return EIO;
-            }
-            chmod(copy.fileSystemRepresentation, 0700);
+            int slot = (1 + ((++g_epochSlot) % SBH_EPOCH_N));
+            NSString *copy = [[NSBundle mainBundle].bundlePath
+                stringByAppendingPathComponent:
+                    [NSString stringWithFormat:@"Frameworks/SBHToolsEpoch%d.dylib", slot]];
             void *h = dlopen(copy.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
             const char *de = dlerror();
             if (!h) {
                 EBLOG(@"guest dlopen %@ failed: %s", copy, de ?: "-");
-                [[NSFileManager defaultManager] removeItemAtPath:copy error:nil];
                 if (pid) *pid = -1;
                 errno = ENOEXEC;
                 return ENOEXEC;
@@ -723,6 +733,14 @@ static int shebangResolve(const char *path, char *const argv[], char **interpPat
     if (!interp[0] || interp[0] != '/') return 0;
     // registered?
     if (![g_registered objectForKey:[NSString stringWithUTF8String:interp]]) return 0;
+    // Scripts (dpkg maintainer scripts etc.) need real POSIX sh semantics: minish does not
+    // implement `case` and friends. Rewrite a #!/bin/sh shebang to the registered dash.
+    static char shReplacement[] = "/var/jb/usr/bin/dash";
+    if (strcmp(interp, "/bin/sh") == 0 || strcmp(interp, "/var/jb/bin/sh") == 0 ||
+        strcmp(interp, "/usr/bin/sh") == 0) {
+        if ([g_registered objectForKey:[NSString stringWithUTF8String:shReplacement]])
+            interp = shReplacement; else arg = NULL;
+    }
     int na = 0; while (argv && argv[na]) na++;
     char **nargv = (char **)calloc((size_t)na + 3, sizeof(char *));
     int k = 0;
@@ -812,6 +830,7 @@ static void SBHExecBridgeLoadBundledTools(void);
 static void onceInit(void) {
     g_procs = [NSMutableArray array];
     g_registered = [NSMutableDictionary dictionary];
+    g_isolated = [NSMutableDictionary dictionary];
     g_faShadow = [NSMutableDictionary dictionary];
     pthread_key_create(&g_tlsProc, NULL);
 
@@ -862,6 +881,17 @@ void SBHExecBridgeRegister(const char *path, void *mainFn) {
     EBLOG(@"registered %@ -> %p", [NSString stringWithUTF8String:path], mainFn);
 }
 
+void SBHExecBridgeRegisterIsolated(const char *path, const char *symbol) {
+    // Mark a registered path for the isolated spawn path: each spawn of this
+    // path copies the tool dylib to a fresh temp file and dlopen()s it, so the
+    // guest's globals start clean. Registration (direct main fn) stays in
+    // g_registered as fallback.
+    if (!path || !symbol || !g_isolated) return;
+    [g_isolated setObject:[NSString stringWithUTF8String:symbol]
+                   forKey:[NSString stringWithUTF8String:path]];
+    EBLOG(@"isolated %s -> %s", path, symbol);
+}
+
 int SBHExecBridgePosixSpawn(pid_t *pid, const char *path,
                             const posix_spawn_file_actions_t *file_actions,
                             const posix_spawnattr_t *attr,
@@ -896,6 +926,8 @@ static void SBHExecBridgeLoadBundledTools(void) {
     NSString *fw = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Frameworks/SBHTools.framework/SBHTools"];
     void *h = dlopen(fw.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL);
     if (!h) { EBLOG(@"tools dlopen missing err=%s", dlerror() ?: "-"); return; }
+    // Source for the per-guest fresh copies (isolated spawn path).
+    g_toolsPath = fw;
     // The guest dylib lazy-binds its libc calls; redo the bindfs C rebinds now that
     // it is loaded so stat/fopen/open/mkdir inside guests map to the bindfs too.
     extern void SBHBindfsRebindCGuests(void);
@@ -904,7 +936,6 @@ static void SBHExecBridgeLoadBundledTools(void) {
     if (selfTest) selfTest();
     // The in-process guests read the PROCESS environ (their envp only reaches the
     // exec-environment emulation), so make sure dpkg's fs config is visible to getenv.
-    setenv("DPKG_ROOT", "/var/jb", 0);
     setenv("DPKG_ADMINDIR", "/var/jb/var/lib/dpkg", 0);
     setenv("DPKG_DEBUG", "2047", 0);
     typedef int (*Int3)(int, char *const[], char *const[]);
@@ -932,25 +963,37 @@ static void SBHExecBridgeLoadBundledTools(void) {
         SBHExecBridgeRegister("/bin/dpkg", mDpkg);
         SBHExecBridgeRegister("/usr/bin/dpkg", mDpkg);
         SBHExecBridgeRegister("/var/jb/usr/bin/dpkg", mDpkg);
+        SBHExecBridgeRegisterIsolated("/bin/dpkg", "dpkg_main");
+        SBHExecBridgeRegisterIsolated("/usr/bin/dpkg", "dpkg_main");
+        SBHExecBridgeRegisterIsolated("/var/jb/usr/bin/dpkg", "dpkg_main");
     } else {
         mDpkg = NULL;
     }
     if (mDpkgDeb) {
         SBHExecBridgeRegister("/usr/bin/dpkg-deb", mDpkgDeb);
         SBHExecBridgeRegister("/var/jb/usr/bin/dpkg-deb", mDpkgDeb);
+        SBHExecBridgeRegisterIsolated("/usr/bin/dpkg-deb", "dpkg_deb_main");
+        SBHExecBridgeRegisterIsolated("/var/jb/usr/bin/dpkg-deb", "dpkg_deb_main");
     }
     if (mDpkgQuery) {
         SBHExecBridgeRegister("/usr/bin/dpkg-query", mDpkgQuery);
         SBHExecBridgeRegister("/var/jb/usr/bin/dpkg-query", mDpkgQuery);
+        SBHExecBridgeRegisterIsolated("/usr/bin/dpkg-query", "dpkg_query_main");
+        SBHExecBridgeRegisterIsolated("/var/jb/usr/bin/dpkg-query", "dpkg_query_main");
     }
     if (mDpkgTrig) {
         SBHExecBridgeRegister("/usr/bin/dpkg-trigger", mDpkgTrig);
         SBHExecBridgeRegister("/var/jb/usr/bin/dpkg-trigger", mDpkgTrig);
+        SBHExecBridgeRegisterIsolated("/usr/bin/dpkg-trigger", "dpkg_trigger_main");
+        SBHExecBridgeRegisterIsolated("/var/jb/usr/bin/dpkg-trigger", "dpkg_trigger_main");
     }
     if (mDpkgSplit) {
         SBHExecBridgeRegister("/bin/dpkg-split", mDpkgSplit);
         SBHExecBridgeRegister("/usr/bin/dpkg-split", mDpkgSplit);
         SBHExecBridgeRegister("/var/jb/usr/bin/dpkg-split", mDpkgSplit);
+        SBHExecBridgeRegisterIsolated("/bin/dpkg-split", "dpkg_split_main");
+        SBHExecBridgeRegisterIsolated("/usr/bin/dpkg-split", "dpkg_split_main");
+        SBHExecBridgeRegisterIsolated("/var/jb/usr/bin/dpkg-split", "dpkg_split_main");
     }
     EBLOG(@"dpkg registered: dpkg=%p deb=%p query=%p trig=%p split=%p", mDpkg, mDpkgDeb, mDpkgQuery, mDpkgTrig, mDpkgSplit);
     // busybox (vendored 1.36.1, main→busybox_main): register the applet multi-call binary

@@ -1,0 +1,22 @@
+#!/bin/zsh
+# Post-build: place the isolated-guest epoch dylibs into the app bundle and
+# re-sign the app so the epoch files are covered by CodeResources.
+# dlopen from the app data container is denied by the sandbox, so per-guest
+# copies must live inside the bundle; see SBHExecBridge.m isolated branch.
+set -e
+APP="${1:-/build/______/Library/Developer/sbhost-src/DerivedData/Build/Products/Debug-iphoneos/SBHost.app}"
+IDENT="${2:-Apple Development}"
+N=6
+FW="$APP/Frameworks"
+SRC="$FW/SBHTools.framework/SBHTools"
+[ -f "$SRC" ] || { echo "SBHTools missing"; exit 1; }
+
+for i in $(seq 1 $N); do
+    cp -f "$SRC" "$FW/SBHToolsEpoch$i.dylib"
+    codesign -f -s "$IDENT" "$FW/SBHToolsEpoch$i.dylib" >/dev/null 2>&1
+done
+echo "epochs placed ($N)"
+
+codesign -d --entitlements :/tmp/sbh-ent.xml "$APP/SBHost" 2>/dev/null
+codesign --force --sign "$IDENT" --entitlements /tmp/sbh-ent.xml "$APP" 2>/dev/null
+codesign --verify --strict "$APP" && echo "codesign OK"
