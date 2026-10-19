@@ -88,6 +88,7 @@ static void SBHInstallGuestAppDelegateSettingsHook(Class delegateClass);
 static void SBHInstallGuestToolbarHooks(void);
 static void SBHInstallGuestHomeGestures(UIWindow *window);
 static UIView *SBHFindGuestTerminalKeyInput(UIView *view, NSUInteger depth);
+static void SBHDumpGuestViewTree(UIView *root);
 static void SBHInstallGuestActivationHooks(UIWindowScene *scene);
 static void SBHInstallKeyboardNotificationLogging(void);
 static void SBHInstallFBUpdatePatch(void);
@@ -1897,6 +1898,8 @@ static void SBHScheduleGuestUIProbe(void) {
                 ((void (*)(id, SEL))objc_msgSend)(root, selector);
         } else if ([action isEqualToString:@"kbd"]) {
             SBHGuestKeyboardToggle();
+        } else if ([action isEqualToString:@"viewdump"]) {
+            SBHDumpGuestViewTree(g_guestWindow);
         } else if ([action isEqualToString:@"type"]) {
             UIView *input = SBHFindGuestTerminalKeyInput(g_guestWindow, 0);
             BOOL accepted = input ? [input becomeFirstResponder] : NO;
@@ -1905,8 +1908,19 @@ static void SBHScheduleGuestUIProbe(void) {
                     input ? (int)input.isFirstResponder : -1);
             if (input) {
                 SBHNoteKeyboardRequest(input, "type");
-                ((void (*)(id, SEL, id))objc_msgSend)(input, @selector(insertText:), @"echo shell-ok\r");
-                GUI_LOG("ui-probe type sent echo shell-ok");
+                const char *probeCmd = getenv("SBHOST_UI_PROBE_CMD");
+                NSString *text = (probeCmd && probeCmd[0])
+                    ? [NSString stringWithFormat:@"%s\r", probeCmd]
+                    : @"echo shell-ok\r";
+                ((void (*)(id, SEL, id))objc_msgSend)(input, @selector(insertText:), text);
+                GUI_LOG("ui-probe type sent %s", text.UTF8String);
+                if (getenv("SBHOST_UI_PROBE_HIDE_KBD")) {
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                                   dispatch_get_main_queue(), ^{
+                        [input resignFirstResponder];
+                        GUI_LOG("ui-probe type resigned terminal input (keyboard hidden)");
+                    });
+                }
             }
         } else if ([action isEqualToString:@"search"]) {
             // Sileo: select the Search tab (the field does not exist on the default tab), then
@@ -2227,6 +2241,60 @@ static UIView *SBHFindGuestTerminalKeyInput(UIView *view, NSUInteger depth) {
         if (found) return found;
     }
     return nil;
+}
+
+// Diagnostic only: find the terminal view and its terminal's cols/rows so the fake PTY
+// can report the same window size the emulator is actually rendering.
+static void SBHDumpGuestViewRec(UIView *view, NSUInteger depth) {
+    if (!view || depth > 30) return;
+    const char *name = class_getName(view.class) ?: "";
+    BOOL interesting = strstr(name, "Terminal") || strstr(name, "TextView") ||
+                       strstr(name, "ScrollView") || strstr(name, "Font");
+    if (interesting) {
+        CGRect b = view.bounds;
+        GUI_LOG("view[%lu] %s frame=(%.0f,%.0f %.0fx%.0f) bounds=%.0fx%.0f",
+                (unsigned long)depth, name, view.frame.origin.x, view.frame.origin.y,
+                view.frame.size.width, view.frame.size.height, b.size.width, b.size.height);
+        SEL fontSel = NSSelectorFromString(@"font");
+        if ([view respondsToSelector:fontSel]) {
+            id font = ((id (*)(id, SEL))objc_msgSend)(view, fontSel);
+            GUI_LOG("  font=%s", font ? [font description].UTF8String : "nil");
+        }
+        for (NSString *selName in @[@"terminal", @"getTerminal"]) {
+            SEL sel = NSSelectorFromString(selName);
+            if (![view respondsToSelector:sel]) continue;
+            id terminal = ((id (*)(id, SEL))objc_msgSend)(view, sel);
+            GUI_LOG("  %s -> %s", selName.UTF8String,
+                    terminal ? class_getName([terminal class]) : "nil");
+            for (NSString *prop in @[@"cols", @"rows"]) {
+                SEL ps = NSSelectorFromString(prop);
+                if (!terminal || ![terminal respondsToSelector:ps]) continue;
+                NSMethodSignature *sig = [terminal methodSignatureForSelector:ps];
+                const char *ret = sig ? sig.methodReturnType : "";
+                if (ret && (ret[0] == 'q' || ret[0] == 'Q' || ret[0] == 'i' || ret[0] == 'I')) {
+                    long long value = ((long long (*)(id, SEL))objc_msgSend)(terminal, ps);
+                    GUI_LOG("    %s -> %lld", prop.UTF8String, value);
+                }
+            }
+        }
+        for (NSString *prop in @[@"cols", @"rows"]) {
+            SEL ps = NSSelectorFromString(prop);
+            if (![view respondsToSelector:ps]) continue;
+            NSMethodSignature *sig = [view methodSignatureForSelector:ps];
+            const char *ret = sig ? sig.methodReturnType : "";
+            if (ret && (ret[0] == 'q' || ret[0] == 'Q' || ret[0] == 'i' || ret[0] == 'I')) {
+                long long value = ((long long (*)(id, SEL))objc_msgSend)(view, ps);
+                GUI_LOG("  %s -> %lld", prop.UTF8String, value);
+            }
+        }
+    }
+    for (UIView *child in view.subviews) SBHDumpGuestViewRec(child, depth + 1);
+}
+
+static void SBHDumpGuestViewTree(UIView *root) {
+    GUI_LOG("viewdump: begin root=%s", root ? class_getName(root.class) : "nil");
+    SBHDumpGuestViewRec(root, 0);
+    GUI_LOG("viewdump: end");
 }
 
 static void h_sendEvent(UIApplication *self, SEL _cmd, UIEvent *event) {

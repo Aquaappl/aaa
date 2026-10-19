@@ -148,6 +148,21 @@ static _Atomic int g_fakePtySlave = -1;
 static _Atomic int g_fakePtySessionActive = 0;
 static _Atomic int g_fakePtyClosePending = 0;
 static _Atomic pid_t g_fakePtyVirtualPid = -1;
+// Fake-PTY output translation. A real tty applies ONLCR in its line discipline, but the
+// socketpair used when /dev/ptmx is denied has no tty semantics at all. Doing this on the
+// master read instead of write(2) covers stdio too: busybox printf, dprintf, NSFileHandle
+// and friends call libsystem's internal write and never reach our GOT hook.
+static pthread_mutex_t g_ptyTranslateLock = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic int g_ptyPrevCR = 0;      // last raw byte seen was CR
+static _Atomic int g_ptyPendingLF = 0;   // one-byte caller buffer split a CRLF pair
+// tty identity for the fake PTY. Tools (busybox ls, stty, ...) behave very differently
+// when isatty() is false: ls degenerates to one entry per line and colour/escape handling
+// is disabled. Present the socketpair as a terminal with a sane window size.
+static pthread_mutex_t g_ptyWinsizeLock = PTHREAD_MUTEX_INITIALIZER;
+// NewTerm calls openpty() with its own default 80x25, but the phone's terminal view is
+// narrower (roughly 54 columns at the default font), so an 80-column layout wraps. Report
+// a phone-fit default; any explicit TIOCSWINSZ from the guest still wins.
+static struct winsize g_ptyWinsize = { .ws_row = 24, .ws_col = 54 };
 static void *g_originalFaDup2 = NULL;
 static void *g_loginShellTarget = NULL;
 static void *g_zshShellTarget = NULL;
@@ -169,6 +184,8 @@ static int  (*o_posix_spawnp)(pid_t *, const char *, const posix_spawn_file_acti
                               const posix_spawnattr_t *, char *const[], char *const[]);
 static int  (*o_openpty)(int *, int *, char *, struct termios *, struct winsize *);
 static int  (*o_close)(int);
+static int  (*o_isatty)(int);
+static int  (*o_ioctl)(int, unsigned long, ...);
 static ssize_t (*o_read)(int, void *, size_t);
 static ssize_t (*o_write)(int, const void *, size_t);
 static ssize_t (*o_read_nocancel)(int, void *, size_t);
@@ -258,6 +275,11 @@ static char **buildGuestEnv(char *const envp[]) {
 
 static void signalVirtualProcSources(pid_t pid);
 
+static void ebResetPtyTranslation(void) {
+    atomic_store_explicit(&g_ptyPrevCR, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_ptyPendingLF, 0, memory_order_relaxed);
+}
+
 static void finishProc(EBProc *p, int status) {
     pthread_mutex_lock(&p->lock);
     p->status = status;
@@ -273,6 +295,7 @@ static void finishProc(EBProc *p, int status) {
         atomic_store_explicit(&g_fakePtyVirtualPid, -1, memory_order_relaxed);
         int master = atomic_exchange_explicit(&g_fakePtyMaster, -1, memory_order_relaxed);
         atomic_store_explicit(&g_fakePtySlave, -1, memory_order_relaxed);
+        ebResetPtyTranslation();
         if (master >= 0 && o_close) {
             o_close(master);
             EBLOG(@"closed fake-pty master fd=%d after virtual shell exit", master);
@@ -623,11 +646,12 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
 static int h_posix_spawn(pid_t *pid, const char *path, const posix_spawn_file_actions_t *fa,
                          const posix_spawnattr_t *attr, char *const argv[], char *const envp[]) {
     atomic_fetch_add_explicit(&g_posixSpawnHookHits, 1, memory_order_relaxed);
-    // Unconditional tracer: pinpoints whether the spawn hook is installed and which
-    // binary the guest asked for. Must log BEFORE any registration table logic.
+    // Opt-in tracer. NSLog writes to stderr, which is the guest PTY while a terminal
+    // session is active, so it must never be unconditional (it corrupts terminal output).
     {
         int an = 0; while (argv && argv[an]) an++;
-        NSLog(@"[spawndbg] posix_spawn path=%s argc=%d fa=%p", path ?: "(null)", an, fa);
+        if (o_getenv && o_getenv("SBHOST_SPAWN_DEBUG"))
+            NSLog(@"[spawndbg] posix_spawn path=%s argc=%d fa=%p", path ?: "(null)", an, fa);
         EBLOG(@"hit posix_spawn path=%s argc=%d", path ?: "(null)", an);
     }
     return bridgeSpawn(pid, path, fa, attr, argv, envp);
@@ -637,7 +661,8 @@ static int h_posix_spawnp(pid_t *pid, const char *path, const posix_spawn_file_a
     atomic_fetch_add_explicit(&g_posixSpawnpHookHits, 1, memory_order_relaxed);
     {
         int an = 0; while (argv && argv[an]) an++;
-        NSLog(@"[spawndbg] posix_spawnp path=%s argc=%d", path ?: "(null)", an);
+        if (o_getenv && o_getenv("SBHOST_SPAWN_DEBUG"))
+            NSLog(@"[spawndbg] posix_spawnp path=%s argc=%d", path ?: "(null)", an);
         EBLOG(@"hit posix_spawnp path=%s argc=%d", path ?: "(null)", an);
     }
     return bridgeSpawn(pid, path, fa, attr, argv, envp);
@@ -678,6 +703,26 @@ static int h_openpty(int *amaster, int *aslave, char *name,
             atomic_store_explicit(&g_fakePtySlave, pair[1], memory_order_relaxed);
             atomic_store_explicit(&g_fakePtySessionActive, 0, memory_order_relaxed);
             atomic_store_explicit(&g_fakePtyClosePending, 0, memory_order_relaxed);
+            ebResetPtyTranslation();
+            pthread_mutex_lock(&g_ptyWinsizeLock);
+            if (winp && winp->ws_col > 0 && winp->ws_row > 0) {
+                g_ptyWinsize = *winp;
+                // NewTerm's generic default is 80x25; substitute a phone-fit width.
+                if (winp->ws_col == 80 && winp->ws_row == 25) {
+                    g_ptyWinsize.ws_col = 54;
+                    g_ptyWinsize.ws_row = 24;
+                }
+            } else {
+                g_ptyWinsize.ws_row = 24;
+                g_ptyWinsize.ws_col = 54;
+                g_ptyWinsize.ws_xpixel = 0;
+                g_ptyWinsize.ws_ypixel = 0;
+            }
+            const char *colsEnv = o_getenv ? o_getenv("SBHOST_PTY_COLS") : NULL;
+            const char *rowsEnv = o_getenv ? o_getenv("SBHOST_PTY_ROWS") : NULL;
+            if (colsEnv && atoi(colsEnv) > 0) g_ptyWinsize.ws_col = (unsigned short)atoi(colsEnv);
+            if (rowsEnv && atoi(rowsEnv) > 0) g_ptyWinsize.ws_row = (unsigned short)atoi(rowsEnv);
+            pthread_mutex_unlock(&g_ptyWinsizeLock);
             if (name) name[0] = '\0';
             result = 0;
             savedErrno = 0;
@@ -685,12 +730,55 @@ static int h_openpty(int *amaster, int *aslave, char *name,
         }
     }
     if (hit <= 24) {
-        EBLOG(@"openpty hit=%llu result=%d errno=%d master=%d slave=%d name=%s",
+        EBLOG(@"openpty hit=%llu result=%d errno=%d master=%d slave=%d name=%s win=%ux%u termp=%p",
               (unsigned long long)hit, result, savedErrno,
-              amaster ? *amaster : -1, aslave ? *aslave : -1, name ?: "(null)");
+              amaster ? *amaster : -1, aslave ? *aslave : -1, name ?: "(null)",
+              winp ? winp->ws_col : 0, winp ? winp->ws_row : 0, termp);
     }
     errno = savedErrno;
     return result;
+}
+
+static int h_isatty(int fd) {
+    int master = atomic_load_explicit(&g_fakePtyMaster, memory_order_relaxed);
+    int slave = atomic_load_explicit(&g_fakePtySlave, memory_order_relaxed);
+    if (master >= 0 && (fd == master || fd == slave)) return 1;
+    if (master >= 0 &&
+        atomic_load_explicit(&g_fakePtySessionActive, memory_order_relaxed) &&
+        (fd == 0 || fd == 1 || fd == 2)) return 1;
+    return o_isatty ? o_isatty(fd) : 0;
+}
+
+static int h_ioctl(int fd, unsigned long request, ...) {
+    va_list ap;
+    va_start(ap, request);
+    void *arg = va_arg(ap, void *);
+    va_end(ap);
+
+    int master = atomic_load_explicit(&g_fakePtyMaster, memory_order_relaxed);
+    int slave = atomic_load_explicit(&g_fakePtySlave, memory_order_relaxed);
+    int isPty = (master >= 0 && (fd == master || fd == slave)) ||
+                (master >= 0 &&
+                 atomic_load_explicit(&g_fakePtySessionActive, memory_order_relaxed) &&
+                 (fd == 0 || fd == 1 || fd == 2));
+    if (isPty && (request == TIOCGWINSZ || request == TIOCSWINSZ) &&
+        o_getenv && o_getenv("SBHOST_PTY_DEBUG")) {
+        EBLOG(@"pty ioctl fd=%d req=%s isPty=%d arg=%p", fd,
+              request == TIOCGWINSZ ? "TIOCGWINSZ" : "TIOCSWINSZ", isPty, arg);
+    }
+    if (isPty && arg && request == TIOCGWINSZ) {
+        pthread_mutex_lock(&g_ptyWinsizeLock);
+        *(struct winsize *)arg = g_ptyWinsize;
+        pthread_mutex_unlock(&g_ptyWinsizeLock);
+        return 0;
+    }
+    if (isPty && arg && request == TIOCSWINSZ) {
+        pthread_mutex_lock(&g_ptyWinsizeLock);
+        g_ptyWinsize = *(struct winsize *)arg;
+        pthread_mutex_unlock(&g_ptyWinsizeLock);
+        return 0;
+    }
+    return o_ioctl ? o_ioctl(fd, request, arg) : -1;
 }
 
 static int h_close(int fd) {
@@ -719,10 +807,11 @@ static int h_close(int fd) {
 // Fake-PTY line discipline. A socketpair has no tty semantics: CR is not a line terminator,
 // typed input is not echoed, and LF is not translated to CRLF. The in-process shell shares
 // the process fd table (fd0/1/2 were dup2'ed onto the slave), so emulate the missing
-// discipline at the read/write boundary:
-//   read(0):  '\r' -> '\n' (so line-based readers see a line end), then echo the received
-//             bytes back through the slave so they appear in NewTerm's display.
-//   write(1/2): '\n' -> "\r\n" (ONLCR) so the terminal cursor returns to column 0.
+// discipline at the read boundary:
+//   read(0):     '\r' -> '\n' (so line-based readers see a line end), then echo the received
+//                bytes back through the slave so they appear in NewTerm's display.
+//   read(master): '\n' -> "\r\n" (ONLCR) so the terminal cursor returns to column 0. Done on
+//                the master read, not write(1/2), because stdio output bypasses the write GOT.
 // Raw syscall helper for entry-patched wrappers (Darwin: carry set => x0 = errno).
 static ssize_t eb_syscall(long num, long a0, long a1, long a2) {
     register long x0 __asm__("x0") = a0;
@@ -738,8 +827,94 @@ static ssize_t eb_syscall(long num, long a0, long a1, long a2) {
     return (ssize_t)x0;
 }
 
-static ssize_t h_read_nocancel(int fd, void *buf, size_t nbyte) {
-    ssize_t got = eb_syscall(3 /* SYS_read */, fd, (long)buf, (long)nbyte);
+// ONLCR for the fake PTY master. Reading at most nbyte/2 raw bytes guarantees the CRLF
+// expansion fits in the caller's buffer, so no translated bytes are ever left behind
+// waiting for another dispatch-source event.
+static NSString *ebPtyDebugString(const char *bytes, size_t n) {
+    NSMutableString *s = [NSMutableString stringWithCapacity:n + 16];
+    for (size_t i = 0; i < n && i < 256; i++) {
+        unsigned char c = (unsigned char)bytes[i];
+        if (c == '\r') [s appendString:@"\\r"];
+        else if (c == '\n') [s appendString:@"\\n"];
+        else if (c == '\t') [s appendString:@"\\t"];
+        else if (c == '\\') [s appendString:@"\\\\"];
+        else if (c >= 32 && c < 127) [s appendFormat:@"%c", c];
+        else [s appendFormat:@"\\x%02x", c];
+    }
+    if (n > 256) [s appendFormat:@"...(%zu)", n];
+    return s;
+}
+
+static ssize_t ebPtyMasterRead(int fd, void *buf, size_t nbyte,
+                               ssize_t (*rawRead)(int, void *, size_t)) {
+    if (!buf || nbyte == 0) return 0;
+    if (!rawRead) { errno = EBADF; return -1; }
+
+    pthread_mutex_lock(&g_ptyTranslateLock);
+    char *out = (char *)buf;
+
+    if (atomic_load_explicit(&g_ptyPendingLF, memory_order_relaxed)) {
+        atomic_store_explicit(&g_ptyPendingLF, 0, memory_order_relaxed);
+        atomic_store_explicit(&g_ptyPrevCR, 0, memory_order_relaxed);
+        out[0] = '\n';
+        pthread_mutex_unlock(&g_ptyTranslateLock);
+        return 1;
+    }
+
+    // Read into a separate buffer. Expanding in place would overwrite the bytes that have
+    // not been examined yet (a CRLF pair grows by one byte and shifts every following byte).
+    size_t want = nbyte / 2;
+    if (want == 0) want = 1;
+    if (want > 4096) want = 4096;
+    char raw[4096];
+    ssize_t got = rawRead(fd, raw, want);
+    if (got <= 0) {
+        pthread_mutex_unlock(&g_ptyTranslateLock);
+        return got;
+    }
+
+    if (o_getenv && o_getenv("SBHOST_PTY_DEBUG")) {
+        static _Atomic int dbgRaw;
+        int d = atomic_fetch_add_explicit(&dbgRaw, 1, memory_order_relaxed);
+        if (d < 80) EBLOG(@"pty raw[%d] fd=%d n=%zd: %@", d, fd, got,
+                           ebPtyDebugString(raw, (size_t)got));
+    }
+
+    size_t k = 0;
+    for (ssize_t i = 0; i < got; i++) {
+        char c = raw[i];
+        if (c == '\n' &&
+            !atomic_load_explicit(&g_ptyPrevCR, memory_order_relaxed)) {
+            if (nbyte == 1) {             // cannot fit CRLF in a one-byte caller buffer
+                atomic_store_explicit(&g_ptyPendingLF, 1, memory_order_relaxed);
+                atomic_store_explicit(&g_ptyPrevCR, 0, memory_order_relaxed);
+                out[0] = '\r';
+                if (o_getenv && o_getenv("SBHOST_PTY_DEBUG"))
+                    EBLOG(@"pty out (1-byte split): \\r then \\n");
+                pthread_mutex_unlock(&g_ptyTranslateLock);
+                return 1;
+            }
+            out[k++] = '\r';
+        }
+        out[k++] = c;
+        atomic_store_explicit(&g_ptyPrevCR, c == '\r', memory_order_relaxed);
+    }
+    if (o_getenv && o_getenv("SBHOST_PTY_DEBUG")) {
+        static _Atomic int dbgOut;
+        int d = atomic_fetch_add_explicit(&dbgOut, 1, memory_order_relaxed);
+        if (d < 80) EBLOG(@"pty out[%d] n=%zu: %@", d, k,
+                           ebPtyDebugString(out, k));
+    }
+    pthread_mutex_unlock(&g_ptyTranslateLock);
+    return (ssize_t)k;
+}
+
+// Input side of the fake PTY: CR -> LF for line-based readers, then echo the received
+// bytes back through the slave so they appear in the terminal.
+static ssize_t ebPtyInputTranslate(int fd, void *buf, size_t nbyte,
+                                   ssize_t (*rawRead)(int, void *, size_t),
+                                   ssize_t (*rawWrite)(int, const void *, size_t)) {
+    ssize_t got = rawRead(fd, buf, nbyte);
     if (got <= 0 || fd != 0) return got;
     if (!atomic_load_explicit(&g_fakePtySessionActive, memory_order_relaxed)) return got;
     char *bytes = (char *)buf;
@@ -753,73 +928,44 @@ static ssize_t h_read_nocancel(int fd, void *buf, size_t nbyte) {
                 if (bytes[i] == '\n' && (i == 0 || bytes[i - 1] != '\r')) echo[k++] = '\r';
                 echo[k++] = bytes[i];
             }
-            eb_syscall(4 /* SYS_write */, slave, (long)echo, (long)k);
+            if (rawWrite) rawWrite(slave, echo, k);
             free(echo);
         }
     }
     return got;
 }
 
+static ssize_t ebRawReadSyscall(int fd, void *buf, size_t nbyte) {
+    return eb_syscall(3 /* SYS_read */, fd, (long)buf, (long)nbyte);
+}
+static ssize_t ebRawWriteSyscall(int fd, const void *buf, size_t nbyte) {
+    return eb_syscall(4 /* SYS_write */, fd, (long)buf, (long)nbyte);
+}
+
+static ssize_t h_read_nocancel(int fd, void *buf, size_t nbyte) {
+    int master = atomic_load_explicit(&g_fakePtyMaster, memory_order_relaxed);
+    if (master >= 0 && fd == master)
+        return ebPtyMasterRead(fd, buf, nbyte, ebRawReadSyscall);
+    return ebPtyInputTranslate(fd, buf, nbyte, ebRawReadSyscall, ebRawWriteSyscall);
+}
+
 static ssize_t h_write_nocancel(int fd, const void *buf, size_t nbyte) {
-    if ((fd == 1 || fd == 2) && buf && nbyte > 0 &&
-        atomic_load_explicit(&g_fakePtySessionActive, memory_order_relaxed)) {
-        const char *in = (const char *)buf;
-        char *out = (char *)malloc(nbyte * 2 + 2);
-        if (out) {
-            size_t k = 0;
-            for (size_t i = 0; i < nbyte; i++) {
-                if (in[i] == '\n' && (i == 0 || in[i - 1] != '\r')) out[k++] = '\r';
-                out[k++] = in[i];
-            }
-            ssize_t written = eb_syscall(4 /* SYS_write */, fd, (long)out, (long)k);
-            free(out);
-            return written < 0 ? written : (ssize_t)nbyte;
-        }
-    }
     return eb_syscall(4 /* SYS_write */, fd, (long)buf, (long)nbyte);
 }
 
 static ssize_t h_read(int fd, void *buf, size_t nbyte) {
-    ssize_t got = o_read ? o_read(fd, buf, nbyte) : read(fd, buf, nbyte);
-    if (got <= 0 || fd != 0) return got;
-    if (!atomic_load_explicit(&g_fakePtySessionActive, memory_order_relaxed)) return got;
-    char *bytes = (char *)buf;
-    for (ssize_t i = 0; i < got; i++) if (bytes[i] == '\r') bytes[i] = '\n';
-    int slave = atomic_load_explicit(&g_fakePtySlave, memory_order_relaxed);
-    if (slave >= 0) {
-        // Echo with the same ONLCR translation the terminal expects.
-        char *echo = (char *)malloc((size_t)got * 2 + 2);
-        if (echo) {
-            size_t k = 0;
-            for (ssize_t i = 0; i < got; i++) {
-                if (bytes[i] == '\n' && (i == 0 || bytes[i - 1] != '\r')) echo[k++] = '\r';
-                echo[k++] = bytes[i];
-            }
-            ssize_t ign = o_write ? o_write(slave, echo, k) : write(slave, echo, k);
-            (void)ign;
-            free(echo);
-        }
-    }
-    return got;
+    int master = atomic_load_explicit(&g_fakePtyMaster, memory_order_relaxed);
+    if (master >= 0 && fd == master)
+        return ebPtyMasterRead(fd, buf, nbyte, o_read ? o_read : read);
+    return ebPtyInputTranslate(fd, buf, nbyte,
+                               o_read ? o_read : read,
+                               o_write ? o_write : write);
 }
 
+// Output translation now happens on the master read (see ebPtyMasterRead), so direct
+// write(2) calls pass through untouched. This keeps a CRLF split across two writes
+// from being expanded twice.
 static ssize_t h_write(int fd, const void *buf, size_t nbyte) {
-    if ((fd == 1 || fd == 2) &&
-        atomic_load_explicit(&g_fakePtySessionActive, memory_order_relaxed) &&
-        buf && nbyte > 0) {
-        const char *in = (const char *)buf;
-        char *out = (char *)malloc(nbyte * 2 + 2);
-        if (out) {
-            size_t k = 0;
-            for (size_t i = 0; i < nbyte; i++) {
-                if (in[i] == '\n' && (i == 0 || in[i - 1] != '\r')) out[k++] = '\r';
-                out[k++] = in[i];
-            }
-            ssize_t written = o_write ? o_write(fd, out, k) : write(fd, out, k);
-            free(out);
-            return written < 0 ? written : (ssize_t)nbyte;   // report the caller's byte count
-        }
-    }
     return o_write ? o_write(fd, buf, nbyte) : write(fd, buf, nbyte);
 }
 
@@ -1203,6 +1349,8 @@ static void onceInit(void) {
     o_posix_spawnp = (void *)dlsym(RTLD_DEFAULT, "posix_spawnp");
     o_openpty      = (void *)dlsym(RTLD_DEFAULT, "openpty");
     o_close        = (void *)dlsym(RTLD_DEFAULT, "close");
+    o_isatty       = (void *)dlsym(RTLD_DEFAULT, "isatty");
+    o_ioctl        = (void *)dlsym(RTLD_DEFAULT, "ioctl");
     o_read         = (void *)dlsym(RTLD_DEFAULT, "read");
     o_write        = (void *)dlsym(RTLD_DEFAULT, "write");
     o_read_nocancel  = (void *)dlsym(RTLD_DEFAULT, "__read_nocancel");
@@ -1234,6 +1382,8 @@ static void onceInit(void) {
         litehook_rebind_symbol(NULL, (void *)o_posix_spawnp, (void *)h_posix_spawnp, NULL);
     if (o_openpty) litehook_rebind_symbol(NULL, (void *)o_openpty, (void *)h_openpty, NULL);
     if (o_close) litehook_rebind_symbol(NULL, (void *)o_close, (void *)h_close, NULL);
+    if (o_isatty) litehook_rebind_symbol(NULL, (void *)o_isatty, (void *)h_isatty, NULL);
+    if (o_ioctl) litehook_rebind_symbol(NULL, (void *)o_ioctl, (void *)h_ioctl, NULL);
     if (o_read)  litehook_rebind_symbol(NULL, (void *)o_read,  (void *)h_read,  NULL);
     if (o_write) litehook_rebind_symbol(NULL, (void *)o_write, (void *)h_write, NULL);
     if (o_read_nocancel && o_read_nocancel != o_read)
@@ -1358,6 +1508,10 @@ void SBHExecBridgeRebindGuestImage(void *anyAddrInGuest) {
         litehook_rebind_symbol((const mach_header_u *)mh, g_originalFaDup2, (void *)h_fa_dup2, NULL);
     if (o_openpty)
         litehook_rebind_symbol((const mach_header_u *)mh, (void *)o_openpty, (void *)h_openpty, NULL);
+    if (o_isatty)
+        litehook_rebind_symbol((const mach_header_u *)mh, (void *)o_isatty, (void *)h_isatty, NULL);
+    if (o_ioctl)
+        litehook_rebind_symbol((const mach_header_u *)mh, (void *)o_ioctl, (void *)h_ioctl, NULL);
     litehook_rebind_symbol((const mach_header_u *)mh, (void *)waitpid, (void *)h_waitpid, NULL);
     if (o_kill) litehook_rebind_symbol((const mach_header_u *)mh, (void *)o_kill, (void *)h_kill, NULL);
     if (o_read)  litehook_rebind_symbol((const mach_header_u *)mh, (void *)o_read,  (void *)h_read,  NULL);
