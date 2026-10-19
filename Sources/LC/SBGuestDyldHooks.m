@@ -80,7 +80,11 @@ void SBHGuestLogf(const char *format, ...) {
     if (len <= 0) {
         return;
     }
-    write(STDERR_FILENO, line, (size_t)len);
+    // A virtual child temporarily redirects process-wide stdio to its PTY. Keep host/guest
+    // diagnostics in unified log and sbhost.log, not in the terminal's byte stream.
+    int (*ptyActive)(void) = (int (*)(void))dlsym(RTLD_DEFAULT, "SBHExecBridgePTYActive");
+    if (!ptyActive || ptyActive() == 0)
+        write(STDERR_FILENO, line, (size_t)len);
     // Also surface via the unified log with public visibility so the diagnostics are readable from
     // idevicesyslog (NSLog would redact the dynamic string as <private>).
     os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT, "[SBHGuest] %{public}s", message);

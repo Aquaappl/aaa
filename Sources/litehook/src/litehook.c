@@ -1,6 +1,7 @@
 #include "litehook.h"
 #include <stdarg.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <sys/types.h>
 #include <string.h>
@@ -438,6 +439,10 @@ end:
 	return symbol;
 }
 
+static _Atomic uint64_t gSectionMatches = 0;
+static _Atomic uint64_t gWrites = 0;
+static _Atomic uint64_t gUnprotectFailures = 0;
+
 void _litehook_rebind_symbol_in_section(const mach_header_u *targetHeader, section_u *section, void *replacee, void *replacement)
 {
 	char segname[sizeof(section->segname)+1];
@@ -447,6 +452,7 @@ void _litehook_rebind_symbol_in_section(const mach_header_u *targetHeader, secti
 
 	unsigned long sectionSize = 0;
 	uint8_t *sectionStart = getsectiondata(targetHeader, segname, sectname, &sectionSize);
+	if (!sectionStart || sectionSize < sizeof(void *)) return;
 
 	bool auth = !strcmp(sectname, "__auth_got");
 
@@ -460,6 +466,7 @@ void _litehook_rebind_symbol_in_section(const mach_header_u *targetHeader, secti
 		if (auth) symbolPointer = ptrauth_strip(ptrauth_auth_function(symbolPointers[i], ptrauth_key_function_pointer, &symbolPointers[i]), ptrauth_key_function_pointer);
 
 		if (symbolPointer == replacee) {
+			atomic_fetch_add_explicit(&gSectionMatches, 1, memory_order_relaxed);
 #if __arm64__
 			bool needsTPRORevert = false;
 			if (os_tpro_is_supported()) {
@@ -469,13 +476,19 @@ void _litehook_rebind_symbol_in_section(const mach_header_u *targetHeader, secti
 				}
 			}
 #endif
-			litehook_unprotect((vm_address_t)&symbolPointers[i], sizeof(void *));
+			kern_return_t unprotectResult = litehook_unprotect((vm_address_t)&symbolPointers[i], sizeof(void *));
+			if (unprotectResult != KERN_SUCCESS) {
+				atomic_fetch_add_explicit(&gUnprotectFailures, 1, memory_order_relaxed);
+				if (needsTPRORevert) os_thread_self_restrict_tpro_to_ro();
+				continue;
+			}
 			if (auth) { 
 				symbolPointers[i] = ptrauth_auth_and_resign(replacement, ptrauth_key_function_pointer, 0, ptrauth_key_process_independent_code, &symbolPointers[i]);
 			}
 			else {
 				symbolPointers[i] = ptrauth_strip(replacement, ptrauth_key_function_pointer);
 			}
+			atomic_fetch_add_explicit(&gWrites, 1, memory_order_relaxed);
 #if __arm64__
 			if (needsTPRORevert) {
 				os_thread_self_restrict_tpro_to_ro();
@@ -485,8 +498,64 @@ void _litehook_rebind_symbol_in_section(const mach_header_u *targetHeader, secti
 	}
 }
 
+static bool _litehook_is_pointer_section(const section_u *section)
+{
+	uint32_t type = section->flags & SECTION_TYPE;
+	if (type == S_LAZY_SYMBOL_POINTERS || type == S_NON_LAZY_SYMBOL_POINTERS) return true;
+	// Newer chained-fixup images may describe GOT sections with a regular section type.
+	// Their section names still identify the pointer slots, so include those explicitly.
+	return !strncmp(section->sectname, "__got", sizeof(section->sectname)) ||
+	       !strncmp(section->sectname, "__auth_got", sizeof(section->sectname)) ||
+	       !strncmp(section->sectname, "__la_symbol_ptr", sizeof(section->sectname)) ||
+	       !strncmp(section->sectname, "__nl_symbol_ptr", sizeof(section->sectname));
+}
+
 uint32_t gRebindCount = 0;
 global_rebind *gRebinds = NULL;
+
+#define LITEHOOK_REBIND_EVENT_CAPACITY 2048
+static litehook_rebind_event_t gRebindEvents[LITEHOOK_REBIND_EVENT_CAPACITY];
+static _Atomic uint64_t gEventWriteCount = 0;
+static _Atomic uint64_t gRebindAttempts = 0;
+static _Atomic uint64_t gSourceHeaderMisses = 0;
+static _Atomic uint64_t gRegisteredRebinds = 0;
+static _Atomic uint64_t gAddImageCallbacks = 0;
+static _Atomic uint64_t gRebindApplications = 0;
+
+static void litehook_record_rebind_event(const mach_header_u *header, const void *replacement)
+{
+	uint64_t n = atomic_fetch_add_explicit(&gEventWriteCount, 1, memory_order_relaxed);
+	gRebindEvents[n % LITEHOOK_REBIND_EVENT_CAPACITY] = (litehook_rebind_event_t){ header, replacement };
+}
+
+uint32_t litehook_copy_rebind_events(litehook_rebind_event_t *out, uint32_t capacity,
+									 uint64_t *totalWritten)
+{
+	uint64_t total = atomic_load_explicit(&gEventWriteCount, memory_order_acquire);
+	if (totalWritten) *totalWritten = total;
+	if (!out || capacity == 0) return 0;
+	uint64_t available = total < LITEHOOK_REBIND_EVENT_CAPACITY ? total : LITEHOOK_REBIND_EVENT_CAPACITY;
+	uint64_t count = available < capacity ? available : capacity;
+	uint64_t first = total - count;
+	for (uint64_t i = 0; i < count; i++)
+		out[i] = gRebindEvents[(first + i) % LITEHOOK_REBIND_EVENT_CAPACITY];
+	return (uint32_t)count;
+}
+
+void litehook_get_rebind_stats(litehook_rebind_stats_t *out)
+{
+	if (!out) return;
+	*out = (litehook_rebind_stats_t){
+		.attempts = atomic_load_explicit(&gRebindAttempts, memory_order_relaxed),
+		.sourceHeaderMisses = atomic_load_explicit(&gSourceHeaderMisses, memory_order_relaxed),
+		.registered = atomic_load_explicit(&gRegisteredRebinds, memory_order_relaxed),
+		.addImageCallbacks = atomic_load_explicit(&gAddImageCallbacks, memory_order_relaxed),
+		.rebindApplications = atomic_load_explicit(&gRebindApplications, memory_order_relaxed),
+		.sectionMatches = atomic_load_explicit(&gSectionMatches, memory_order_relaxed),
+		.writes = atomic_load_explicit(&gWrites, memory_order_relaxed),
+		.unprotectFailures = atomic_load_explicit(&gUnprotectFailures, memory_order_relaxed),
+	};
+}
 
 void _litehook_apply_global_rebind(const mach_header_u *mh, global_rebind *rebind)
 {
@@ -495,12 +564,15 @@ void _litehook_apply_global_rebind(const mach_header_u *mh, global_rebind *rebin
 		if (rebind->exceptionFilter) filterAllowed = rebind->exceptionFilter(mh);
 		if (filterAllowed) {
 			litehook_rebind_symbol(mh, rebind->replacee, rebind->replacement, NULL);
+			atomic_fetch_add_explicit(&gRebindApplications, 1, memory_order_relaxed);
+			litehook_record_rebind_event(mh, rebind->replacement);
 		}
 	}
 }
 
 void _litehook_apply_global_rebinds(const mach_header_u *mh, intptr_t vmaddr_slide)
 {
+	atomic_fetch_add_explicit(&gAddImageCallbacks, 1, memory_order_relaxed);
 	if (!gRebinds || gRebindCount == 0) return;
 
 	for (uint32_t i = 0; i < gRebindCount; i++) {
@@ -513,19 +585,26 @@ void litehook_rebind_symbol(const mach_header_u *targetHeader, void *replacee, v
 {
 	if (targetHeader == LITEHOOK_REBIND_GLOBAL) {
 		if (!replacee || !replacement) return;
+		atomic_fetch_add_explicit(&gRebindAttempts, 1, memory_order_relaxed);
 
 		// We need the mach_header in which the replacement function lives, since we want to exclude it from the rebind
 		Dl_info replacementInfo = {};
-		if (dladdr(replacement, &replacementInfo) == 0) return;
-		if (replacementInfo.dli_fname == NULL) return;
-		const mach_header_u *sourceHeader = NULL;
+		if (dladdr(replacement, &replacementInfo) == 0 || replacementInfo.dli_fname == NULL) {
+			atomic_fetch_add_explicit(&gSourceHeaderMisses, 1, memory_order_relaxed);
+			return;
+		}
+		const mach_header_u *sourceHeader = (const mach_header_u *)replacementInfo.dli_fbase;
+		bool sourceFound = false;
 		for (unsigned i = 0; i < _dyld_image_count(); i++) {
-			if (!strcmp(_dyld_get_image_name(i), replacementInfo.dli_fname)) {
-				sourceHeader = (const mach_header_u *)_dyld_get_image_header(i);
+			if ((const mach_header_u *)_dyld_get_image_header(i) == sourceHeader) {
+				sourceFound = true;
 				break;
 			}
 		}
-		if (!sourceHeader) return;
+		if (!sourceFound) {
+			atomic_fetch_add_explicit(&gSourceHeaderMisses, 1, memory_order_relaxed);
+			return;
+		}
 
 		if (!gRebinds) {
 			_dyld_register_func_for_add_image((void (*)(const struct mach_header *, intptr_t))_litehook_apply_global_rebinds);
@@ -538,6 +617,7 @@ void litehook_rebind_symbol(const mach_header_u *targetHeader, void *replacee, v
 		rebind->replacee = replacee;
 		rebind->replacement = replacement;
 		rebind->exceptionFilter = exceptionFilter;
+		atomic_fetch_add_explicit(&gRegisteredRebinds, 1, memory_order_relaxed);
 
 		for (uint32_t i = 0; i < _dyld_image_count(); i++) {
 			const mach_header_u *header = (const mach_header_u *)_dyld_get_image_header(i);
@@ -555,8 +635,7 @@ void litehook_rebind_symbol(const mach_header_u *targetHeader, void *replacee, v
 					!strncmp(segCmd->segname, "__DATA", sizeof(segCmd->segname))) {
 					section_u *sections = (void *)((uintptr_t)lcp + sizeof(segment_command_u));
 					for (int j = 0; j < segCmd->nsects; j++) {
-						if ((sections[j].flags & SECTION_TYPE) == S_LAZY_SYMBOL_POINTERS || 
-							(sections[j].flags & SECTION_TYPE) == S_NON_LAZY_SYMBOL_POINTERS) {
+						if (_litehook_is_pointer_section(&sections[j])) {
 							_litehook_rebind_symbol_in_section(targetHeader, &sections[j], replacee, replacement);
 						}
 					}

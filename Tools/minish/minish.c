@@ -870,6 +870,7 @@ static int runProgram2(const char *src) {
 // entry: minish [-c cmd] [script] [args...]
 __attribute__((visibility("default")))
 int minish_main(int argc, char **argv) {
+    int loginShell = (argc > 0 && argv && argv[0] && argv[0][0] == '-');
     // make sure the temp dir for pipes / command substitution exists
     {
         const char *td = g_tmpdir[0] ? g_tmpdir : "/var/jb/tmp";
@@ -902,7 +903,9 @@ int minish_main(int argc, char **argv) {
     }
     // interactive-ish: read stdin lines (not used by maintainer scripts)
     char line[8192];
-    while (fgets(line, sizeof(line), stdin)) {
+    for (;;) {
+        if (loginShell) { fputs("$ ", stdout); fflush(stdout); }
+        if (!fgets(line, sizeof(line), stdin)) break;
         runlist(line, 0, 1);
         fflush(stdout);
     }

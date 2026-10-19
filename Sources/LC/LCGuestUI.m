@@ -38,6 +38,8 @@
 // ---------------------------------------------------------------------------------------------
 static UIWindow *g_guestWindow = nil;
 static id g_guestDelegate = nil;
+static id g_guestSceneDelegate = nil;   // scene-manifest guests: we drive scene(_:willConnectTo:) ourselves
+static NSString *g_guestExecutablePath = nil;
 static UIWindow *g_overlayWindow = nil;
 static UIWindow *g_homeWindow = nil;      // host home window, restored by the overlay
 static UIWindowScene *g_hostScene = nil;
@@ -51,6 +53,17 @@ static UIView *g_switcherContent = nil;         // content view of the prepared 
 static UIWindow *g_switcherWindow = nil;        // app switcher
 static UIImage *g_guestIconImage = nil;         // icon image shown in the switcher
 static NSString *g_guestDisplayName = @"Sileo";
+// Launch target: which guest app + data container the in-process driver should load.
+// Default mirrors the original Sileo-only behaviour; the host sets this per icon tap.
+static NSString *g_targetAppName = @"Sileo.app";
+static NSString *g_targetContainer = @"SileoData";
+void SBHGuestUISetLaunchTarget(const char *appName, const char *containerUUID, const char *displayName) {
+    if (appName && appName[0]) g_targetAppName = [NSString stringWithUTF8String:appName];
+    if (containerUUID && containerUUID[0]) g_targetContainer = [NSString stringWithUTF8String:containerUUID];
+    if (displayName && displayName[0]) g_guestDisplayName = [NSString stringWithUTF8String:displayName];
+    GUI_LOG("launch target: app=%s container=%s name=%s", g_targetAppName.UTF8String,
+            g_targetContainer.UTF8String, g_guestDisplayName.UTF8String);
+}
 static BOOL g_guestBackgrounded = NO;           // hidden through the switcher's close button
 
 static void SBHGuestUIReturnHome(void);
@@ -65,6 +78,21 @@ static UIImage *SBHRenderIconImage(UIView *iconView);
 static void SBHGuestUIShow(UIWindowScene *scene);
 static void SBHInstallOverlay(UIWindowScene *scene);
 static void SBHAnimateGuestIn(UIWindowScene *scene, UIView *iconView);
+static void SBHScheduleAutoTap(void);
+void SBHInstallTouchDebugHook(void);
+static void SBHInstallMakeKeyHook(void);
+static void SBHInstallSceneTrace(void);
+static void SBHInstallGuestSceneActivationHook(void);
+static void SBHInstallGuestAppDelegateTabHooks(Class delegateClass);
+static void SBHInstallGuestAppDelegateSettingsHook(Class delegateClass);
+static void SBHInstallGuestToolbarHooks(void);
+static void SBHInstallGuestHomeGestures(UIWindow *window);
+static UIView *SBHFindGuestTerminalKeyInput(UIView *view, NSUInteger depth);
+static void SBHInstallGuestActivationHooks(void);
+static void SBHInstallGuestTransitionHooks(void);
+static void SBHStartMainQueueWatch(void);
+static void SBHScheduleGuestUIProbe(void);
+extern BOOL g_sbhSuppressMakeKey;
 
 // ---------------------------------------------------------------------------------------------
 // Home-bar overlay
@@ -80,12 +108,39 @@ static void SBHInstallWindowsOrderHook(void); // fwd
 @interface SBHHomeBarTarget : NSObject
 @end
 @implementation SBHHomeBarTarget
-+ (void)tap:(id)sender { (void)sender; if (g_guestWindow && !g_guestBackgrounded && g_guestVisible) SBHGuestUIReturnHome(); }
++ (void)tap:(id)sender {
+    (void)sender;
+    GUI_LOG("home bar tap guest=%d backgrounded=%d visible=%d", g_guestWindow != nil,
+            (int)g_guestBackgrounded, (int)g_guestVisible);
+    if (g_guestWindow && !g_guestBackgrounded && g_guestVisible) SBHGuestUIReturnHome();
+}
 + (void)doubleTap:(id)sender { (void)sender; SBHGuestUIShowAppSwitcher(); }
++ (void)homeSwipe:(UIPanGestureRecognizer *)gesture {
+    if (gesture.state != UIGestureRecognizerStateEnded || !g_guestWindow || g_guestBackgrounded || !g_guestVisible) return;
+    CGPoint delta = [gesture translationInView:gesture.view];
+    CGPoint velocity = [gesture velocityInView:gesture.view];
+    GUI_LOG("home-bar pan ended delta=%.1f,%.1f velocity=%.1f,%.1f", delta.x, delta.y, velocity.x, velocity.y);
+    if (delta.y < -22.0 || velocity.y < -120.0) SBHGuestUIReturnHome();
+}
 @end
 
 @interface SBHAppSwitcherTarget : NSObject
 @end
+
+// Attach a bottom-edge recognizer to the guest as well as the overlay: UIKit may
+// deliver the initial touch to the guest window rather than the narrow overlay.
+static void SBHInstallGuestHomeGestures(UIWindow *window) {
+    if (!window) return;
+    for (UIGestureRecognizer *existing in window.gestureRecognizers) {
+        if ([existing.name isEqualToString:@"SBHGuestHomeEdge"]) return;
+    }
+    UIScreenEdgePanGestureRecognizer *edge = [[UIScreenEdgePanGestureRecognizer alloc]
+        initWithTarget:SBHHomeBarTarget.class action:@selector(homeSwipe:)];
+    edge.name = @"SBHGuestHomeEdge";
+    edge.edges = UIRectEdgeBottom;
+    [window addGestureRecognizer:edge];
+    GUI_LOG("guest bottom-edge home gesture installed");
+}
 @implementation SBHAppSwitcherTarget
 + (void)dismissSwitcher:(id)sender { (void)sender; SBHHideAppSwitcher(); }
 + (void)selectCard:(id)sender {
@@ -203,6 +258,11 @@ static void SBHInstallOverlay(UIWindowScene *scene) {
     [singleTap requireGestureRecognizerToFail:doubleTap];
     [vc.view addGestureRecognizer:singleTap];
     [vc.view addGestureRecognizer:doubleTap];
+    UIPanGestureRecognizer *homeSwipe = [[UIPanGestureRecognizer alloc] initWithTarget:[SBHHomeBarTarget class]
+                                                                                action:@selector(homeSwipe:)];
+    homeSwipe.minimumNumberOfTouches = 1;
+    homeSwipe.maximumNumberOfTouches = 1;
+    [vc.view addGestureRecognizer:homeSwipe];
 
     UIView *bar = [[UIView alloc] initWithFrame:CGRectMake((hitW - 140.0) / 2.0, hitH - 14.0, 140.0, 6.0)];
     bar.backgroundColor = [UIColor colorWithWhite:1.0 alpha:debugTint ? 0.9 : 0.5];
@@ -323,7 +383,12 @@ static void SBHGuestUIReturnHome(void) {
     if (!g) return;
     CGSize screen = [UIScreen mainScreen].bounds.size;
     g_guestVisible = NO;
-    if (g_homeWindow) [g_homeWindow makeKeyAndVisible];   // revealed as the guest shrinks
+    g_guestBackgrounded = YES;
+    [g endEditing:YES];
+    if (g_homeWindow) {
+        g_homeWindow.hidden = NO;
+        [g_homeWindow makeKeyAndVisible];
+    }
 
     UIView *content = g.rootViewController.view;
     UIView *iconView = g_launchIconView;
@@ -439,6 +504,12 @@ static void SBHInstallGuestSafetyHooks(void) {
 // ---------------------------------------------------------------------------------------------
 int SBHGuestUIDriverStart(NSBundle *appBundle, NSString *appName) {
     @autoreleasepool {
+        g_guestExecutablePath = appBundle.executablePath;
+        if (!getenv("SBHOST_UI_BASELINE")) {
+            SBHInstallGuestSceneActivationHook();
+            SBHInstallGuestTransitionHooks();
+            SBHInstallGuestActivationHooks();
+        }
         UIApplication *app = [UIApplication sharedApplication];
         UIWindowScene *scene = nil;
         for (UIScene *s in app.connectedScenes) {
@@ -477,16 +548,122 @@ int SBHGuestUIDriverStart(NSBundle *appBundle, NSString *appName) {
             }
         }
         if (!window) {
+            // Scene-manifest guest (NewTerm 3 et al.): the app delegate never builds a window —
+            // the scene delegate does, in scene(_:willConnectTo:options:). Drive it manually on
+            // the host's window scene; the delegate then creates a window owned by that scene and
+            // we adopt it as the guest window.
+            NSDictionary *manifest = appBundle.infoDictionary[@"UIApplicationSceneManifest"];
+            NSArray *roleApps = manifest[@"UISceneConfigurations"][@"UIWindowSceneSessionRoleApplication"];
+            if (scene && roleApps.count && getenv("SBHOST_NO_SCENE_DRIVE")) {
+                GUI_LOG("driver: scene driving disabled by env (bisect)");
+            }
+            if (scene && roleApps.count && !getenv("SBHOST_NO_SCENE_DRIVE")) {
+                NSDictionary *cfg = roleApps[0];
+                NSString *sdName = cfg[@"UISceneDelegateClassName"];
+                GUI_LOG("driver: scene manifest delegate=%s", sdName.UTF8String ?: "(nil)");
+                if (sdName.length) {
+                    // Manifest names look like "NewTerm.TerminalSceneDelegate"; NSClassFromString
+                    // also accepts the bare Swift class name.
+                    Class sdcls = NSClassFromString(sdName);
+                    if (!sdcls) sdcls = NSClassFromString(sdName.stringByDeletingPathExtension);
+                    if (!sdcls) {
+                        NSUInteger dot = [sdName rangeOfString:@"."].location;
+                        if (dot != NSNotFound) sdcls = NSClassFromString([sdName substringFromIndex:dot + 1]);
+                    }
+                    if (sdcls) {
+                        id sdel = [[sdcls alloc] init];
+                        SEL willConnect = NSSelectorFromString(@"scene:willConnectToSession:options:");
+                        if (getenv("SBHOST_SCENE_BG")) {
+                            // Background-drive attempt (kept: main survives; guest may throw
+                            // "Call must be made on main thread"—diagnostic value).
+                            GUI_LOG("driver: background-driving scene delegate %s", class_getName(sdcls));
+                            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                                SBHInstallMakeKeyHook();
+                                g_sbhSuppressMakeKey = YES;
+                                @try {
+                                    ((void (*)(id, SEL, id, id, id))objc_msgSend)(sdel, willConnect, scene, nil, nil);
+                                    GUI_LOG("driver(bg): scene willConnect finished");
+                                } @catch (NSException *e) {
+                                    GUI_LOG("driver(bg): willConnect threw %s", e.reason.UTF8String);
+                                } @finally {
+                                    g_sbhSuppressMakeKey = NO;
+                                }
+                                dispatch_async(dispatch_get_main_queue(), ^{
+                                    id swinRaw = [sdel valueForKey:@"window"];
+                                    if ([swinRaw isKindOfClass:[UIWindow class]]) {
+                                        UIWindow *swin = swinRaw;
+                                        g_guestSceneDelegate = sdel;
+                                        if (!swin.windowScene) swin.windowScene = scene;
+                                        swin.windowLevel = UIWindowLevelNormal + 100;
+                                        GUI_LOG("driver(bg): adopted window %p root=%s", swin,
+                                                swin.rootViewController ? class_getName([swin.rootViewController class]) : "(nil)");
+                                        g_guestWindow = swin;
+                                        SBHAnimateGuestIn(scene, g_launchIconView);
+                                    } else {
+                                        GUI_LOG("driver(bg): delegate produced no window (%s)",
+                                                swinRaw ? NSStringFromClass([swinRaw class]).UTF8String : "(nil)");
+                                    }
+                                });
+                            });
+                        } else if (sdel && [sdel respondsToSelector:willConnect]) {
+                            // Repair/probe the spawn-hook rebinds on the guest image right
+                            // before its code can spawn anything (NewTerm's shell).
+                            extern void SBHExecBridgeRebindGuestImage(void *anyAddrInGuest);
+                            SBHExecBridgeRebindGuestImage((__bridge void *)sdcls);
+                            // Mark the guest scene before willConnect so UIApplication scene
+                            // capability queries are answered for the in-process single scene.
+                            g_guestSceneDelegate = sdel;
+                            SBHInstallMakeKeyHook();
+                            if (getenv("SBHOST_SCENE_TRACE")) SBHInstallSceneTrace();
+                            g_sbhSuppressMakeKey = YES;
+                            @try {
+                                ((void (*)(id, SEL, id, id, id))objc_msgSend)(sdel, willConnect, scene, nil, nil);
+                                GUI_LOG("driver: scene willConnect sent to %s", class_getName(sdcls));
+                            } @catch (NSException *e) {
+                                GUI_LOG("driver: scene willConnect threw %s", e.reason.UTF8String);
+                            } @finally {
+                                g_sbhSuppressMakeKey = NO;
+                            }
+                            id swin = [sdel valueForKey:@"window"];
+                            if ([swin isKindOfClass:[UIWindow class]]) {
+                                window = swin;
+                                g_guestSceneDelegate = sdel;
+                                GUI_LOG("driver: adopted scene delegate window %p root=%s", swin,
+                                        window.rootViewController ? class_getName([window.rootViewController class]) : "(nil)");
+                            } else {
+                                GUI_LOG("driver: scene delegate produced no window (window=%s)",
+                                        swin ? class_getName([swin class]) : "(nil)");
+                            }
+                        } else {
+                            GUI_LOG("driver: scene delegate lacks scene:willConnectToSession:options:");
+                        }
+                    } else {
+                        GUI_LOG("driver: scene delegate class not found (%s)", sdName.UTF8String);
+                    }
+                }
+            }
+        }
+        if (!window) {
             GUI_LOG("driver: no storyboard window, creating a bare window");
             window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
         }
-        if (scene) window.windowScene = scene;
+        if (!window.windowScene && scene) window.windowScene = scene;
         window.windowLevel = UIWindowLevelNormal + 100;   // above the host's SpringBoard replica
-        @try { [delegate setValue:window forKey:@"window"]; }
-        @catch (NSException *e) { GUI_LOG("driver: setting delegate.window threw %s", e.reason.UTF8String); }
+        if (!g_guestSceneDelegate) {
+            // Legacy guests (Sileo): the app delegate owns the window. Scene-driven guests keep
+            // their own delegate's window — repointing it here would fight the scene delegate.
+            @try { [delegate setValue:window forKey:@"window"]; }
+            @catch (NSException *e) { GUI_LOG("driver: setting delegate.window threw %s", e.reason.UTF8String); }
+        }
 
         g_guestWindow = window;
         g_guestDelegate = delegate;
+        if (!getenv("SBHOST_UI_BASELINE")) {
+            SBHInstallGuestAppDelegateTabHooks(delegateClass);
+            SBHInstallGuestAppDelegateSettingsHook(delegateClass);
+            SBHInstallGuestToolbarHooks();
+            SBHInstallGuestHomeGestures(window);
+        }
         SBHInstallWindowsOrderHook();
         SBHInstallGuestSafetyHooks();
 
@@ -508,6 +685,12 @@ int SBHGuestUIDriverStart(NSBundle *appBundle, NSString *appName) {
                 [delegate applicationDidBecomeActive:app];
                 GUI_LOG("driver: applicationDidBecomeActive ok");
             }
+            // Scene delegates drive their own activation (sceneDidBecomeActive:).
+            if (g_guestSceneDelegate &&
+                [g_guestSceneDelegate respondsToSelector:@selector(sceneDidBecomeActive:)]) {
+                [g_guestSceneDelegate sceneDidBecomeActive:scene];
+                GUI_LOG("driver: sceneDidBecomeActive ok");
+            }
         } @catch (NSException *e) {
             GUI_LOG("driver: launch callback threw %s", e.reason.UTF8String);
         }
@@ -525,6 +708,26 @@ int SBHGuestUIDriverStart(NSBundle *appBundle, NSString *appName) {
         }
         GUI_LOG("driver: guest UI up window=%p root=%s", window,
                 window.rootViewController ? class_getName([window.rootViewController class]) : "(nil)");
+        if (getenv("SBHOST_MAIN_QUEUE_WATCH")) SBHStartMainQueueWatch();
+        // Key-window bookkeeping watch: if the guest window lost key status the event
+        // pipeline drops touches silently.
+        // DEADLOCK WATCH: if the main thread wedges after the guest load, touches never
+        // arrive and main-queue timers never fire; dump every thread's stack from a
+        // background worker to see exactly where main is stuck.
+        if (getenv("SBHOST_THREAD_DUMP")) {
+            extern void dump_threads_pc(void);
+            double hw[] = {12, 20, 32, 44};
+            for (unsigned hi = 0; hi < sizeof(hw) / sizeof(hw[0]); hi++) {
+                double t = hw[hi];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(t * NSEC_PER_SEC)),
+                               dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                    GUI_LOG("thread-dump t=%.0f", t);
+                    dump_threads_pc();
+                });
+            }
+        }
+        SBHScheduleAutoTap();
+        SBHScheduleGuestUIProbe();
     }
     return 0;
 }
@@ -532,6 +735,43 @@ int SBHGuestUIDriverStart(NSBundle *appBundle, NSString *appName) {
 // ---------------------------------------------------------------------------------------------
 // Lifecycle forwarding (host app delegate -> guest delegate)
 // ---------------------------------------------------------------------------------------------
+static void SBHStartMainQueueWatch(void) {
+    static dispatch_source_t timer;
+    if (timer) return;
+    static unsigned long submitted, acknowledged;
+    static BOOL dumped;
+    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"main-queue-watch.log"];
+    timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC),
+                              NSEC_PER_SEC, NSEC_PER_SEC / 10);
+    dispatch_source_set_event_handler(timer, ^{
+        unsigned long sent = __atomic_load_n(&submitted, __ATOMIC_RELAXED);
+        unsigned long ack = __atomic_load_n(&acknowledged, __ATOMIC_RELAXED);
+        char line[128];
+        int length = snprintf(line, sizeof(line), "sent=%lu ack=%lu pending=%lu\n", sent, ack, sent - ack);
+        int fd = open(path.fileSystemRepresentation, O_WRONLY | O_CREAT | O_APPEND, 0600);
+        if (fd >= 0) { write(fd, line, (size_t)length); close(fd); }
+        if (sent - ack >= 3 && !dumped && getenv("SBHOST_THREAD_DUMP")) {
+            dumped = YES;
+            extern void dump_threads_pc(void);
+            dump_threads_pc();
+        }
+        // Only one outstanding main-queue probe; count elapsed ticks without enqueueing
+        // a backlog while the UI is stalled.
+        if (sent == ack) {
+            __atomic_add_fetch(&submitted, 1, __ATOMIC_RELAXED);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                __atomic_store_n(&acknowledged,
+                                 __atomic_load_n(&submitted, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
+            });
+        } else {
+            __atomic_add_fetch(&submitted, 1, __ATOMIC_RELAXED);
+        }
+    });
+    dispatch_resume(timer);
+}
+
 void SBHGuestUIForwardLifecycle(const char *selectorName) {
     if (!g_guestDelegate) return;
     SEL sel = sel_registerName(selectorName);
@@ -615,6 +855,525 @@ static UIView *SBHFindIconViewForBundle(NSString *needle) {
     return nil;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Synthetic interaction inside the guest UI (driving scene-based guests like NewTerm)
+// ---------------------------------------------------------------------------------------------
+// Making a window key inside a *manually driven* scene-connection (NewTerm's own
+// makeKeyAndVisible, reached from its TerminalSceneDelegate) enters a synchronous FrontBoard
+// transaction that never completes for a session FrontBoard does not know about — wedging the
+// main thread (__ulock_wait2 in FB). We suppress makeKeyAndVisible while the guest's
+// scene:willConnectTo: runs, then the host's own animate-in performs it (proven safe by Sileo).
+BOOL g_sbhSuppressMakeKey;
+static IMP o_windowMakeKey;
+static IMP o_windowMakeKeyWindow;
+static void h_windowMakeKey(UIWindow *self, SEL _cmd) {
+    if (g_sbhSuppressMakeKey) {
+        GUI_LOG("makeKeyAndVisible suppressed for %s (bg-drive)", NSStringFromClass(self.class).UTF8String);
+        return;
+    }
+    if (getenv("SBHOST_NO_KEY") && self == g_guestWindow) {
+        // The full makeKeyAndVisible on the guest window enters FrontBoard's synchronous
+        // scene transaction and wedges the main thread (proven: BoardServices+0x4609c).
+        // SBHOST_GUEST_KEY=1 opts into the key-only variant for keyboard experiments.
+        if (getenv("SBHOST_GUEST_KEY") && o_windowMakeKeyWindow) {
+            GUI_LOG("guest makeKeyAndVisible -> makeKeyWindow only");
+            ((void (*)(id, SEL))o_windowMakeKeyWindow)(self, sel_registerName("makeKeyWindow"));
+            return;
+        }
+        GUI_LOG("makeKeyAndVisible NO-KEY: skipped for %s root=%s", NSStringFromClass(self.class).UTF8String,
+                self.rootViewController ? NSStringFromClass(self.rootViewController.class).UTF8String : "(nil)");
+        return;
+    }
+    if (getenv("SBHOST_NO_KEY")) {
+        GUI_LOG("makeKeyAndVisible NO-KEY: skipped for %s root=%s", NSStringFromClass(self.class).UTF8String,
+                self.rootViewController ? NSStringFromClass(self.rootViewController.class).UTF8String : "(nil)");
+        return;
+    }
+    GUI_LOG("enter makeKeyAndVisible win=%p root=%s", self,
+            self.rootViewController ? NSStringFromClass(self.rootViewController.class).UTF8String : "(nil)");
+    ((void (*)(id, SEL))o_windowMakeKey)(self, _cmd);
+    GUI_LOG("exit  makeKeyAndVisible win=%p", self);
+}
+// Trace-swizzles: pinpoint WHICH call inside the guest's willConnect wedges the main
+// thread in the synchronous FrontBoard transaction. The last "enter" log before the
+// thread-dump shows main stuck is the culprit.
+static IMP o_traceSetWindowScene;
+static IMP o_traceSetRootVC;
+static IMP o_traceInitFrame;
+static void h_traceSetWindowScene(UIWindow *self, SEL _cmd, UIWindowScene *scene) {
+    GUI_LOG("enter setWindowScene: win=%p scene=%p", self, scene);
+    ((void (*)(id, SEL, id))o_traceSetWindowScene)(self, _cmd, scene);
+    GUI_LOG("exit  setWindowScene");
+}
+static void h_traceSetRootVC(UIWindow *self, SEL _cmd, UIViewController *vc) {
+    GUI_LOG("enter setRootViewController: vc=%s", vc ? NSStringFromClass(vc.class).UTF8String : "(nil)");
+    ((void (*)(id, SEL, id))o_traceSetRootVC)(self, _cmd, vc);
+    GUI_LOG("exit  setRootViewController");
+}
+static id h_traceInitFrame(UIWindow *self, SEL _cmd, CGRect frame) {
+    GUI_LOG("enter initWithFrame: win-frame");
+    id r = ((id (*)(id, SEL, CGRect))o_traceInitFrame)(self, _cmd, frame);
+    GUI_LOG("exit  initWithFrame: -> %p", r);
+    return r;
+}
+static void SBHInstallSceneTrace(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Method m1 = class_getInstanceMethod([UIWindow class], @selector(setWindowScene:));
+        if (m1) { o_traceSetWindowScene = method_getImplementation(m1);
+                  method_setImplementation(m1, (IMP)h_traceSetWindowScene); }
+        Method m2 = class_getInstanceMethod([UIWindow class], @selector(setRootViewController:));
+        if (m2) { o_traceSetRootVC = method_getImplementation(m2);
+                  method_setImplementation(m2, (IMP)h_traceSetRootVC); }
+        Method m3 = class_getInstanceMethod([UIWindow class], @selector(initWithFrame:));
+        if (m3) { o_traceInitFrame = method_getImplementation(m3);
+                  method_setImplementation(m3, (IMP)h_traceInitFrame); }
+        GUI_LOG("scene trace installed (%d,%d,%d)", o_traceSetWindowScene != NULL,
+                o_traceSetRootVC != NULL, o_traceInitFrame != NULL);
+    });
+}
+
+static void SBHInstallMakeKeyHook(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Method m = class_getInstanceMethod([UIWindow class], @selector(makeKeyAndVisible));
+        if (m && !o_windowMakeKey) {
+            o_windowMakeKey = method_getImplementation(m);
+            method_setImplementation(m, (IMP)h_windowMakeKey);
+            GUI_LOG("makeKey hook installed=%d", o_windowMakeKey != NULL);
+        }
+        Method mk = class_getInstanceMethod([UIWindow class], @selector(makeKeyWindow));
+        if (mk) o_windowMakeKeyWindow = method_getImplementation(mk);
+    });
+}
+
+// NewTerm implements its app-delegate `newTab`/`addWindow` actions by asking UIApplication
+// to activate a new UIScene. In this in-process host there is no independent NewTerm scene
+// session: UIKit sends that request through FrontBoard for the host's scene and can block
+// the main thread in a synchronous scene transaction. Reuse NewTerm's own root-controller
+// tab creation path instead; that creates the terminal inside the already-hosted scene.
+static IMP o_guestRequestSceneActivation;
+static IMP o_guestSupportsMultipleScenes;
+
+static BOOL h_guestSupportsMultipleScenes(UIApplication *self, SEL _cmd) {
+    if (g_guestSceneDelegate && g_guestExecutablePath.length) {
+        GUI_LOG("guest supportsMultipleScenes forced NO (single hosted scene)");
+        return NO;
+    }
+    return o_guestSupportsMultipleScenes
+        ? ((BOOL (*)(id, SEL))o_guestSupportsMultipleScenes)(self, _cmd) : NO;
+}
+
+static UIViewController *SBHFindGuestRootViewController(UIViewController *vc, NSUInteger depth) {
+    if (!vc || depth > 12) return nil;
+    const char *image = class_getImageName([vc class]);
+    const char *name = class_getName([vc class]);
+    if (name && strstr(name, "RootViewController") && image && g_guestExecutablePath.length &&
+        strstr(image, g_guestExecutablePath.fileSystemRepresentation)) {
+        return vc;
+    }
+    UIViewController *found = SBHFindGuestRootViewController(vc.presentedViewController, depth + 1);
+    if (found) return found;
+    for (UIViewController *child in vc.childViewControllers) {
+        found = SBHFindGuestRootViewController(child, depth + 1);
+        if (found) return found;
+    }
+    return nil;
+}
+
+static void h_guestRequestSceneActivation(UIApplication *self, SEL _cmd, UISceneSession *session,
+                                          NSUserActivity *userActivity,
+                                          UISceneActivationRequestOptions *options,
+                                          void (^errorHandler)(NSError *)) {
+    if (g_guestSceneDelegate && g_guestWindow && g_guestExecutablePath.length) {
+        GUI_LOG("scene activation intercepted session=%p activity=%s options=%p",
+                session, userActivity.activityType.UTF8String ?: "(nil)", options);
+        // A nil session is NewTerm's new-tab/new-window request. Emulate it as a tab in the
+        // current in-process scene instead of entering FrontBoard's unsupported scene path.
+        if (!session) {
+            UIViewController *root = SBHFindGuestRootViewController(g_guestWindow.rootViewController, 0);
+            SEL newTab = NSSelectorFromString(@"newTab");
+            if (root && [root respondsToSelector:newTab]) {
+                GUI_LOG("scene activation routed to %@.newTab", NSStringFromClass(root.class).UTF8String);
+                ((void (*)(id, SEL))objc_msgSend)(root, newTab);
+            } else {
+                GUI_LOG("scene activation suppressed: guest root/newTab unavailable root=%p", root);
+            }
+        } else {
+            GUI_LOG("scene activation suppressed for unsupported existing session");
+        }
+        (void)errorHandler;
+        return;
+    }
+    if (o_guestRequestSceneActivation) {
+        ((void (*)(id, SEL, id, id, id, id))o_guestRequestSceneActivation)(
+            self, _cmd, session, userActivity, options, errorHandler);
+    }
+}
+
+static void SBHInstallGuestSceneActivationHook(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        SEL multipleScenes = NSSelectorFromString(@"supportsMultipleScenes");
+        Method supportMethod = class_getInstanceMethod(UIApplication.class, multipleScenes);
+        if (supportMethod) {
+            o_guestSupportsMultipleScenes = method_getImplementation(supportMethod);
+            method_setImplementation(supportMethod, (IMP)h_guestSupportsMultipleScenes);
+        }
+        SEL selector = @selector(requestSceneSessionActivation:userActivity:options:errorHandler:);
+        Method method = class_getInstanceMethod([UIApplication class], selector);
+        if (method) {
+            o_guestRequestSceneActivation = method_getImplementation(method);
+            method_setImplementation(method, (IMP)h_guestRequestSceneActivation);
+        }
+        GUI_LOG("guest scene activation hooks installed multipleScenes=%d activation=%d",
+                supportMethod != NULL, method != NULL);
+    });
+}
+
+// Guest presentation/dismissal and navigation transitions can ask UIKit to synchronize
+// with FrontBoard. The manually hosted NewTerm scene has no independent FrontBoard session;
+// animated transitions through that path can wedge the host's main thread. Preserve each
+// transition, but execute it without animation while it belongs to the guest window.
+static IMP o_guestPresentViewController;
+static IMP o_guestDismissViewController;
+static IMP o_guestNavPush;
+static IMP o_guestNavPop;
+static IMP o_guestNavSetViewControllers;
+
+static BOOL SBHControllerBelongsToGuest(UIViewController *vc) {
+    if (!vc || !g_guestWindow) return NO;
+    for (UIViewController *c = vc; c; c = c.parentViewController) {
+        if (c == g_guestWindow.rootViewController) return YES;
+    }
+    if (vc.viewIfLoaded.window == g_guestWindow) return YES;
+    UIViewController *presenter = vc.presentingViewController;
+    for (UIViewController *c = presenter; c; c = c.parentViewController) {
+        if (c == g_guestWindow.rootViewController) return YES;
+    }
+    const char *image = class_getImageName([vc class]);
+    return image && g_guestExecutablePath.length &&
+           strstr(image, g_guestExecutablePath.fileSystemRepresentation) != NULL;
+}
+
+static void h_guestPresentViewController(UIViewController *self, SEL _cmd,
+                                         UIViewController *viewController, BOOL animated,
+                                         void (^completion)(void)) {
+    if (SBHControllerBelongsToGuest(self) || SBHControllerBelongsToGuest(viewController)) {
+        if ([viewController isKindOfClass:UIAlertController.class]) {
+            UIAlertController *alert = (UIAlertController *)viewController;
+            GUI_LOG("guest alert present title=%s message=%s (animation suppressed)",
+                    alert.title.UTF8String ?: "(nil)", alert.message.UTF8String ?: "(nil)");
+        } else if (animated) {
+            GUI_LOG("guest modal presentation animation suppressed (%s)",
+                    NSStringFromClass(viewController.class).UTF8String);
+        }
+        animated = NO;
+    }
+    ((void (*)(id, SEL, id, BOOL, id))o_guestPresentViewController)(self, _cmd,
+                                                                    viewController, animated, completion);
+}
+
+static void h_guestDismissViewController(UIViewController *self, SEL _cmd, BOOL animated,
+                                         void (^completion)(void)) {
+    if (SBHControllerBelongsToGuest(self)) {
+        if (animated) GUI_LOG("guest modal dismissal animation suppressed (%s)",
+                              NSStringFromClass(self.class).UTF8String);
+        animated = NO;
+    }
+    ((void (*)(id, SEL, BOOL, id))o_guestDismissViewController)(self, _cmd, animated, completion);
+}
+
+static void h_guestNavPush(UINavigationController *self, SEL _cmd,
+                           UIViewController *viewController, BOOL animated) {
+    if (SBHControllerBelongsToGuest(self) || SBHControllerBelongsToGuest(viewController)) {
+        if (animated) GUI_LOG("guest navigation push animation suppressed (%s)",
+                              NSStringFromClass(viewController.class).UTF8String);
+        animated = NO;
+    }
+    ((void (*)(id, SEL, id, BOOL))o_guestNavPush)(self, _cmd, viewController, animated);
+}
+
+static UIViewController *h_guestNavPop(UINavigationController *self, SEL _cmd, BOOL animated) {
+    if (SBHControllerBelongsToGuest(self)) {
+        if (animated) GUI_LOG("guest navigation pop animation suppressed");
+        animated = NO;
+    }
+    return ((id (*)(id, SEL, BOOL))o_guestNavPop)(self, _cmd, animated);
+}
+
+static void h_guestNavSetViewControllers(UINavigationController *self, SEL _cmd,
+                                        NSArray<UIViewController *> *viewControllers, BOOL animated) {
+    if (SBHControllerBelongsToGuest(self)) {
+        if (animated) GUI_LOG("guest navigation stack animation suppressed (%lu controllers)",
+                              (unsigned long)viewControllers.count);
+        animated = NO;
+    }
+    ((void (*)(id, SEL, id, BOOL))o_guestNavSetViewControllers)(self, _cmd, viewControllers, animated);
+}
+
+static void SBHInstallGuestTransitionHooks(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Method present = class_getInstanceMethod(UIViewController.class,
+                            @selector(presentViewController:animated:completion:));
+        Method dismiss = class_getInstanceMethod(UIViewController.class,
+                            @selector(dismissViewControllerAnimated:completion:));
+        Method push = class_getInstanceMethod(UINavigationController.class,
+                            @selector(pushViewController:animated:));
+        Method pop = class_getInstanceMethod(UINavigationController.class,
+                            @selector(popViewControllerAnimated:));
+        Method setStack = class_getInstanceMethod(UINavigationController.class,
+                            @selector(setViewControllers:animated:));
+        if (present) { o_guestPresentViewController = method_getImplementation(present);
+                        method_setImplementation(present, (IMP)h_guestPresentViewController); }
+        if (dismiss) { o_guestDismissViewController = method_getImplementation(dismiss);
+                        method_setImplementation(dismiss, (IMP)h_guestDismissViewController); }
+        if (push) { o_guestNavPush = method_getImplementation(push);
+                     method_setImplementation(push, (IMP)h_guestNavPush); }
+        if (pop) { o_guestNavPop = method_getImplementation(pop);
+                    method_setImplementation(pop, (IMP)h_guestNavPop); }
+        if (setStack) { o_guestNavSetViewControllers = method_getImplementation(setStack);
+                         method_setImplementation(setStack, (IMP)h_guestNavSetViewControllers); }
+        GUI_LOG("guest transition hooks installed present=%d dismiss=%d push=%d pop=%d setStack=%d",
+                present != NULL, dismiss != NULL, push != NULL, pop != NULL, setStack != NULL);
+    });
+}
+
+// The manually driven guest scene never goes through FrontBoard activation, so UIKit
+// reports the host scene/app as inactive and suppresses the system keyboard even when
+// NewTerm's own UIKeyInput is first responder. While the guest UI is up, answer the
+// activation queries as ForegroundActive. Sileo (legacy path) is unaffected because the
+// hook only engages once a scene-manifest guest is driving.
+static IMP o_guestAppState;
+static IMP o_guestSceneActivationState;
+
+static NSInteger h_guestAppState(UIApplication *self, SEL _cmd) {
+    if (g_guestSceneDelegate && g_guestVisible) return UIApplicationStateActive;
+    return o_guestAppState ? ((NSInteger (*)(id, SEL))o_guestAppState)(self, _cmd)
+                           : UIApplicationStateInactive;
+}
+
+static NSInteger h_guestSceneActivationState(UIScene *self, SEL _cmd) {
+    if (g_guestSceneDelegate && g_guestVisible && self == g_hostScene)
+        return UISceneActivationStateForegroundActive;
+    return o_guestSceneActivationState
+        ? ((NSInteger (*)(id, SEL))o_guestSceneActivationState)(self, _cmd)
+        : UISceneActivationStateUnattached;
+}
+
+static void SBHInstallGuestActivationHooks(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Method appState = class_getInstanceMethod(UIApplication.class, @selector(applicationState));
+        if (appState) {
+            o_guestAppState = method_getImplementation(appState);
+            method_setImplementation(appState, (IMP)h_guestAppState);
+        }
+        Method sceneState = class_getInstanceMethod(UIScene.class, @selector(activationState));
+        if (sceneState) {
+            o_guestSceneActivationState = method_getImplementation(sceneState);
+            method_setImplementation(sceneState, (IMP)h_guestSceneActivationState);
+        }
+        GUI_LOG("guest activation hooks installed appState=%d sceneState=%d",
+                appState != NULL, sceneState != NULL);
+    });
+}
+
+static void h_guestAppDelegateNewTab(id self, SEL _cmd) {
+    (void)self;
+    NSString *selectorName = NSStringFromSelector(_cmd);
+    UIViewController *root = SBHFindGuestRootViewController(g_guestWindow.rootViewController, 0);
+    SEL rootNewTab = NSSelectorFromString(@"newTab");
+    if (!root || ![root respondsToSelector:rootNewTab]) {
+        GUI_LOG("%s routed locally but guest RootViewController.newTab was not found", selectorName.UTF8String);
+        return; // never fall through to the unsupported FrontBoard scene activation path
+    }
+    GUI_LOG("%s routed to guest RootViewController.newTab", selectorName.UTF8String);
+    void (^createTab)(void) = ^{
+        ((void (*)(id, SEL))objc_msgSend)(root, rootNewTab);
+    };
+    if (NSThread.isMainThread) createTab();
+    else dispatch_async(dispatch_get_main_queue(), createTab);
+}
+
+static void h_guestAppDelegateOpenSettings(id self, SEL _cmd) {
+    (void)self;
+    UIViewController *root = SBHFindGuestRootViewController(g_guestWindow.rootViewController, 0);
+    SEL openSettings = NSSelectorFromString(@"openSettings");
+    if (!root || ![root respondsToSelector:openSettings]) {
+        GUI_LOG("AppDelegate.openSettings routed locally but guest root settings action is unavailable");
+        return;
+    }
+    GUI_LOG("AppDelegate.openSettings routed to guest RootViewController.openSettings");
+    ((void (*)(id, SEL))objc_msgSend)(root, openSettings);
+}
+
+static void SBHInvokeGuestRootAction(const char *selectorName, const char *label) {
+    UIViewController *root = SBHFindGuestRootViewController(g_guestWindow.rootViewController, 0);
+    SEL selector = sel_registerName(selectorName);
+    if (!root || ![root respondsToSelector:selector]) {
+        GUI_LOG("NewTerm toolbar %s: root action %s unavailable", label, selectorName);
+        return;
+    }
+    GUI_LOG("NewTerm toolbar %s routed to RootViewController.%s", label, selectorName);
+    ((void (*)(id, SEL))objc_msgSend)(root, selector);
+}
+
+static void h_guestToolbarAddTerminal(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    SBHInvokeGuestRootAction("newTab", "addTerminal");
+}
+
+static void h_guestToolbarOpenSettings(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    SBHInvokeGuestRootAction("openSettings", "openSettings");
+}
+
+static void SBHInstallGuestAppDelegateTabHooks(Class delegateClass) {
+    if (!delegateClass || !g_guestExecutablePath.length ||
+        ![NSStringFromClass(delegateClass) containsString:@"NewTerm"]) return;
+    Method newTab = class_getInstanceMethod(delegateClass, NSSelectorFromString(@"newTab"));
+    Method addWindow = class_getInstanceMethod(delegateClass, NSSelectorFromString(@"addWindow"));
+    if (newTab) method_setImplementation(newTab, (IMP)h_guestAppDelegateNewTab);
+    if (addWindow) method_setImplementation(addWindow, (IMP)h_guestAppDelegateNewTab);
+    GUI_LOG("NewTerm app-delegate actions routed locally newTab=%d addWindow=%d",
+            newTab != NULL, addWindow != NULL);
+}
+
+static void SBHInstallGuestAppDelegateSettingsHook(Class delegateClass) {
+    if (!delegateClass || ![NSStringFromClass(delegateClass) containsString:@"NewTerm"]) return;
+    Method method = class_getInstanceMethod(delegateClass, NSSelectorFromString(@"openSettings"));
+    if (method) method_setImplementation(method, (IMP)h_guestAppDelegateOpenSettings);
+    GUI_LOG("NewTerm settings action routed locally=%d", method != NULL);
+}
+
+static void SBHInstallGuestToolbarHooks(void) {
+    Class cls = NSClassFromString(@"NewTerm.TabToolbarViewController");
+    if (!cls && g_guestExecutablePath.length) {
+        unsigned int count = 0;
+        Class *classes = objc_copyClassList(&count);
+        const char *guestPath = g_guestExecutablePath.fileSystemRepresentation;
+        for (unsigned int i = 0; i < count && !cls; i++) {
+            const char *name = class_getName(classes[i]);
+            const char *image = class_getImageName(classes[i]);
+            if (name && image && strstr(name, "TabToolbarViewController") && strstr(image, guestPath))
+                cls = classes[i];
+        }
+        free(classes);
+    }
+    Method add = cls ? class_getInstanceMethod(cls, NSSelectorFromString(@"addTerminal")) : NULL;
+    Method settings = cls ? class_getInstanceMethod(cls, NSSelectorFromString(@"openSettings")) : NULL;
+    if (add) method_setImplementation(add, (IMP)h_guestToolbarAddTerminal);
+    if (settings) method_setImplementation(settings, (IMP)h_guestToolbarOpenSettings);
+    GUI_LOG("NewTerm toolbar hooks installed class=%s add=%d settings=%d",
+            cls ? class_getName(cls) : "(nil)", add != NULL, settings != NULL);
+}
+
+static void SBHGuestUIDumpHierarchy(UIView *root, int depth) {
+    if (!root || depth > 6) return;
+    NSString *cls = NSStringFromClass([root class]);
+    CGRect f = [root convertRect:root.bounds toView:nil];
+    GUI_LOG("tree: %*s%s @(%.0f,%.0f %.0fx%.0f)%s", depth * 2, "", cls.UTF8String,
+            f.origin.x, f.origin.y, f.size.width, f.size.height,
+            [root isKindOfClass:UIControl.class] ? " (control)" : "");
+    for (UIView *sv in root.subviews) SBHGuestUIDumpHierarchy(sv, depth + 1);
+}
+
+// Fire whatever action machinery is attached to a view (control actions, tap gesture
+// recognizers) — the "tap a button without synthesizing touches" fallback.
+static void SBHGuestUIActivateView(UIView *v) {
+    if (!v) return;
+    // Fire the nearest UIControl in the superview chain (buttons, cells backed by controls).
+    for (UIView *u = v; u; u = u.superview) {
+        if ([u isKindOfClass:UIControl.class]) {
+            GUI_LOG("tap: firing control %s", class_getName([u class]));
+            [(UIControl *)u sendActionsForControlEvents:UIControlEventTouchUpInside];
+            return;
+        }
+    }
+    // UITableViewCell: drive the table's own delegate (Sileo-style lists).
+    UIView *u = v;
+    while (u) {
+        UITableView *tv = (UITableView *)u;
+        if ([tv isKindOfClass:UITableView.class]) {
+            NSIndexPath *ip = [tv indexPathForRowAtPoint:[v convertPoint:v.bounds.origin toView:tv]];
+            if (ip) {
+                @try { [tv.delegate tableView:tv didSelectRowAtIndexPath:ip]; GUI_LOG("tap: table didSelect %lu", (unsigned long)ip.row); }
+                @catch (NSException *e) { GUI_LOG("tap: table select threw %s", e.reason.UTF8String); }
+                return;
+            }
+        }
+        u = u.superview;
+    }
+    GUI_LOG("tap: no activatable control at hit=%s", class_getName([v class]));
+}
+
+static void SBHGuestUITapAtPoint(CGPoint ptInWindow) {
+    UIWindow *w = g_guestWindow ?: [UIApplication sharedApplication].keyWindow;
+    if (!w) { GUI_LOG("tap: no guest window"); return; }
+    UIView *hit = [w hitTest:ptInWindow withEvent:nil];
+    GUI_LOG("tap: point %.0f,%.0f hit=%s", ptInWindow.x, ptInWindow.y, hit ? NSStringFromClass([hit class]).UTF8String : "(nil)");
+    UIView *v = hit;
+    while (v && v != w) {
+        if ([v isKindOfClass:UIControl.class] || v.gestureRecognizers.count) break;
+        v = v.superview;
+    }
+    if (!v || v == w) {
+        UIView *hitView = hit;
+        // UIBarButtonItem path: the nav-bar buttons (＋, key, gear) usually have no recognizer.
+        UINavigationController *nc = nil;
+        if ([g_guestWindow.rootViewController isKindOfClass:UINavigationController.class]) {
+            nc = (UINavigationController *)g_guestWindow.rootViewController;
+        }
+        if (nc) {
+            UINavigationItem *item = nc.topViewController.navigationItem;
+            NSMutableArray *bars = [NSMutableArray array];
+            if (item.leftBarButtonItems) [bars addObjectsFromArray:item.leftBarButtonItems];
+            if (item.rightBarButtonItems) [bars addObjectsFromArray:item.rightBarButtonItems];
+            for (UIBarButtonItem *bi in bars) {
+                id frameObj = nil;
+                @try { frameObj = [bi valueForKey:@"_viewFrame"]; } @catch (NSException *e) {}
+                if (![frameObj isKindOfClass:NSValue.class]) continue;
+                CGRect bf = [(NSValue *)frameObj CGRectValue];
+                if (CGRectIsEmpty(bf) || !CGRectContainsPoint(bf, ptInWindow)) continue;
+                id target = bi.target;
+                SEL action = bi.action;
+                if (target && action) {
+                    GUI_LOG("tap: firing bar button %@", bi.title ?: bi.description);
+                    ((void (*)(id, SEL, id))objc_msgSend)(target, action, bi);
+                    return;
+                }
+            }
+        }
+        (void)hitView;
+        GUI_LOG("tap: nothing activatable at point"); return;
+    }
+    SBHGuestUIActivateView(v);
+}
+
+static void SBHScheduleAutoTap(void) {
+    if (!getenv("SBHOST_GUEST_AUTOTAP")) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UIWindow *w = g_guestWindow;
+        if (!w) { GUI_LOG("autotap: no guest window yet"); return; }
+        GUI_LOG("autotap: hierarchy dump of guest window");
+        SBHGuestUIDumpHierarchy(w, 0);
+    });
+    // Env format "x,y;x2,y2;x3,y3" — one tap per point, 6 s apart (window-local points).
+    NSString *spec = @(getenv("SBHOST_GUEST_AUTOTAP"));
+    NSArray<NSString *> *pts = [spec componentsSeparatedByString:@";"];
+    [pts enumerateObjectsUsingBlock:^(NSString *s, NSUInteger idx, BOOL *stop2) {
+        NSArray<NSString *> *xy = [s componentsSeparatedByString:@","];
+        if (xy.count != 2) return;
+        CGFloat x = [(NSString *)xy[0] doubleValue], y = [(NSString *)xy[1] doubleValue];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((10 + idx * 8) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            GUI_LOG("autotap %lu: %.0f,%.0f", (unsigned long)idx, x, y);
+            SBHGuestUITapAtPoint(CGPointMake(x, y));
+        });
+    }];
+}
+
 static void SBHScheduleAutoSequence(void) {
     if (!getenv("SBHOST_GUEST_AUTOSEQ")) return;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -631,6 +1390,28 @@ static void SBHScheduleAutoSequence(void) {
         SBHAnimateGuestIn(nil, iconView);
         SBHCaptureWindow(g_guestWindow, @"seq3_resume");
         GUI_LOG("autoseq: done");
+    });
+}
+
+// Opt-in, one-action probe. Does not synthesize screen touches or create new sessions.
+static void SBHScheduleGuestUIProbe(void) {
+    const char *spec = getenv("SBHOST_UI_PROBE");
+    if (!spec) return;
+    NSString *action = @(spec);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        GUI_LOG("ui-probe action=%s enter", action.UTF8String);
+        if ([action isEqualToString:@"settings"]) {
+            UIViewController *root = SBHFindGuestRootViewController(g_guestWindow.rootViewController, 0);
+            SEL selector = NSSelectorFromString(@"openSettings");
+            if ([root respondsToSelector:selector])
+                ((void (*)(id, SEL))objc_msgSend)(root, selector);
+        } else if ([action isEqualToString:@"keyboard"]) {
+            UIView *input = SBHFindGuestTerminalKeyInput(g_guestWindow, 0);
+            BOOL result = [input becomeFirstResponder];
+            GUI_LOG("ui-probe keyboard input=%s accepted=%d first=%d",
+                    input ? class_getName(input.class) : "nil", result, input.isFirstResponder);
+        }
+        GUI_LOG("ui-probe action=%s return", action.UTF8String);
     });
 }
 
@@ -656,6 +1437,10 @@ static NSArray *h_app_windows(UIApplication *self, SEL _cmd) {
     return w;
 }
 static void SBHInstallWindowsOrderHook(void) {
+    if (getenv("SBHOST_NO_WINDOWS_HOOK")) {
+        GUI_LOG("windows-hook: disabled by env (iOS 27 scene-focus live test)");
+        return;
+    }
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         Method m = class_getInstanceMethod([UIApplication class], @selector(windows));
@@ -664,6 +1449,74 @@ static void SBHInstallWindowsOrderHook(void) {
     });
 }
 
+// Touch-routing diagnostics: where do real taps actually land while the guest UI is up?
+static IMP o_sendEvent;
+static UIView *SBHFindGuestTerminalKeyInput(UIView *view, NSUInteger depth) {
+    if (!view || depth > 40) return nil;
+    const char *name = class_getName(view.class);
+    if (name && strstr(name, "TerminalKeyInput") && [view respondsToSelector:@selector(becomeFirstResponder)])
+        return view;
+    for (UIView *child in view.subviews) {
+        UIView *found = SBHFindGuestTerminalKeyInput(child, depth + 1);
+        if (found) return found;
+    }
+    return nil;
+}
+
+static void h_sendEvent(UIApplication *self, SEL _cmd, UIEvent *event) {
+    if (getenv("SBHOST_TOUCH_DEBUG")) {
+        static int sCount = 0;
+        for (UITouch *t in event.allTouches) {
+            if (t.phase != UITouchPhaseBegan) continue;
+            sCount++;
+            if (sCount > 40) break;
+            UIWindow *tw = t.window;
+            UIView *tv = t.view;
+            GUI_LOG("touch: win=%s(%p) view=%s keyWin==guest?%d guestUp=%d appActive=%ld",
+                    tw ? NSStringFromClass(tw.class).UTF8String : "(nil)", tw,
+                    tv ? NSStringFromClass(tv.class).UTF8String : "(nil)",
+                    [UIApplication sharedApplication].keyWindow == g_guestWindow, g_guestVisible,
+                    (long)[UIApplication sharedApplication].applicationState);
+        }
+    }
+    if (o_sendEvent) ((void (*)(id, SEL, id))o_sendEvent)(self, _cmd, event);
+
+    // NewTerm's terminal canvas receives taps, but the in-process scene does not have an
+    // independent app activation. Route canvas taps and the toolbar's key icon to its own
+    // custom UIKeyInput control after preserving NewTerm's original event handling.
+    if (!getenv("SBHOST_UI_BASELINE") && g_guestVisible && g_guestWindow) {
+        for (UITouch *touch in event.allTouches) {
+            if (touch.phase != UITouchPhaseEnded || touch.window != g_guestWindow) continue;
+            NSString *hitClass = touch.view ? NSStringFromClass(touch.view.class) : @"";
+            CGPoint point = [touch locationInView:g_guestWindow];
+            BOOL terminalCanvas = [hitClass containsString:@"DrawingView"] ||
+                                  [hitClass containsString:@"Terminal"] ||
+                                  [hitClass containsString:@"HostingScrollView"];
+            BOOL keyboardButton = g_guestSceneDelegate && point.y < 90.0 &&
+                                  point.x > g_guestWindow.bounds.size.width * 0.58 &&
+                                  point.x < g_guestWindow.bounds.size.width * 0.65;
+            if (!terminalCanvas && !keyboardButton) continue;
+            UIView *input = SBHFindGuestTerminalKeyInput(g_guestWindow, 0);
+            if (input) {
+                BOOL became = [input becomeFirstResponder];
+                GUI_LOG("terminal keyboard focus source=%s input=%s result=%d firstResponder=%d",
+                        keyboardButton ? "toolbar-key" : "canvas", class_getName(input.class),
+                        became, input.isFirstResponder);
+            } else if (getenv("SBHOST_TOUCH_DEBUG")) {
+                GUI_LOG("terminal keyboard focus requested source=%s but TerminalKeyInput not found",
+                        keyboardButton ? "toolbar-key" : "canvas");
+            }
+        }
+    }
+}
+void SBHInstallTouchDebugHook(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Method m = class_getInstanceMethod([UIApplication class], @selector(sendEvent:));
+        if (m) { o_sendEvent = method_getImplementation(m); method_setImplementation(m, (IMP)h_sendEvent); }
+        GUI_LOG("touch-debug: sendEvent hook installed=%d", m != NULL);
+    });
+}
 // ---------------------------------------------------------------------------------------------
 // Launch placeholder
 //
@@ -892,7 +1745,7 @@ void SBHGuestInProcLaunchOrResume(UIWindowScene *scene, UIWindow *homeWindow, UI
     // launch image) instead of a frozen screen.
     SBHShowLaunchPlaceholder(scene, g_guestIconImage, g_guestDisplayName);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.16 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        int rc = SBHRunGuestAppUI("Sileo.app", "SileoData", 1, NULL);
+        int rc = SBHRunGuestAppUI(g_targetAppName.UTF8String, g_targetContainer.UTF8String, 1, NULL);
         GUI_LOG("tap: SBHRunGuestAppUI returned %d (running=%d)", rc, SBHGuestUIIsRunning());
         if (!SBHGuestUIIsRunning()) {
             SBHHideLaunchPlaceholder();

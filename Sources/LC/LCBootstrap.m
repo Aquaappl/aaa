@@ -3,6 +3,7 @@
 #import "LCSharedUtils.h"
 #import "UIKitPrivate.h"
 #import "utils.h"
+#import <objc/message.h>
 
 #include <mach/mach.h>
 #include <mach-o/dyld.h>
@@ -291,6 +292,12 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
     NSString *bundlePath = 0;
     if(!isSideStore) {
         bundlePath = [NSString stringWithFormat:@"%@/Applications/%@", docPath, selectedApp];
+        // NewTerm (installed by dpkg) lives inside the bindfs at var/jb/Applications — check
+        // that copy first; the Documents/Applications copy is still used for payload guests.
+        NSString *bindfsAppPath = [NSString stringWithFormat:@"%@/bindfs/var/jb/Applications/%@", docPath, selectedApp];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:[NSString stringWithFormat:@"%@/LCAppInfo.plist", bindfsAppPath]]) {
+            bundlePath = bindfsAppPath;
+        }
     } else if (isLiveProcess) {
         bundlePath = [[NSBundle.mainBundle.bundleURL.URLByDeletingLastPathComponent.URLByDeletingLastPathComponent URLByAppendingPathComponent:@"Frameworks/SideStoreApp.framework"] path];
     } else {
@@ -1015,9 +1022,71 @@ static int SBHRunGuestAppInternal(const char *appName, const char *containerUUID
         NSString *appPath = [appsDir stringByAppendingPathComponent:appNameStr];
         NSFileManager *fm = NSFileManager.defaultManager;
         [fm createDirectoryAtPath:appsDir withIntermediateDirectories:YES attributes:nil error:nil];
-        {
+        BOOL stagedSegMismatch = false;
+        if (![appNameStr hasPrefix:@"Sileo"]) {
+            NSString *bindfsAppPath = [home stringByAppendingPathComponent:
+                [NSString stringWithFormat:@"Documents/bindfs/var/jb/Applications/%@", appNameStr]];
+            if ([fm fileExistsAtPath:bindfsAppPath]) {
+                // A stale LCAppInfo.plist inside the bindfs copy would make invokeAppMain pick the
+                // bindfs path (still MH_EXECUTE) — clear it every run.
+                [fm removeItemAtPath:[bindfsAppPath stringByAppendingPathComponent:@"LCAppInfo.plist"] error:nil];
+                NSDictionary *gInfo = [NSDictionary dictionaryWithContentsOfFile:[bindfsAppPath stringByAppendingPathComponent:@"Info.plist"]];
+                NSString *gExe = gInfo[@"CFBundleExecutable"] ?: appNameStr.stringByDeletingPathExtension;
+                NSString *bindExe = [bindfsAppPath stringByAppendingPathComponent:gExe];
+                NSString *stagedExe = [appPath stringByAppendingPathComponent:gExe];
+                NSNumber *bindSize = [fm attributesOfItemAtPath:bindExe error:nil][NSFileSize];
+                NSNumber *stagedSize = [fm attributesOfItemAtPath:stagedExe error:nil][NSFileSize];
+                if (!(bindSize && stagedSize && [bindSize isEqualToNumber:stagedSize])) {
+                    SBHG_LOG("staging dpkg guest %s -> %s", bindfsAppPath.UTF8String, appPath.UTF8String);
+                    if (![fm fileExistsAtPath:bindExe]) {
+                        SBHG_LOG("staging: original executable missing at %s", bindExe.UTF8String);
+                    } else {
+                        [fm removeItemAtPath:appPath error:nil];
+                        NSError *cerr = nil;
+                        if (![fm copyItemAtPath:bindfsAppPath toPath:appPath error:&cerr]) {
+                            SBHG_LOG("staging copy failed: %@", cerr.localizedDescription);
+                        } else {
+                            __block BOOL segMismatch = false;
+                            NSString *perr = LCParseMachO(stagedExe.fileSystemRepresentation, false,
+                                ^(const char *p2, struct mach_header_64 *hdr, int fd2, void *fp2) {
+                                    int rc = LCPatchExecSlice(p2, hdr, false);
+                                    SBHG_LOG("exec→dylib patch rc=%d (bit2=segCountMismatch)", rc);
+                                    if (rc & PATCH_EXEC_RESULT_SEG_COUNT_MISMATCH) segMismatch = true;
+                                });
+                            if (perr) {
+                                SBHG_LOG("patch failed: %@", perr);
+                            } else {
+                                NSString *p12Path = [lcMainBundle.bundlePath stringByAppendingPathComponent:@"P12/devidentity.p12"];
+                                NSData *p12 = [NSData dataWithContentsOfFile:p12Path];
+                                // dynamic lookup: SBHCSigner is compiled into the SBHost app only
+                                // (the LiveProcess.appex target does not link it).
+                                Class signerCls = NSClassFromString(@"SBHCSigner");
+                                SEL signSel = NSSelectorFromString(@"signFileAt:p12:pass:error:");
+                                NSDictionary *signLog = nil;
+                                NSError *serr = nil;
+                                if (signerCls && p12 && [signerCls respondsToSelector:signSel]) {
+                                    signLog = ((id (*)(id, SEL, id, id, id, NSError **))objc_msgSend)
+                                        (signerCls, signSel, stagedExe, p12, @"7216", &serr);
+                                }
+                                if (!signLog) {
+                                    SBHG_LOG("staged re-sign failed: %@ (p12=%@ signer=%@)",
+                                             serr.localizedDescription ?: @"-", p12 ?: @"missing", signerCls ?: @"(nil)");
+                                } else {
+                                    SBHG_LOG("staged re-sign ok");
+                                }
+                            }
+                            stagedSegMismatch = segMismatch;
+                        }
+                    }
+                } else {
+                    SBHG_LOG("staged copy current (%s %llu bytes)", gExe.UTF8String, stagedSize.unsignedLongLongValue);
+                }
+            }
+        }
+        if ([appNameStr hasPrefix:@"Sileo"]) {
             // lcMainBundle may already be the GUEST's bundle (LC hooks ran first on 27.0.1);
-            // always copy from the real host app bundle.
+            // always copy from the real host app bundle. (dpkg-installed guests must NOT be
+            // replaced by the payload copy — that wiped NewTerm.app in testing.)
             NSString *payload = g_sbhHostAppBundle[0]
                 ? [[NSString stringWithUTF8String:g_sbhHostAppBundle] stringByAppendingPathComponent:@"SileoPayload"]
                 : [lcMainBundle.bundlePath stringByAppendingPathComponent:@"SileoPayload"];
@@ -1042,6 +1111,13 @@ static int SBHRunGuestAppInternal(const char *appName, const char *containerUUID
         }
         NSString *uuid = containerUUID ? [NSString stringWithUTF8String:containerUUID] : @"SileoData";
 
+        // Reserve the (simulated) data container for whatever guest we are about to load.
+        {
+            NSString *appContainer = [[home stringByAppendingPathComponent:@"Documents"]
+                stringByAppendingPathComponent:[NSString stringWithFormat:@"Data/Application/%@", uuid]];
+            [fm createDirectoryAtPath:[appContainer stringByAppendingPathComponent:@"Library/Preferences"] withIntermediateDirectories:YES attributes:nil error:nil];
+        }
+
         // Tell the guest loader which SDK the guest binary was built with. The process main
         // executable is SBHost (built with the iOS 27 SDK), so without this UIKit would refuse the
         // guest's legacy (non-UIScene) lifecycle. See SBGuestDyldHooks.m.
@@ -1050,7 +1126,14 @@ static int SBHRunGuestAppInternal(const char *appName, const char *containerUUID
         uint32_t guestSDKVersion = SBHGuestAppSDKVersionAtPath([appPath stringByAppendingPathComponent:exeName].fileSystemRepresentation);
         SBHG_LOG("guest executable=%s sdk=%#x (%u.%u)", exeName.UTF8String, guestSDKVersion, guestSDKVersion >> 16, (guestSDKVersion >> 8) & 0xff);
 
-        NSMutableDictionary *appInfo = [@{@"LCDataUUID": uuid, @"LCOrignalBundleIdentifier": @"org.coolstar.SileoStore"} mutableCopy];
+        // The guest identity is the one ITS bundle declares (Sileo's old hardcode would claim
+        // a NewTerm install inside the Sileo plist and break delegation).
+        NSDictionary *guestInfo = [NSDictionary dictionaryWithContentsOfFile:[appPath stringByAppendingPathComponent:@"Info.plist"]];
+        NSString *bundleId = guestInfo[@"CFBundleIdentifier"] ?: @"org.coolstar.SileoStore";
+        NSMutableDictionary *appInfo = [@{@"LCDataUUID": uuid, @"LCOrignalBundleIdentifier": bundleId} mutableCopy];
+        // A patched main-executable whose LC_DYLD_CHAINED_FIXUPS segment count disagrees with what
+        // the loader computes needs the loader-side bypass (see dyld_bypass_validation.m).
+        if (stagedSegMismatch) appInfo[@"segCountMismatch"] = @YES;
         if (guestSDKVersion) {
             appInfo[@"spoofSDKVersion"] = @(guestSDKVersion);
         }

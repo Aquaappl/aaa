@@ -128,7 +128,12 @@ static void PLOG(const char* fmt, ...) {
     int n = vsnprintf(line, sizeof(line), fmt, ap);
     va_end(ap);
     if (n < 0 || n >= (int)sizeof(line)) line[sizeof(line)-1] = 0;
-    write(2, line, strlen(line)); write(2, "\n", 1);
+    // The virtual child shares the host's process-wide fd table. While a guest PTY is
+    // active, stderr is redirected to the terminal, so keep host diagnostics off that
+    // stream (they are still appended to sbhost.log below).
+    if (SBHExecBridgePTYActive() == 0) {
+        write(2, line, strlen(line)); write(2, "\n", 1);
+    }
     os_log(OS_LOG_DEFAULT, "[probe-log] %{public}s", line);
 }
 
@@ -174,7 +179,11 @@ static void CLOG(const char* fmt, ...) {    char line[768];
     } else {
         snprintf(line, sizeof(line), "fmt=%p", (void*)fmt);
     }
-    write(2, line, strlen(line)); write(2, "\n", 1);
+    // CLOG remains in sbhost.log, but not in stderr while the PTY runner has
+    // process-wide fd 2 redirected to NewTerm's terminal socket.
+    if (SBHExecBridgePTYActive() == 0) {
+        write(2, line, strlen(line)); write(2, "\n", 1);
+    }
     static int fd = -1;
     if (fd < 0) {
         char p[512]; const char* t = getenv("TMPDIR"); if (!t) t = "/tmp";
@@ -912,8 +921,22 @@ void dump_threads_pc(void) {
         sbh_img_of((uintptr_t)pc, b1, sizeof(b1));
         sbh_img_of((uintptr_t)lr, b2, sizeof(b2));
         CLOG("[mt] #%u pc=%s  lr=%s", i, b1, b2);
+        // nearest exported symbol (dladdr) — narrows which API a wedge is stuck in
+        Dl_info sa; memset(&sa, 0, sizeof(sa));
+        if (dladdr((void *)(uintptr_t)pc, &sa) && sa.dli_sname) {
+            CLOG("[mt] #%u pc-nearest=%s+%llu", i, sa.dli_sname,
+                 (unsigned long long)((uintptr_t)pc - (uintptr_t)sa.dli_saddr));
+        }
+        Dl_info sl; memset(&sl, 0, sizeof(sl));
+        if (dladdr((void *)(uintptr_t)lr, &sl) && sl.dli_sname) {
+            CLOG("[mt] #%u lr-nearest=%s+%llu", i, sl.dli_sname,
+                 (unsigned long long)((uintptr_t)lr - (uintptr_t)sl.dli_saddr));
+        }
+        if (i == 0) {
+            Dl_info sf; memset(&sf, 0, sizeof(sf));
+            if (dladdr((void *)(uintptr_t)st.__fp ? NULL : NULL, &sf)) {}
+        }
         if (i == 0) sbh_probe_call((uintptr_t)pc);
-        if (strstr(b1, "SBHost") || strstr(b1, "mach_msg")) { /* still dump */ }
         // walk the frame-pointer chain to reconstruct this thread's stack
         uint64_t fp = st.__fp;
         for (int k = 0; k < 28 && fp > 0x100000000ULL && fp < 0x8000000000ULL; k++) {
@@ -1039,7 +1062,7 @@ static void sblc_bind(UIWindowScene* ws) {
         });
     }
     sblc_bind(ws);
-    if (getenv("SBHOST_GUEST_AUTOLAUNCH")) {
+    if (getenv("SBHOST_GUEST_AUTOLAUNCH") && getenv("SBHOST_GUEST_APEX")) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             NSString* err = nil;
             BOOL ok = [[SBHGuestHost shared] launchOrResumeInWindowScene:ws error:&err];
@@ -1073,7 +1096,7 @@ static void sblc_bind(UIWindowScene* ws) {
 }
 - (void)applicationDidBecomeActive:(UIApplication*)app {
     CLOG("[min] didBecomeActive; scenes=%lu windows=%lu", (unsigned long)app.connectedScenes.count, (unsigned long)app.windows.count);
-    if (getenv("SBHOST_GUEST_AUTOLAUNCH")) {
+    if (getenv("SBHOST_GUEST_AUTOLAUNCH") && getenv("SBHOST_GUEST_APEX")) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             UIWindowScene* ws = nil;
             for (UIScene* s in app.connectedScenes) { if ([s isKindOfClass:[UIWindowScene class]]) { ws = (UIWindowScene*)s; break; } }
@@ -3961,6 +3984,28 @@ static BOOL sbh_bundle_is_sileo(NSString* bundleId) {
     if (!bundleId) return NO;
     return [bundleId isEqualToString:@"org.coolstar.SileoStore"] || [bundleId hasSuffix:@"SileoStore"] || [bundleId hasSuffix:@".Sileo"];
 }
+// In-process guest launch target selection: extend beyond Sileo to any dpkg-installed
+// guest we know how to drive (NewTerm 3's scene-based Swift UI lives in the bindfs).
+static void sbh_set_guest_target_for_bundle(NSString* bundleId) {
+    if (!bundleId) return;
+    if (sbh_bundle_is_sileo(bundleId)) return;   // Sileo remains the default target
+    extern void SBHGuestUISetLaunchTarget(const char* appName, const char* containerUUID, const char* displayName);
+    if ([bundleId hasPrefix:@"ws.hbang"]) {
+        SBHGuestUISetLaunchTarget("NewTerm.app", "NewTermData", "NewTerm");
+    } else if ([bundleId isEqualToString:@"app.uikit.sbhost.newterm"] || [bundleId hasSuffix:@"Terminal"]) {
+        SBHGuestUISetLaunchTarget("NewTerm.app", "NewTermData", "NewTerm");
+    }
+}
+static void sbh_set_guest_target_from_env(void) {
+    const char* t = getenv("SBHOST_GUEST_TARGET");   // "NewTerm.app:NewTermData:NewTerm"
+    if (!t || !t[0]) return;
+    NSString* s = [NSString stringWithUTF8String:t];
+    NSArray<NSString*>* parts = [s componentsSeparatedByString:@":"];
+    extern void SBHGuestUISetLaunchTarget(const char* appName, const char* containerUUID, const char* displayName);
+    SBHGuestUISetLaunchTarget(parts.count > 0 ? [(NSString*)parts[0] UTF8String] : NULL,
+                              parts.count > 1 ? [(NSString*)parts[1] UTF8String] : NULL,
+                              parts.count > 2 ? [(NSString*)parts[2] UTF8String] : NULL);
+}
 static id sbh_lv_model(UIView* lv) { @try { return ((id(*)(id,SEL))objc_msgSend)(lv, sel_registerName("model")); } @catch (NSException* e) { return nil; } }
 static void sbh_strip_drag_interactions(UIView* v) {
     Class di = NSClassFromString(@"UIDragInteraction");
@@ -4077,7 +4122,8 @@ static void sbh_install_icon_tap_hook(void) {
     UIView* icv = g.view;
     NSString* bundleId = sbh_icon_bundle_id(sbh_icv_icon(icv));
     CLOG("[guest] icon-tap bundle=%s", bundleId.UTF8String ?: "(nil)");
-    if (!sbh_bundle_is_sileo(bundleId)) return;
+    sbh_set_guest_target_for_bundle(bundleId);
+    if (!sbh_bundle_is_sileo(bundleId) && ![bundleId hasPrefix:@"ws.hbang"]) return;
     extern void SBHGuestInProcLaunchOrResume(UIWindowScene* scene, UIWindow* homeWindow, UIView* iconView);
     SBHGuestInProcLaunchOrResume(icv.window.windowScene, icv.window, icv);
 }
@@ -4088,7 +4134,8 @@ static void sbh_install_icon_tap_hook(void) {
     id icon = sbh_icv_icon(icv);
     NSString* bundleId = sbh_icon_bundle_id(icon);
     CLOG("[guest] tap icon bundle=%s", bundleId.UTF8String ?: "(nil)");
-    if (!sbh_bundle_is_sileo(bundleId)) return;
+    sbh_set_guest_target_for_bundle(bundleId);
+    if (!sbh_bundle_is_sileo(bundleId) && ![bundleId hasPrefix:@"ws.hbang"]) return;
     // Phase 3 (in-process guest UI) is the working path; the LiveProcess.appex scene-hosting path
     // (Phase 2) is kept for reference and needs SBHOST_GUEST_APEX=1.
     if (!getenv("SBHOST_GUEST_APEX")) {
@@ -4208,7 +4255,7 @@ static void sbh_install_icon_tap_hook(void) {
     self.window = w;
     [w makeKeyAndVisible];
     CLOG("[show] host scene window visible before SpringBoard model/layout");
-    if (getenv("SBHOST_MINIMAL") && getenv("SBHOST_GUEST_AUTOLAUNCH")) {
+    if (getenv("SBHOST_MINIMAL") && getenv("SBHOST_GUEST_AUTOLAUNCH") && getenv("SBHOST_GUEST_APEX")) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             NSString* err = nil;
             BOOL ok = [[SBHGuestHost shared] launchOrResumeInWindowScene:(UIWindowScene*)scene error:&err];
@@ -4665,7 +4712,7 @@ static void sbh_install_icon_tap_hook(void) {
                     });
                 }
                 CLOG("[sbhome] long-press + tap gestures added");
-                if (getenv("SBHOST_GUEST_AUTOLAUNCH")) {
+                if (getenv("SBHOST_GUEST_AUTOLAUNCH") && getenv("SBHOST_GUEST_APEX")) {
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                         NSString* err = nil;
                         BOOL ok = [[SBHGuestHost shared] launchOrResumeInWindowScene:hv.window.windowScene error:&err];
@@ -5007,6 +5054,7 @@ static void sbh_install_icon_tap_hook(void) {
         extern void SBHGuestInProcLaunchOrResume(UIWindowScene* scene, UIWindow* homeWindow, UIView* iconView);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             CLOG("[show] inproc guest autolaunch (window=%p)", w);
+            sbh_set_guest_target_from_env();
             SBHGuestInProcLaunchOrResume((UIWindowScene*)scene, w, nil);
             CLOG("[show] inproc guest autolaunch done");
         });
@@ -5064,7 +5112,13 @@ static void* sbh_hb_thread(void* a) {
     }
     return NULL;
 }
-static void sbh_start_hb(void) { pthread_t t; pthread_create(&t, NULL, sbh_hb_thread, NULL); pthread_detach(t); }
+static void sbh_start_hb(void) {
+    // Diagnostic output goes to stderr; during the in-process PTY runner fd 2 is the
+    // guest terminal. Keep heartbeat/thread samples opt-in so host tracing doesn't become
+    // terminal content.
+    if (!getenv("SBHOST_HEARTBEAT_DEBUG")) return;
+    pthread_t t; pthread_create(&t, NULL, sbh_hb_thread, NULL); pthread_detach(t);
+}
 
 // Neutralise the FBS callout-queue wait that blocks UIKit's launch handshake.
 static void h_fbs_callout(id self, SEL _cmd, id source, id block) {
@@ -5233,6 +5287,9 @@ extern char g_sbhHostAppBundle[1024];
 
 
 int main(int argc, char** argv, char** envp) {
+    // Touch routing diagnostics must span the WHOLE app lifetime (home screen AND guest UI),
+    // so install before anything else runs.
+    { extern void SBHInstallTouchDebugHook(void); SBHInstallTouchDebugHook(); }
     if (getenv("SBHOST_MAP_PROBE")) {
         @autoreleasepool {
             NSString *bp = NSBundle.mainBundle.bundlePath;
@@ -5593,6 +5650,17 @@ int main(int argc, char** argv, char** envp) {
         return 0;
     }
     if (getenv("SBHOST_FIXBUNDLE")) sbh_fix_bundle();
+    // Start the exec bridge EARLY: (1) [NSBundle mainBundle] is still the real SBHost.app
+    // here, so the SBHTools dylib loads from the right Frameworks/ (in-process guests
+    // distort the bundle state and the late bridge start picked a staging dir, leaving
+    // the registry empty); (2) guest code that spawns (NewTerm's shell session inside its
+    // scene-delegate callbacks) runs before the guest driver's late install — with the
+    // bridge in place those spawns map to in-process tools instead of a sandbox-denied
+    // real posix_spawn (the "Operation not permitted" alert).
+    if (getenv("SBHOST_BINDFS") || getenv("SBHOST_SHOW")) {
+        SBHExecBridgeStart();
+        CLOG("[bridge] early start done");
+    }
     if (getenv("SBHOST_SHOW2")) { sbh_fix_bundle(); sbh_install_exc_port(); sbh_start_hb(); sbh_show2_run(); return 0; }
     if (getenv("SBHOST_SHOW")) { CLOG("[show] entering UIApplicationMain"); sbh_install_exc_port(); sbh_start_hb(); sbh_install_bs_trace(); _dyld_register_func_for_add_image(sbh_patch_springboard_image); if (getenv("SBHOST_FBSHACK")) { sbh_hook_fbs_callout(); sbh_guard_nil_arrays(); } UIApplicationMain(argc, argv, nil, @"SBHShowDelegate"); return 0; }
     if (getenv("SBHOST_SHOW2")) { sbh_install_exc_port(); sbh_show2_run(); return 0; }

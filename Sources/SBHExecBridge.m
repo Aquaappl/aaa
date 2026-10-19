@@ -27,17 +27,29 @@
 #import <dlfcn.h>
 #import <errno.h>
 #import <fcntl.h>
+#import <mach-o/dyld.h>
+#import <mach-o/loader.h>
+#import <mach-o/getsect.h>
+#import <ptrauth.h>
 #import <os/log.h>
 #import <pthread.h>
+#import <signal.h>
 #import <setjmp.h>
 #import <spawn.h>
+#import <stdatomic.h>
 #import <stdlib.h>
 #import <string.h>
 #import <sys/stat.h>
+#import <sys/ioctl.h>
+#import <sys/socket.h>
+#import <sys/event.h>
+#import <termios.h>
+#import <util.h>
 #import <sys/wait.h>
 #import <unistd.h>
 
 #import "SBHExecBridge.h"
+#import "litehook/src/litehook.h"
 
 extern char **environ;
 
@@ -48,6 +60,7 @@ extern const char *SBHBindfsMapPath(const char *path, char *buf, size_t n, int f
 static char *(*o_getenv)(const char *);                    // real getenv (defined below)
 
 static void EBLOG(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
+static void SBHScheduleSpawnHookCountSamples(void);
 static void EBLOG(NSString *fmt, ...) {
     va_list ap; va_start(ap, fmt);
     NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
@@ -77,9 +90,6 @@ static void EBLOG(NSString *fmt, ...) {
         }
     }
 }
-
-extern void litehook_rebind_symbol(const void *targetHeader, void *replacee, void *replacement,
-                                   bool (*exceptionFilter)(const void *header));
 
 // ------------------------------------------------------------------------------------------
 // Data model
@@ -127,6 +137,24 @@ static NSMutableArray<NSValue *> *g_procs;   // NSValue(pointer to EBProc)
 static pthread_mutex_t g_procsLock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_key_t g_tlsProc;
 static pthread_once_t g_once = PTHREAD_ONCE_INIT;
+static _Atomic int g_activeProcCount = 0;
+static _Atomic uint64_t g_posixSpawnHookHits = 0;
+static _Atomic uint64_t g_posixSpawnpHookHits = 0;
+static _Atomic uint64_t g_waitpidHookHits = 0;
+static _Atomic uint64_t g_faDup2HookHits = 0;
+static _Atomic uint64_t g_openptyHookHits = 0;
+static _Atomic int g_fakePtyMaster = -1;
+static _Atomic int g_fakePtySlave = -1;
+static _Atomic int g_fakePtySessionActive = 0;
+static _Atomic int g_fakePtyClosePending = 0;
+static _Atomic pid_t g_fakePtyVirtualPid = -1;
+static void *g_originalFaDup2 = NULL;
+static void *g_loginShellTarget = NULL;
+static void *g_zshShellTarget = NULL;
+static pthread_once_t g_sigpipeOnce = PTHREAD_ONCE_INIT;
+static NSMutableDictionary<NSNumber *, NSMutableArray *> *g_virtualProcSources;
+static pthread_mutex_t g_virtualProcSourcesLock = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic uint64_t g_virtualProcSourceHooks = 0;
 static pid_t g_nextPid = 500000;             // well above the real pid range
 
 // Shadow of file actions, keyed by the posix_spawn_file_actions_t pointer (the guest builds
@@ -139,8 +167,13 @@ static int  (*o_posix_spawn)(pid_t *, const char *, const posix_spawn_file_actio
                              const posix_spawnattr_t *, char *const[], char *const[]);
 static int  (*o_posix_spawnp)(pid_t *, const char *, const posix_spawn_file_actions_t *,
                               const posix_spawnattr_t *, char *const[], char *const[]);
+static int  (*o_openpty)(int *, int *, char *, struct termios *, struct winsize *);
+static int  (*o_close)(int);
+static dispatch_source_t (*o_dispatch_source_create)(dispatch_source_type_t, uintptr_t,
+                                                       unsigned long, dispatch_queue_t);
 static pid_t (*o_waitpid)(pid_t, int *, int);
 static pid_t (*o_wait)(int *);
+static int (*o_kill)(pid_t, int);
 static void  (*o_exit)(int);
 static void  (*o__exit)(int);
 static void  (*o_abort)(void);
@@ -155,6 +188,7 @@ static NSMutableDictionary<NSString *, NSValue *> *g_registered;
 // tables, dash's state) are private per "process" - the in-process substitute for fork().
 static NSMutableDictionary<NSString *, NSString *> *g_isolated;
 static NSString *g_toolsPath;      // SBHTools binary path (copy source)
+static NSString *SBHToolsFrameworkPath(void); // fwd: defined near LoadBundledTools
 
 // Bindfs root (extern from main.m); "/var/jb/..." maps here for real file access.
 extern const char *SBHBindfsRoot(void);
@@ -218,13 +252,28 @@ static char **buildGuestEnv(char *const envp[]) {
     return out;
 }
 
+static void signalVirtualProcSources(pid_t pid);
+
 static void finishProc(EBProc *p, int status) {
     pthread_mutex_lock(&p->lock);
     p->status = status;
     p->done = 1;
     pthread_cond_broadcast(&p->cond);
     pthread_mutex_unlock(&p->lock);
+    atomic_fetch_sub_explicit(&g_activeProcCount, 1, memory_order_relaxed);
     (void)pthread_setspecific(g_tlsProc, NULL);
+    signalVirtualProcSources(p->vpid);
+    if (atomic_load_explicit(&g_fakePtyVirtualPid, memory_order_relaxed) == p->vpid) {
+        atomic_store_explicit(&g_fakePtySessionActive, 0, memory_order_relaxed);
+        atomic_store_explicit(&g_fakePtyClosePending, 0, memory_order_relaxed);
+        atomic_store_explicit(&g_fakePtyVirtualPid, -1, memory_order_relaxed);
+        int master = atomic_exchange_explicit(&g_fakePtyMaster, -1, memory_order_relaxed);
+        atomic_store_explicit(&g_fakePtySlave, -1, memory_order_relaxed);
+        if (master >= 0 && o_close) {
+            o_close(master);
+            EBLOG(@"closed fake-pty master fd=%d after virtual shell exit", master);
+        }
+    }
     EBLOG(@"proc %d finished status=%#x", p->vpid, status);
 }
 
@@ -400,9 +449,9 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
         enum { SBH_EPOCH_N = 6 };
         if (sym && g_toolsPath) {
             int slot = (1 + ((++g_epochSlot) % SBH_EPOCH_N));
-            NSString *copy = [[NSBundle mainBundle].bundlePath
+            NSString *copy = [[SBHToolsFrameworkPath() stringByDeletingLastPathComponent]
                 stringByAppendingPathComponent:
-                    [NSString stringWithFormat:@"Frameworks/SBHToolsEpoch%d.dylib", slot]];
+                    [NSString stringWithFormat:@"SBHToolsEpoch%d.dylib", slot]];
             void *h = dlopen(copy.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
             const char *de = dlerror();
             if (!h) {
@@ -455,6 +504,7 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
             pthread_mutex_lock(&g_procsLock);
             [g_procs addObject:[NSValue valueWithPointer:p]];
             pthread_mutex_unlock(&g_procsLock);
+            atomic_fetch_add_explicit(&g_activeProcCount, 1, memory_order_relaxed);
             if (pthread_create(&p->thread, NULL, runnerMain, p) == 0) {
                 p->hasThread = 1;
             } else {
@@ -462,6 +512,7 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
                 pthread_mutex_lock(&g_procsLock);
                 [g_procs removeObject:[NSValue valueWithPointer:p]];
                 pthread_mutex_unlock(&g_procsLock);
+                atomic_fetch_sub_explicit(&g_activeProcCount, 1, memory_order_relaxed);
                 free(p->argv); free(p->envp); free(p->path); free(p->actions); free(p);
                 if (pid) *pid = -1;
                 errno = EAGAIN;
@@ -497,7 +548,11 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
 
     // Non-isolated registered guest: direct main pointer from the registry.
     p = (EBProc *)calloc(1, sizeof(EBProc));
-    p->vpid = g_nextPid++;
+    BOOL isPTYLogin = (atomic_load_explicit(&g_fakePtyMaster, memory_order_relaxed) >= 0 &&
+                       [key isEqualToString:@"/var/jb/usr/bin/login"]);
+    p->vpid = isPTYLogin ? getpid() : g_nextPid++;
+    if (isPTYLogin)
+        atomic_store_explicit(&g_fakePtyVirtualPid, p->vpid, memory_order_relaxed);
     pthread_mutex_init(&p->lock, NULL);
     pthread_cond_init(&p->cond, NULL);
     pthread_mutex_init(&p->applyLock, NULL);
@@ -531,6 +586,7 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
     pthread_mutex_lock(&g_procsLock);
     [g_procs addObject:[NSValue valueWithPointer:p]];
     pthread_mutex_unlock(&g_procsLock);
+    atomic_fetch_add_explicit(&g_activeProcCount, 1, memory_order_relaxed);
 
     if (pthread_create(&p->thread, NULL, runnerMain, p) == 0) {
         p->hasThread = 1;
@@ -541,6 +597,7 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
         pthread_mutex_lock(&g_procsLock);
         [g_procs removeObject:[NSValue valueWithPointer:p]];
         pthread_mutex_unlock(&g_procsLock);
+        atomic_fetch_sub_explicit(&g_activeProcCount, 1, memory_order_relaxed);
         free(p->argv); free(p->envp); free(p->path); free(p->actions); free(p);
         if (pid) *pid = -1;
         errno = EAGAIN;
@@ -551,6 +608,9 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
     while (!p->appliedFlag) pthread_cond_wait(&p->applyCond, &p->applyLock);
     pthread_mutex_unlock(&p->applyLock);
 
+    if (atomic_load_explicit(&g_fakePtyMaster, memory_order_relaxed) >= 0)
+        atomic_store_explicit(&g_fakePtySessionActive, 1, memory_order_relaxed);
+
     EBLOG(@"spawn %@ -> proc %d argc=%d actions=%d", key, p->vpid, p->argc, p->nActions);
     if (pid) *pid = p->vpid;
     return 0;
@@ -558,11 +618,97 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
 
 static int h_posix_spawn(pid_t *pid, const char *path, const posix_spawn_file_actions_t *fa,
                          const posix_spawnattr_t *attr, char *const argv[], char *const envp[]) {
+    atomic_fetch_add_explicit(&g_posixSpawnHookHits, 1, memory_order_relaxed);
+    // Unconditional tracer: pinpoints whether the spawn hook is installed and which
+    // binary the guest asked for. Must log BEFORE any registration table logic.
+    {
+        int an = 0; while (argv && argv[an]) an++;
+        NSLog(@"[spawndbg] posix_spawn path=%s argc=%d fa=%p", path ?: "(null)", an, fa);
+        EBLOG(@"hit posix_spawn path=%s argc=%d", path ?: "(null)", an);
+    }
     return bridgeSpawn(pid, path, fa, attr, argv, envp);
 }
 static int h_posix_spawnp(pid_t *pid, const char *path, const posix_spawn_file_actions_t *fa,
                           const posix_spawnattr_t *attr, char *const argv[], char *const envp[]) {
+    atomic_fetch_add_explicit(&g_posixSpawnpHookHits, 1, memory_order_relaxed);
+    {
+        int an = 0; while (argv && argv[an]) an++;
+        NSLog(@"[spawndbg] posix_spawnp path=%s argc=%d", path ?: "(null)", an);
+        EBLOG(@"hit posix_spawnp path=%s argc=%d", path ?: "(null)", an);
+    }
     return bridgeSpawn(pid, path, fa, attr, argv, envp);
+}
+
+static void SBHIgnoreSigpipe(void) {
+    struct sigaction sa = {0};
+    sa.sa_handler = SIG_IGN;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGPIPE, &sa, NULL);
+}
+
+static int h_openpty(int *amaster, int *aslave, char *name,
+                     struct termios *termp, struct winsize *winp) {
+    uint64_t hit = atomic_fetch_add_explicit(&g_openptyHookHits, 1, memory_order_relaxed) + 1;
+    if (o_getenv && o_getenv("SBHOST_TERMINAL_SHELL_DISABLED")) {
+        EBLOG(@"terminal shell disabled for UI comparison (openpty returns ENOTSUP)");
+        errno = ENOTSUP;
+        return -1;
+    }
+    errno = 0;
+    int result = o_openpty ? o_openpty(amaster, aslave, name, termp, winp) : -1;
+    int savedErrno = errno;
+    if (result != 0 && amaster && aslave &&
+        (savedErrno == EPERM || savedErrno == ENOSYS || savedErrno == ENOTSUP)) {
+        // iOS app sandboxes commonly deny opening /dev/ptmx, so NewTerm's openpty fails
+        // before it ever reaches posix_spawn. A full-duplex local socket pair provides the
+        // byte-stream contract the in-process terminal runner needs (master <-> slave).
+        int pair[2] = {-1, -1};
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0) {
+            // PTY writes after the master closes return EIO; socketpair writes normally
+            // raise SIGPIPE. A guest runs in this process, so ignore SIGPIPE once and let
+            // the write return EPIPE instead of terminating SBHost.
+            pthread_once(&g_sigpipeOnce, SBHIgnoreSigpipe);
+            *amaster = pair[0];
+            *aslave = pair[1];
+            atomic_store_explicit(&g_fakePtyMaster, pair[0], memory_order_relaxed);
+            atomic_store_explicit(&g_fakePtySlave, pair[1], memory_order_relaxed);
+            atomic_store_explicit(&g_fakePtySessionActive, 0, memory_order_relaxed);
+            atomic_store_explicit(&g_fakePtyClosePending, 0, memory_order_relaxed);
+            if (name) name[0] = '\0';
+            result = 0;
+            savedErrno = 0;
+            EBLOG(@"openpty sandbox fallback: socketpair master=%d slave=%d", pair[0], pair[1]);
+        }
+    }
+    if (hit <= 24) {
+        EBLOG(@"openpty hit=%llu result=%d errno=%d master=%d slave=%d name=%s",
+              (unsigned long long)hit, result, savedErrno,
+              amaster ? *amaster : -1, aslave ? *aslave : -1, name ?: "(null)");
+    }
+    errno = savedErrno;
+    return result;
+}
+
+static int h_close(int fd) {
+    int master = atomic_load_explicit(&g_fakePtyMaster, memory_order_relaxed);
+    if (fd == master && master >= 0) {
+        // The parent closes its PTY master immediately after the virtual spawn returns.
+        // Unlike fork/posix_spawn, the shell runner shares this FD table, so that close
+        // would give the new shell EOF before NewTerm can attach its read source.
+        if (atomic_load_explicit(&g_fakePtySessionActive, memory_order_relaxed)) {
+            atomic_store_explicit(&g_fakePtyClosePending, 1, memory_order_relaxed);
+            EBLOG(@"defer fake-pty master close fd=%d until virtual shell exits", fd);
+            return 0;
+        }
+    }
+    int result = o_close ? o_close(fd) : close(fd);
+    int savedErrno = errno;
+    int slave = atomic_load_explicit(&g_fakePtySlave, memory_order_relaxed);
+    if (fd == master || fd == slave)
+        EBLOG(@"fake-pty close fd=%d result=%d errno=%d side=%s", fd, result, savedErrno,
+              fd == master ? "master" : "slave");
+    errno = savedErrno;
+    return result;
 }
 
 static EBProc *findProc(pid_t pid);
@@ -589,6 +735,52 @@ static EBProc *findProc(pid_t pid) {
     }
     pthread_mutex_unlock(&g_procsLock);
     return found;
+}
+
+static void signalVirtualProcSources(pid_t pid) {
+    NSNumber *key = @(pid);
+    pthread_mutex_lock(&g_virtualProcSourcesLock);
+    NSArray *sources = [g_virtualProcSources[key] copy];
+    [g_virtualProcSources removeObjectForKey:key];
+    pthread_mutex_unlock(&g_virtualProcSourcesLock);
+    for (id sourceObject in sources) {
+        dispatch_source_merge_data((dispatch_source_t)sourceObject, NOTE_EXIT);
+    }
+}
+
+// NewTerm uses DispatchSource.makeProcessSource(pid, .exit) to observe its shell.
+// A virtual pid is not in the kernel process table, so a real PROC source reports it as
+// already gone even while the runner thread is alive. Replace only sources for registered
+// virtual pids with DATA_ADD sources and emit NOTE_EXIT from finishProc().
+static dispatch_source_t h_dispatch_source_create(dispatch_source_type_t type,
+                                                    uintptr_t handle, unsigned long mask,
+                                                    dispatch_queue_t queue) {
+    if (type == DISPATCH_SOURCE_TYPE_PROC && handle <= INT_MAX) {
+        EBProc *p = findProc((pid_t)handle);
+        if (p) {
+            dispatch_source_t source = o_dispatch_source_create
+                ? o_dispatch_source_create(DISPATCH_SOURCE_TYPE_DATA_ADD, 0, 0, queue) : NULL;
+            if (!source) return NULL;
+            NSNumber *key = @((pid_t)handle);
+            pthread_mutex_lock(&g_virtualProcSourcesLock);
+            NSMutableArray *sources = g_virtualProcSources[key];
+            if (!sources) {
+                sources = [NSMutableArray array];
+                g_virtualProcSources[key] = sources;
+            }
+            [sources addObject:(id)source];
+            pthread_mutex_unlock(&g_virtualProcSourcesLock);
+            atomic_fetch_add_explicit(&g_virtualProcSourceHooks, 1, memory_order_relaxed);
+            EBLOG(@"virtual PROC source pid=%d mask=%#lx mapped to DATA_ADD", (int)handle, mask);
+            pthread_mutex_lock(&p->lock);
+            int alreadyDone = p->done;
+            pthread_mutex_unlock(&p->lock);
+            if (alreadyDone) dispatch_source_merge_data(source, NOTE_EXIT);
+            return source;
+        }
+    }
+    return o_dispatch_source_create
+        ? o_dispatch_source_create(type, handle, mask, queue) : NULL;
 }
 
 static void freeProc(EBProc *p) {
@@ -644,11 +836,15 @@ static int waitStatus(EBProc *p, int *status, int options) {
 }
 
 static pid_t h_waitpid(pid_t pid, int *status, int options) {
+    uint64_t hit = atomic_fetch_add_explicit(&g_waitpidHookHits, 1, memory_order_relaxed) + 1;
+    if (hit <= 32)
+        EBLOG(@"hit waitpid count=%llu pid=%d options=%#x virtual=%d",
+              (unsigned long long)hit, (int)pid, options, pid > 0 && findProc(pid) != NULL);
     if (pid > 0) {
         EBProc *p = findProc(pid);
         if (p) {
             if (p->reaped) { errno = ECHILD; return -1; }
-            waitStatus(p, status, options);
+            if (!waitStatus(p, status, options)) return 0;
             removeAndFreeProc(p);
             return pid;
         }
@@ -657,20 +853,39 @@ static pid_t h_waitpid(pid_t pid, int *status, int options) {
         pthread_mutex_lock(&g_procsLock);
         for (NSValue *v in g_procs) {
             EBProc *q = (EBProc *)[v pointerValue];
-            if (!q->reaped && !q->done) { p = q; break; }
+            if (!q->reaped) {
+                if (!p || q->done) p = q;
+                if (q->done) break;
+            }
         }
         pthread_mutex_unlock(&g_procsLock);
         if (p) {
             int consumed = waitStatus(p, status, options);
             if (!consumed) return 0;            // WNOHANG, still running
+            pid_t resultPid = p->vpid;
             removeAndFreeProc(p);
-            return p->vpid;
+            return resultPid;
         }
     }
     return o_waitpid ? o_waitpid(pid, status, options) : -1;
 }
 
 static pid_t h_wait(int *status) { return h_waitpid(-1, status, 0); }
+
+static int h_kill(pid_t pid, int sig) {
+    pid_t ptyPid = atomic_load_explicit(&g_fakePtyVirtualPid, memory_order_relaxed);
+    if (pid == ptyPid && ptyPid > 0 && findProc(ptyPid)) {
+        EBLOG(@"virtual shell kill pid=%d signal=%d", (int)pid, sig);
+        if (sig == 0) return 0;
+        // NewTerm's process source watches this real host PID. Never send a signal to the
+        // host; close the PTY master so the in-process shell reads EOF and exits naturally.
+        atomic_store_explicit(&g_fakePtySessionActive, 0, memory_order_relaxed);
+        int master = atomic_exchange_explicit(&g_fakePtyMaster, -1, memory_order_relaxed);
+        if (master >= 0 && o_close) o_close(master);
+        return 0;
+    }
+    return o_kill ? o_kill(pid, sig) : -1;
+}
 
 static void guestFinishFromHook(EBProc *p, int status) {
     p->status = status;             // the runner publishes exactly once after the unwind
@@ -807,6 +1022,9 @@ static int h_fa_open(posix_spawn_file_actions_t *a, int fd, const char *path, in
     return 0;
 }
 static int h_fa_dup2(posix_spawn_file_actions_t *a, int newfd, int target) {
+    uint64_t hit = atomic_fetch_add_explicit(&g_faDup2HookHits, 1, memory_order_relaxed) + 1;
+    if (hit <= 24) EBLOG(@"hit spawn_file_actions_adddup2 count=%llu actions=%p from=%d to=%d",
+                         (unsigned long long)hit, a, newfd, target);
     faShadowAppend(a, (EBAction){ .type = 2, .fd = target, .newfd = newfd });
     return 0;
 }
@@ -819,6 +1037,29 @@ static int h_fa_chdir(posix_spawn_file_actions_t *a, const char *path) {
     return 0;
 }
 
+typedef int (*EBToolMainFn)(int, char **, char **);
+
+// NewTerm launches login with platform-specific flags that are not shell-script paths.
+// minish's normal argv parser treats argv[1] as a script, exits 127, and NewTerm reports
+// that the terminal shell quit. Normalize login/zsh invocations to an interactive argv.
+static int ebLoginShellEntry(int argc, char **argv, char **envp) {
+    EBLOG(@"login shell normalized argc=%d argv1=%s", argc,
+          (argc > 1 && argv && argv[1]) ? argv[1] : "(none)");
+    if (!g_loginShellTarget) return 127;
+    char *shellArgv[] = { (char *)"-sh", NULL };
+    clearerr(stdin); clearerr(stdout); clearerr(stderr);
+    return ((EBToolMainFn)g_loginShellTarget)(1, shellArgv, envp);
+}
+
+static int ebZshShellEntry(int argc, char **argv, char **envp) {
+    EBLOG(@"zsh shell normalized argc=%d argv1=%s", argc,
+          (argc > 1 && argv && argv[1]) ? argv[1] : "(none)");
+    if (!g_zshShellTarget) return 127;
+    char *shellArgv[] = { (char *)"zsh", NULL };
+    clearerr(stdin); clearerr(stdout); clearerr(stderr);
+    return ((EBToolMainFn)g_zshShellTarget)(1, shellArgv, envp);
+}
+
 // ------------------------------------------------------------------------------------------
 // Install
 // ------------------------------------------------------------------------------------------
@@ -828,16 +1069,32 @@ static int h_fa_chdir(posix_spawn_file_actions_t *a, const char *path) {
 static void SBHExecBridgeLoadBundledTools(void);
 
 static void onceInit(void) {
+    // Cross-image guard: the bridge is also compiled into SBHTools (and its epoch copies).
+    // When an epoch copy re-runs its own onceInit, the litehook hooks (which live in the
+    // FIRST copy) are already armed, and re-arming would swap hooks to a copy whose
+    // symbols may not be safe to strip-rebind twice. Registration tables belong to the
+    // first copy only. The env marker is shared process-wide, so any later copy sees it.
+    if (getenv("SBH_EB_INIT_DONE")) {
+        EBLOG(@"bridge init skipped (second copy; first copy owns hooks)");
+        return;
+    }
     g_procs = [NSMutableArray array];
     g_registered = [NSMutableDictionary dictionary];
     g_isolated = [NSMutableDictionary dictionary];
     g_faShadow = [NSMutableDictionary dictionary];
+    g_virtualProcSources = [NSMutableDictionary dictionary];
     pthread_key_create(&g_tlsProc, NULL);
+    // Rebind THE SPAWN FAMILY on the current process image set in case a previous bridge
+    // copy already registered (covers hosts whose hooks got un-armed by epoch copies).
 
     o_posix_spawn  = (void *)dlsym(RTLD_DEFAULT, "posix_spawn");
     o_posix_spawnp = (void *)dlsym(RTLD_DEFAULT, "posix_spawnp");
+    o_openpty      = (void *)dlsym(RTLD_DEFAULT, "openpty");
+    o_close        = (void *)dlsym(RTLD_DEFAULT, "close");
+    o_dispatch_source_create = (void *)dlsym(RTLD_DEFAULT, "dispatch_source_create");
     o_waitpid      = (void *)dlsym(RTLD_DEFAULT, "waitpid");
     o_wait         = (void *)dlsym(RTLD_DEFAULT, "wait");
+    o_kill         = (void *)dlsym(RTLD_DEFAULT, "kill");
     o_exit         = (void *)dlsym(RTLD_DEFAULT, "exit");
     o__exit        = (void *)dlsym(RTLD_DEFAULT, "_exit");
     o_abort        = (void *)dlsym(RTLD_DEFAULT, "abort");
@@ -849,11 +1106,21 @@ static void onceInit(void) {
     void *faDup2  = (void *)dlsym(RTLD_DEFAULT, "posix_spawn_file_actions_adddup2");
     void *faClose = (void *)dlsym(RTLD_DEFAULT, "posix_spawn_file_actions_addclose");
     void *faChdir = (void *)dlsym(RTLD_DEFAULT, "posix_spawn_file_actions_addchdir_np");
+    g_originalFaDup2 = faDup2;
+
+    EBLOG(@"spawn symbols: posix_spawn=%p posix_spawnp=%p openpty=%p close=%p addchdir_np=%p",
+          o_posix_spawn, o_posix_spawnp, o_openpty, o_close, faChdir);
 
     litehook_rebind_symbol(NULL, (void *)posix_spawn, (void *)h_posix_spawn, NULL);
     if (o_posix_spawnp && (void *)o_posix_spawnp != (void *)posix_spawn)
         litehook_rebind_symbol(NULL, (void *)o_posix_spawnp, (void *)h_posix_spawnp, NULL);
+    if (o_openpty) litehook_rebind_symbol(NULL, (void *)o_openpty, (void *)h_openpty, NULL);
+    if (o_close) litehook_rebind_symbol(NULL, (void *)o_close, (void *)h_close, NULL);
     litehook_rebind_symbol(NULL, (void *)waitpid, (void *)h_waitpid, NULL);
+    if (o_kill) litehook_rebind_symbol(NULL, (void *)o_kill, (void *)h_kill, NULL);
+    if (o_dispatch_source_create)
+        litehook_rebind_symbol(NULL, (void *)o_dispatch_source_create,
+                               (void *)h_dispatch_source_create, NULL);
     if (o_wait) litehook_rebind_symbol(NULL, (void *)o_wait, (void *)h_wait, NULL);
     litehook_rebind_symbol(NULL, (void *)exit, (void *)h_exit, NULL);
     litehook_rebind_symbol(NULL, (void *)_exit, (void *)h__exit, NULL);
@@ -864,13 +1131,197 @@ static void onceInit(void) {
     if (faOpen)  litehook_rebind_symbol(NULL, faOpen,  (void *)h_fa_open,  NULL);
     if (faDup2)  litehook_rebind_symbol(NULL, faDup2,  (void *)h_fa_dup2,  NULL);
     if (faClose) litehook_rebind_symbol(NULL, faClose, (void *)h_fa_close, NULL);
-    if (faChdir) litehook_rebind_symbol(NULL, faChdir, (void *)h_fa_chdir, NULL);
+    if (faChdir) {
+        litehook_rebind_symbol(NULL, faChdir, (void *)h_fa_chdir, NULL);
+    } else {
+        EBLOG(@"posix_spawn_file_actions_addchdir_np NOT PRESENT on this OS");
+    }
 
+    // Post-load: rebind spawn family on the GUEST image too. NewTerm's Process() calls the
+    // parent before our shim has a chance to see it; the earlier SBHExecBridgeStart only
+    // rebinds images loaded up to that point. (Called after invokeAppMain / guest bundle
+    // dlopen completes.)
+    if (getenv("SBHOST_SPAWN_PROBE")) {
+        typedef int (*SP_t)(pid_t *, const char *, const posix_spawn_file_actions_t *,
+                            const posix_spawnattr_t *, char *const[], char *const[]);
+        extern void *SBHSym(const char *name);
+        SP_t ps = (SP_t)SBHSym("posix_spawn");
+        if (ps) {
+            litehook_rebind_symbol(NULL, (void *)ps, (void *)h_posix_spawn, NULL);
+        }
+    }
     SBHExecBridgeLoadBundledTools();
+    setenv("SBH_EB_INIT_DONE", "1", 1);
+    {
+        char marker[96];
+        snprintf(marker, sizeof(marker), "SESSION MARKER pid=%d (early=1)", getpid());
+        EBLOG(@"%@", @(marker));
+    }
     EBLOG(@"exec bridge installed (spawn/waitpid/wait/exit/_exit/abort/getenv/execve/execvp/fa)");
 }
 
 void SBHExecBridgeStart(void) { pthread_once(&g_once, onceInit); }
+
+// Diagnostic + fix: after a guest image is loaded, explicitly rebind the spawn family
+// inside THAT image and report how many of its GOT entries actually referenced
+// posix_spawn. The global add-image callback should already have covered this, but the
+// NewTerm shell spawn was never observed hitting the hook — this both repairs and
+// measures it. Pass any code address belonging to the guest (e.g. its delegate class).
+static long ebCountPtrInImage(const struct mach_header_64 *mh, const void *target,
+                              uint32_t *sectionCount, uint64_t *slotCount) {
+    if (!mh || mh->magic != MH_MAGIC_64) return -1;
+    long hits = 0;
+    uint32_t seenSections = 0;
+    uint64_t seenSlots = 0;
+    const struct load_command *lc = (const struct load_command *)((uintptr_t)mh + sizeof(*mh));
+    for (uint32_t i = 0; i < mh->ncmds; i++, lc = (const struct load_command *)((uintptr_t)lc + lc->cmdsize)) {
+        if (lc->cmd != LC_SEGMENT_64) continue;
+        const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+        const struct section_64 *sec = (const struct section_64 *)((uintptr_t)seg + sizeof(*seg));
+        for (uint32_t s = 0; s < seg->nsects; s++, sec++) {
+            uint32_t type = sec->flags & SECTION_TYPE;
+            char segname[sizeof(sec->segname) + 1] = {0};
+            char sectname[sizeof(sec->sectname) + 1] = {0};
+            strlcpy(segname, sec->segname, sizeof(segname));
+            strlcpy(sectname, sec->sectname, sizeof(sectname));
+            bool pointerSection = type == S_NON_LAZY_SYMBOL_POINTERS || type == S_LAZY_SYMBOL_POINTERS ||
+                                  !strcmp(sectname, "__got") || !strcmp(sectname, "__auth_got") ||
+                                  !strcmp(sectname, "__la_symbol_ptr") || !strcmp(sectname, "__nl_symbol_ptr");
+            if (!pointerSection) continue;
+            unsigned long actualSize = 0;
+            const void **slots = (const void **)getsectiondata(mh, segname, sectname, &actualSize);
+            seenSections++;
+            if (!slots) continue;
+            uint64_t nslots = actualSize / sizeof(void *);
+            seenSlots += nslots;
+            bool auth = !strcmp(sectname, "__auth_got");
+            for (uint64_t n = 0; n < nslots; n++) {
+                void *value = (void *)slots[n];
+                if (auth) value = ptrauth_auth_function(value, ptrauth_key_function_pointer, &slots[n]);
+                value = ptrauth_strip(value, ptrauth_key_function_pointer);
+                if (value == target) hits++;
+            }
+        }
+    }
+    if (sectionCount) *sectionCount = seenSections;
+    if (slotCount) *slotCount = seenSlots;
+    return hits;
+}
+
+void SBHExecBridgeRebindGuestImage(void *anyAddrInGuest) {
+    SBHExecBridgeStart();
+    Dl_info di = {};
+    if (!anyAddrInGuest || dladdr(anyAddrInGuest, &di) == 0 || !di.dli_fname) {
+        EBLOG(@"guest rebind: no image for addr %p", anyAddrInGuest);
+        return;
+    }
+    const char *bn = strrchr(di.dli_fname, '/'); bn = bn ? bn + 1 : di.dli_fname;
+    const struct mach_header_64 *mh = (const struct mach_header_64 *)di.dli_fbase;
+    uint32_t postSections = 0;
+    uint64_t postSlots = 0;
+    long pre = ebCountPtrInImage(mh, (void *)posix_spawn, NULL, NULL);
+    long preHook = ebCountPtrInImage(mh, (void *)h_posix_spawn, NULL, NULL);
+    long faOriginalBefore = g_originalFaDup2
+        ? ebCountPtrInImage(mh, g_originalFaDup2, NULL, NULL) : -1;
+    long faHookBefore = ebCountPtrInImage(mh, (void *)h_fa_dup2, NULL, NULL);
+    long openptyOriginalBefore = o_openpty
+        ? ebCountPtrInImage(mh, (void *)o_openpty, NULL, NULL) : -1;
+    long openptyHookBefore = ebCountPtrInImage(mh, (void *)h_openpty, NULL, NULL);
+    litehook_rebind_symbol((const mach_header_u *)mh, (void *)posix_spawn, (void *)h_posix_spawn, NULL);
+    if (o_posix_spawnp && (void *)o_posix_spawnp != (void *)posix_spawn)
+        litehook_rebind_symbol((const mach_header_u *)mh, (void *)o_posix_spawnp, (void *)h_posix_spawnp, NULL);
+    if (g_originalFaDup2)
+        litehook_rebind_symbol((const mach_header_u *)mh, g_originalFaDup2, (void *)h_fa_dup2, NULL);
+    if (o_openpty)
+        litehook_rebind_symbol((const mach_header_u *)mh, (void *)o_openpty, (void *)h_openpty, NULL);
+    litehook_rebind_symbol((const mach_header_u *)mh, (void *)waitpid, (void *)h_waitpid, NULL);
+    if (o_kill) litehook_rebind_symbol((const mach_header_u *)mh, (void *)o_kill, (void *)h_kill, NULL);
+    if (o_dispatch_source_create)
+        litehook_rebind_symbol((const mach_header_u *)mh, (void *)o_dispatch_source_create,
+                               (void *)h_dispatch_source_create, NULL);
+
+    // Dispatch's Swift overlay may issue the process-source request from a framework image,
+    // not from the NewTerm executable. Verify/repair all already-loaded call sites now.
+    if (o_dispatch_source_create) {
+        Dl_info hookInfo = {};
+        const mach_header_u *hookHeader = NULL;
+        if (dladdr((void *)h_dispatch_source_create, &hookInfo) && hookInfo.dli_fbase)
+            hookHeader = (const mach_header_u *)hookInfo.dli_fbase;
+        uint32_t images = _dyld_image_count();
+        for (uint32_t i = 0; i < images; i++) {
+            const mach_header_u *image = (const mach_header_u *)_dyld_get_image_header(i);
+            if (!image || image == hookHeader) continue;
+            long originalRefs = ebCountPtrInImage((const struct mach_header_64 *)image,
+                                                  (void *)o_dispatch_source_create, NULL, NULL);
+            if (originalRefs > 0)
+                litehook_rebind_symbol(image, (void *)o_dispatch_source_create,
+                                       (void *)h_dispatch_source_create, NULL);
+            long hookedRefs = ebCountPtrInImage((const struct mach_header_64 *)image,
+                                                 (void *)h_dispatch_source_create, NULL, NULL);
+            if (originalRefs > 0 || hookedRefs > 0) {
+                const char *path = _dyld_get_image_name(i);
+                const char *base = path ? strrchr(path, '/') : NULL;
+                EBLOG(@"dispatch source rebind: image=%s original=%ld hook=%ld",
+                      base ? base + 1 : (path ?: "?"), originalRefs, hookedRefs);
+            }
+        }
+    }
+    long post = ebCountPtrInImage(mh, (void *)h_posix_spawn, &postSections, &postSlots);
+    long faHookAfter = ebCountPtrInImage(mh, (void *)h_fa_dup2, NULL, NULL);
+    long openptyHookAfter = ebCountPtrInImage(mh, (void *)h_openpty, NULL, NULL);
+    litehook_rebind_stats_t stats;
+    litehook_get_rebind_stats(&stats);
+    EBLOG(@"guest rebind: image=%s header=%p original-before=%ld hook-before=%ld hook-after=%ld sections=%u slots=%llu",
+          bn, mh, pre, preHook, post, postSections, (unsigned long long)postSlots);
+    EBLOG(@"guest file-actions rebind: adddup2-original-before=%ld hook-before=%ld hook-after=%ld hits=%llu",
+          faOriginalBefore, faHookBefore, faHookAfter,
+          (unsigned long long)atomic_load_explicit(&g_faDup2HookHits, memory_order_relaxed));
+    EBLOG(@"guest openpty rebind: original-before=%ld hook-before=%ld hook-after=%ld hits=%llu",
+          openptyOriginalBefore, openptyHookBefore, openptyHookAfter,
+          (unsigned long long)atomic_load_explicit(&g_openptyHookHits, memory_order_relaxed));
+    EBLOG(@"rebind stats: attempts=%llu source-miss=%llu registered=%llu callbacks=%llu applied=%llu matches=%llu writes=%llu unprotect-failures=%llu spawn-hits=%llu spawnp-hits=%llu waitpid-hits=%llu proc-source-hooks=%llu",
+          (unsigned long long)stats.attempts, (unsigned long long)stats.sourceHeaderMisses,
+          (unsigned long long)stats.registered, (unsigned long long)stats.addImageCallbacks,
+          (unsigned long long)stats.rebindApplications, (unsigned long long)stats.sectionMatches,
+          (unsigned long long)stats.writes, (unsigned long long)stats.unprotectFailures,
+          (unsigned long long)atomic_load_explicit(&g_posixSpawnHookHits, memory_order_relaxed),
+          (unsigned long long)atomic_load_explicit(&g_posixSpawnpHookHits, memory_order_relaxed),
+          (unsigned long long)atomic_load_explicit(&g_waitpidHookHits, memory_order_relaxed),
+          (unsigned long long)atomic_load_explicit(&g_virtualProcSourceHooks, memory_order_relaxed));
+
+    // Resolve the callback's fixed-size records only after returning from dyld.
+    litehook_rebind_event_t events[2048];
+    uint64_t totalEvents = 0;
+    uint32_t eventCount = litehook_copy_rebind_events(events, 2048, &totalEvents);
+    uint32_t guestSpawnEvents = 0;
+    for (uint32_t i = 0; i < eventCount; i++) {
+        if (events[i].imageHeader == (const mach_header_u *)mh &&
+            (events[i].replacement == (void *)h_posix_spawn || events[i].replacement == (void *)h_posix_spawnp))
+            guestSpawnEvents++;
+    }
+    EBLOG(@"add-image records: total=%llu retained=%u matching-guest-spawn=%u",
+          (unsigned long long)totalEvents, eventCount, guestSpawnEvents);
+    SBHScheduleSpawnHookCountSamples();
+}
+
+void SBHExecBridgeGetSpawnHookCounts(uint64_t *spawn, uint64_t *spawnp) {
+    if (spawn) *spawn = atomic_load_explicit(&g_posixSpawnHookHits, memory_order_relaxed);
+    if (spawnp) *spawnp = atomic_load_explicit(&g_posixSpawnpHookHits, memory_order_relaxed);
+}
+
+static void SBHScheduleSpawnHookCountSamples(void) {
+    static const int delays[] = {5, 15, 30, 60};
+    for (NSUInteger i = 0; i < sizeof(delays) / sizeof(delays[0]); i++) {
+        int delay = delays[i];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)delay * NSEC_PER_SEC),
+                       dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            uint64_t spawn = 0, spawnp = 0;
+            SBHExecBridgeGetSpawnHookCounts(&spawn, &spawnp);
+            EBLOG(@"spawn hook sample t=%ds posix_spawn=%llu posix_spawnp=%llu",
+                  delay, (unsigned long long)spawn, (unsigned long long)spawnp);
+        });
+    }
+}
 
 void SBHExecBridgeRegister(const char *path, void *mainFn) {
     // Must not re-enter SBHExecBridgeStart (the bundled-tool loader runs INSIDE onceInit,
@@ -922,8 +1373,18 @@ void SBHExecBridgeFaAddChdir(posix_spawn_file_actions_t *a, const char *path) {
 void SBHExecBridgeFaDestroy(posix_spawn_file_actions_t *a) { posix_spawn_file_actions_destroy(a); }
 
 // Tool dylibs live in embedded frameworks (CD-signed at build time, required for dlopen).
+// Path is derived from the HOST EXECUTABLE, not [NSBundle mainBundle]: by the time a guest
+// (in-process) drives this, the bundle state can be distorted and we must not pick a guest
+// staging directory.
+static NSString *SBHToolsFrameworkPath(void) {
+    const char *exe0 = _dyld_get_image_name(0);
+    NSString *bundlePath = exe0 ? [@(exe0) stringByDeletingLastPathComponent] : nil;
+    if (!bundlePath) bundlePath = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@""];
+    return [bundlePath stringByAppendingPathComponent:@"Frameworks/SBHTools.framework/SBHTools"];
+}
+
 static void SBHExecBridgeLoadBundledTools(void) {
-    NSString *fw = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Frameworks/SBHTools.framework/SBHTools"];
+    NSString *fw = SBHToolsFrameworkPath();
     void *h = dlopen(fw.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL);
     if (!h) { EBLOG(@"tools dlopen missing err=%s", dlerror() ?: "-"); return; }
     // Source for the per-guest fresh copies (isolated spawn path).
@@ -950,6 +1411,18 @@ static void SBHExecBridgeLoadBundledTools(void) {
         SBHExecBridgeRegister("/var/jb/bin/sh", shEntry);
         SBHExecBridgeRegister("/var/jb/usr/bin/dash", dash ?: shEntry);
         EBLOG(@"tools loaded: sh=%p dash=%p minish=%p entry=/bin/sh->%p", sh, dash, minishFn, shEntry);
+    }
+    // NewTerm (and other terminals) spawn /var/jb/usr/bin/login first and zsh in other
+    // paths; the real binaries would be denied by the sandbox, so route them to the
+    // in-process shell entries as aliases.
+    if (shEntry) {
+        g_loginShellTarget = shEntry;
+        g_zshShellTarget = dash ?: shEntry;
+        SBHExecBridgeRegister("/var/jb/usr/bin/login", (void *)ebLoginShellEntry);
+        SBHExecBridgeRegister("/var/jb/usr/bin/zsh", (void *)ebZshShellEntry);
+        SBHExecBridgeRegister("/var/jb/bin/zsh", (void *)ebZshShellEntry);
+        EBLOG(@"registered login/zsh aliases (login->normalized %p zsh->normalized %p)",
+              g_loginShellTarget, g_zshShellTarget);
     }
     // dpkg family (converted from source 1.22.6 into the same dylib)
     char *de = dlerror();
@@ -1023,14 +1496,12 @@ static void SBHExecBridgeLoadBundledTools(void) {
     }
 }
 
-int SBHExecBridgeActiveCount(void) {    pthread_mutex_lock(&g_procsLock);
-    int n = 0;
-    for (NSValue *v in g_procs) {
-        EBProc *p = (EBProc *)[v pointerValue];
-        if (!p->reaped) n++;
-    }
-    pthread_mutex_unlock(&g_procsLock);
-    return n;
+int SBHExecBridgeActiveCount(void) {
+    return atomic_load_explicit(&g_activeProcCount, memory_order_relaxed);
+}
+
+int SBHExecBridgePTYActive(void) {
+    return atomic_load_explicit(&g_fakePtyMaster, memory_order_relaxed) >= 0;
 }
 
 int SBHExecBridgeRunSync(const char *path, char *const argv[], char *const envp[]) {

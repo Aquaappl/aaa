@@ -11,11 +11,16 @@
 
 #import <Foundation/Foundation.h>
 #import <spawn.h>
+#include <stdint.h>
 
 NS_ASSUME_NONNULL_BEGIN
 
 // Install the spawn/exit/wait hooks. Idempotent. Call once at host startup.
 void SBHExecBridgeStart(void);
+// Explicitly rebind the spawn family inside a JUST-LOADED guest image (any code address
+// in it). Logs pre/post GOT reference counts to the exec-bridge log.
+void SBHExecBridgeRebindGuestImage(void *anyAddrInGuest);
+void SBHExecBridgeGetSpawnHookCounts(uint64_t *spawn, uint64_t *spawnp);
 
 // Register an in-process implementation for an executable path (bindfs-absolute, e.g.
 // "/var/jb/usr/bin/dpkg"). mainFn has C main semantics: int main(int argc, char *argv[], char *envp[]).
@@ -51,5 +56,7 @@ void SBHExecBridgeFaDestroy(posix_spawn_file_actions_t *a);
 
 // Number of guest programs currently running (diagnostics).
 int SBHExecBridgeActiveCount(void);
+// True while the in-process terminal bridge owns a fake PTY master descriptor.
+int SBHExecBridgePTYActive(void);
 
 NS_ASSUME_NONNULL_END
