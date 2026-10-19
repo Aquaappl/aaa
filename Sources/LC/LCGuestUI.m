@@ -100,6 +100,7 @@ static UIView *SBHFindFirstTextInput(UIView *view, NSUInteger depth);
 static void SBHInstallGuestTransitionHooks(void);
 static void SBHStartMainQueueWatch(void);
 static void SBHScheduleGuestUIProbe(void);
+static void SBHLogKeyboardState(const char *tag, UIView *field);
 extern BOOL g_sbhSuppressMakeKey;
 
 // ---------------------------------------------------------------------------------------------
@@ -119,11 +120,11 @@ static UIView *SBHGuestKeyboardInputTarget(void);
 static BOOL SBHIsTerminalKeyInput(UIView *view);
 static BOOL g_kbdShift, g_kbdCtrl;
 
-// Host-built on-screen keyboard for the in-process guest. The system keyboard is unreachable
-// in this host (the scene has no keyboard scene delegate — FrontBoard never created one, and
-// the show request wedges the main thread), so keys are injected into the focused responder
-// via -insertText:/ -deleteBackward. This is an explicit substitute, not an IME: conversion,
-// selection UI and secure-input semantics are out of scope.
+// Host-built on-screen keyboard for the in-process guest. It is the fallback used when the
+// system keyboard is suppressed (SBHOST_NO_SYSKEYBOARD=1): keys are injected into the focused
+// responder via -insertText:/-deleteBackward. It is not an IME: conversion, selection UI and
+// secure-input semantics are out of scope. With the default configuration UIKit's own keyboard
+// is requested instead (see SBHSystemKeyboardSuppressed).
 @interface SBHKeyboardTarget : NSObject @end
 @implementation SBHKeyboardTarget
 + (void)keyTapped:(UIButton *)button {
@@ -275,6 +276,9 @@ void SBHGuestUIInstallHomeBar(UIWindowScene *scene) {
     SBHPreparePlaceholderWindow();
     SBHPrepareSwitcherWindow();
     SBHGuestKeyboardPrepare();
+    // Counters used by the P0 hostfield probe; without the observer willShow/didShow stay 0.
+    if (getenv("SBHOST_KEYBOARD_DEBUG") || getenv("SBHOST_UI_PROBE"))
+        SBHInstallKeyboardNotificationLogging();
     // P0 probes (hostfield/scenediag) must run even without a guest launch.
     if (getenv("SBHOST_UI_PROBE")) SBHScheduleGuestUIProbe();
 }
@@ -392,14 +396,20 @@ static void SBHGuestKeyboardPrepare(void) {
     GUI_LOG("guest keyboard: window prepared");
 }
 
-// Keep the guest's input line visible: the host keyboard sits above the guest window, so the
-// guest root view gets a matching bottom safe-area inset (the keyboardLayoutGuide path cannot
-// be used because the system keyboard is not involved).
+// Keep the guest's input line visible when the host keyboard is the active backend. It is a
+// separate window (not a UIKit input view), so UIKit will not inset the guest for it; add the
+// overlap above the guest's existing bottom safe area explicitly. With the system keyboard
+// (the default) UIKit and the guest's own keyboardLayoutGuide handle this.
 static void SBHGuestKeyboardApplyInset(BOOL shown) {
     if (!g_guestWindow) return;
     UIViewController *root = g_guestWindow.rootViewController;
     if (!root) return;
-    CGFloat bottom = shown ? 280.0 : 0.0;
+    CGFloat bottom = 0;
+    if (shown) {
+        CGFloat height = g_kbdWindow ? CGRectGetHeight(g_kbdWindow.bounds) : 0;
+        if (height <= 0) height = 280;
+        bottom = MAX(0, height - g_guestWindow.safeAreaInsets.bottom);
+    }
     if (root.additionalSafeAreaInsets.bottom != bottom) {
         root.additionalSafeAreaInsets = UIEdgeInsetsMake(0, 0, bottom, 0);
         GUI_LOG("guest keyboard inset %.0f (root=%s)", bottom, class_getName([root class]));
@@ -700,7 +710,8 @@ int SBHGuestUIDriverStart(NSBundle *appBundle, NSString *appName) {
             SBHInstallGuestSceneActivationHook();
             SBHInstallGuestTransitionHooks();
         }
-        if (getenv("SBHOST_KEYBOARD_DEBUG")) SBHInstallKeyboardNotificationLogging();
+        if (getenv("SBHOST_KEYBOARD_DEBUG") || getenv("SBHOST_UI_PROBE"))
+            SBHInstallKeyboardNotificationLogging();
         SBHInstallFBUpdatePatch();
         SBHInstallKeyboardSceneDelegate();
         SBHInstallNoSystemKeyboardHook();
@@ -1055,11 +1066,12 @@ static UIView *SBHFindIconViewForBundle(NSString *needle) {
 // ---------------------------------------------------------------------------------------------
 // Synthetic interaction inside the guest UI (driving scene-based guests like NewTerm)
 // ---------------------------------------------------------------------------------------------
-// Making a window key inside a *manually driven* scene-connection (NewTerm's own
-// makeKeyAndVisible, reached from its TerminalSceneDelegate) enters a synchronous FrontBoard
-// transaction that never completes for a session FrontBoard does not know about — wedging the
-// main thread (__ulock_wait2 in FB). We suppress makeKeyAndVisible while the guest's
-// scene:willConnectTo: runs, then the host's own animate-in performs it (proven safe by Sileo).
+// Making a window key inside a *manually driven* scene connection used to enter a synchronous
+// FrontBoard transaction that never completed while the host advertised the frontboard
+// workspace service (the caller and the workspace server were the same main thread). With that
+// declaration removed (AppInfo.plist, see the keyboard P0 notes) the transaction completes;
+// NewTerm's TerminalSceneDelegate makeKeyAndVisible now succeeds. We still suppress it while
+// the guest's scene:willConnectTo: runs and keep SBHOST_NO_KEY as an opt-in escape hatch.
 BOOL g_sbhSuppressMakeKey;
 static IMP o_windowMakeKey;
 static IMP o_windowMakeKeyWindow;
@@ -1391,6 +1403,9 @@ static void SBHInstallGuestActivationHooks(UIWindowScene *scene) {
 }
 
 static unsigned long g_kbdWillShowCount, g_kbdDidShowCount;
+// Last known keyboard height from the notification stream. Used by the deadlock watchdog so a
+// focus change that keeps an already-visible keyboard up is not mistaken for a stuck request.
+static CGFloat g_kbdEndHeight;
 static unsigned long SBHKeyboardWillShowCount(void) { return g_kbdWillShowCount; }
 static unsigned long SBHKeyboardDidShowCount(void) { return g_kbdDidShowCount; }
 
@@ -1417,9 +1432,18 @@ static BOOL sbh_no_keyboard_for_guest(id self, SEL _cmd) {
     }
     return YES;
 }
+// System keyboard policy. Default: let UIKit request the real keyboard. The host-built
+// keyboard is opt-in with SBHOST_NO_SYSKEYBOARD=1; SBHOST_ALLOW_SYSKEYBOARD=1 forces the
+// system keyboard even if the suppression variable is also present.
+static BOOL SBHSystemKeyboardSuppressed(void) {
+    if (getenv("SBHOST_ALLOW_SYSKEYBOARD")) return NO;
+    return getenv("SBHOST_NO_SYSKEYBOARD") != NULL;
+}
+
 static void SBHInstallNoSystemKeyboardHook(void) {
-    if (getenv("SBHOST_ALLOW_SYSKEYBOARD")) {
-        GUI_LOG("no-syskeyboard: disabled by env (system keyboard allowed)");
+    if (!SBHSystemKeyboardSuppressed()) {
+        GUI_LOG("no-syskeyboard: NOT installed (system keyboard allowed; "
+                "SBHOST_NO_SYSKEYBOARD=1 opts into the host keyboard)");
         return;
     }
     SEL selector = NSSelectorFromString(@"_requiresKeyboardWhenFirstResponder");
@@ -1431,9 +1455,76 @@ static void SBHInstallNoSystemKeyboardHook(void) {
     GUI_LOG("no-syskeyboard: hook installed (orig=%p)", original);
 }
 
-// Host keyboard trigger: whenever a guest text field becomes first responder (by tap,
-// search bar focus, or programmatically), show the host keyboard. View-chain / coordinate
-// heuristics miss UISearchBar internals; the focus event itself is the reliable signal.
+// One-line snapshot of the whole keyboard chain: responder, window/key state, scene
+// activation, the scene's keyboard delegate, and the shared UIKeyboardImpl. Written on the
+// main thread; safe to call repeatedly.
+static void SBHLogKeyboardState(const char *tag, UIView *field) {
+    UIApplication *app = [UIApplication sharedApplication];
+    UIWindow *win = field.window;
+    UIWindowScene *scene = g_hostScene ?: win.windowScene;
+    id kbd = nil;
+    SEL kbdSel = NSSelectorFromString(@"_keyboardSceneDelegate");
+    if (scene && [scene respondsToSelector:kbdSel])
+        kbd = ((id (*)(id, SEL))objc_msgSend)(scene, kbdSel);
+    Class implCls = NSClassFromString(@"UIKeyboardImpl");
+    id active = implCls ? ((id (*)(id, SEL))objc_msgSend)(implCls, NSSelectorFromString(@"activeInstance")) : nil;
+    BOOL visible = NO, onScreen = NO;
+    if (active) {
+        if ([active respondsToSelector:NSSelectorFromString(@"isVisible")])
+            visible = ((BOOL (*)(id, SEL))objc_msgSend)(active, NSSelectorFromString(@"isVisible"));
+        if ([active respondsToSelector:NSSelectorFromString(@"isOnScreen")])
+            onScreen = ((BOOL (*)(id, SEL))objc_msgSend)(active, NSSelectorFromString(@"isOnScreen"));
+    }
+    UIWindow *key = app.keyWindow;
+    GUI_LOG("kbd-state[%s] field=%s first=%d win=%s(%p lvl=%.0f key=%d) "
+            "appKey=%s(%p lvl=%.0f root=%s) guestWin=%p guestKey=%d guestVisible=%d "
+            "sceneState=%ld kbdDelegate=%s impl=%s visible=%d onScreen=%d kbdH=%.0f willShow=%lu didShow=%lu",
+            tag,
+            field ? class_getName(field.class) : "nil",
+            field ? (int)field.isFirstResponder : -1,
+            win ? class_getName(win.class) : "nil", win, win ? (double)win.windowLevel : -1.0,
+            win ? (int)win.isKeyWindow : -1,
+            key ? class_getName(key.class) : "nil", key, key ? (double)key.windowLevel : -1.0,
+            key.rootViewController ? class_getName(key.rootViewController.class) : "nil",
+            g_guestWindow, g_guestWindow ? (int)g_guestWindow.isKeyWindow : -1,
+            (int)g_guestVisible,
+            (long)(scene ? scene.activationState : -1),
+            kbd ? class_getName([kbd class]) : "nil",
+            active ? class_getName([active class]) : "nil",
+            (int)visible, (int)onScreen, g_kbdEndHeight,
+            SBHKeyboardWillShowCount(), SBHKeyboardDidShowCount());
+}
+
+// Logs the keyboard chain now, again shortly after, and dumps all threads if UIKit has not
+// posted willShow by 2.5 s. The tag must be a string literal (it is captured by a background
+// block). Nothing is scheduled when the host keyboard is the active backend.
+static void SBHNoteKeyboardRequest(UIView *field, const char *tag) {
+    SBHLogKeyboardState(tag, field);
+    if (SBHSystemKeyboardSuppressed()) return;
+    NSString *t = @(tag);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        SBHLogKeyboardState([t stringByAppendingString:@"+0.5s"].UTF8String, field);
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        SBHLogKeyboardState([t stringByAppendingString:@"+1.5s"].UTF8String, field);
+    });
+    static BOOL dumped;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
+                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        if (!dumped && g_kbdEndHeight <= 0) {
+            dumped = YES;
+            GUI_LOG("syskeyboard: no willShow 2.5s after %s; dumping threads", tag);
+            extern void dump_threads_pc(void);
+            dump_threads_pc();
+        }
+    });
+}
+
+// Host keyboard trigger: when suppression is on, a guest text field becoming first responder
+// shows the host keyboard. With the system keyboard allowed this only records state; the real
+// keyboard must come from UIKit.
 static IMP o_tf_focus;
 static IMP o_tv_focus;
 static void sbh_guest_field_focused(UIView *field) {
@@ -1442,6 +1533,12 @@ static void sbh_guest_field_focused(UIView *field) {
     for (UIView *v = field; v; v = v.superview) if (v == g_guestWindow) { inGuest = YES; break; }
     if (!inGuest && field.window == g_guestWindow) inGuest = YES;
     if (!inGuest) return;
+
+    // Per-focus state logging is opt-in; the probes below always log. The host-keyboard path
+    // still logs when it actually shows.
+    if (getenv("SBHOST_KEYBOARD_DEBUG")) SBHNoteKeyboardRequest(field, "guest-focus");
+    if (!SBHSystemKeyboardSuppressed()) return;
+
     dispatch_async(dispatch_get_main_queue(), ^{
         SBHGuestKeyboardPrepare();
         if (g_kbdWindow) {
@@ -1548,7 +1645,17 @@ static void SBHInstallKeyboardNotificationLogging(void) {
                                                          usingBlock:^(NSNotification *note) {
                 if ([note.name isEqualToString:UIKeyboardWillShowNotification]) g_kbdWillShowCount++;
                 if ([note.name isEqualToString:UIKeyboardDidShowNotification]) g_kbdDidShowCount++;
-                GUI_LOG("keyboard-notify %s userInfoKeys=%s", note.name.UTF8String,
+                NSValue *endValue = note.userInfo[UIKeyboardFrameEndUserInfoKey];
+                CGRect end = endValue ? endValue.CGRectValue : CGRectZero;
+                if ([note.name isEqualToString:UIKeyboardWillHideNotification] ||
+                    [note.name isEqualToString:UIKeyboardDidHideNotification])
+                    g_kbdEndHeight = 0;
+                else if (endValue)
+                    g_kbdEndHeight = end.size.height;
+                NSNumber *local = note.userInfo[UIKeyboardIsLocalUserInfoKey];
+                GUI_LOG("keyboard-notify %s end=%.0fx%.0f@%.0f,%.0f local=%d userInfoKeys=%s",
+                        note.name.UTF8String, end.size.width, end.size.height,
+                        end.origin.x, end.origin.y, local ? local.boolValue : -1,
                         [[note.userInfo.allKeys componentsJoinedByString:@","] UTF8String]);
             }];
         }
@@ -1773,8 +1880,15 @@ static void SBHScheduleAutoSequence(void) {
 static void SBHScheduleGuestUIProbe(void) {
     const char *spec = getenv("SBHOST_UI_PROBE");
     if (!spec) return;
+    static BOOL scheduled;
+    if (scheduled) return;
+    scheduled = YES;
     NSString *action = @(spec);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+    // Default 5 s after the home bar is installed; the guest autolaunch + Sileo startup needs
+    // longer, so tests that load a guest set SBHOST_UI_PROBE_AT.
+    double delay = getenv("SBHOST_UI_PROBE_AT") ? atof(getenv("SBHOST_UI_PROBE_AT")) : 5.0;
+    if (delay < 0) delay = 0;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         GUI_LOG("ui-probe action=%s enter", action.UTF8String);
         if ([action isEqualToString:@"settings"]) {
             UIViewController *root = SBHFindGuestRootViewController(g_guestWindow.rootViewController, 0);
@@ -1785,9 +1899,63 @@ static void SBHScheduleGuestUIProbe(void) {
             SBHGuestKeyboardToggle();
         } else if ([action isEqualToString:@"type"]) {
             UIView *input = SBHFindGuestTerminalKeyInput(g_guestWindow, 0);
-            [input becomeFirstResponder];
-            ((void (*)(id, SEL, id))objc_msgSend)(input, @selector(insertText:), @"echo shell-ok\r");
-            GUI_LOG("ui-probe type sent echo shell-ok");
+            BOOL accepted = input ? [input becomeFirstResponder] : NO;
+            GUI_LOG("ui-probe type input=%s accepted=%d first=%d",
+                    input ? class_getName(input.class) : "nil", accepted,
+                    input ? (int)input.isFirstResponder : -1);
+            if (input) {
+                SBHNoteKeyboardRequest(input, "type");
+                ((void (*)(id, SEL, id))objc_msgSend)(input, @selector(insertText:), @"echo shell-ok\r");
+                GUI_LOG("ui-probe type sent echo shell-ok");
+            }
+        } else if ([action isEqualToString:@"search"]) {
+            // Sileo: select the Search tab (the field does not exist on the default tab), then
+            // focus whatever text control that tab installs.
+            UIViewController *root = g_guestWindow.rootViewController;
+            UITabBarController *tabs = [root isKindOfClass:UITabBarController.class] ? (UITabBarController *)root : nil;
+            NSInteger index = -1;
+            for (NSUInteger i = 0; i < tabs.viewControllers.count; i++) {
+                UIViewController *vc = tabs.viewControllers[i];
+                NSString *title = vc.tabBarItem.title ?: @"";
+                NSString *cls = NSStringFromClass(vc.class);
+                GUI_LOG("ui-probe search tab %lu title=%s class=%s",
+                        (unsigned long)i, title.UTF8String, cls.UTF8String);
+                NSString *lower = [NSString stringWithFormat:@"%@ %@", title, cls].lowercaseString;
+                if ([lower containsString:@"search"] || [title containsString:@"検索"]) index = (NSInteger)i;
+            }
+            // Sileo's last tab is Search even when the title is localized differently.
+            if (index < 0 && tabs.viewControllers.count) index = (NSInteger)tabs.viewControllers.count - 1;
+            if (tabs && index >= 0) {
+                tabs.selectedIndex = (NSUInteger)index;
+                GUI_LOG("ui-probe search selected tab %ld", (long)index);
+            } else {
+                GUI_LOG("ui-probe search no tab found (tabs=%s)", tabs ? "yes" : "nil");
+            }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                UIView *field = SBHFindFirstTextInput(g_guestWindow, 0);
+                if (!field) {
+                    NSMutableArray *stack = [NSMutableArray arrayWithObject:g_guestWindow ?: (id)[NSNull null]];
+                    int seen = 0;
+                    while (stack.count && seen < 80) {
+                        id obj = stack.lastObject;
+                        [stack removeLastObject];
+                        seen++;
+                        if (![obj isKindOfClass:UIView.class]) continue;
+                        UIView *v = obj;
+                        NSString *cls = NSStringFromClass(v.class);
+                        if ([cls containsString:@"Search"] || [cls containsString:@"Text"] ||
+                            [cls containsString:@"Field"])
+                            GUI_LOG("ui-probe search candidate %s", cls.UTF8String);
+                        [stack addObjectsFromArray:v.subviews];
+                    }
+                }
+                BOOL ok = field ? [field becomeFirstResponder] : NO;
+                GUI_LOG("ui-probe search field=%s accepted=%d first=%d",
+                        field ? class_getName(field.class) : "nil", ok,
+                        field ? (int)field.isFirstResponder : -1);
+                if (field) SBHNoteKeyboardRequest(field, "search");
+            });
         } else if ([action isEqualToString:@"raw"]) {
             extern int SBHExecBridgeRawPtyWrite(const char *bytes);
             int wrote = SBHExecBridgeRawPtyWrite("echo raw-ok\r");
@@ -1806,6 +1974,7 @@ static void SBHScheduleGuestUIProbe(void) {
                     (long)(g_hostScene ? g_hostScene.activationState : -1));
             BOOL accepted = [field becomeFirstResponder];
             GUI_LOG("ui-probe textfocus accepted=%d first=%d", accepted, field.isFirstResponder);
+            if (field) SBHNoteKeyboardRequest(field, "textfocus");
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
                 UIApplication *app2 = [UIApplication sharedApplication];
@@ -1820,6 +1989,7 @@ static void SBHScheduleGuestUIProbe(void) {
                 GUI_LOG("ui-probe textfocus after first=%d keyboardWindow=%d willShow=%d didShow=%d windows:%@",
                         field.isFirstResponder, keyboardWindow, SBHKeyboardWillShowCount(),
                         SBHKeyboardDidShowCount(), winList);
+                SBHLogKeyboardState("textfocus+1.5s", field);
             });
         } else if ([action isEqualToString:@"selcheck"]) {
             NSArray<NSString *> *candidates = @[@"_requiresKeyboardWhenFirstResponder", @"_requiresKeyboard",
@@ -1838,8 +2008,21 @@ static void SBHScheduleGuestUIProbe(void) {
             field.backgroundColor = [UIColor whiteColor];
             [hostWindow.rootViewController.view addSubview:field];
             BOOL ok = [field becomeFirstResponder];
-            GUI_LOG("ui-probe hostfield window=%s accepted=%d first=%d",
-                    hostWindow ? class_getName(hostWindow.class) : "nil", ok, field.isFirstResponder);
+            GUI_LOG("ui-probe hostfield window=%s accepted=%d first=%d key=%d",
+                    hostWindow ? class_getName(hostWindow.class) : "nil", ok,
+                    field.isFirstResponder, hostWindow ? hostWindow.isKeyWindow : -1);
+            SBHLogKeyboardState("hostfield", field);
+            {
+                unsigned long before = SBHKeyboardWillShowCount();
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
+                               dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                    if (SBHKeyboardWillShowCount() == before) {
+                        GUI_LOG("ui-probe hostfield: no willShow 2.5s after focus; dumping threads");
+                        extern void dump_threads_pc(void);
+                        dump_threads_pc();
+                    }
+                });
+            }
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
                 BOOL keyboardWindow = NO;
@@ -1847,6 +2030,7 @@ static void SBHScheduleGuestUIProbe(void) {
                     if ([NSStringFromClass(w.class) containsString:@"Keyboard"]) keyboardWindow = YES;
                 GUI_LOG("ui-probe hostfield after first=%d keyboardWindow=%d willShow=%lu didShow=%lu",
                         field.isFirstResponder, keyboardWindow, SBHKeyboardWillShowCount(), SBHKeyboardDidShowCount());
+                SBHLogKeyboardState("hostfield+1.5s", field);
             });
         } else if ([action isEqualToString:@"scenediag"]) {
             // P0: keyboard scene delegate + UIKeyboardImpl state + fb-call symbolication.

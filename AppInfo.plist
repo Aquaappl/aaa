@@ -34,34 +34,6 @@
 				<dict/>
 				<key>com.apple.frontboard.system-service</key>
 				<dict/>
-				<key>com.apple.frontboard.workspace-service</key>
-				<dict>
-					<key>Options</key>
-					<dict>
-						<key>DefaultWorkspace</key>
-						<string>FBSceneManager</string>
-						<key>InjectEndpoint</key>
-						<false/>
-						<key>RegisterWorkspaces</key>
-						<array>
-							<string>com.apple.SpringBoard.SceneWorkspace.DruidUI</string>
-							<string>com.apple.SpringBoard.SceneWorkspace.InputUI</string>
-							<string>com.apple.SpringBoard.SceneWorkspace.OverlayUI</string>
-							<string>com.apple.SpringBoard.SceneWorkspace.FullKeyboardAccessUI</string>
-							<string>com.apple.SpringBoard.SceneWorkspace.VoiceControlUI</string>
-							<string>com.apple.SpringBoard.SceneWorkspace.AssistiveTouchUI</string>
-							<string>com.apple.SpringBoard.SceneWorkspace.AccessibilityUIServerUI</string>
-							<string>com.apple.SpringBoard.SceneWorkspace.Ensemble</string>
-							<string>com.apple.SpringBoard.SceneWorkspace.EyedropperUI</string>
-							<string>com.apple.SpringBoard.SceneWorkspace.Moments</string>
-							<string>com.apple.SpringBoard.SceneWorkspace.InternalPerfPowerHUD</string>
-							<string>com.apple.SpringBoard.SceneWorkspace.PerfPowerHUD</string>
-							<string>com.apple.SpringBoard.SceneWorkspace.CameraOverlayUI</string>
-							<string>com.apple.SpringBoard.SceneWorkspace.PrototypeTools</string>
-							<string>com.apple.SpringBoard.SceneWorkspace.AudioHUD</string>
-						</array>
-					</dict>
-				</dict>
 				<key>com.apple.idletimer-service</key>
 				<dict/>
 				<key>com.apple.pegasus.background-pip-service</key>
