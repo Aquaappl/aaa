@@ -3446,27 +3446,9 @@ static id g_sbh_icon_image_cache = nil;
 static id g_sbh_rfc = nil;
 static UIView* g_sbh_homeView = nil;   // the SpringBoard home view (SBRootFolderView) we gesture on
 static id g_sbh_model = nil;
-static NSArray* g_sbh_extra_apps = nil;   // real system apps shown alongside Sileo (for move/folder)
-// Build SBApplication instances for a few real, installed system apps so the home screen has more
-// than one icon to move around. Their artwork is rendered by the stock IconServices cache.
-static void sbh_build_extra_apps(void) {
-    static int done = 0; if (done) return; done = 1;
-    Class lsp = NSClassFromString(@"LSApplicationProxy");
-    Class sbac = NSClassFromString(@"SBApplication");
-    SEL appInfoSel = sel_registerName("initWithApplicationInfo:");
-    if (!lsp || !sbac || ![sbac instancesRespondToSelector:appInfoSel]) { CLOG("[extra] classes missing"); return; }
-    NSMutableArray* arr = [NSMutableArray array];
-    for (NSString* bid in @[@"com.apple.Preferences", @"com.apple.mobilesafari", @"com.apple.clock", @"com.apple.calculator"]) {
-        @try {
-            id proxy = ((id(*)(id,SEL,id))objc_msgSend)((id)lsp, sel_registerName("applicationProxyForIdentifier:"), bid);
-            if (!proxy) { CLOG("[extra] no proxy for %s", bid.UTF8String); continue; }
-            id app = ((id(*)(id,SEL,id))objc_msgSend)([sbac alloc], appInfoSel, proxy);
-            if (app) [arr addObject:app];
-        } @catch (NSException* e) { CLOG("[extra] %s threw %s", bid.UTF8String, e.reason.UTF8String); }
-    }
-    g_sbh_extra_apps = arr;
-    CLOG("[extra] built %lu extra apps", (unsigned long)arr.count);
-}
+static NSArray *g_sbh_local_apps;
+static NSDictionary<NSString *, NSDictionary *> *g_sbh_guest_catalog;
+static void sbh_build_local_apps(void);
 static Class g_sbh_sileo_proxy_class = Nil;
 static Class g_sbh_sileo_bound_icon_info_class = Nil;
 static IMP g_sbh_ls_bundle_url_original = NULL;
@@ -3481,7 +3463,9 @@ static NSData* sbh_sileo_icon_data(void) {
     CLOG("[sileo-icon] loaded source bytes=%lu path=%s", (unsigned long)data.length, path.UTF8String);
     return data;
 }
-static BOOL sbh_sileo_record_is_target(id record) {
+
+// Catalog-aware icon data: match any local container app (bindfs Applications), not just Sileo.
+static NSDictionary* sbh_catalog_entry_for_record(id record) {
     NSString* identifier = nil;
     for (const char** key = (const char*[]){"applicationIdentifier", "bundleIdentifier", NULL}; *key; key++) {
         SEL selector = sel_registerName(*key);
@@ -3489,26 +3473,73 @@ static BOOL sbh_sileo_record_is_target(id record) {
         @try { identifier = ((NSString*(*)(id,SEL))objc_msgSend)(record, selector); } @catch (NSException* e) {}
         if (identifier.length) break;
     }
-    if ([identifier isEqualToString:g_sbh_sileo_bundle_id]) return YES;
+    if (identifier.length && g_sbh_guest_catalog[identifier]) return g_sbh_guest_catalog[identifier];
     SEL urlSelector = sel_registerName("bundleURL");
     if ([record respondsToSelector:urlSelector]) {
         @try {
             NSURL* url = ((NSURL*(*)(id,SEL))objc_msgSend)(record, urlSelector);
-            return [url.path isEqualToString:g_sbh_sileo_virtual_url.path] || [url.path isEqualToString:g_sbh_sileo_physical_url.path];
+            for (NSDictionary* entry in g_sbh_guest_catalog.allValues)
+                if ([url.path isEqualToString:entry[@"path"]]) return entry;
         } @catch (NSException* e) {}
     }
-    return NO;
+    return nil;
+}
+static NSData* sbh_catalog_icon_data(NSDictionary* entry) {
+    static NSMutableDictionary<NSString*, NSData*>* cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ cache = [NSMutableDictionary dictionary]; });
+    NSString* identifier = entry[@"id"];
+    NSData* cached = cache[identifier];
+    if (cached) return cached;
+    NSString* dir = entry[@"path"];
+    NSDictionary* info = entry[@"info"];
+    NSArray* iconFiles = info[@"CFBundleIcons"][@"CFBundlePrimaryIcon"][@"CFBundleIconFiles"];
+    NSMutableArray<NSString*>* candidates = [NSMutableArray array];
+    for (NSString* base in [iconFiles reverseObjectEnumerator]) {
+        if (![base isKindOfClass:NSString.class]) continue;
+        [candidates addObject:[base stringByAppendingString:@"@3x.png"]];
+        [candidates addObject:[base stringByAppendingString:@"@2x.png"]];
+        [candidates addObject:[base stringByAppendingString:@".png"]];
+    }
+    NSData* data = nil;
+    for (NSString* name in candidates) {
+        data = [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:name]];
+        if (data.length) break;
+    }
+    if (!data.length) {
+        // Fallback: largest AppIcon*.png in the bundle (covers names like AppIcon-Beta60x60@2x.png).
+        NSFileManager* fm = NSFileManager.defaultManager;
+        unsigned long long best = 0;
+        for (NSString* name in [fm contentsOfDirectoryAtPath:dir error:nil]) {
+            if (![name hasPrefix:@"AppIcon"] || ![name.pathExtension.lowercaseString isEqualToString:@"png"]) continue;
+            NSNumber* size = [fm attributesOfItemAtPath:[dir stringByAppendingPathComponent:name] error:nil][NSFileSize];
+            if (size.unsignedLongLongValue > best) {
+                best = size.unsignedLongLongValue;
+                data = [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:name]];
+            }
+        }
+    }
+    if (data.length) cache[identifier] = data;
+    CLOG("[catalog-icon] %s bytes=%lu", identifier.UTF8String, (unsigned long)data.length);
+    return data;
+}
+static BOOL sbh_sileo_record_is_target(id record) {
+    NSDictionary* entry = sbh_catalog_entry_for_record(record);
+    return entry != nil;
 }
 static NSData* sbh_ls_icon_variant(id self, SEL cmd, NSUInteger variant) {
-    if (sbh_sileo_record_is_target(self)) return sbh_sileo_icon_data();
+    NSDictionary* entry = sbh_catalog_entry_for_record(self);
+    if (entry) return sbh_catalog_icon_data(entry);
     return g_sbh_ls_icon_data_original[0] ? ((id(*)(id,SEL,NSUInteger))g_sbh_ls_icon_data_original[0])(self,cmd,variant) : nil;
 }
 static NSData* sbh_ls_icon_variant_options(id self, SEL cmd, NSUInteger variant, id options) {
-    if (sbh_sileo_record_is_target(self)) return sbh_sileo_icon_data();
+    NSDictionary* entry = sbh_catalog_entry_for_record(self);
+    if (entry) return sbh_catalog_icon_data(entry);
     return g_sbh_ls_icon_data_original[1] ? ((id(*)(id,SEL,NSUInteger,id))g_sbh_ls_icon_data_original[1])(self,cmd,variant,options) : nil;
 }
 static NSData* sbh_ls_icon_variant_name_options(id self, SEL cmd, NSUInteger variant, NSString* iconName, id options) {
-    if (sbh_sileo_record_is_target(self)) return sbh_sileo_icon_data();
+    NSDictionary* entry = sbh_catalog_entry_for_record(self);
+    if (entry) return sbh_catalog_icon_data(entry);
     return g_sbh_ls_icon_data_original[2] ? ((id(*)(id,SEL,NSUInteger,id,id))g_sbh_ls_icon_data_original[2])(self,cmd,variant,iconName,options) : nil;
 }
 static BOOL sbh_ls_uses_asset_catalog(id self, SEL cmd) {
@@ -3568,16 +3599,12 @@ static void sbh_install_sileo_icon_data_hooks(void) {
 @interface SBHLocalApplicationInfoController : SBHTolerantInfoStub @end
 @implementation SBHLocalApplicationInfoController
 - (NSArray*)applications {
-    NSMutableArray* a = [NSMutableArray array];
-    if (g_sbh_sileo_application) [a addObject:g_sbh_sileo_application];
-    if (g_sbh_extra_apps) [a addObjectsFromArray:g_sbh_extra_apps];
-    return a;
+    return g_sbh_local_apps ?: @[];
 }
 - (NSArray*)allApplications { return self.applications; }
 - (NSArray*)allInstalledApplications { return self.applications; }
 - (id)applicationWithBundleIdentifier:(NSString*)bundleID {
-    if ([bundleID isEqualToString:g_sbh_sileo_bundle_id]) return g_sbh_sileo_application;
-    for (id app in g_sbh_extra_apps) {
+    for (id app in g_sbh_local_apps) {
         @try { NSString* b = ((NSString*(*)(id,SEL))objc_msgSend)(app, sel_registerName("bundleIdentifier")); if ([b isEqualToString:bundleID]) return app; } @catch (NSException* e) {}
     }
     return nil;
@@ -3655,6 +3682,132 @@ static void sbh_prepare_local_sileo_proxy(id proxy) {
     }
     CLOG("[sileo-bindfs] local proxy prepared URL=%s",g_sbh_sileo_virtual_url.path.UTF8String);
 }
+// Metadata belongs to each local bundle/proxy, never to a device-installed app.
+static char g_sbh_catalog_record_key;
+static NSDictionary *sbh_catalog_record(id object) {
+    return objc_getAssociatedObject(object, &g_sbh_catalog_record_key);
+}
+static id sbh_catalog_url(id self, SEL cmd) { return [NSURL fileURLWithPath:sbh_catalog_record(self)[@"path"]]; }
+static id sbh_catalog_id(id self, SEL cmd) { return sbh_catalog_record(self)[@"id"]; }
+static id sbh_catalog_name(id self, SEL cmd) { return sbh_catalog_record(self)[@"name"]; }
+static id sbh_catalog_icons(id self, SEL cmd) { return sbh_catalog_record(self)[@"info"][@"CFBundleIcons"] ?: @{}; }
+static BOOL sbh_catalog_yes(id self, SEL cmd) { return YES; }
+static BOOL sbh_catalog_no(id self, SEL cmd) { return NO; }
+static id sbh_catalog_type(id self, SEL cmd) { return @"User"; }
+
+static void sbh_prepare_catalog_proxy(id proxy, NSDictionary *record) {
+    Class base = object_getClass(proxy);
+    NSString *className = [@"SBHLocalGuest_" stringByAppendingString:NSStringFromClass(base)];
+    Class local = NSClassFromString(className);
+    if (!local) {
+        local = objc_allocateClassPair(base, className.UTF8String, 0);
+        if (local) {
+            const char *names[] = {"bundleURL", "bundleIdentifier", "applicationIdentifier", "localizedName", "displayName",
+                                   "isInstalled", "isPlaceholder", "applicationType", NULL};
+            IMP implementations[] = {(IMP)sbh_catalog_url, (IMP)sbh_catalog_id, (IMP)sbh_catalog_id,
+                                      (IMP)sbh_catalog_name, (IMP)sbh_catalog_name, (IMP)sbh_catalog_yes,
+                                      (IMP)sbh_catalog_no, (IMP)sbh_catalog_type};
+            for (int i = 0; names[i]; i++) {
+                SEL selector = sel_registerName(names[i]);
+                Method method = class_getInstanceMethod(base, selector);
+                class_addMethod(local, selector, implementations[i], method ? method_getTypeEncoding(method)
+                                : (i == 5 || i == 6 ? "B@:" : "@@:"));
+            }
+            objc_registerClassPair(local);
+        }
+    }
+    objc_setAssociatedObject(proxy, &g_sbh_catalog_record_key, record, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (local) object_setClass(proxy, local);
+    for (Class cls = base; cls && cls != NSObject.class; cls = class_getSuperclass(cls)) {
+        unsigned count = 0;
+        Ivar *ivars = class_copyIvarList(cls, &count);
+        for (unsigned i = 0; i < count; i++) {
+            if (strcmp(ivar_getName(ivars[i]), "__boundIconInfo") || ivar_getTypeEncoding(ivars[i])[0] != '@') continue;
+            id info = object_getIvar(proxy, ivars[i]);
+            if (!info) continue;
+            SEL resources = sel_registerName("setResourcesDirectoryURL:");
+            if ([info respondsToSelector:resources])
+                ((void (*)(id, SEL, id))objc_msgSend)(info, resources, sbh_catalog_url(proxy, NULL));
+            Class infoBase = object_getClass(info);
+            NSString *infoName = [@"SBHLocalGuestIcons_" stringByAppendingString:NSStringFromClass(infoBase)];
+            Class infoLocal = NSClassFromString(infoName);
+            if (!infoLocal) {
+                infoLocal = objc_allocateClassPair(infoBase, infoName.UTF8String, 0);
+                if (infoLocal) {
+                    Method m = class_getInstanceMethod(infoBase, sel_registerName("bundleIconsDictionary"));
+                    class_addMethod(infoLocal, sel_registerName("bundleIconsDictionary"), (IMP)sbh_catalog_icons,
+                                    m ? method_getTypeEncoding(m) : "@@:");
+                    objc_registerClassPair(infoLocal);
+                }
+            }
+            objc_setAssociatedObject(info, &g_sbh_catalog_record_key, record, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            if (infoLocal) object_setClass(info, infoLocal);
+        }
+        free(ivars);
+    }
+}
+
+static void sbh_build_local_apps(void) {
+    extern char g_sbhHostHome[1024];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *home = g_sbhHostHome[0] ? @(g_sbhHostHome) : NSHomeDirectory();
+    NSString *documents = [home stringByAppendingPathComponent:@"Documents"];
+    NSMutableDictionary *catalog = [NSMutableDictionary dictionary];
+    // Canonical install locations precede staging; duplicate bundle IDs yield one icon.
+    for (NSString *relative in @[@"bindfs/var/jb/Applications", @"bindfs/Applications", @"Applications"]) {
+        NSString *directory = [documents stringByAppendingPathComponent:relative];
+        NSArray *entries = [[fm contentsOfDirectoryAtPath:directory error:nil] sortedArrayUsingSelector:@selector(compare:)];
+        for (NSString *entry in entries) {
+            if (![entry.pathExtension.lowercaseString isEqualToString:@"app"]) continue;
+            NSString *path = [directory stringByAppendingPathComponent:entry];
+            NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[path stringByAppendingPathComponent:@"Info.plist"]];
+            NSString *identifier = info[@"CFBundleIdentifier"];
+            NSString *executable = info[@"CFBundleExecutable"];
+            if (![identifier isKindOfClass:NSString.class] || !identifier.length ||
+                ![executable isKindOfClass:NSString.class] || !executable.length ||
+                ![fm fileExistsAtPath:[path stringByAppendingPathComponent:executable]]) continue;
+            if (catalog[identifier]) continue;
+            NSBundle *bundle = [NSBundle bundleWithPath:path];
+            NSString *name = bundle.localizedInfoDictionary[@"CFBundleDisplayName"] ?: info[@"CFBundleDisplayName"]
+                             ?: info[@"CFBundleName"] ?: entry.stringByDeletingPathExtension;
+            NSString *container = [identifier isEqualToString:g_sbh_sileo_bundle_id] ? @"SileoData"
+                                  : ([entry isEqualToString:@"NewTerm.app"] ? @"NewTermData" : identifier);
+            catalog[identifier] = @{@"id": identifier, @"name": name, @"path": path,
+                                     @"app": entry, @"container": container, @"info": info};
+            CLOG("[catalog] found %s name=%s path=%s", identifier.UTF8String, name.UTF8String, path.UTF8String);
+        }
+    }
+    g_sbh_guest_catalog = [catalog copy];
+    NSMutableArray *apps = [NSMutableArray array];
+    Class proxyClass = NSClassFromString(@"LSApplicationProxy");
+    Class applicationClass = NSClassFromString(@"SBApplication");
+    SEL proxySelector = sel_registerName("applicationProxyForBundleURL:");
+    SEL initSelector = sel_registerName("initWithApplicationInfo:");
+    NSArray *records = [catalog.allValues sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        NSComparisonResult result = [a[@"name"] localizedStandardCompare:b[@"name"]];
+        return result == NSOrderedSame ? [a[@"id"] compare:b[@"id"]] : result;
+    }];
+    for (NSDictionary *record in records) {
+        @try {
+            if ([record[@"id"] isEqualToString:g_sbh_sileo_bundle_id] && g_sbh_sileo_application) {
+                [apps addObject:g_sbh_sileo_application];
+                continue;
+            }
+            if (!class_getClassMethod(proxyClass, proxySelector) || ![applicationClass instancesRespondToSelector:initSelector]) continue;
+            id proxy = ((id (*)(id, SEL, id))objc_msgSend)(proxyClass, proxySelector,
+                         [NSURL fileURLWithPath:record[@"path"] isDirectory:YES]);
+            if (!proxy) { CLOG("[catalog] no local proxy for %s", [record[@"id"] UTF8String]); continue; }
+            sbh_prepare_catalog_proxy(proxy, record);
+            id application = ((id (*)(id, SEL, id))objc_msgSend)([applicationClass alloc], initSelector, proxy);
+            if (application) [apps addObject:application];
+        } @catch (NSException *exception) {
+            CLOG("[catalog] skipped %s: %s", [record[@"id"] UTF8String], exception.reason.UTF8String);
+        }
+    }
+    g_sbh_local_apps = [apps copy];
+    CLOG("[catalog] discovered=%lu visible=%lu (container apps only)", (unsigned long)catalog.count, (unsigned long)apps.count);
+}
+
 static IMP g_sbh_iic_orig[12];
 static SEL g_sbh_iic_sels[12];
 static int g_sbh_iic_n = 0;
@@ -3687,6 +3840,40 @@ static BOOL sbh_icon_is_sileo(id icon) {
     if (!bid) @try { bid = ((NSString*(*)(id,SEL))objc_msgSend)(icon, sel_registerName("iconImageCacheIdentifier")); } @catch (NSException* e) {}
     return [bid isEqualToString:g_sbh_sileo_bundle_id];
 }
+
+// Catalog icon artwork for any local container app (not just Sileo).
+static NSDictionary* sbh_catalog_entry_for_icon(id icon) {
+    if (!icon) return nil;
+    NSString* bid = nil;
+    @try {
+        if ([icon respondsToSelector:sel_registerName("application")]) {
+            id app = ((id(*)(id,SEL))objc_msgSend)(icon, sel_registerName("application"));
+            if (app) bid = ((NSString*(*)(id,SEL))objc_msgSend)(app, sel_registerName("bundleIdentifier"));
+        }
+    } @catch (NSException* e) {}
+    if (!bid) @try { bid = ((NSString*(*)(id,SEL))objc_msgSend)(icon, sel_registerName("iconImageCacheIdentifier")); } @catch (NSException* e) {}
+    return bid.length ? g_sbh_guest_catalog[bid] : nil;
+}
+static UIImage* sbh_catalog_icon_image(NSDictionary* entry) {
+    static NSMutableDictionary<NSString*, UIImage*>* cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ cache = [NSMutableDictionary dictionary]; });
+    NSString* identifier = entry[@"id"];
+    UIImage* cached = cache[identifier];
+    if (cached) return cached;
+    NSString* dir = entry[@"path"];
+    UIImage* img = nil;
+    for (NSString* n in @[@"AppIcon60x60@3x.png", @"AppIcon76x76@2x~ipad.png", @"AppIcon60x60@2x.png"]) {
+        img = [UIImage imageWithContentsOfFile:[dir stringByAppendingPathComponent:n]];
+        if (img) break;
+    }
+    if (!img) {
+        NSData* data = sbh_catalog_icon_data(entry);
+        if (data.length) img = [UIImage imageWithData:data];
+    }
+    if (img) { cache[identifier] = img; CLOG("[catalog-icon] built %s image %s", identifier.UTF8String, NSStringFromCGSize(img.size).UTF8String); }
+    return img;
+}
 static IMP sbh_iic_orig_for(SEL c) {
     for (int i = 0; i < g_sbh_iic_n; i++) if (g_sbh_iic_sels[i] == c) return g_sbh_iic_orig[i];
     return NULL;
@@ -3694,19 +3881,28 @@ static IMP sbh_iic_orig_for(SEL c) {
 static UIImage* sbh_iic_a(id self, SEL c, id icon) {
     IMP o = sbh_iic_orig_for(c);
     UIImage* img = o ? ((UIImage*(*)(id,SEL,id))o)(self,c,icon) : nil;
-    if (!img && sbh_icon_is_sileo(icon)) { img = sbh_sileo_icon_image(); if (img) CLOG("[icon-image] served Sileo image via %s", sel_getName(c)); }
+    if (!img) {
+        NSDictionary* entry = sbh_catalog_entry_for_icon(icon);
+        if (entry) { img = sbh_catalog_icon_image(entry); if (img) CLOG("[icon-image] served %s via %s", [entry[@"id"] UTF8String], sel_getName(c)); }
+    }
     return img;
 }
 static UIImage* sbh_iic_b(id self, SEL c, id icon, NSUInteger options) {
     IMP o = sbh_iic_orig_for(c);
     UIImage* img = o ? ((UIImage*(*)(id,SEL,id,NSUInteger))o)(self,c,icon,options) : nil;
-    if (!img && sbh_icon_is_sileo(icon)) { img = sbh_sileo_icon_image(); if (img) CLOG("[icon-image] served Sileo image via %s", sel_getName(c)); }
+    if (!img) {
+        NSDictionary* entry = sbh_catalog_entry_for_icon(icon);
+        if (entry) { img = sbh_catalog_icon_image(entry); if (img) CLOG("[icon-image] served %s via %s", [entry[@"id"] UTF8String], sel_getName(c)); }
+    }
     return img;
 }
 static UIImage* sbh_iic_c(id self, SEL c, id icon, id a, NSUInteger options) {
     IMP o = sbh_iic_orig_for(c);
     UIImage* img = o ? ((UIImage*(*)(id,SEL,id,id,NSUInteger))o)(self,c,icon,a,options) : nil;
-    if (!img && sbh_icon_is_sileo(icon)) { img = sbh_sileo_icon_image(); if (img) CLOG("[icon-image] served Sileo image via %s", sel_getName(c)); }
+    if (!img) {
+        NSDictionary* entry = sbh_catalog_entry_for_icon(icon);
+        if (entry) { img = sbh_catalog_icon_image(entry); if (img) CLOG("[icon-image] served %s via %s", [entry[@"id"] UTF8String], sel_getName(c)); }
+    }
     return img;
 }
 static void sbh_iic_install(Class c, const char* name, IMP imp) {
@@ -3990,7 +4186,11 @@ static void sbh_set_guest_target_for_bundle(NSString* bundleId) {
     if (!bundleId) return;
     if (sbh_bundle_is_sileo(bundleId)) return;   // Sileo remains the default target
     extern void SBHGuestUISetLaunchTarget(const char* appName, const char* containerUUID, const char* displayName);
-    if ([bundleId hasPrefix:@"ws.hbang"]) {
+    NSDictionary* record = g_sbh_guest_catalog[bundleId];
+    if (record) {
+        SBHGuestUISetLaunchTarget([record[@"app"] UTF8String], [record[@"container"] UTF8String],
+                                  [record[@"name"] UTF8String]);
+    } else if ([bundleId hasPrefix:@"ws.hbang"]) {
         SBHGuestUISetLaunchTarget("NewTerm.app", "NewTermData", "NewTerm");
     } else if ([bundleId isEqualToString:@"app.uikit.sbhost.newterm"] || [bundleId hasSuffix:@"Terminal"]) {
         SBHGuestUISetLaunchTarget("NewTerm.app", "NewTermData", "NewTerm");
@@ -4123,7 +4323,7 @@ static void sbh_install_icon_tap_hook(void) {
     NSString* bundleId = sbh_icon_bundle_id(sbh_icv_icon(icv));
     CLOG("[guest] icon-tap bundle=%s", bundleId.UTF8String ?: "(nil)");
     sbh_set_guest_target_for_bundle(bundleId);
-    if (!sbh_bundle_is_sileo(bundleId) && ![bundleId hasPrefix:@"ws.hbang"]) return;
+    if (!sbh_bundle_is_sileo(bundleId) && ![bundleId hasPrefix:@"ws.hbang"] && !g_sbh_guest_catalog[bundleId]) return;
     extern void SBHGuestInProcLaunchOrResume(UIWindowScene* scene, UIWindow* homeWindow, UIView* iconView);
     SBHGuestInProcLaunchOrResume(icv.window.windowScene, icv.window, icv);
 }
@@ -4135,7 +4335,7 @@ static void sbh_install_icon_tap_hook(void) {
     NSString* bundleId = sbh_icon_bundle_id(icon);
     CLOG("[guest] tap icon bundle=%s", bundleId.UTF8String ?: "(nil)");
     sbh_set_guest_target_for_bundle(bundleId);
-    if (!sbh_bundle_is_sileo(bundleId) && ![bundleId hasPrefix:@"ws.hbang"]) return;
+    if (!sbh_bundle_is_sileo(bundleId) && ![bundleId hasPrefix:@"ws.hbang"] && !g_sbh_guest_catalog[bundleId]) return;
     // Phase 3 (in-process guest UI) is the working path; the LiveProcess.appex scene-hosting path
     // (Phase 2) is kept for reference and needs SBHOST_GUEST_APEX=1.
     if (!getenv("SBHOST_GUEST_APEX")) {
@@ -4367,7 +4567,7 @@ static void sbh_install_icon_tap_hook(void) {
              }
               CLOG("[appicon] SBApplication=%p (%s)", sbapp, sbapp ? class_getName([sbapp class]) : "-");
               g_sbh_sileo_application = sbapp;
-              sbh_build_extra_apps();
+              sbh_build_local_apps();
              if (sbapp) {
                  @try { CLOG("[appicon] bundle=%s display=%s", ((NSString*(*)(id,SEL))objc_msgSend)(sbapp, sel_registerName("bundleIdentifier")).UTF8String, ((NSString*(*)(id,SEL))objc_msgSend)(sbapp, sel_registerName("displayName")).UTF8String); }
                  @catch (NSException* e) { CLOG("[appicon] SBApplication properties threw: %s", e.reason.UTF8String); }
