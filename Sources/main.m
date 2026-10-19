@@ -3051,6 +3051,8 @@ static int (*o_statfs)(const char*, struct statfs*);
 static ssize_t (*o_readlinkat)(int, const char*, char*, size_t);
 static int (*o_unlinkat)(int, const char*, int);
 static int (*o_renameat)(int, const char*, int, const char*);
+static int (*o_chdir)(const char*);
+static char* (*o_getcwd)(char*, size_t);
 
 // Write-mode mapping: bindfs-prefix paths ALWAYS resolve into the fake tree for
 // writers (create) even when the file/dir does not exist yet — otherwise dpkg's
@@ -3195,6 +3197,26 @@ static int h_rmdir(const char* p) {
     sbh_dbg_fs("h_rmdir", p, q);
     return o_rmdir ? o_rmdir(q) : (errno = ENOSYS, -1);
 }
+// `cd` goes through chdir, which was not hooked: `ls /var/jb` worked (opendir is mapped) but
+// `cd /var/jb && ...` failed with ENOENT because the kernel was handed the real /var/jb.
+// getcwd is reverse-mapped so $PWD and the shell prompt show the guest-facing path.
+static int h_chdir(const char* p) {
+    if (sbh_hidden(p)) return -1;
+    char b[1024]; const char* q = sbh_bind(p, b, sizeof(b));
+    sbh_dbg_fs("h_chdir", p, q);
+    return o_chdir ? o_chdir(q) : (errno = ENOSYS, -1);
+}
+static char* h_getcwd(char* buf, size_t n) {
+    char* r = o_getcwd ? o_getcwd(buf, n) : NULL;
+    if (r && g_bindfs_root[0]) {
+        size_t L = strlen(g_bindfs_root);
+        if (!strncmp(r, g_bindfs_root, L)) {
+            size_t rl = strlen(r + L);
+            if (rl + 1 <= n) memmove(r, r + L, rl + 1);
+        }
+    }
+    return r;
+}
 static DIR* h_opendir(const char* p) {
     char b[1024]; const char* q = sbh_bind(p, b, sizeof(b));
     sbh_dbg_fs("h_opendir", p, q);
@@ -3284,6 +3306,8 @@ static void sbh_bindfs_rebind_c(void) {
     o_readlinkat = sbh_real_fn("readlinkat");
     o_unlinkat = sbh_real_fn("unlinkat");
     o_renameat = sbh_real_fn("renameat");
+    o_chdir = sbh_real_fn("chdir");
+    o_getcwd = sbh_real_fn("getcwd");
     {
         Dl_info di = {0};
         if (o_opendir && dladdr((void *)o_opendir, &di))
@@ -3307,6 +3331,8 @@ static void sbh_bindfs_rebind_c(void) {
     litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_readlinkat, (void *)h_readlinkat, NULL);
     litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_unlinkat, (void *)h_unlinkat, NULL);
     litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_renameat, (void *)h_renameat, NULL);
+    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_chdir, (void *)h_chdir, NULL);
+    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_getcwd, (void *)h_getcwd, NULL);
     CLOG("[fs] C rebinds installed (stat=%p access=%p fopen=%p open=%p opendir=%p fstatat=%p faccessat=%p statfs=%p)",
          o_stat, o_access, o_fopen, o_open, o_opendir, o_fstatat, o_faccessat, o_statfs);
     {
