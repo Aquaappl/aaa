@@ -1,6 +1,6 @@
 //
-//  SBHCSigner.m
-//  SBHost
+//  KGCSigner.m
+//  KAGURA
 //
 //  In-app Mach-O team-signer. Replaces codesign(1)/zsign for file-backed loads:
 //   * loads the bundled PKCS#12 (Resources/P12/devidentity.p12) via SecPKCS12Import
@@ -9,24 +9,24 @@
 //   * writes the SuperBlob into an existing Mach-O whose LC_CODE_SIGNATURE reserves space.
 //
 
-#import "SBHCSigner.h"
+#import "KGCSigner.h"
 #import <CommonCrypto/CommonDigest.h>
 #import <mach-o/loader.h>
 #import <mach/machine.h>
 #import <os/log.h>
 
 // ---------- blob constants (XNU cs_blobs.h) ----------
-#define SBH_MAGIC_EMBEDDED_SIGNATURE 0xfade0cc0u
-#define SBH_MAGIC_CODEDIRECTORY      0xfade0c02u
-#define SBH_MAGIC_REQUIREMENTS       0xfade0c01u
-#define SBH_SLOT_CODEDIRECTORY       0x0000u
-#define SBH_SLOT_REQUIREMENTS        0x0002u
-#define SBH_SLOT_CMS                 0x10000u
-#define SBH_MAGIC_CMS_SIGNATURE      0xfade0b01u
+#define KG_MAGIC_EMBEDDED_SIGNATURE 0xfade0cc0u
+#define KG_MAGIC_CODEDIRECTORY      0xfade0c02u
+#define KG_MAGIC_REQUIREMENTS       0xfade0c01u
+#define KG_SLOT_CODEDIRECTORY       0x0000u
+#define KG_SLOT_REQUIREMENTS        0x0002u
+#define KG_SLOT_CMS                 0x10000u
+#define KG_MAGIC_CMS_SIGNATURE      0xfade0b01u
 
 // os_log debug bridge (matches main.m's PLOG prefix so idevicesyslog greps uniformly)
-static void SBHCSignerLog(NSString *fmt, ...) NS_FORMAT_FUNCTION(1,2);
-static void SBHCSignerLog(NSString *fmt, ...) {
+static void KGCSignerLog(NSString *fmt, ...) NS_FORMAT_FUNCTION(1,2);
+static void KGCSignerLog(NSString *fmt, ...) {
     va_list ap; va_start(ap, fmt);
     NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
     va_end(ap);
@@ -45,7 +45,7 @@ static const uint32_t CD_VERSION = 0x00020400;
 // "com.test.sbhost.guestwrappx1" AND cert leaf subject.CN ==
 // "Apple Development". Our CD identifier must equal the
 // one embedded here ("com.test.sbhost.guestwrappx1").
-static const uint8_t SBH_DR_TEMPLATE[] = {
+static const uint8_t KG_DR_TEMPLATE[] = {
     0xfa, 0xde, 0x0c, 0x01, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x03,
     0x00, 0x00, 0x00, 0x14, 0xfa, 0xde, 0x0c, 0x00, 0x00, 0x00, 0x00, 0xac, 0x00, 0x00, 0x00, 0x01,
     0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x1c, 0x63, 0x6f, 0x6d, 0x2e,
@@ -59,11 +59,11 @@ static const uint8_t SBH_DR_TEMPLATE[] = {
     0x29, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0e, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x0a,
     0x2a, 0x86, 0x48, 0x86, 0xf7, 0x63, 0x64, 0x06, 0x02, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 };
-static const uint32_t SBH_DR_TEMPLATE_LEN = (uint32_t)sizeof(SBH_DR_TEMPLATE);
+static const uint32_t KG_DR_TEMPLATE_LEN = (uint32_t)sizeof(KG_DR_TEMPLATE);
 #define SBH_DR_TEMPLATE_IDENT @"com.test.sbhost.guestwrappx1"
 
 #pragma pack(push, 1)
-struct SBH_CodeDirectory {    uint32_t magic;          // 0xfade0c02
+struct KG_CodeDirectory {    uint32_t magic;          // 0xfade0c02
     uint32_t length;
     uint32_t version;        // 0x00020400
     uint32_t flags;
@@ -118,7 +118,7 @@ static const uint8_t OID_ou[]            = {0x55, 0x04, 0x0B};   // 2.5.4.11 OU
 
 // Apple Root CA (public root of trust; embedded so dlopen'd CMS blobs carry the
 // full chain — codesign always includes the root in the CMS certificates slot).
-static const uint8_t SBH_APPLE_ROOT_CA[] = {
+static const uint8_t KG_APPLE_ROOT_CA[] = {
     0x30, 0x82, 0x04, 0xbb, 0x30, 0x82, 0x03, 0xa3, 0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x01, 0x02,
     0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x05, 0x05, 0x00, 0x30,
     0x62, 0x31, 0x0b, 0x30, 0x09, 0x06, 0x03, 0x55, 0x04, 0x06, 0x13, 0x02, 0x55, 0x53, 0x31, 0x13,
@@ -196,12 +196,12 @@ static const uint8_t SBH_APPLE_ROOT_CA[] = {
     0x42, 0x24, 0x12, 0x2a, 0xc7, 0x0f, 0x1d, 0xb6, 0x4d, 0x9c, 0x5e, 0x63, 0xc8, 0x4b, 0x80, 0x17,
     0x50, 0xaa, 0x8a, 0xd5, 0xda, 0xe4, 0xfc, 0xd0, 0x09, 0x07, 0x37, 0xb0, 0x75, 0x75, 0x21,
 };
-#define SBH_APPLE_ROOT_CA_LEN (uint32_t)sizeof(SBH_APPLE_ROOT_CA)
+#define KG_APPLE_ROOT_CA_LEN (uint32_t)sizeof(KG_APPLE_ROOT_CA)
 
 // Original Apple codesign chain DERs (extracted byte-perfect from an on-device
 // valid blob; keychain copies come back 4 bytes bloated from SecCertificateCopyData
 // normalization). Apple's CMS cert order: WWDR -> Root -> LEAF (leaf LAST).
-static const uint8_t SBH_CMS_CERT_WWDR[] = {
+static const uint8_t KG_CMS_CERT_WWDR[] = {
     0x30, 0x82, 0x04, 0x51, 0x30, 0x82, 0x03, 0x39, 0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x10, 0x7c,
     0xaf, 0x69, 0x0a, 0x25, 0xb7, 0x39, 0xfe, 0x7b, 0x9b, 0x44, 0x7a, 0xc1, 0x78, 0xc5, 0xee, 0x30,
     0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b, 0x05, 0x00, 0x30, 0x62,
@@ -273,9 +273,9 @@ static const uint8_t SBH_CMS_CERT_WWDR[] = {
     0x71, 0xb0, 0xb4, 0x45, 0xa2, 0xcc, 0xe5, 0x87, 0xaa, 0x0a, 0xc3, 0x41, 0x3a, 0x79, 0x5c, 0xda,
     0x50, 0x34, 0x9d, 0x95, 0x3b,
 };
-#define SBH_CMS_CERT_WWDR_LEN (uint32_t)sizeof(SBH_CMS_CERT_WWDR)
+#define KG_CMS_CERT_WWDR_LEN (uint32_t)sizeof(KG_CMS_CERT_WWDR)
 
-static const uint8_t SBH_CMS_CERT_ROOT[] = {
+static const uint8_t KG_CMS_CERT_ROOT[] = {
     0x30, 0x82, 0x04, 0xbb, 0x30, 0x82, 0x03, 0xa3, 0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x01, 0x02,
     0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x05, 0x05, 0x00, 0x30,
     0x62, 0x31, 0x0b, 0x30, 0x09, 0x06, 0x03, 0x55, 0x04, 0x06, 0x13, 0x02, 0x55, 0x53, 0x31, 0x13,
@@ -353,9 +353,9 @@ static const uint8_t SBH_CMS_CERT_ROOT[] = {
     0x42, 0x24, 0x12, 0x2a, 0xc7, 0x0f, 0x1d, 0xb6, 0x4d, 0x9c, 0x5e, 0x63, 0xc8, 0x4b, 0x80, 0x17,
     0x50, 0xaa, 0x8a, 0xd5, 0xda, 0xe4, 0xfc, 0xd0, 0x09, 0x07, 0x37, 0xb0, 0x75, 0x75, 0x21,
 };
-#define SBH_CMS_CERT_ROOT_LEN (uint32_t)sizeof(SBH_CMS_CERT_ROOT)
+#define KG_CMS_CERT_ROOT_LEN (uint32_t)sizeof(KG_CMS_CERT_ROOT)
 
-static const uint8_t SBH_CMS_CERT_LEAF[] = {
+static const uint8_t KG_CMS_CERT_LEAF[] = {
     0x30, 0x82, 0x05, 0xc8, 0x30, 0x82, 0x04, 0xb0, 0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x10, 0x06,
     0x79, 0xb6, 0x83, 0x5e, 0x4f, 0x44, 0x43, 0xc9, 0x33, 0xa0, 0x5a, 0xb9, 0xa7, 0xd3, 0x8c, 0x30,
     0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b, 0x05, 0x00, 0x30, 0x75,
@@ -450,10 +450,10 @@ static const uint8_t SBH_CMS_CERT_LEAF[] = {
     0x78, 0xb2, 0x40, 0x8e, 0x48, 0x00, 0x13, 0xbb, 0xcf, 0xb1, 0x31, 0xec, 0x6e, 0xc0, 0xc1, 0x6e,
     0x81, 0x6e, 0xfa, 0x75, 0x9b, 0xa0, 0xed, 0x1d, 0x9b, 0x3f, 0x33, 0x73,
 };
-#define SBH_CMS_CERT_LEAF_LEN (uint32_t)sizeof(SBH_CMS_CERT_LEAF)
+#define KG_CMS_CERT_LEAF_LEN (uint32_t)sizeof(KG_CMS_CERT_LEAF)
 
 // signerInfo sid issuer Name SEQ (exact original bytes)
-static const uint8_t SBH_SID_ISSUER[] = {
+static const uint8_t KG_SID_ISSUER[] = {
     0x30, 0x75, 0x31, 0x44, 0x30, 0x42, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x3b, 0x41, 0x70, 0x70,
     0x6c, 0x65, 0x20, 0x57, 0x6f, 0x72, 0x6c, 0x64, 0x77, 0x69, 0x64, 0x65, 0x20, 0x44, 0x65, 0x76,
     0x65, 0x6c, 0x6f, 0x70, 0x65, 0x72, 0x20, 0x52, 0x65, 0x6c, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0x73,
@@ -463,16 +463,16 @@ static const uint8_t SBH_SID_ISSUER[] = {
     0x41, 0x70, 0x70, 0x6c, 0x65, 0x20, 0x49, 0x6e, 0x63, 0x2e, 0x31, 0x0b, 0x30, 0x09, 0x06, 0x03,
     0x55, 0x04, 0x06, 0x13, 0x02, 0x55, 0x53,
 };
-#define SBH_SID_ISSUER_LEN (uint32_t)sizeof(SBH_SID_ISSUER)
+#define KG_SID_ISSUER_LEN (uint32_t)sizeof(KG_SID_ISSUER)
 
 // sid serial (INTEGER TLV, exact original bytes)
-static const uint8_t SBH_SID_SERIAL[] = {
+static const uint8_t KG_SID_SERIAL[] = {
     0x02, 0x10, 0x06, 0x79, 0xb6, 0x83, 0x5e, 0x4f, 0x44, 0x43, 0xc9, 0x33, 0xa0, 0x5a, 0xb9, 0xa7,
     0xd3, 0x8c,
 };
-#define SBH_SID_SERIAL_LEN (uint32_t)sizeof(SBH_SID_SERIAL)
+#define KG_SID_SERIAL_LEN (uint32_t)sizeof(KG_SID_SERIAL)
 
-@implementation SBHCSigner
+@implementation KGCSigner
 
 // Load P12 -> { identity, team, leafDER, chainDERs }
 + (NSDictionary *)identityInfoForP12:(NSData *)p12 pass:(NSString *)pass error:(NSError **)err {
@@ -480,13 +480,13 @@ static const uint8_t SBH_SID_SERIAL[] = {
     CFArrayRef items = NULL;
     OSStatus st = SecPKCS12Import((__bridge CFDataRef)p12, (__bridge CFDictionaryRef)opts, &items);
     if (st != errSecSuccess || items == NULL || CFArrayGetCount(items) == 0) {
-        if (err) *err = [NSError errorWithDomain:@"SBHCSigner" code:1 userInfo:
+        if (err) *err = [NSError errorWithDomain:@"KGCSigner" code:1 userInfo:
                          @{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"SecPKCS12Import %d", (int)st]}];
         return nil;
     }
     NSDictionary *item = (__bridge NSDictionary *)CFArrayGetValueAtIndex(items, 0);
     id identObj = item[(__bridge id)kSecImportItemIdentity];
-    if (!identObj) { if (err) *err = [NSError errorWithDomain:@"SBHCSigner" code:2 userInfo:nil]; return nil; }
+    if (!identObj) { if (err) *err = [NSError errorWithDomain:@"KGCSigner" code:2 userInfo:nil]; return nil; }
     SecIdentityRef ident = (__bridge SecIdentityRef)identObj;
     CFRetain(ident);    // keep past the temp pool
 
@@ -591,7 +591,7 @@ static const uint8_t SBH_SID_SERIAL[] = {
     uint8_t *B = cd.mutableBytes;
     memset(B, 0, cdSize);
 
-    *(uint32_t*)(B + 0x00) = __builtin_bswap32(SBH_MAGIC_CODEDIRECTORY);
+    *(uint32_t*)(B + 0x00) = __builtin_bswap32(KG_MAGIC_CODEDIRECTORY);
     *(uint32_t*)(B + 0x04) = __builtin_bswap32((uint32_t)cdSize);
     *(uint32_t*)(B + 0x08) = __builtin_bswap32(CD_VERSION);
     *(uint32_t*)(B + 0x0c) = 0;
@@ -658,7 +658,7 @@ static const uint8_t SBH_SID_SERIAL[] = {
 // Requirements blob: DR from the Apple template (anchor apple generic AND
 // identifier AND cert leaf subject.CN == signing identity's CN).
 + (NSData *)templateRequirements {
-    NSMutableData *r = [NSMutableData dataWithBytes:SBH_DR_TEMPLATE length:SBH_DR_TEMPLATE_LEN];
+    NSMutableData *r = [NSMutableData dataWithBytes:KG_DR_TEMPLATE length:KG_DR_TEMPLATE_LEN];
     return r;
 }
 
@@ -670,7 +670,7 @@ static const uint8_t SBH_SID_SERIAL[] = {
     const uint8_t *p = wholeBlob.bytes; size_t n = wholeBlob.length;
     if (n < 12) return nil;
     uint32_t magic = __builtin_bswap32(*(const uint32_t*)(p + 0));
-    if (magic != SBH_MAGIC_EMBEDDED_SIGNATURE) return nil;
+    if (magic != KG_MAGIC_EMBEDDED_SIGNATURE) return nil;
     uint32_t sbLen = __builtin_bswap32(*(const uint32_t*)(p + 4));
     uint32_t count = __builtin_bswap32(*(const uint32_t*)(p + 8));
     if (sbLen > n || count > 8) return nil;
@@ -678,7 +678,7 @@ static const uint8_t SBH_SID_SERIAL[] = {
         if (12 + (size_t)i * 8 + 8 > n) return nil;
         uint32_t type = __builtin_bswap32(*(const uint32_t*)(p + 12 + i * 8));
         uint32_t off  = __builtin_bswap32(*(const uint32_t*)(p + 12 + i * 8 + 4));
-        if (type != SBH_SLOT_REQUIREMENTS || off + 12 > n) continue;
+        if (type != KG_SLOT_REQUIREMENTS || off + 12 > n) continue;
         uint32_t rqLen = __builtin_bswap32(*(const uint32_t*)(p + off + 4));
         if (rqLen > 0x1000 || off + (size_t)rqLen > n) return nil;
         return [NSData dataWithBytes:p + off length:rqLen];
@@ -694,7 +694,7 @@ static const uint8_t SBH_SID_SERIAL[] = {
     const uint8_t *p = wholeBlob.bytes; size_t n = wholeBlob.length;
     if (n < 12) return nil;
     uint32_t magic = __builtin_bswap32(*(const uint32_t*)(p + 0));
-    if (magic != SBH_MAGIC_EMBEDDED_SIGNATURE) return nil;
+    if (magic != KG_MAGIC_EMBEDDED_SIGNATURE) return nil;
     uint32_t sbLen = __builtin_bswap32(*(const uint32_t*)(p + 4));
     uint32_t count = __builtin_bswap32(*(const uint32_t*)(p + 8));
     if (sbLen > n || count > 8) return nil;
@@ -702,7 +702,7 @@ static const uint8_t SBH_SID_SERIAL[] = {
         if (12 + (size_t)i * 8 + 8 > n) return nil;
         uint32_t type = __builtin_bswap32(*(const uint32_t*)(p + 12 + i * 8));
         uint32_t off  = __builtin_bswap32(*(const uint32_t*)(p + 12 + i * 8 + 4));
-        if (type != SBH_SLOT_CODEDIRECTORY || off + 0x58 > n) continue;
+        if (type != KG_SLOT_CODEDIRECTORY || off + 0x58 > n) continue;
         const uint8_t *c = p + off;
         uint32_t cdLen = __builtin_bswap32(*(const uint32_t*)(c + 4));
         if ((size_t)cdLen > n - off) return nil;
@@ -848,8 +848,8 @@ static void der_indef(DERBuf *d, uint8_t tag, const void *body, size_t len) {
     // sid = IssuerAndSerialNumber = SEQ { NameTLV (raw), SerialTLV (raw) } — the Name
     // replicates ONE of these bytes directly (by definition Name is an SEQ itself).
     DERBuf *sid = [NSMutableData data];
-    [sid appendBytes:SBH_SID_ISSUER length:SBH_SID_ISSUER_LEN];
-    [sid appendBytes:SBH_SID_SERIAL length:SBH_SID_SERIAL_LEN];
+    [sid appendBytes:KG_SID_ISSUER length:KG_SID_ISSUER_LEN];
+    [sid appendBytes:KG_SID_SERIAL length:KG_SID_SERIAL_LEN];
     DERBuf *sidSeq = [NSMutableData data]; der_seq(sidSeq, sid);
 
     DERBuf *dAlg = [NSMutableData data];
@@ -874,9 +874,9 @@ static void der_indef(DERBuf *d, uint8_t tag, const void *body, size_t len) {
 
     // ---- certificates [0] in codesign's exact order: WWDR, Root, LEAF (leaf LAST)
     DERBuf *certsSeq = [NSMutableData data];
-    [certsSeq appendBytes:SBH_CMS_CERT_WWDR length:SBH_CMS_CERT_WWDR_LEN];
-    [certsSeq appendBytes:SBH_CMS_CERT_ROOT length:SBH_CMS_CERT_ROOT_LEN];
-    [certsSeq appendBytes:SBH_CMS_CERT_LEAF length:SBH_CMS_CERT_LEAF_LEN];
+    [certsSeq appendBytes:KG_CMS_CERT_WWDR length:KG_CMS_CERT_WWDR_LEN];
+    [certsSeq appendBytes:KG_CMS_CERT_ROOT length:KG_CMS_CERT_ROOT_LEN];
+    [certsSeq appendBytes:KG_CMS_CERT_LEAF length:KG_CMS_CERT_LEAF_LEN];
     DERBuf *certsCtx = [NSMutableData data]; der_ctx(certsCtx, 0, certsSeq);
     (void)issuerDER; (void)serialDER; (void)leafDER; (void)chainDERs;
 
@@ -917,17 +917,17 @@ static void der_indef(DERBuf *d, uint8_t tag, const void *body, size_t len) {
 + (NSData *)buildSuperBlobCD:(NSData *)cd requirements:(NSData *)req cms:(NSData *)cms {
     uint32_t blobLen = 12 + 3 * 8 + (uint32_t)cd.length + (uint32_t)req.length + 8 + (uint32_t)cms.length;   // +8: CMS SignatureBlob wrapper
     NSMutableData *blob = [NSMutableData dataWithCapacity:blobLen];
-    struct { uint32_t magic, length, count; } hdr = { be32(SBH_MAGIC_EMBEDDED_SIGNATURE), be32(blobLen), be32(3) };
+    struct { uint32_t magic, length, count; } hdr = { be32(KG_MAGIC_EMBEDDED_SIGNATURE), be32(blobLen), be32(3) };
     [blob appendBytes:&hdr length:12];
     uint32_t off = 12 + 3 * 8;
     struct { uint32_t type, offset; } e;
-    e.type = be32(SBH_SLOT_CODEDIRECTORY); e.offset = be32(off); [blob appendBytes:&e length:8]; off += (uint32_t)cd.length;
-    e.type = be32(SBH_SLOT_REQUIREMENTS);  e.offset = be32(off); [blob appendBytes:&e length:8]; off += (uint32_t)req.length;
-    e.type = be32(SBH_SLOT_CMS);           e.offset = be32(off); off += (uint32_t)(8 + cms.length); (void)off;
+    e.type = be32(KG_SLOT_CODEDIRECTORY); e.offset = be32(off); [blob appendBytes:&e length:8]; off += (uint32_t)cd.length;
+    e.type = be32(KG_SLOT_REQUIREMENTS);  e.offset = be32(off); [blob appendBytes:&e length:8]; off += (uint32_t)req.length;
+    e.type = be32(KG_SLOT_CMS);           e.offset = be32(off); off += (uint32_t)(8 + cms.length); (void)off;
     // CMS lives inside the "SignatureBlob" wrapper: magic 0xfade0b01 + BE length + DER.
     uint32_t cmsWrapLen = (uint32_t)(8 + cms.length);
     [blob appendBytes:&e length:8];
-    struct { uint32_t magic, length; } wh = { be32(SBH_MAGIC_CMS_SIGNATURE), be32(cmsWrapLen) };
+    struct { uint32_t magic, length; } wh = { be32(KG_MAGIC_CMS_SIGNATURE), be32(cmsWrapLen) };
     [blob appendData:cd]; [blob appendData:req];
     [blob appendBytes:&wh length:8]; [blob appendData:cms];
     return blob;
@@ -944,7 +944,7 @@ static void der_indef(DERBuf *d, uint8_t tag, const void *body, size_t len) {
 
     NSData *file = [NSData dataWithContentsOfFile:path];
     if (!file || file.length < 64) {
-        if (err) *err = [NSError errorWithDomain:@"SBHCSigner" code:3 userInfo:@{NSLocalizedDescriptionKey: @"file too small"}];
+        if (err) *err = [NSError errorWithDomain:@"KGCSigner" code:3 userInfo:@{NSLocalizedDescriptionKey: @"file too small"}];
         return nil;
     }
     struct mach_header_64 mh; memcpy(&mh, file.bytes, sizeof(mh));
@@ -956,7 +956,7 @@ static void der_indef(DERBuf *d, uint8_t tag, const void *body, size_t len) {
           ptr += led->cmdsize;
       } }
     if (!coff) {
-        if (err) *err = [NSError errorWithDomain:@"SBHCSigner" code:4 userInfo:@{NSLocalizedDescriptionKey: @"no LC_CODE_SIGNATURE"}];
+        if (err) *err = [NSError errorWithDomain:@"KGCSigner" code:4 userInfo:@{NSLocalizedDescriptionKey: @"no LC_CODE_SIGNATURE"}];
         return nil;
     }
 
@@ -973,10 +973,10 @@ static void der_indef(DERBuf *d, uint8_t tag, const void *body, size_t len) {
     if (req && cdInfo) {
         NSData *idn = cdInfo[@"ident"];
         ident = [[NSString alloc] initWithData:idn encoding:NSUTF8StringEncoding];
-        SBHCSignerLog(@"resign: reusing original DR (%@, req %luB) + special slot hashes", ident, (unsigned long)req.length);
+        KGCSignerLog(@"resign: reusing original DR (%@, req %luB) + special slot hashes", ident, (unsigned long)req.length);
     } else {
         req = [self templateRequirements];
-        SBHCSignerLog(@"fresh sign: template DR (%luB), ident %@", (unsigned long)req.length, ident);
+        KGCSignerLog(@"fresh sign: template DR (%luB), ident %@", (unsigned long)req.length, ident);
     }
     unsigned char reqSha[CC_SHA256_DIGEST_LENGTH]; CC_SHA256(req.bytes, (CC_LONG)req.length, reqSha);
     NSData *reqHash = [NSData dataWithBytes:reqSha length:CC_SHA256_DIGEST_LENGTH];
@@ -1002,7 +1002,7 @@ static void der_indef(DERBuf *d, uint8_t tag, const void *body, size_t len) {
                           specialSlotM3Bytes:nil
                         specialSlotCount:2];
     if (!cd1) {
-        if (err) *err = [NSError errorWithDomain:@"SBHCSigner" code:6 userInfo:@{NSLocalizedDescriptionKey: @"CD build failed"}];
+        if (err) *err = [NSError errorWithDomain:@"KGCSigner" code:6 userInfo:@{NSLocalizedDescriptionKey: @"CD build failed"}];
         CFRelease(privKey);
         return nil;
     }
@@ -1011,7 +1011,7 @@ static void der_indef(DERBuf *d, uint8_t tag, const void *body, size_t len) {
     if (!cms1) { if (err) *err = e2; CFRelease(privKey); return nil; }
     uint32_t blobLen = (uint32_t)(12 + 3 * 8 + cd1.length + req.length + 8 + cms1.length);
     if (blobLen > csize) {
-        if (err) *err = [NSError errorWithDomain:@"SBHCSigner" code:5 userInfo:
+        if (err) *err = [NSError errorWithDomain:@"KGCSigner" code:5 userInfo:
                          @{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"blob %u > reserved %u", blobLen, csize]}];
         CFRelease(privKey);
         return nil;
@@ -1043,7 +1043,7 @@ static void der_indef(DERBuf *d, uint8_t tag, const void *body, size_t len) {
     NSAssert(blob.length == blobLen, @"blobLen drift %lu != %u", (unsigned long)blob.length, blobLen);
     memcpy(newFile.mutableBytes + coff, blob.bytes, blob.length);
     if (![newFile writeToFile:path atomically:YES]) {
-        if (err) *err = [NSError errorWithDomain:@"SBHCSigner" code:6 userInfo:@{NSLocalizedDescriptionKey: @"write failed"}];
+        if (err) *err = [NSError errorWithDomain:@"KGCSigner" code:6 userInfo:@{NSLocalizedDescriptionKey: @"write failed"}];
         return nil;
     }
     return @{ @"blobLength": @(blob.length), @"team": team,

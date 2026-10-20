@@ -1,6 +1,6 @@
 //
-//  SBHExecBridge.m
-//  SBHost
+//  KGExecBridge.m
+//  KAGURA
 //
 //  In-process process engine.
 //
@@ -53,20 +53,20 @@
 #import <sys/wait.h>
 #import <unistd.h>
 
-#import "SBHExecBridge.h"
+#import "KGExecBridge.h"
 #import "litehook/src/litehook.h"
 
 extern char **environ;
 
 static int shebangResolve(const char *path, char *const argv[], char **interpPath, char ***outArgv);
 
-extern const char *SBHBindfsRoot(void);
-extern const char *SBHBindfsMapPath(const char *path, char *buf, size_t n, int forceCreate);
+extern const char *KGBindfsRoot(void);
+extern const char *KGBindfsMapPath(const char *path, char *buf, size_t n, int forceCreate);
 static char *(*o_getenv)(const char *);                    // real getenv (defined below)
 
 // Environment lookup that goes through the ORIGINAL getenv (a guest's getenv hook only sees
 // that guest's envp) and accepts the pre-rename SBHOST_* spelling as a fallback.
-static const char *SBHEnvCompat(const char *name) {
+static const char *KGEnvCompat(const char *name) {
     const char *v = o_getenv ? o_getenv(name) : NULL;
     if (v) return v;
     if (name && strncmp(name, "KAGURA_", 7) == 0) {
@@ -78,7 +78,7 @@ static const char *SBHEnvCompat(const char *name) {
 }
 
 static void EBLOG(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
-static void SBHScheduleSpawnHookCountSamples(void);
+static void KGScheduleSpawnHookCountSamples(void);
 static void EBLOG(NSString *fmt, ...) {
     va_list ap; va_start(ap, fmt);
     NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
@@ -91,14 +91,14 @@ static void EBLOG(NSString *fmt, ...) {
     static int tried = 0;
     if (!tried) {
         tried = 1;
-        const char *e = SBHEnvCompat("KAGURA_EBLOG");
+        const char *e = KGEnvCompat("KAGURA_EBLOG");
         if (e && e[0]) snprintf(eblogPath, sizeof(eblogPath), "%s", e);
-        else if (SBHBindfsRoot) snprintf(eblogPath, sizeof(eblogPath), "%s/eblog.txt", SBHBindfsRoot());
+        else if (KGBindfsRoot) snprintf(eblogPath, sizeof(eblogPath), "%s/eblog.txt", KGBindfsRoot());
     }
     if (eblogPath[0]) {
         static int toStderr = -1;
         if (toStderr < 0) {
-            const char *e = SBHEnvCompat("KAGURA_EBLOG_STDERR");
+            const char *e = KGEnvCompat("KAGURA_EBLOG_STDERR");
             toStderr = (e && e[0]) ? 1 : 0;
         }
         if (toStderr) {
@@ -108,7 +108,7 @@ static void EBLOG(NSString *fmt, ...) {
             write(2, "\n", 1);
         }
         char mp[520];
-        const char *q = SBHBindfsMapPath(eblogPath, mp, sizeof(mp), 1);
+        const char *q = KGBindfsMapPath(eblogPath, mp, sizeof(mp), 1);
         int fd = open(q, O_WRONLY | O_CREAT | O_APPEND, 0666);
         if (fd >= 0) {
             const char *line = s.UTF8String;
@@ -189,7 +189,7 @@ static int ebPathWantsPrivateStdio(const char *path) {
     }
     return 0;
 }
-void SBHExecBridgeMarkPrivateStdio(const char *path) {
+void KGExecBridgeMarkPrivateStdio(const char *path) {
     if (!path || !path[0]) return;
     NSString *s = [NSString stringWithUTF8String:path];
     @synchronized (g_privateStdioPaths ?: (g_privateStdioPaths = [NSMutableArray array])) {
@@ -277,11 +277,11 @@ static NSMutableDictionary<NSString *, NSValue *> *g_registered;
 // the tool dylib to a fresh temp file and dlopen()s it, so guest globals (dpkg's option
 // tables, dash's state) are private per "process" - the in-process substitute for fork().
 static NSMutableDictionary<NSString *, NSString *> *g_isolated;
-static NSString *g_toolsPath;      // SBHTools binary path (copy source)
-static NSString *SBHToolsFrameworkPath(void); // fwd: defined near LoadBundledTools
+static NSString *g_toolsPath;      // KGTools binary path (copy source)
+static NSString *KGToolsFrameworkPath(void); // fwd: defined near LoadBundledTools
 
 // Bindfs root (extern from main.m); "/var/jb/..." maps here for real file access.
-extern const char *SBHBindfsRoot(void);
+extern const char *KGBindfsRoot(void);
 
 // ------------------------------------------------------------------------------------------
 // Helpers
@@ -301,12 +301,12 @@ static void faShadowAppend(const posix_spawn_file_actions_t *a, EBAction rec) {
 // Build the guest env: caller envp (or the host environ), with the bootstrap PATH,
 // dpkg admindir, HOME and SHELL pointed into the mapped prefix.
 static char **buildGuestEnv(char *const envp[]) {
-    const char *root = SBHBindfsRoot();
+    const char *root = KGBindfsRoot();
     char prefix[1024];
     snprintf(prefix, sizeof(prefix), "%s/var/jb", root ? root : "");
     char pathVar[1400], adminVar[1200], homeVar[1200], shellVar[1200], rootVar[1200];
     snprintf(pathVar,  sizeof(pathVar),  "PATH=/var/jb/usr/bin:/var/jb/usr/sbin:/var/jb/bin:/var/jb/usr/local/bin");
-    /* Bindfs-absolute: every guest path resolves through the SBHBindfsMapPath
+    /* Bindfs-absolute: every guest path resolves through the KGBindfsMapPath
      * mapping (and the bundled bootstrap fallback for reads), so dpkg and its
      * children all see the same database no matter which real container path
      * backs it at runtime. */
@@ -401,7 +401,7 @@ static EBSavedFd *applyActions(EBProc *p, int *nSavedOut, int *changedCwd, char 
             }
             // Map the guest cwd through the bindfs (the raw path has no real /var/jb).
             char cp[1024];
-            const char *cq = SBHBindfsMapPath(a->path, cp, sizeof(cp), 1);
+            const char *cq = KGBindfsMapPath(a->path, cp, sizeof(cp), 1);
             if (chdir(cq) != 0) EBLOG(@"apply chdir %s -> %s errno=%d", a->path ?: "", cq, errno);
             continue;
         }
@@ -442,7 +442,7 @@ static EBSavedFd *applyActions(EBProc *p, int *nSavedOut, int *changedCwd, char 
             // Explicit bindfs mapping: the main executable's own open() is NOT reliably
             // intercepted (direct binds), so resolve the guest path ourselves.
             char mp[1024];
-            const char *q = SBHBindfsMapPath(a->path, mp, sizeof(mp), (a->oflag & O_CREAT) != 0);
+            const char *q = KGBindfsMapPath(a->path, mp, sizeof(mp), (a->oflag & O_CREAT) != 0);
             EBLOG(@"apply open attempt fd=%d path=%s q=%s oflag=%o", target, a->path ?: "", q, a->oflag);
             int fd = open(q, a->oflag, a->mode);
             if (fd >= 0) {
@@ -570,7 +570,7 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
                 fn = [g_registered objectForKey:[NSString stringWithUTF8String:cand]];
             }
         }
-        const char *root = SBHBindfsRoot();
+        const char *root = KGBindfsRoot();
         if (root && root[0] && strncmp(path ?: "", "/var/jb/", 8) == 0) {
             NSString *mapped = [NSString stringWithFormat:@"%s%s", root, path];
             fn = [g_registered objectForKey:mapped];
@@ -582,18 +582,18 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
         // between dpkg and dpkg-query in one process is exactly what this cures).
         // NOTE: dlopen from the app data container is denied by the sandbox (code
         // signature invalid / EPERM), so plain copies to tmp do not work. Instead the
-        // build step places SBHToolsEpoch{1..N}.dylib copies in Frameworks/ and we
+        // build step places KGToolsEpoch{1..N}.dylib copies in Frameworks/ and we
         // rotate among them; dlclose at reap lets the next guest re-dlopen that slot
         // as a fully fresh image, so N slots handle N concurrent guests.
         NSString *sym = isolatedSym;
         static int g_epochSlot = 0;
-        enum { SBH_EPOCH_N = 6 };
+        enum { KG_EPOCH_N = 6 };
         if (sym && g_toolsPath) {
-            int slot = (1 + ((++g_epochSlot) % SBH_EPOCH_N));
-            NSString *copy = [[[SBHToolsFrameworkPath() stringByDeletingLastPathComponent]
+            int slot = (1 + ((++g_epochSlot) % KG_EPOCH_N));
+            NSString *copy = [[[KGToolsFrameworkPath() stringByDeletingLastPathComponent]
                 stringByDeletingLastPathComponent]
                 stringByAppendingPathComponent:
-                    [NSString stringWithFormat:@"SBHToolsEpoch%d.dylib", slot]];
+                    [NSString stringWithFormat:@"KGToolsEpoch%d.dylib", slot]];
             void *h = dlopen(copy.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
             const char *de = dlerror();
             if (!h) {
@@ -614,7 +614,7 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
             // The fresh copy is a brand-new image: nothing has rebound its GOT yet. Without
             // this its exit()/fork()/posix_spawn would reach libc directly, and a guest's
             // exit() would take the whole app down instead of unwinding just the guest.
-            SBHExecBridgeRebindGuestImage(mainFn);
+            KGExecBridgeRebindGuestImage(mainFn);
             // the real posix_spawn returns before the child starts; the fresh copy's file must
             // stay until the guest exits, so keep it referenced and do not preload it away
             EBLOG(@"isolated guest %@ copy=%p (globals fresh)", key, copy);
@@ -773,7 +773,7 @@ static int h_posix_spawn(pid_t *pid, const char *path, const posix_spawn_file_ac
     // session is active, so it must never be unconditional (it corrupts terminal output).
     {
         int an = 0; while (argv && argv[an]) an++;
-        if (SBHEnvCompat("KAGURA_SPAWN_DEBUG"))
+        if (KGEnvCompat("KAGURA_SPAWN_DEBUG"))
             NSLog(@"[spawndbg] posix_spawn path=%s argc=%d fa=%p", path ?: "(null)", an, fa);
         EBLOG(@"hit posix_spawn path=%s argc=%d", path ?: "(null)", an);
     }
@@ -784,14 +784,14 @@ static int h_posix_spawnp(pid_t *pid, const char *path, const posix_spawn_file_a
     atomic_fetch_add_explicit(&g_posixSpawnpHookHits, 1, memory_order_relaxed);
     {
         int an = 0; while (argv && argv[an]) an++;
-        if (SBHEnvCompat("KAGURA_SPAWN_DEBUG"))
+        if (KGEnvCompat("KAGURA_SPAWN_DEBUG"))
             NSLog(@"[spawndbg] posix_spawnp path=%s argc=%d", path ?: "(null)", an);
         EBLOG(@"hit posix_spawnp path=%s argc=%d", path ?: "(null)", an);
     }
     return bridgeSpawn(pid, path, fa, attr, argv, envp);
 }
 
-static void SBHIgnoreSigpipe(void) {
+static void KGIgnoreSigpipe(void) {
     struct sigaction sa = {0};
     sa.sa_handler = SIG_IGN;
     sigemptyset(&sa.sa_mask);
@@ -801,7 +801,7 @@ static void SBHIgnoreSigpipe(void) {
 static int h_openpty(int *amaster, int *aslave, char *name,
                      struct termios *termp, struct winsize *winp) {
     uint64_t hit = atomic_fetch_add_explicit(&g_openptyHookHits, 1, memory_order_relaxed) + 1;
-    if (SBHEnvCompat("KAGURA_TERMINAL_SHELL_DISABLED")) {
+    if (KGEnvCompat("KAGURA_TERMINAL_SHELL_DISABLED")) {
         EBLOG(@"terminal shell disabled for UI comparison (openpty returns ENOTSUP)");
         errno = ENOTSUP;
         return -1;
@@ -818,8 +818,8 @@ static int h_openpty(int *amaster, int *aslave, char *name,
         if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0) {
             // PTY writes after the master closes return EIO; socketpair writes normally
             // raise SIGPIPE. A guest runs in this process, so ignore SIGPIPE once and let
-            // the write return EPIPE instead of terminating SBHost.
-            pthread_once(&g_sigpipeOnce, SBHIgnoreSigpipe);
+            // the write return EPIPE instead of terminating KAGURA.
+            pthread_once(&g_sigpipeOnce, KGIgnoreSigpipe);
             *amaster = pair[0];
             *aslave = pair[1];
             atomic_store_explicit(&g_fakePtyMaster, pair[0], memory_order_relaxed);
@@ -841,8 +841,8 @@ static int h_openpty(int *amaster, int *aslave, char *name,
                 g_ptyWinsize.ws_xpixel = 0;
                 g_ptyWinsize.ws_ypixel = 0;
             }
-            const char *colsEnv = SBHEnvCompat("KAGURA_PTY_COLS");
-            const char *rowsEnv = SBHEnvCompat("KAGURA_PTY_ROWS");
+            const char *colsEnv = KGEnvCompat("KAGURA_PTY_COLS");
+            const char *rowsEnv = KGEnvCompat("KAGURA_PTY_ROWS");
             if (colsEnv && atoi(colsEnv) > 0) g_ptyWinsize.ws_col = (unsigned short)atoi(colsEnv);
             if (rowsEnv && atoi(rowsEnv) > 0) g_ptyWinsize.ws_row = (unsigned short)atoi(rowsEnv);
             pthread_mutex_unlock(&g_ptyWinsizeLock);
@@ -885,7 +885,7 @@ static int h_ioctl(int fd, unsigned long request, ...) {
                  atomic_load_explicit(&g_fakePtySessionActive, memory_order_relaxed) &&
                  (fd == 0 || fd == 1 || fd == 2));
     if (isPty && (request == TIOCGWINSZ || request == TIOCSWINSZ) &&
-        SBHEnvCompat("KAGURA_PTY_DEBUG")) {
+        KGEnvCompat("KAGURA_PTY_DEBUG")) {
         EBLOG(@"pty ioctl fd=%d req=%s isPty=%d arg=%p", fd,
               request == TIOCGWINSZ ? "TIOCGWINSZ" : "TIOCSWINSZ", isPty, arg);
     }
@@ -990,10 +990,10 @@ static int ebStartForkChild(EBChild *c, const char *path, char *const argv[],
     // dup2'd. /dev/fd/N is not usable here (the sandbox answers ENOENT), so the actions are
     // plain dup2s; bridgeSpawn applies them before returning and saves the old fds for restore.
     posix_spawn_file_actions_t fa;
-    SBHExecBridgeFaInit(&fa);
-    if (c->fd_in >= 0) SBHExecBridgeFaAddDup2(&fa, c->fd_in, 0);
-    if (c->fd_out >= 0) SBHExecBridgeFaAddDup2(&fa, c->fd_out, 1);
-    if (c->fd_err >= 0) SBHExecBridgeFaAddDup2(&fa, c->fd_err, 2);
+    KGExecBridgeFaInit(&fa);
+    if (c->fd_in >= 0) KGExecBridgeFaAddDup2(&fa, c->fd_in, 0);
+    if (c->fd_out >= 0) KGExecBridgeFaAddDup2(&fa, c->fd_out, 1);
+    if (c->fd_err >= 0) KGExecBridgeFaAddDup2(&fa, c->fd_err, 2);
     pid_t pid = -1;
     int r;
     if (KGRGetenv("KAGURA_FORK_NOSPAWN")) {
@@ -1005,7 +1005,7 @@ static int ebStartForkChild(EBChild *c, const char *path, char *const argv[],
         r = bridgeSpawn(&pid, path, &fa, NULL, argv, envp ? envp : environ);
     }
     EBLOG(@"forkChild: bridged %s pid=%d r=%d errno=%d", path ?: "-", pid, r, errno);
-    SBHExecBridgeFaDestroy(&fa);
+    KGExecBridgeFaDestroy(&fa);
     // The spawned proc holds its own private dups (ebAdoptStdio), so the child's temporary
     // dup2 sources are no longer referenced by anyone: a real exec would have closed them.
     if (c->fd_in > 2) { close(c->fd_in); c->fd_in = -1; }
@@ -1196,7 +1196,7 @@ static ssize_t ebPtyMasterRead(int fd, void *buf, size_t nbyte,
         return got;
     }
 
-    if (SBHEnvCompat("KAGURA_PTY_DEBUG")) {
+    if (KGEnvCompat("KAGURA_PTY_DEBUG")) {
         static _Atomic int dbgRaw;
         int d = atomic_fetch_add_explicit(&dbgRaw, 1, memory_order_relaxed);
         if (d < 80) EBLOG(@"pty raw[%d] fd=%d n=%zd: %@", d, fd, got,
@@ -1212,7 +1212,7 @@ static ssize_t ebPtyMasterRead(int fd, void *buf, size_t nbyte,
                 atomic_store_explicit(&g_ptyPendingLF, 1, memory_order_relaxed);
                 atomic_store_explicit(&g_ptyPrevCR, 0, memory_order_relaxed);
                 out[0] = '\r';
-                if (SBHEnvCompat("KAGURA_PTY_DEBUG"))
+                if (KGEnvCompat("KAGURA_PTY_DEBUG"))
                     EBLOG(@"pty out (1-byte split): \\r then \\n");
                 pthread_mutex_unlock(&g_ptyTranslateLock);
                 return 1;
@@ -1222,7 +1222,7 @@ static ssize_t ebPtyMasterRead(int fd, void *buf, size_t nbyte,
         out[k++] = c;
         atomic_store_explicit(&g_ptyPrevCR, c == '\r', memory_order_relaxed);
     }
-    if (SBHEnvCompat("KAGURA_PTY_DEBUG")) {
+    if (KGEnvCompat("KAGURA_PTY_DEBUG")) {
         static _Atomic int dbgOut;
         int d = atomic_fetch_add_explicit(&dbgOut, 1, memory_order_relaxed);
         if (d < 80) EBLOG(@"pty out[%d] n=%zu: %@", d, k,
@@ -1319,7 +1319,7 @@ static EBProc *findProc(pid_t pid);
 // runners apply them asynchronously on the runner thread, so a parent that goes
 // straight to reading the (action-created) temp file would race and see it
 // missing/empty. Guests that need that ordering wait here.
-void SBHExecBridgeWaitProcApplied(pid_t pid) {
+void KGExecBridgeWaitProcApplied(pid_t pid) {
     EBProc *p = findProc(pid);
     if (!p) return;
     pthread_mutex_lock(&p->applyLock);
@@ -1534,8 +1534,8 @@ static void h_exit(int code) {
     }
     if (p && p->jmpArmed) guestFinishFromHook(p, code << 8);
     {
-        extern int SBHGuestUIHandleExit(int code);
-        if (SBHGuestUIHandleExit(code)) return;
+        extern int KGGuestUIHandleExit(int code);
+        if (KGGuestUIHandleExit(code)) return;
     }
     if (o_exit) o_exit(code);
     _exit(code);
@@ -1557,8 +1557,8 @@ static void h__exit(int code) {
     }
     if (p && p->jmpArmed) guestFinishFromHook(p, code << 8);
     {
-        extern int SBHGuestUIHandleExit(int code);
-        if (SBHGuestUIHandleExit(code)) return;
+        extern int KGGuestUIHandleExit(int code);
+        if (KGGuestUIHandleExit(code)) return;
     }
     if (o__exit) o__exit(code);
 }
@@ -1577,8 +1577,8 @@ static void h_abort(void) {
         guestFinishFromHook(p, (SIGABRT << 8) | 0x80);
     }
     {
-        extern int SBHGuestUIHandleExit(int code);
-        if (SBHGuestUIHandleExit(128 + SIGABRT)) return;
+        extern int KGGuestUIHandleExit(int code);
+        if (KGGuestUIHandleExit(128 + SIGABRT)) return;
     }
     if (o_abort) o_abort();
 }
@@ -1755,15 +1755,15 @@ static int ebZshShellEntry(int argc, char **argv, char **envp) {
 
 // Load the bundled tool framework. Declared here so onceInit can call it (implementation
 // is after the hooks section).
-static void SBHExecBridgeLoadBundledTools(void);
+static void KGExecBridgeLoadBundledTools(void);
 
 static void onceInit(void) {
-    // Cross-image guard: the bridge is also compiled into SBHTools (and its epoch copies).
+    // Cross-image guard: the bridge is also compiled into KGTools (and its epoch copies).
     // When an epoch copy re-runs its own onceInit, the litehook hooks (which live in the
     // FIRST copy) are already armed, and re-arming would swap hooks to a copy whose
     // symbols may not be safe to strip-rebind twice. Registration tables belong to the
     // first copy only. The env marker is shared process-wide, so any later copy sees it.
-    if (getenv("SBH_EB_INIT_DONE")) {
+    if (getenv("KG_EB_INIT_DONE")) {
         EBLOG(@"bridge init skipped (second copy; first copy owns hooks)");
         return;
     }
@@ -1850,20 +1850,20 @@ static void onceInit(void) {
     }
 
     // Post-load: rebind spawn family on the GUEST image too. NewTerm's Process() calls the
-    // parent before our shim has a chance to see it; the earlier SBHExecBridgeStart only
+    // parent before our shim has a chance to see it; the earlier KGExecBridgeStart only
     // rebinds images loaded up to that point. (Called after invokeAppMain / guest bundle
     // dlopen completes.)
     if (KGRGetenv("KAGURA_SPAWN_PROBE")) {
         typedef int (*SP_t)(pid_t *, const char *, const posix_spawn_file_actions_t *,
                             const posix_spawnattr_t *, char *const[], char *const[]);
-        extern void *SBHSym(const char *name);
-        SP_t ps = (SP_t)SBHSym("posix_spawn");
+        extern void *KGSym(const char *name);
+        SP_t ps = (SP_t)KGSym("posix_spawn");
         if (ps) {
             litehook_rebind_symbol(NULL, (void *)ps, (void *)h_posix_spawn, NULL);
         }
     }
-    SBHExecBridgeLoadBundledTools();
-    setenv("SBH_EB_INIT_DONE", "1", 1);
+    KGExecBridgeLoadBundledTools();
+    setenv("KG_EB_INIT_DONE", "1", 1);
     {
         char marker[96];
         snprintf(marker, sizeof(marker), "SESSION MARKER pid=%d (early=1)", getpid());
@@ -1872,7 +1872,7 @@ static void onceInit(void) {
     EBLOG(@"exec bridge installed (spawn/waitpid/wait/exit/_exit/abort/getenv/execve/execvp/fa)");
 }
 
-void SBHExecBridgeStart(void) { pthread_once(&g_once, onceInit); }
+void KGExecBridgeStart(void) { pthread_once(&g_once, onceInit); }
 
 // Diagnostic + fix: after a guest image is loaded, explicitly rebind the spawn family
 // inside THAT image and report how many of its GOT entries actually referenced
@@ -2028,7 +2028,7 @@ static int g_diagFd = -1;
 static void sbhDiagSignal(int sig, siginfo_t *info, void *uctx) {
     (void)uctx;
     char buf[192];
-    int n = snprintf(buf, sizeof(buf), "\n*** SBHOST SIGNAL %d addr=%p ***\n",
+    int n = snprintf(buf, sizeof(buf), "\n*** KAGURA SIGNAL %d addr=%p ***\n",
                      sig, info ? info->si_addr : NULL);
     if (g_diagFd >= 0) { ssize_t i1 = write(g_diagFd, buf, (size_t)n); (void)i1; }
     void *bt[64];
@@ -2040,20 +2040,20 @@ static void sbhDiagSignal(int sig, siginfo_t *info, void *uctx) {
 
 static void sbhDiagAtExit(void) {
     if (g_diagFd >= 0) {
-        const char *m = "\n*** SBHOST ATEXIT ***\n";
+        const char *m = "\n*** KAGURA ATEXIT ***\n";
         ssize_t i1 = write(g_diagFd, m, strlen(m));
         (void)i1;
     }
 }
 
-void SBHExecBridgeInstallCrashHandlers(void) {
+void KGExecBridgeInstallCrashHandlers(void) {
     if (g_diagFd >= 0) return;
-    const char *root = SBHBindfsRoot();
+    const char *root = KGBindfsRoot();
     char p[1024];
     if (root && root[0]) snprintf(p, sizeof(p), "%s/diag.txt", root);
     else snprintf(p, sizeof(p), "/tmp/sbhost_diag.txt");
     char mp[1400];
-    const char *q = SBHBindfsMapPath(p, mp, sizeof(mp), 1);
+    const char *q = KGBindfsMapPath(p, mp, sizeof(mp), 1);
     g_diagFd = open(q, O_WRONLY | O_CREAT | O_APPEND, 0666);
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -2089,8 +2089,8 @@ void SBHExecBridgeInstallCrashHandlers(void) {
                     EBLOG(@"hb t=%d rss=%lluMB virt=%lluMB", i,
                           (unsigned long long)rssMB, (unsigned long long)virtMB);
                     if (i >= 1 && i <= 6) {
-                        extern void SBHBindfsRebindCNow(void);
-                        SBHBindfsRebindCNow();
+                        extern void KGBindfsRebindCNow(void);
+                        KGBindfsRebindCNow();
                     }
                     sleep(1);
                 }
@@ -2114,8 +2114,8 @@ static void ebRebindAllImages(const void *replacee, const void *replacement) {
     }
 }
 
-void SBHExecBridgeRebindAllNow(void) {
-    SBHExecBridgeStart();
+void KGExecBridgeRebindAllNow(void) {
+    KGExecBridgeStart();
     ebRebindAllImages((void *)exit, (void *)h_exit);
     ebRebindAllImages((void *)_exit, (void *)h__exit);
     ebRebindAllImages((void *)abort, (void *)h_abort);
@@ -2125,7 +2125,7 @@ void SBHExecBridgeRebindAllNow(void) {
     EBLOG(@"rebind-all-now done images=%u", (unsigned)_dyld_image_count());
 }
 
-void *SBHExecBridgeDebugHook(const char *name) {
+void *KGExecBridgeDebugHook(const char *name) {
     if (!name) return NULL;
     if (!strcmp(name, "fork")) return (void *)h_fork;
     if (!strcmp(name, "ie_execv")) return (void *)h_ie_execv;
@@ -2135,8 +2135,8 @@ void *SBHExecBridgeDebugHook(const char *name) {
     return NULL;
 }
 
-void SBHExecBridgeRebindGuestImage(void *anyAddrInGuest) {
-    SBHExecBridgeStart();
+void KGExecBridgeRebindGuestImage(void *anyAddrInGuest) {
+    KGExecBridgeStart();
     Dl_info di = {};
     if (!anyAddrInGuest || dladdr(anyAddrInGuest, &di) == 0 || !di.dli_fname) {
         EBLOG(@"guest rebind: no image for addr %p", anyAddrInGuest);
@@ -2178,7 +2178,7 @@ void SBHExecBridgeRebindGuestImage(void *anyAddrInGuest) {
     if (o_dispatch_source_create)
         litehook_rebind_symbol((const mach_header_u *)mh, (void *)o_dispatch_source_create,
                                (void *)h_dispatch_source_create, NULL);
-    // Legacy app-delegate guests (Sileo) are dlopen'd after SBHExecBridgeStart, and the
+    // Legacy app-delegate guests (Sileo) are dlopen'd after KGExecBridgeStart, and the
     // dyld add-image callback does not reliably patch dlopen'd images on this OS. Re-apply
     // the process-control hooks here so exit/abort do not take the host down and wait/getenv
     // see the virtual process. h_dispatch_source_create above is the one that matters for
@@ -2323,30 +2323,30 @@ void SBHExecBridgeRebindGuestImage(void *anyAddrInGuest) {
     }
     EBLOG(@"add-image records: total=%llu retained=%u matching-guest-spawn=%u",
           (unsigned long long)totalEvents, eventCount, guestSpawnEvents);
-    SBHScheduleSpawnHookCountSamples();
+    KGScheduleSpawnHookCountSamples();
 }
 
-void SBHExecBridgeGetSpawnHookCounts(uint64_t *spawn, uint64_t *spawnp) {
+void KGExecBridgeGetSpawnHookCounts(uint64_t *spawn, uint64_t *spawnp) {
     if (spawn) *spawn = atomic_load_explicit(&g_posixSpawnHookHits, memory_order_relaxed);
     if (spawnp) *spawnp = atomic_load_explicit(&g_posixSpawnpHookHits, memory_order_relaxed);
 }
 
-static void SBHScheduleSpawnHookCountSamples(void) {
+static void KGScheduleSpawnHookCountSamples(void) {
     static const int delays[] = {5, 15, 30, 60};
     for (NSUInteger i = 0; i < sizeof(delays) / sizeof(delays[0]); i++) {
         int delay = delays[i];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)delay * NSEC_PER_SEC),
                        dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
             uint64_t spawn = 0, spawnp = 0;
-            SBHExecBridgeGetSpawnHookCounts(&spawn, &spawnp);
+            KGExecBridgeGetSpawnHookCounts(&spawn, &spawnp);
             EBLOG(@"spawn hook sample t=%ds posix_spawn=%llu posix_spawnp=%llu",
                   delay, (unsigned long long)spawn, (unsigned long long)spawnp);
         });
     }
 }
 
-void SBHExecBridgeRegister(const char *path, void *mainFn) {
-    // Must not re-enter SBHExecBridgeStart (the bundled-tool loader runs INSIDE onceInit,
+void KGExecBridgeRegister(const char *path, void *mainFn) {
+    // Must not re-enter KGExecBridgeStart (the bundled-tool loader runs INSIDE onceInit,
     // and a recursive gate on the same pthread_once aborts). Call Start() first.
     if (!path || !mainFn || !g_registered) return;
     [g_registered setObject:[NSValue valueWithPointer:mainFn]
@@ -2354,7 +2354,7 @@ void SBHExecBridgeRegister(const char *path, void *mainFn) {
     EBLOG(@"registered %@ -> %p", [NSString stringWithUTF8String:path], mainFn);
 }
 
-void SBHExecBridgeRegisterIsolated(const char *path, const char *symbol) {
+void KGExecBridgeRegisterIsolated(const char *path, const char *symbol) {
     // Mark a registered path for the isolated spawn path: each spawn of this
     // path copies the tool dylib to a fresh temp file and dlopen()s it, so the
     // guest's globals start clean. Registration (direct main fn) stays in
@@ -2365,53 +2365,53 @@ void SBHExecBridgeRegisterIsolated(const char *path, const char *symbol) {
     EBLOG(@"isolated %s -> %s", path, symbol);
 }
 
-int SBHExecBridgePosixSpawn(pid_t *pid, const char *path,
+int KGExecBridgePosixSpawn(pid_t *pid, const char *path,
                             const posix_spawn_file_actions_t *file_actions,
                             const posix_spawnattr_t *attr,
                             char *const argv[], char *const envp[]) {
-    SBHExecBridgeStart();
+    KGExecBridgeStart();
     return bridgeSpawn(pid, path, file_actions, attr, argv, envp);
 }
 
 // Direct wrappers for callers inside the host binary itself (litehook cannot rebind calls
 // from the image the hooks live in, so the host must use these explicitly).
-int SBHExecBridgeWaitPid(pid_t pid, int *status, int options) {
-    SBHExecBridgeStart();
+int KGExecBridgeWaitPid(pid_t pid, int *status, int options) {
+    KGExecBridgeStart();
     return h_waitpid(pid, status, options);
 }
-void SBHExecBridgeFaInit(posix_spawn_file_actions_t *a) { posix_spawn_file_actions_init(a); }
-void SBHExecBridgeFaAddDup2(posix_spawn_file_actions_t *a, int newfd, int target) {
+void KGExecBridgeFaInit(posix_spawn_file_actions_t *a) { posix_spawn_file_actions_init(a); }
+void KGExecBridgeFaAddDup2(posix_spawn_file_actions_t *a, int newfd, int target) {
     h_fa_dup2(a, newfd, target);
 }
-void SBHExecBridgeFaAddClose(posix_spawn_file_actions_t *a, int fd) {
+void KGExecBridgeFaAddClose(posix_spawn_file_actions_t *a, int fd) {
     h_fa_close(a, fd);
 }
-void SBHExecBridgeFaAddOpen(posix_spawn_file_actions_t *a, int fd, const char *path, int oflag, mode_t mode) {
+void KGExecBridgeFaAddOpen(posix_spawn_file_actions_t *a, int fd, const char *path, int oflag, mode_t mode) {
     h_fa_open(a, fd, path, oflag, mode);
 }
-void SBHExecBridgeFaAddChdir(posix_spawn_file_actions_t *a, const char *path) {
+void KGExecBridgeFaAddChdir(posix_spawn_file_actions_t *a, const char *path) {
     h_fa_chdir(a, path);
 }
-void SBHExecBridgeFaDestroy(posix_spawn_file_actions_t *a) { posix_spawn_file_actions_destroy(a); }
+void KGExecBridgeFaDestroy(posix_spawn_file_actions_t *a) { posix_spawn_file_actions_destroy(a); }
 
-// The SBHost .app directory. [NSBundle mainBundle] answers with the *guest's* bundle while a
+// The KAGURA .app directory. [NSBundle mainBundle] answers with the *guest's* bundle while a
 // guest is running in-process, so anything that ships with the host must locate it from the
 // host executable's image instead.
-NSString *SBHHostBundlePath(void) {
+NSString *KGHostBundlePath(void) {
     const char *exe0 = _dyld_get_image_name(0);
     if (!exe0) return nil;
-    return [@(exe0) stringByDeletingLastPathComponent];   // <...>/SBHost.app/SBHost -> <...>/SBHost.app
+    return [@(exe0) stringByDeletingLastPathComponent];   // <...>/KAGURA.app/KAGURA -> <...>/KAGURA.app
 }
 
 // Tool dylibs live in embedded frameworks (CD-signed at build time, required for dlopen).
 // Path is derived from the HOST EXECUTABLE, not [NSBundle mainBundle]: by the time a guest
 // (in-process) drives this, the bundle state can be distorted and we must not pick a guest
 // staging directory.
-static NSString *SBHToolsFrameworkPath(void) {
+static NSString *KGToolsFrameworkPath(void) {
     const char *exe0 = _dyld_get_image_name(0);
     NSString *bundlePath = exe0 ? [@(exe0) stringByDeletingLastPathComponent] : nil;
     if (!bundlePath) bundlePath = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@""];
-    return [bundlePath stringByAppendingPathComponent:@"Frameworks/SBHTools.framework/SBHTools"];
+    return [bundlePath stringByAppendingPathComponent:@"Frameworks/KGTools.framework/KGTools"];
 }
 
 // ------------------------------------------------------------------------------------------
@@ -2432,7 +2432,7 @@ static const char *ebToolBase(const char *p) {
 
 static const char *ebToolMap(const char *path, char *buf, size_t n) {
     if (!path) return path;
-    return SBHBindfsMapPath(path, buf, n, 1);
+    return KGBindfsMapPath(path, buf, n, 1);
 }
 
 static int ebMkdirChain(const char *mp) {
@@ -3001,7 +3001,7 @@ static int ebToolMain(int argc, char **argv, char **envp) {
     return 127;
 }
 
-static void SBHExecBridgeRegisterBuiltinTools(void) {
+static void KGExecBridgeRegisterBuiltinTools(void) {
     const char *names[] = {
         "mkdir", "rmdir", "rm", "chmod", "chown", "chgrp", "ln", "cp", "mv",
         "touch", "install", "cat", "readlink", "true", "false", "sleep",
@@ -3012,22 +3012,22 @@ static void SBHExecBridgeRegisterBuiltinTools(void) {
         for (int j = 0; j < 4; j++) {
             char p[256];
             snprintf(p, sizeof(p), "%s%s", dirs[j], names[i]);
-            SBHExecBridgeRegister(p, (void *)ebToolMain);
+            KGExecBridgeRegister(p, (void *)ebToolMain);
         }
     }
     EBLOG(@"registered builtin tools (mkdir/rm/chmod/chown/cp/mv/ln/install/...)");
 }
 
-static void SBHExecBridgeLoadBundledTools(void) {
-    NSString *fw = SBHToolsFrameworkPath();
+static void KGExecBridgeLoadBundledTools(void) {
+    NSString *fw = KGToolsFrameworkPath();
     void *h = dlopen(fw.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL);
     if (!h) { EBLOG(@"tools dlopen missing err=%s", dlerror() ?: "-"); return; }
     // Source for the per-guest fresh copies (isolated spawn path).
     g_toolsPath = fw;
     // The guest dylib lazy-binds its libc calls; redo the bindfs C rebinds now that
     // it is loaded so stat/fopen/open/mkdir inside guests map to the bindfs too.
-    extern void SBHBindfsRebindCGuests(void);
-    SBHBindfsRebindCGuests();
+    extern void KGBindfsRebindCGuests(void);
+    KGBindfsRebindCGuests();
     void (*selfTest)(void) = (void (*)(void))dlsym(h, "sbh_shims_selftest");
     if (selfTest) selfTest();
     // The in-process guests read the PROCESS environ (their envp only reaches the
@@ -3042,9 +3042,9 @@ static void SBHExecBridgeLoadBundledTools(void) {
     // KAGURA_MINISH=0 falls back to dash (single-command scripts still work via its exec opt).
     void *shEntry = (minishFn && KGRGetenv("KAGURA_MINISH") == NULL) ? minishFn : (sh ?: (void *)minishFn);
     if (shEntry) {
-        SBHExecBridgeRegister("/bin/sh", shEntry);
-        SBHExecBridgeRegister("/var/jb/bin/sh", shEntry);
-        SBHExecBridgeRegister("/var/jb/usr/bin/dash", dash ?: shEntry);
+        KGExecBridgeRegister("/bin/sh", shEntry);
+        KGExecBridgeRegister("/var/jb/bin/sh", shEntry);
+        KGExecBridgeRegister("/var/jb/usr/bin/dash", dash ?: shEntry);
         EBLOG(@"tools loaded: sh=%p dash=%p minish=%p entry=/bin/sh->%p", sh, dash, minishFn, shEntry);
     }
     // NewTerm (and other terminals) spawn /var/jb/usr/bin/login first and zsh in other
@@ -3053,9 +3053,9 @@ static void SBHExecBridgeLoadBundledTools(void) {
     if (shEntry) {
         g_loginShellTarget = shEntry;
         g_zshShellTarget = dash ?: shEntry;
-        SBHExecBridgeRegister("/var/jb/usr/bin/login", (void *)ebLoginShellEntry);
-        SBHExecBridgeRegister("/var/jb/usr/bin/zsh", (void *)ebZshShellEntry);
-        SBHExecBridgeRegister("/var/jb/bin/zsh", (void *)ebZshShellEntry);
+        KGExecBridgeRegister("/var/jb/usr/bin/login", (void *)ebLoginShellEntry);
+        KGExecBridgeRegister("/var/jb/usr/bin/zsh", (void *)ebZshShellEntry);
+        KGExecBridgeRegister("/var/jb/bin/zsh", (void *)ebZshShellEntry);
         EBLOG(@"registered login/zsh aliases (login->normalized %p zsh->normalized %p)",
               g_loginShellTarget, g_zshShellTarget);
     }
@@ -3068,40 +3068,40 @@ static void SBHExecBridgeLoadBundledTools(void) {
     void *mDpkgSplit  = dlsym(h, "dpkg_split_main");
     if (!mDpkg) EBLOG(@"dpkg dlsym err=%s fw=%@", de ?: "-", fw);
     if (mDpkg) {
-        SBHExecBridgeRegister("/bin/dpkg", mDpkg);
-        SBHExecBridgeRegister("/usr/bin/dpkg", mDpkg);
-        SBHExecBridgeRegister("/var/jb/usr/bin/dpkg", mDpkg);
-        SBHExecBridgeRegisterIsolated("/bin/dpkg", "dpkg_main");
-        SBHExecBridgeRegisterIsolated("/usr/bin/dpkg", "dpkg_main");
-        SBHExecBridgeRegisterIsolated("/var/jb/usr/bin/dpkg", "dpkg_main");
+        KGExecBridgeRegister("/bin/dpkg", mDpkg);
+        KGExecBridgeRegister("/usr/bin/dpkg", mDpkg);
+        KGExecBridgeRegister("/var/jb/usr/bin/dpkg", mDpkg);
+        KGExecBridgeRegisterIsolated("/bin/dpkg", "dpkg_main");
+        KGExecBridgeRegisterIsolated("/usr/bin/dpkg", "dpkg_main");
+        KGExecBridgeRegisterIsolated("/var/jb/usr/bin/dpkg", "dpkg_main");
     } else {
         mDpkg = NULL;
     }
     if (mDpkgDeb) {
-        SBHExecBridgeRegister("/usr/bin/dpkg-deb", mDpkgDeb);
-        SBHExecBridgeRegister("/var/jb/usr/bin/dpkg-deb", mDpkgDeb);
-        SBHExecBridgeRegisterIsolated("/usr/bin/dpkg-deb", "dpkg_deb_main");
-        SBHExecBridgeRegisterIsolated("/var/jb/usr/bin/dpkg-deb", "dpkg_deb_main");
+        KGExecBridgeRegister("/usr/bin/dpkg-deb", mDpkgDeb);
+        KGExecBridgeRegister("/var/jb/usr/bin/dpkg-deb", mDpkgDeb);
+        KGExecBridgeRegisterIsolated("/usr/bin/dpkg-deb", "dpkg_deb_main");
+        KGExecBridgeRegisterIsolated("/var/jb/usr/bin/dpkg-deb", "dpkg_deb_main");
     }
     if (mDpkgQuery) {
-        SBHExecBridgeRegister("/usr/bin/dpkg-query", mDpkgQuery);
-        SBHExecBridgeRegister("/var/jb/usr/bin/dpkg-query", mDpkgQuery);
-        SBHExecBridgeRegisterIsolated("/usr/bin/dpkg-query", "dpkg_query_main");
-        SBHExecBridgeRegisterIsolated("/var/jb/usr/bin/dpkg-query", "dpkg_query_main");
+        KGExecBridgeRegister("/usr/bin/dpkg-query", mDpkgQuery);
+        KGExecBridgeRegister("/var/jb/usr/bin/dpkg-query", mDpkgQuery);
+        KGExecBridgeRegisterIsolated("/usr/bin/dpkg-query", "dpkg_query_main");
+        KGExecBridgeRegisterIsolated("/var/jb/usr/bin/dpkg-query", "dpkg_query_main");
     }
     if (mDpkgTrig) {
-        SBHExecBridgeRegister("/usr/bin/dpkg-trigger", mDpkgTrig);
-        SBHExecBridgeRegister("/var/jb/usr/bin/dpkg-trigger", mDpkgTrig);
-        SBHExecBridgeRegisterIsolated("/usr/bin/dpkg-trigger", "dpkg_trigger_main");
-        SBHExecBridgeRegisterIsolated("/var/jb/usr/bin/dpkg-trigger", "dpkg_trigger_main");
+        KGExecBridgeRegister("/usr/bin/dpkg-trigger", mDpkgTrig);
+        KGExecBridgeRegister("/var/jb/usr/bin/dpkg-trigger", mDpkgTrig);
+        KGExecBridgeRegisterIsolated("/usr/bin/dpkg-trigger", "dpkg_trigger_main");
+        KGExecBridgeRegisterIsolated("/var/jb/usr/bin/dpkg-trigger", "dpkg_trigger_main");
     }
     if (mDpkgSplit) {
-        SBHExecBridgeRegister("/bin/dpkg-split", mDpkgSplit);
-        SBHExecBridgeRegister("/usr/bin/dpkg-split", mDpkgSplit);
-        SBHExecBridgeRegister("/var/jb/usr/bin/dpkg-split", mDpkgSplit);
-        SBHExecBridgeRegisterIsolated("/bin/dpkg-split", "dpkg_split_main");
-        SBHExecBridgeRegisterIsolated("/usr/bin/dpkg-split", "dpkg_split_main");
-        SBHExecBridgeRegisterIsolated("/var/jb/usr/bin/dpkg-split", "dpkg_split_main");
+        KGExecBridgeRegister("/bin/dpkg-split", mDpkgSplit);
+        KGExecBridgeRegister("/usr/bin/dpkg-split", mDpkgSplit);
+        KGExecBridgeRegister("/var/jb/usr/bin/dpkg-split", mDpkgSplit);
+        KGExecBridgeRegisterIsolated("/bin/dpkg-split", "dpkg_split_main");
+        KGExecBridgeRegisterIsolated("/usr/bin/dpkg-split", "dpkg_split_main");
+        KGExecBridgeRegisterIsolated("/var/jb/usr/bin/dpkg-split", "dpkg_split_main");
     }
     EBLOG(@"dpkg registered: dpkg=%p deb=%p query=%p trig=%p split=%p", mDpkg, mDpkgDeb, mDpkgQuery, mDpkgTrig, mDpkgSplit);
     // busybox (vendored 1.36.1, main→busybox_main): register the applet multi-call binary
@@ -3112,10 +3112,10 @@ static void SBHExecBridgeLoadBundledTools(void) {
         if (!bh) { EBLOG(@"busybox dlopen err=%s", dlerror() ?: "-"); }
         void *mBusy = (void *)dlsym(bh ?: h, "busy_entry");
         if (mBusy) {
-            SBHExecBridgeRegister("/bin/busybox", mBusy);
-            SBHExecBridgeRegister("/usr/bin/busybox", mBusy);
-            SBHExecBridgeRegister("/var/jb/bin/busybox", mBusy);
-            SBHExecBridgeRegister("/var/jb/usr/bin/busybox", mBusy);
+            KGExecBridgeRegister("/bin/busybox", mBusy);
+            KGExecBridgeRegister("/usr/bin/busybox", mBusy);
+            KGExecBridgeRegister("/var/jb/bin/busybox", mBusy);
+            KGExecBridgeRegister("/var/jb/usr/bin/busybox", mBusy);
             EBLOG(@"busybox registered: %p", mBusy);
             // Common child helpers dpkg spawns by bare name (tar unpack chain,
             // gzip decompress). Same multi-call binary dispatches on argv[0].
@@ -3124,7 +3124,7 @@ static void SBHExecBridgeLoadBundledTools(void) {
                 const char *dirs[] = { "/var/jb/usr/bin/", "/var/jb/bin/", "/usr/bin/", "/bin/" };
                 for (int j = 0; j < 4; j++) {
                     char p[256]; snprintf(p, sizeof(p), "%s%s", dirs[j], appletNames[i]);
-                    SBHExecBridgeRegister(p, mBusy);
+                    KGExecBridgeRegister(p, mBusy);
                 }
             }
         }
@@ -3132,32 +3132,32 @@ static void SBHExecBridgeLoadBundledTools(void) {
     // The busybox dylib was dlopen'ed after the first bindfs C rebind; re-apply so its
     // open/stat/opendir/... GOT slots map /var/jb like the shell's do.
     {
-        extern void SBHBindfsRebindCNow(void);
-        SBHBindfsRebindCNow();
+        extern void KGBindfsRebindCNow(void);
+        KGBindfsRebindCNow();
         EBLOG(@"bindfs rebinds re-applied after busybox");
     }
     // The sandbox denies process-fork, so the real /var/jb/usr/bin tools can never run, and the
     // vendored busybox lacks rm/cp/mv/ln/cat/ls. Sileo's setup spawns mkdir/chown/chmod/rm, so
     // register native in-process replacements last (they must win over any applet alias).
-    SBHExecBridgeRegisterBuiltinTools();
+    KGExecBridgeRegisterBuiltinTools();
 }
 
-int SBHExecBridgeActiveCount(void) {
+int KGExecBridgeActiveCount(void) {
     return atomic_load_explicit(&g_activeProcCount, memory_order_relaxed);
 }
 
-void SBHExecBridgeCurrentStdio(int *inFd, int *outFd, int *errFd) {
+void KGExecBridgeCurrentStdio(int *inFd, int *outFd, int *errFd) {
     if (inFd) *inFd = tlsStdio[0];
     if (outFd) *outFd = tlsStdio[1];
     if (errFd) *errFd = tlsStdio[2];
 }
 
-int SBHExecBridgePTYActive(void) {
+int KGExecBridgePTYActive(void) {
     return atomic_load_explicit(&g_fakePtyMaster, memory_order_relaxed) >= 0;
 }
 
 // Test hook: write bytes into the fake PTY master (simulates NewTerm's keyboard write).
-int SBHExecBridgeRawPtyWrite(const char *bytes) {
+int KGExecBridgeRawPtyWrite(const char *bytes) {
     int master = atomic_load_explicit(&g_fakePtyMaster, memory_order_relaxed);
     if (master < 0 || !bytes) return -1;
     ssize_t n = write(master, bytes, strlen(bytes));
@@ -3165,8 +3165,8 @@ int SBHExecBridgeRawPtyWrite(const char *bytes) {
     return (int)n;
 }
 
-int SBHExecBridgeRunSync(const char *path, char *const argv[], char *const envp[]) {
-    SBHExecBridgeStart();
+int KGExecBridgeRunSync(const char *path, char *const argv[], char *const envp[]) {
+    KGExecBridgeStart();
     NSString *key = [NSString stringWithUTF8String:path ?: ""];
     NSValue *fn = [g_registered objectForKey:key];
     if (!fn) { errno = ENOENT; return -1; }

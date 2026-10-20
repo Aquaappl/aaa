@@ -2,18 +2,18 @@
 # Post-build: place the isolated-guest epoch dylibs into the app bundle and
 # re-sign the app so the epoch files are covered by CodeResources.
 # dlopen from the app data container is denied by the sandbox, so per-guest
-# copies must live inside the bundle; see SBHExecBridge.m isolated branch.
+# copies must live inside the bundle; see KGExecBridge.m isolated branch.
 set -e
 APP="${1:-$(cd "$(dirname "$0")/.." && pwd)/DerivedData/Build/Products/Debug-iphoneos/KAGURA.app}"
 IDENT="${2:-${CODESIGN_IDENTITY:-Apple Development}}"
 N=6
 FW="$APP/Frameworks"
-SRC="$FW/SBHTools.framework/SBHTools"
-[ -f "$SRC" ] || { echo "SBHTools missing"; exit 1; }
+SRC="$FW/KGTools.framework/KGTools"
+[ -f "$SRC" ] || { echo "KGTools missing"; exit 1; }
 
 for i in $(seq 1 $N); do
-    cp -f "$SRC" "$FW/SBHToolsEpoch$i.dylib"
-    codesign -f -s "$IDENT" "$FW/SBHToolsEpoch$i.dylib" >/dev/null 2>&1
+    cp -f "$SRC" "$FW/KGToolsEpoch$i.dylib"
+    codesign -f -s "$IDENT" "$FW/KGToolsEpoch$i.dylib" >/dev/null 2>&1
 done
 echo "epochs placed ($N)"
 

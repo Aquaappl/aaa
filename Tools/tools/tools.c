@@ -1,8 +1,8 @@
 //
 //  tools.c
-//  SBHost
+//  KAGURA
 //
-//  Exported entry points for the converted Unix tool dylib (SBHTools.framework). Each tool
+//  Exported entry points for the converted Unix tool dylib (KGTools.framework). Each tool
 //  keeps its original main() renamed to <tool>_main; the ExecBridge registers these under
 //  their logical bootstrap paths (/var/jb/usr/bin/dpkg, /bin/sh, ...).
 //
@@ -18,10 +18,10 @@
 
 /* In-process bridge API from the host binary (hostapp links Contacts
  * the bridge; these resolve at dlopen time against the app's exports). */
-extern int SBHExecBridgePosixSpawn(pid_t *pid, const char *path,
+extern int KGExecBridgePosixSpawn(pid_t *pid, const char *path,
                                    const void *file_actions, const void *attr,
                                    char *const argv[], char *const envp[]);
-extern int SBHExecBridgeWaitPid(pid_t pid, int *status, int options);
+extern int KGExecBridgeWaitPid(pid_t pid, int *status, int options);
 
 /* dash (Procursus's /bin/sh; sources vendored from dash-0.5.12) */
 extern int dash_main(int argc, char **argv);
@@ -58,10 +58,10 @@ int sbh_system(const char *command) {
     posix_spawn_file_actions_t fa;
     posix_spawn_file_actions_init(&fa);
     pid_t pid = -1;
-    int r = SBHExecBridgePosixSpawn(&pid, "/var/jb/bin/sh", &fa, NULL, cargv, NULL);
+    int r = KGExecBridgePosixSpawn(&pid, "/var/jb/bin/sh", &fa, NULL, cargv, NULL);
     posix_spawn_file_actions_destroy(&fa);
     if (r != 0) return -1;
     int st = 0;
-    SBHExecBridgeWaitPid(pid, &st, 0);
+    KGExecBridgeWaitPid(pid, &st, 0);
     return st;
 }

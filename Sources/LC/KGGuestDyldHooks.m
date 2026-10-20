@@ -1,13 +1,13 @@
 //
-//  SBGuestDyldHooks.m
-//  SBHost
+//  KGGuestDyldHooks.m
+//  KAGURA
 //
 //  Guest-side dyld hooks needed to run a legacy guest app (e.g. Sileo, built with the iOS 16.4 SDK)
-//  inside the SBHost process (built with the iOS 27 SDK).
+//  inside the KAGURA process (built with the iOS 27 SDK).
 //
 //  Why this is needed: UIKit kills the process when a scene is created if the *main executable* was
 //  built with a recent SDK but the app does not adopt the UIScene lifecycle. The process main
-//  executable is always SBHost, so after the guest's main-bundle swap UIKit sees "SDK 27 app without
+//  executable is always KAGURA, so after the guest's main-bundle swap UIKit sees "SDK 27 app without
 //  a UIApplicationSceneManifest" and traps:
 //      "CLIENT OF UIKIT REQUIRES UPDATE: `UIScene` life cycle is now required when building with the
 //       latest SDKs. Apps that don't adopt will fail to launch."
@@ -46,23 +46,23 @@
 typedef struct {
     uint32_t platform;
     uint32_t version;
-} SBHDyldBuildVersion;
+} KGDyldBuildVersion;
 
 // dyld_priv.h is not shipped in the SDK; declare what we need (the struct is passed in one register).
-extern bool dyld_program_sdk_at_least(SBHDyldBuildVersion version);
+extern bool dyld_program_sdk_at_least(KGDyldBuildVersion version);
 extern uint32_t dyld_get_program_sdk_version(void);
 
-#define SBH_DYLD_PLATFORM_IOS      2
-#define SBH_DYLD_PLATFORM_ANY      0xffffffff
+#define KG_DYLD_PLATFORM_IOS      2
+#define KG_DYLD_PLATFORM_ANY      0xffffffff
 
 static uint32_t guestAppSDKVersion = 0;
 static uint32_t guestAppSDKVersionSet = 0;
-static bool (*orig_dyld_program_sdk_at_least)(void *dyldApiInstancePtr, SBHDyldBuildVersion version);
+static bool (*orig_dyld_program_sdk_at_least)(void *dyldApiInstancePtr, KGDyldBuildVersion version);
 static uint32_t (*orig_dyld_get_program_sdk_version)(void *dyldApiInstancePtr);
 
 #pragma mark - Logging
 
-void SBHGuestLogf(const char *format, ...) {
+void KGGuestLogf(const char *format, ...) {
     char message[900];
     va_list args;
     va_start(args, format);
@@ -76,18 +76,18 @@ void SBHGuestLogf(const char *format, ...) {
     }
 
     char line[1024];
-    int len = snprintf(line, sizeof(line), "[SBHGuest] %.*s\n", n, message);
+    int len = snprintf(line, sizeof(line), "[KGGuest] %.*s\n", n, message);
     if (len <= 0) {
         return;
     }
     // A virtual child temporarily redirects process-wide stdio to its PTY. Keep host/guest
     // diagnostics in unified log and kagura.log, not in the terminal's byte stream.
-    int (*ptyActive)(void) = (int (*)(void))dlsym(RTLD_DEFAULT, "SBHExecBridgePTYActive");
+    int (*ptyActive)(void) = (int (*)(void))dlsym(RTLD_DEFAULT, "KGExecBridgePTYActive");
     if (!ptyActive || ptyActive() == 0)
         write(STDERR_FILENO, line, (size_t)len);
     // Also surface via the unified log with public visibility so the diagnostics are readable from
     // idevicesyslog (NSLog would redact the dynamic string as <private>).
-    os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT, "[SBHGuest] %{public}s", message);
+    os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT, "[KGGuest] %{public}s", message);
 
     const char *tmpDir = getenv("TMPDIR");
     if (!tmpDir) {
@@ -105,9 +105,9 @@ void SBHGuestLogf(const char *format, ...) {
 #pragma mark - SDK version spoofing
 
 // The guest apps we run (Sileo, ...) were built with an older SDK. Report that version instead of
-// SBHost's so UIKit takes the legacy (non-UIScene) code paths they expect.
-static bool hook_dyld_program_sdk_at_least(void *dyldApiInstancePtr, SBHDyldBuildVersion version) {
-    if (version.platform == SBH_DYLD_PLATFORM_ANY) {
+// KAGURA's so UIKit takes the legacy (non-UIScene) code paths they expect.
+static bool hook_dyld_program_sdk_at_least(void *dyldApiInstancePtr, KGDyldBuildVersion version) {
+    if (version.platform == KG_DYLD_PLATFORM_ANY) {
         // "any platform" callers pass a version set (bitmask) instead of a linear version.
         return guestAppSDKVersionSet != 0 && version.version <= guestAppSDKVersionSet;
     }
@@ -126,7 +126,7 @@ static uint32_t hook_dyld_get_program_sdk_version(void *dyldApiInstancePtr) {
 static uint32_t *findDyldVersionMap(void) {
     void *dyldBase = getDyldBase();
     if (!dyldBase) {
-        SBHGuestLogf("sdk-spoof: dyld base not found");
+        KGGuestLogf("sdk-spoof: dyld base not found");
         return NULL;
     }
 
@@ -149,7 +149,7 @@ static uint32_t *findDyldVersionMap(void) {
             return (uint32_t *)((char *)dyldBase + offset);
         }
         if (parseError) {
-            SBHGuestLogf("sdk-spoof: dyld parse failed: %s", parseError.UTF8String);
+            KGGuestLogf("sdk-spoof: dyld parse failed: %s", parseError.UTF8String);
         }
     }
     return NULL;
@@ -162,7 +162,7 @@ static bool initGuestSDKVersionSet(void) {
     }
     // The map starts with the 5.0.0 entry: { versionSet, ?, iOS version }.
     if (versionMap[0] != 0x07db0901 || versionMap[2] != 0x00050000) {
-        SBHGuestLogf("sdk-spoof: sVersionMap layout unexpected (%#x, %#x)", versionMap[0], versionMap[2]);
+        KGGuestLogf("sdk-spoof: sVersionMap layout unexpected (%#x, %#x)", versionMap[0], versionMap[2]);
         return false;
     }
 
@@ -175,7 +175,7 @@ static bool initGuestSDKVersionSet(void) {
         }
     }
     if (!stride) {
-        SBHGuestLogf("sdk-spoof: sVersionMap stride not found");
+        KGGuestLogf("sdk-spoof: sVersionMap stride not found");
         return false;
     }
 
@@ -196,7 +196,7 @@ static bool initGuestSDKVersionSet(void) {
         }
     }
     guestAppSDKVersionSet = candidateVersionSet;
-    SBHGuestLogf("sdk-spoof: sVersionMap=%p stride=%u versionSet=%#x", versionMap, stride, guestAppSDKVersionSet);
+    KGGuestLogf("sdk-spoof: sVersionMap=%p stride=%u versionSet=%#x", versionMap, stride, guestAppSDKVersionSet);
     return guestAppSDKVersionSet != 0;
 }
 
@@ -213,7 +213,7 @@ static bool initGuestSDKVersionSet(void) {
 bool performHookDyldApi(const char *functionName, uint32_t adrpOffset, void **origFunction, void *hookFunction) {
     uint32_t *baseAddr = (uint32_t *)dlsym(RTLD_DEFAULT, functionName);
     if (!baseAddr) {
-        SBHGuestLogf("sdk-spoof: dlsym(%s) failed", functionName);
+        KGGuestLogf("sdk-spoof: dlsym(%s) failed", functionName);
         return false;
     }
 
@@ -234,13 +234,13 @@ bool performHookDyldApi(const char *functionName, uint32_t adrpOffset, void **or
         break;
     }
     if (!adrpInstPtr) {
-        SBHGuestLogf("sdk-spoof: gAPIs pattern not found in %s", functionName);
+        KGGuestLogf("sdk-spoof: gAPIs pattern not found in %s", functionName);
         return false;
     }
 
     void *gdyldPtr = (void *)aarch64_emulate_adrp_ldr(*adrpInstPtr, *(adrpInstPtr + 1), (uint64_t)adrpInstPtr);
     if (!gdyldPtr || !*(void **)gdyldPtr) {
-        SBHGuestLogf("sdk-spoof: gAPIs value not found in %s", functionName);
+        KGGuestLogf("sdk-spoof: gAPIs value not found in %s", functionName);
         return false;
     }
     void *vtablePtr = **(void ***)gdyldPtr;
@@ -259,7 +259,7 @@ bool performHookDyldApi(const char *functionName, uint32_t adrpOffset, void **or
         // plain arm64: ldr w16, [x16, #imm]
         uint32_t *ldrInstPtr2 = adrpInstPtr + 3;
         if ((*ldrInstPtr2 & 0xBFC00000) != 0xB9400000) {
-            SBHGuestLogf("sdk-spoof: vtable slot pattern not found in %s", functionName);
+            KGGuestLogf("sdk-spoof: vtable slot pattern not found in %s", functionName);
             return false;
         }
         uint32_t size2 = (*ldrInstPtr2 & 0xC0000000) >> 30;
@@ -280,14 +280,14 @@ bool performHookDyldApi(const char *functionName, uint32_t adrpOffset, void **or
         os_thread_self_restrict_tpro_to_ro();
     }
 
-    SBHGuestLogf("sdk-spoof: hooked %s slot=%p orig=%p", functionName, vtableFunctionPtr, origFunction ? *origFunction : NULL);
+    KGGuestLogf("sdk-spoof: hooked %s slot=%p orig=%p", functionName, vtableFunctionPtr, origFunction ? *origFunction : NULL);
     return true;
 }
 
 #pragma mark - Guest executable SDK version
 
 // Reads the SDK version a Mach-O was built against (LC_BUILD_VERSION.sdk / LC_VERSION_MIN_IPHONEOS.sdk).
-uint32_t SBHGuestAppSDKVersionAtPath(const char *path) {
+uint32_t KGGuestAppSDKVersionAtPath(const char *path) {
     if (!path) {
         return 0;
     }
@@ -335,18 +335,18 @@ void DyldHooksInit(bool hideLiveContainer, bool hookDlopen, uint32_t spoofSDKVer
     }
     guestAppSDKVersion = spoofSDKVersion;
     if (!initGuestSDKVersionSet()) {
-        SBHGuestLogf("sdk-spoof: version set unavailable, 'any platform' queries report the spoofed version");
+        KGGuestLogf("sdk-spoof: version set unavailable, 'any platform' queries report the spoofed version");
         guestAppSDKVersionSet = guestAppSDKVersion;
     }
 
     bool hookedProgramSDK = performHookDyldApi("dyld_program_sdk_at_least", 1, (void **)&orig_dyld_program_sdk_at_least, (void *)hook_dyld_program_sdk_at_least);
     bool hookedSDKVersion = performHookDyldApi("dyld_get_program_sdk_version", 0, (void **)&orig_dyld_get_program_sdk_version, (void *)hook_dyld_get_program_sdk_version);
-    SBHGuestLogf("sdk-spoof: spoof=%#x program_sdk_at_least=%d get_program_sdk_version=%d", spoofSDKVersion, hookedProgramSDK, hookedSDKVersion);
+    KGGuestLogf("sdk-spoof: spoof=%#x program_sdk_at_least=%d get_program_sdk_version=%d", spoofSDKVersion, hookedProgramSDK, hookedSDKVersion);
 
     if (hookedProgramSDK) {
         // Probe through the same libSystem stubs UIKit uses, to prove the patch is live.
-        bool atLeast27 = dyld_program_sdk_at_least((SBHDyldBuildVersion){SBH_DYLD_PLATFORM_IOS, 0x1B0000});
-        bool atLeast15 = dyld_program_sdk_at_least((SBHDyldBuildVersion){SBH_DYLD_PLATFORM_IOS, 0x0F0000});
-        SBHGuestLogf("sdk-spoof: probe >=27.0=%d >=15.0=%d", atLeast27, atLeast15);
+        bool atLeast27 = dyld_program_sdk_at_least((KGDyldBuildVersion){KG_DYLD_PLATFORM_IOS, 0x1B0000});
+        bool atLeast15 = dyld_program_sdk_at_least((KGDyldBuildVersion){KG_DYLD_PLATFORM_IOS, 0x0F0000});
+        KGGuestLogf("sdk-spoof: probe >=27.0=%d >=15.0=%d", atLeast27, atLeast15);
     }
 }

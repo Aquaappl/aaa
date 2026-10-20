@@ -1,5 +1,5 @@
 #!/bin/bash
-# Apply the SBHost patches to an upstream Sileo checkout.
+# Apply the KAGURA patches to an upstream Sileo checkout.
 #
 # The patched tree is the build input for Tools/sileo/package-sileo.sh. It deliberately lives
 # outside /tmp: the OS clears /tmp, and losing the tree means losing every patch with it, which is
@@ -237,7 +237,7 @@ path = os.path.join(src, 'Sileo/Backend/Repo Manager/RepoManager.swift')
 text = open(path).read()
 if 'func SileoRefreshDiag' not in text:
     text += '''
-// SBHost diagnostic hook: the guest runs headless under the host, so the refresh state that would
+// KAGURA diagnostic hook: the guest runs headless under the host, so the refresh state that would
 // otherwise only be visible in the refresh UI is written where it can be read back
 // (Documents/sileo-refresh.log). Temporary; drop it once the payload is trusted.
 func SileoRefreshDiag(_ message: String) {

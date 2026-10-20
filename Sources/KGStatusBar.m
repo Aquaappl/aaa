@@ -1,6 +1,6 @@
 //
-//  SBHStatusBar.m
-//  SBHost
+//  KGStatusBar.m
+//  KAGURA
 //
 //  Replica status bar for the SpringBoard home: time (left), cellular bars, Wi-Fi and battery
 //  (right), all fed from real device state:
@@ -8,26 +8,26 @@
 //    - battery : UIDevice battery monitoring (level, charging state)
 //    - network : getifaddrs() interface list (Wi-Fi / cellular in use)
 //
-//  The system status bar is hidden on the home window by SBHStatusBarHostVC.
+//  The system status bar is hidden on the home window by KGStatusBarHostVC.
 //
 
-#import "SBHStatusBar.h"
+#import "KGStatusBar.h"
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <os/log.h>
 
-static void SBHStatusLog(NSString *format, ...) {
+static void KGStatusLog(NSString *format, ...) {
     va_list args;
     va_start(args, format);
     NSString *message = [[NSString alloc] initWithFormat:format arguments:args];
     va_end(args);
-    os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT, "[SBHStatus] %{public}@", message);
+    os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT, "[KGStatus] %{public}@", message);
 }
 
 // ---------------------------------------------------------------------------------------------
 // Host view controller: no system status bar (the replica draws it)
 // ---------------------------------------------------------------------------------------------
-@implementation SBHStatusBarHostVC
+@implementation KGStatusBarHostVC
 - (BOOL)prefersStatusBarHidden { return YES; }
 - (UIStatusBarStyle)preferredStatusBarStyle { return UIStatusBarStyleLightContent; }
 - (BOOL)prefersHomeIndicatorAutoHidden { return NO; }
@@ -36,14 +36,14 @@ static void SBHStatusLog(NSString *format, ...) {
 // ---------------------------------------------------------------------------------------------
 // Drawn pieces
 // ---------------------------------------------------------------------------------------------
-@interface SBHBatteryView : UIView
+@interface KGBatteryView : UIView
 @property (nonatomic, assign) CGFloat level;                        // 0..1
 @property (nonatomic, assign) UIDeviceBatteryState batteryState;
 @property (nonatomic, assign) BOOL showPercent;
 @property (nonatomic, copy) NSString *percentText;
 @end
 
-@implementation SBHBatteryView
+@implementation KGBatteryView
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
     self.backgroundColor = [UIColor clearColor];
@@ -133,12 +133,12 @@ static void SBHStatusLog(NSString *format, ...) {
 @end
 
 // ---------------------------------------------------------------------------------------------
-@interface SBHSignalView : UIView
+@interface KGSignalView : UIView
 @property (nonatomic, assign) NSInteger bars;   // 1..4
 @property (nonatomic, assign) BOOL active;
 @end
 
-@implementation SBHSignalView
+@implementation KGSignalView
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
     self.backgroundColor = [UIColor clearColor];
@@ -164,11 +164,11 @@ static void SBHStatusLog(NSString *format, ...) {
 @end
 
 // ---------------------------------------------------------------------------------------------
-@interface SBHWiFiView : UIView
+@interface KGWiFiView : UIView
 @property (nonatomic, assign) BOOL active;
 @end
 
-@implementation SBHWiFiView
+@implementation KGWiFiView
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
     self.backgroundColor = [UIColor clearColor];
@@ -201,29 +201,29 @@ static void SBHStatusLog(NSString *format, ...) {
 // ---------------------------------------------------------------------------------------------
 // The bar
 // ---------------------------------------------------------------------------------------------
-@interface SBHReplicaStatusBar ()
+@interface KGReplicaStatusBar ()
 @property (nonatomic, strong) UILabel *timeLabel;
-@property (nonatomic, strong) SBHSignalView *signal;
-@property (nonatomic, strong) SBHWiFiView *wifi;
-@property (nonatomic, strong) SBHBatteryView *battery;
+@property (nonatomic, strong) KGSignalView *signal;
+@property (nonatomic, strong) KGWiFiView *wifi;
+@property (nonatomic, strong) KGBatteryView *battery;
 @property (nonatomic, strong) NSDateFormatter *timeFormatter;
 @property (nonatomic, strong) NSTimer *timer;
 @property (nonatomic, assign) BOOL onWiFi;
 @property (nonatomic, assign) BOOL onCellular;
 @end
 
-@implementation SBHReplicaStatusBar
+@implementation KGReplicaStatusBar
 
 + (instancetype)installInView:(UIView *)hostView {
     if (!hostView) return nil;
-    SBHReplicaStatusBar *bar = [[SBHReplicaStatusBar alloc] initWithFrame:CGRectMake(0, 0, hostView.bounds.size.width, 56)];
+    KGReplicaStatusBar *bar = [[KGReplicaStatusBar alloc] initWithFrame:CGRectMake(0, 0, hostView.bounds.size.width, 56)];
     bar.autoresizingMask = UIViewAutoresizingFlexibleWidth;
     bar.backgroundColor = [UIColor clearColor];
     bar.userInteractionEnabled = NO;      // never steal touches from the home screen
     [hostView addSubview:bar];
     [bar refresh];
     [bar startUpdates];
-    SBHStatusLog(@"installed (%.0fx%.0f) on %@", bar.bounds.size.width, bar.bounds.size.height, NSStringFromClass([hostView class]));
+    KGStatusLog(@"installed (%.0fx%.0f) on %@", bar.bounds.size.width, bar.bounds.size.height, NSStringFromClass([hostView class]));
     return bar;
 }
 
@@ -245,14 +245,14 @@ static void SBHStatusLog(NSString *format, ...) {
     _timeLabel.layer.shadowOffset = CGSizeMake(0, 1);
     [self addSubview:_timeLabel];
 
-    _signal = [[SBHSignalView alloc] initWithFrame:CGRectMake(0, 0, 17, 11)];
+    _signal = [[KGSignalView alloc] initWithFrame:CGRectMake(0, 0, 17, 11)];
     _signal.bars = 4;
     [self addSubview:_signal];
 
-    _wifi = [[SBHWiFiView alloc] initWithFrame:CGRectMake(0, 0, 17, 12)];
+    _wifi = [[KGWiFiView alloc] initWithFrame:CGRectMake(0, 0, 17, 12)];
     [self addSubview:_wifi];
 
-    _battery = [[SBHBatteryView alloc] initWithFrame:CGRectMake(0, 0, 27, 14)];
+    _battery = [[KGBatteryView alloc] initWithFrame:CGRectMake(0, 0, 27, 14)];
     _battery.showPercent = YES;
     [self addSubview:_battery];
 

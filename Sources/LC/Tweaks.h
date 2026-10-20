@@ -8,10 +8,10 @@
 void swizzle(Class class, SEL originalAction, SEL swizzledAction);
 bool performHookDyldApi(const char* functionName, uint32_t adrpOffset, void** origFunction, void* hookFunction);
 
-// Guest logging (writes to stderr and $TMPDIR/kagura.log with an [SBHGuest] prefix).
-void SBHGuestLogf(const char *format, ...) __attribute__((format(printf, 1, 2)));
+// Guest logging (writes to stderr and $TMPDIR/kagura.log with an [KGGuest] prefix).
+void KGGuestLogf(const char *format, ...) __attribute__((format(printf, 1, 2)));
 // SDK version the Mach-O at `path` was built against (0 if unknown).
-uint32_t SBHGuestAppSDKVersionAtPath(const char *path);
+uint32_t KGGuestAppSDKVersionAtPath(const char *path);
 
 void NUDGuestHooksInit(void);
 void SecItemGuestHooksInit(void);

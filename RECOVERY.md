@@ -49,7 +49,7 @@ Blocker (not resolved): **hosting the guest's scene hangs.** `_UISceneHostingCon
 - after removing `BSServiceDomains` from the host `AppInfo.plist` (i.e. not a conflict with the host claiming to be the frontboard system service).
 RBS itself works in the host (`runningboardd` handshake succeeds, guest handles resolve). The remaining suspect is the FrontBoard scene-hosting service path, which the host process cannot complete. This is a concrete environmental blocker; the guest scene is never created, so no fullscreen guest UI is shown yet and the home-overlay/resume behaviour, while implemented, is untested.
 
-Host env for the guest path: `KAGURA_SHOW=1 KAGURA_FIXBUNDLE=1 KAGURA_FAKEFS=/var/mobile/Library/SpringBoard,/Applications KAGURA_SBHOME=1 KAGURA_NATIVE_ICON_CONTROLLER=1` plus `KAGURA_GUEST_AUTOLAUNCH=1` (headless) or tap the Sileo icon. Build outside `Documents` with `-derivedDataPath` (e.g. `/private/var/folders/.../sbhost-local-build`).
+Host env for the guest path: `KAGURA_SHOW=1 KAGURA_FIXBUNDLE=1 KAGURA_FAKEFS=/var/mobile/Library/SpringBoard,/Applications KAGURA_HOME=1 KAGURA_NATIVE_ICON_CONTROLLER=1` plus `KAGURA_GUEST_AUTOLAUNCH=1` (headless) or tap the Sileo icon. Build outside `Documents` with `-derivedDataPath` (e.g. `/private/var/folders/.../sbhost-local-build`).
 
 Not done / limitations: compression libs in the payload are stubs (no package operations); the extension links the no-op `lc_stubs.m` guest hooks (not the full TweakLoader `UIKit+GuestHooks`); no packaging/deb work.
 

@@ -1,7 +1,7 @@
 #!/bin/bash
 # Build Resources/APTPayload: the bootstrap's apt-get/apt converted to in-process dylibs.
 #
-# SBHost cannot fork, so the real apt binaries are loaded into the host process instead. For that
+# KAGURA cannot fork, so the real apt binaries are loaded into the host process instead. For that
 # they must be MH_DYLIB (dlopen refuses MH_EXECUTE) with an LC_ID_DYLIB, and they must find their
 # bootstrap libraries without a real /var/jb: every image gets an "@loader_path" rpath and all
 # @rpath dependencies are copied next to them.

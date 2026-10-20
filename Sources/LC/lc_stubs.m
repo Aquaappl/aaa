@@ -23,7 +23,7 @@ void NSFMGuestHooksInit(void) {}
 void NSURLSCGuestHooksInit(void) {}
 void initDead10ccFix(void) {}
 void IDFVHookInit(NSUUID* uuid) {}
-// DyldHooksInit (SDK spoofing) and performHookDyldApi live in SBGuestDyldHooks.m.
+// DyldHooksInit (SDK spoofing) and performHookDyldApi live in KGGuestDyldHooks.m.
 
 uint32_t appMainImageIndex = 0;
 void* appExecutableHandle = 0;

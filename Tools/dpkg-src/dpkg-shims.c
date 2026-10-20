@@ -8,14 +8,14 @@
 //
 // Children are spawned ASYNC (posix_spawn semantics); the caller's subproc_reap()
 // blocks on waitpid, preserving dpkg's parent-side flow (cleanup, package loop).
-extern int  SBHExecBridgePosixSpawn(int *pid, const char *path, void *fa,
+extern int  KGExecBridgePosixSpawn(int *pid, const char *path, void *fa,
                                     void *attr, char *const argv[], char *const envp[]);
-extern void SBHExecBridgeFaInit(void *fa);
-extern void SBHExecBridgeFaAddOpen(void *fa, int fd, const char *path, int oflag, unsigned mode);
-extern void SBHExecBridgeFaAddDup2(void *fa, int newfd, int target);
-extern void SBHExecBridgeFaAddClose(void *fa, int fd);
-extern void SBHExecBridgeFaAddChdir(void *fa, const char *path);
-extern void SBHExecBridgeFaDestroy(void *fa);
+extern void KGExecBridgeFaInit(void *fa);
+extern void KGExecBridgeFaAddOpen(void *fa, int fd, const char *path, int oflag, unsigned mode);
+extern void KGExecBridgeFaAddDup2(void *fa, int newfd, int target);
+extern void KGExecBridgeFaAddClose(void *fa, int fd);
+extern void KGExecBridgeFaAddChdir(void *fa, const char *path);
+extern void KGExecBridgeFaDestroy(void *fa);
 
 #include <errno.h>
 const char *sbh_dbg_map(const char *p);
@@ -45,7 +45,7 @@ static int kg_minish_debug(void) {
 // clobbers the parent's value and dpkg later dies with
 // "archivefiles: internal error: unknown action '0'". Save the caller's value
 // when a guest starts and restore it when the guest finishes
-// (SBHExecBridge calls sbh_dpkg_cipaction_restore after the guest main).
+// (KGExecBridge calls sbh_dpkg_cipaction_restore after the guest main).
 static void *sbh_cipaction_saved;
 static int sbh_cipaction_saved_valid;
 
@@ -70,34 +70,34 @@ void sbh_dpkg_cipaction_restore(void) {
 void sbh_fa_addopen0_out1(void *vfa, void *ctx) {
     posix_spawn_file_actions_t *fa = (posix_spawn_file_actions_t *)vfa;
     char *const *paths = (char *const *)ctx;   // {stdinPath, stdoutPath}
-    if (paths && paths[0]) SBHExecBridgeFaAddOpen(fa, 0, paths[0], O_RDONLY, 0);
-    if (paths && paths[1]) SBHExecBridgeFaAddOpen(fa, 1, paths[1], O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (paths && paths[0]) KGExecBridgeFaAddOpen(fa, 0, paths[0], O_RDONLY, 0);
+    if (paths && paths[1]) KGExecBridgeFaAddOpen(fa, 1, paths[1], O_WRONLY | O_CREAT | O_TRUNC, 0644);
 }
 
 // fa builder that dup2()es the given fd onto the guest's stdout (pipe redirect)
 void sbh_fa_dup2fd1(void *vfa, void *ctx) {
-    SBHExecBridgeFaAddDup2((posix_spawn_file_actions_t *)vfa, (int)(intptr_t)ctx, 1);
+    KGExecBridgeFaAddDup2((posix_spawn_file_actions_t *)vfa, (int)(intptr_t)ctx, 1);
 }
 
 void sbh_fa_chdir(void *vfa, void *ctx) {
-    if (ctx) SBHExecBridgeFaAddChdir((posix_spawn_file_actions_t *)vfa, (const char *)ctx);
+    if (ctx) KGExecBridgeFaAddChdir((posix_spawn_file_actions_t *)vfa, (const char *)ctx);
 }
 
 pid_t sbh_dpkg_spawn(const char *path, char *const argv[], char *const envp[]) {
     if (kg_minish_debug())
-        fprintf(stderr, "SBHDBG spawn %s\n", path ?: "(null)");
+        fprintf(stderr, "KGDBG spawn %s\n", path ?: "(null)");
     posix_spawn_file_actions_t fa;
-    SBHExecBridgeFaInit(&fa);
+    KGExecBridgeFaInit(&fa);
     pid_t pid = -1;
-    int r = SBHExecBridgePosixSpawn(&pid, path, &fa, NULL, argv, envp);
+    int r = KGExecBridgePosixSpawn(&pid, path, &fa, NULL, argv, envp);
     if (kg_minish_debug())
-        fprintf(stderr, "SBHDBG spawnFA spawned r=%d pid=%d\n", r, pid);
-    SBHExecBridgeFaDestroy(&fa);
+        fprintf(stderr, "KGDBG spawnFA spawned r=%d pid=%d\n", r, pid);
+    KGExecBridgeFaDestroy(&fa);
     if (r == 0 && pid > 0) {
         // posix_spawn semantics: file actions are applied before spawn returns.
         // The in-process runner applies them asynchronously, so block here.
-        extern void SBHExecBridgeWaitProcApplied(pid_t);
-        SBHExecBridgeWaitProcApplied(pid);
+        extern void KGExecBridgeWaitProcApplied(pid_t);
+        KGExecBridgeWaitProcApplied(pid);
     }
     return r == 0 ? pid : (pid_t)-1;
 }
@@ -109,24 +109,24 @@ pid_t sbh_dpkg_spawn_fa(const char *path, char *const argv[], char *const envp[]
     int sbh_argc = 0;
     while (argv && argv[sbh_argc]) sbh_argc++;
     if (kg_minish_debug())
-        fprintf(stderr, "SBHDBG spawnFA %s a1=%s a2=%s a3=%s a4=%s\n", path ?: "(null)",
+        fprintf(stderr, "KGDBG spawnFA %s a1=%s a2=%s a3=%s a4=%s\n", path ?: "(null)",
                 argv && argv ? (sbh_argc > 1 ? argv[1] : "-") : "-",
                 sbh_argc > 2 ? argv[2] : "-",
                 sbh_argc > 3 ? argv[3] : "-",
                 sbh_argc > 4 ? argv[4] : "-");
     posix_spawn_file_actions_t fa;
-    SBHExecBridgeFaInit(&fa);
+    KGExecBridgeFaInit(&fa);
     if (build) build(&fa, ctx);
     pid_t pid = -1;
-    int r = SBHExecBridgePosixSpawn(&pid, path, &fa, NULL, argv, envp);
+    int r = KGExecBridgePosixSpawn(&pid, path, &fa, NULL, argv, envp);
     if (kg_minish_debug())
-        fprintf(stderr, "SBHDBG spawnFA spawned r=%d pid=%d\n", r, pid);
-    SBHExecBridgeFaDestroy(&fa);
+        fprintf(stderr, "KGDBG spawnFA spawned r=%d pid=%d\n", r, pid);
+    KGExecBridgeFaDestroy(&fa);
     if (r == 0 && pid > 0) {
         // posix_spawn semantics: file actions are applied before spawn returns.
         // The in-process runner applies them asynchronously, so block here.
-        extern void SBHExecBridgeWaitProcApplied(pid_t);
-        SBHExecBridgeWaitProcApplied(pid);
+        extern void KGExecBridgeWaitProcApplied(pid_t);
+        KGExecBridgeWaitProcApplied(pid);
     }
     return r == 0 ? pid : (pid_t)-1;
 }
@@ -163,7 +163,7 @@ void sbh_env_free(char **env) {
 // create defensively). Returns a static-ish buffer valid until the next call.
 // Temp file path under the admin tmp.ci directory (dpkg creates/manages that
 // directory while unpacking). Returns a buffer valid until the next call.
-extern const char *SBHBindfsMapPath(const char *path, char *buf, size_t n, int forceCreate);
+extern const char *KGBindfsMapPath(const char *path, char *buf, size_t n, int forceCreate);
 const char *sbh_dpkg_tmpfile(void) {
     static unsigned seq = 0;
     const char *adm = getenv("DPKG_ADMINDIR");
@@ -175,7 +175,7 @@ const char *sbh_dpkg_tmpfile(void) {
     snprintf(tmpdir, sizeof(tmpdir), "%s/tmp.ci", adm);
     int r2 = mkdir(tmpdir, 0755);                         // ignore errors
     if (kg_minish_debug())
-        fprintf(stderr, "SBHDBG tmpfile=%s\n", buf);
+        fprintf(stderr, "KGDBG tmpfile=%s\n", buf);
     // strdup: callers (extracthalf) hold MULTIPLE tmpfile paths across calls
     // (member + decompressed stream); a shared static buffer aliased them, so
     // the decompressor guest opened the dec path as ITS INPUT → empty gzip
@@ -187,7 +187,7 @@ const char *sbh_dpkg_tmpfile(void) {
 const char *sbh_dbg_map(const char *p) {
     static char b[4096];
     if (!p) return "(null)";
-    return SBHBindfsMapPath(p, b, sizeof(b), 1);
+    return KGBindfsMapPath(p, b, sizeof(b), 1);
 }
 
 // dpkg's PATH probe for helper programs; several are in-process guests/applets
@@ -203,7 +203,7 @@ int sbh_prog_bridgeable(const char *prog) {
     return 0;
 }
 
-// When SBHTools is dlopen'ed, its libc references that bind lazily resolve on
+// When KGTools is dlopen'ed, its libc references that bind lazily resolve on
 // FIRST USE. litehook's rebind only matches already-resolved pointers, so every
 // C-API symbol the guest code may touch must be forced to resolve (against the
 // real libc) BEFORE the bridge installs the bindfs rebinds. This constructor
@@ -229,10 +229,10 @@ __attribute__((constructor)) static void sbh_prebind_capi(void) {
 // Shadow libc (intra-image binding).
 //
 // Instead of litehook GOT patching (which does not reliably take effect for this
-// dylib), we DEFINE libc path-API functions right here. Because SBHTools uses
+// dylib), we DEFINE libc path-API functions right here. Because KGTools uses
 // two-level namespace binding, every call site inside this dylib (dpkg, minish,
 // dash, busybox) binds to these definitions, while other images are unaffected.
-// Each wrapper maps the path through the host's SBHBindfsMapPath first.
+// Each wrapper maps the path through the host's KGBindfsMapPath first.
 // ==================================================================================
 #include <stdbool.h>
 #include <stdarg.h>
@@ -247,13 +247,13 @@ static void *sh_real(const char *n) {
 }
 
 static const char *sh_map(const char *p, char *b, size_t n, int wr) {
-    return SBHBindfsMapPath(p, b, sizeof(b) < n ? n : 4096, wr);
+    return KGBindfsMapPath(p, b, sizeof(b) < n ? n : 4096, wr);
 }
 
 static int sh_dbg_tag(const char *tag, const char *p, const char *m,
                       const char *q, void *res) {
     if (!res && kg_minish_debug())
-        fprintf(stderr, "SBHDBG shfail %s %s (%s) -> %s errno=%d (%s)\n",
+        fprintf(stderr, "KGDBG shfail %s %s (%s) -> %s errno=%d (%s)\n",
                 tag, p ?: "(null)", m ?: "-", q ?: "-", errno, strerror(errno));
     return 0;
 }
@@ -336,7 +336,7 @@ int mkdir(const char *p, mode_t m) {
     errno = 0;
     int res = r(q, m);
     if (res && (errno != EEXIST || kg_minish_debug()))
-        fprintf(stderr, "SBHDBG shfail mkdir %s -> %s errno=%d (%s)\n", p, q, errno, strerror(errno));
+        fprintf(stderr, "KGDBG shfail mkdir %s -> %s errno=%d (%s)\n", p, q, errno, strerror(errno));
     return res;
 }
 
@@ -394,7 +394,7 @@ int chown(const char *p, uid_t u, gid_t g) {
 __attribute__((visibility("default")))
 int fchown(int fd, uid_t u, gid_t g) {
     if (kg_minish_debug())
-        fprintf(stderr, "SBHDBG fchown invoked fd=%d uid=%d\n", fd, (int)u);
+        fprintf(stderr, "KGDBG fchown invoked fd=%d uid=%d\n", fd, (int)u);
     return 0;
 }
 __attribute__((visibility("default")))
@@ -456,7 +456,7 @@ char *realpath(const char *p, char *out) {
     return r ? r(sh_map(p, b, sizeof(b), 0), out) : NULL;
 }
 
-// Called by the bridge right after SBHTools is dlopen'ed + rebinds applied.
+// Called by the bridge right after KGTools is dlopen'ed + rebinds applied.
 // Writes a marker into the fake tree ONLY IF the guest-local hooks work, so the
 // container tells us on the next pull whether the shadow binding took.
 __attribute__((visibility("default")))

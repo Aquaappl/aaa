@@ -1,8 +1,8 @@
 //
 //  LCGuestUI.m
-//  SBHost
+//  KAGURA
 //
-//  SBHost Phase 3: run a guest app's UI *inside the host process*.
+//  KAGURA Phase 3: run a guest app's UI *inside the host process*.
 //
 //  LCBootstrap already knows how to load a guest bundle (dlopen + main-bundle swap + SDK spoof).
 //  Instead of jumping into the guest's UIApplicationMain (which would replace the whole app UI and
@@ -26,14 +26,14 @@
 #import <objc/message.h>
 #import "Tweaks.h"
 #import "fishhook.h"
-#import "../SBHExecBridge.h"
-#import "../SBHAPTPayload.h"
+#import "../KGExecBridge.h"
+#import "../KGAPTPayload.h"
 #include <spawn.h>
 #include <sys/stat.h>
 #include <dlfcn.h>
 #include "../litehook/src/litehook.h"
 
-#define GUI_LOG(...) SBHGuestLogf(__VA_ARGS__)
+#define GUI_LOG(...) KGGuestLogf(__VA_ARGS__)
 
 #include <setjmp.h>
 static jmp_buf        g_guestExitJmp;
@@ -41,9 +41,9 @@ static volatile int   g_guestExitArmed = 0;
 static volatile int   g_guestExitCode = 0;
 
 // Called from the global exit/_exit/abort hooks. While a guest's launch callbacks run,
-// a guest exit must unwind back to the driver instead of terminating SBHost; otherwise an
+// a guest exit must unwind back to the driver instead of terminating KAGURA; otherwise an
 // in-process guest (Sileo) that calls exit() would take the whole host down with it.
-int SBHGuestUIHandleExit(int code) {
+int KGGuestUIHandleExit(int code) {
     if (!g_guestExitArmed) return 0;
     g_guestExitArmed = 0;
     g_guestExitCode = code;
@@ -76,7 +76,7 @@ static NSString *g_guestDisplayName = @"Sileo";
 // Default mirrors the original Sileo-only behaviour; the host sets this per icon tap.
 static NSString *g_targetAppName = @"Sileo.app";
 static NSString *g_targetContainer = @"SileoData";
-void SBHGuestUISetLaunchTarget(const char *appName, const char *containerUUID, const char *displayName) {
+void KGGuestUISetLaunchTarget(const char *appName, const char *containerUUID, const char *displayName) {
     if (appName && appName[0]) g_targetAppName = [NSString stringWithUTF8String:appName];
     if (containerUUID && containerUUID[0]) g_targetContainer = [NSString stringWithUTF8String:containerUUID];
     if (displayName && displayName[0]) g_guestDisplayName = [NSString stringWithUTF8String:displayName];
@@ -85,43 +85,43 @@ void SBHGuestUISetLaunchTarget(const char *appName, const char *containerUUID, c
 }
 static BOOL g_guestBackgrounded = NO;           // hidden through the switcher's close button
 
-static void SBHGuestUIReturnHome(void);
-static void SBHGuestUIShowAppSwitcher(void);
-static void SBHHideAppSwitcher(void);
-static void SBHShowLaunchPlaceholder(UIWindowScene *scene, UIImage *icon, NSString *name);
-static void SBHHideLaunchPlaceholder(void);
-static void SBHPreparePlaceholderWindow(void);
-static void SBHInstallSpawnHook(void);
-static void SBHPrepareSwitcherWindow(void);
-static UIImage *SBHRenderIconImage(UIView *iconView);
-static void SBHGuestUIShow(UIWindowScene *scene);
-static void SBHInstallOverlay(UIWindowScene *scene);
-static void SBHAnimateGuestIn(UIWindowScene *scene, UIView *iconView);
-static void SBHScheduleAutoTap(void);
-void SBHInstallTouchDebugHook(void);
-static void SBHInstallMakeKeyHook(void);
-static void SBHInstallSceneTrace(void);
-static void SBHInstallGuestSceneActivationHook(void);
-static void SBHInstallGuestAppDelegateTabHooks(Class delegateClass);
-static void SBHInstallGuestAppDelegateSettingsHook(Class delegateClass);
-static void SBHInstallGuestToolbarHooks(void);
-static void SBHInstallGuestHomeGestures(UIWindow *window);
-static UIView *SBHFindGuestTerminalKeyInput(UIView *view, NSUInteger depth);
-static void SBHDumpGuestViewTree(UIView *root);
-static void SBHDumpGuestViewText(UIView *view, NSUInteger depth, int *budget);
-static void SBHInstallGuestActivationHooks(UIWindowScene *scene);
-static void SBHInstallKeyboardNotificationLogging(void);
-static void SBHInstallFBUpdatePatch(void);
-static void SBHInstallKeyboardSceneDelegate(void);
-static void SBHInstallNoSystemKeyboardHook(void);
-static void SBHInstallGuestFieldFocusHook(void);
-static unsigned long SBHKeyboardWillShowCount(void);
-static unsigned long SBHKeyboardDidShowCount(void);
-static UIView *SBHFindFirstTextInput(UIView *view, NSUInteger depth);
-static void SBHInstallGuestTransitionHooks(void);
-static void SBHStartMainQueueWatch(void);
-static void SBHScheduleGuestUIProbe(void);
-static void SBHLogKeyboardState(const char *tag, UIView *field);
+static void KGGuestUIReturnHome(void);
+static void KGGuestUIShowAppSwitcher(void);
+static void KGHideAppSwitcher(void);
+static void KGShowLaunchPlaceholder(UIWindowScene *scene, UIImage *icon, NSString *name);
+static void KGHideLaunchPlaceholder(void);
+static void KGPreparePlaceholderWindow(void);
+static void KGInstallSpawnHook(void);
+static void KGPrepareSwitcherWindow(void);
+static UIImage *KGRenderIconImage(UIView *iconView);
+static void KGGuestUIShow(UIWindowScene *scene);
+static void KGInstallOverlay(UIWindowScene *scene);
+static void KGAnimateGuestIn(UIWindowScene *scene, UIView *iconView);
+static void KGScheduleAutoTap(void);
+void KGInstallTouchDebugHook(void);
+static void KGInstallMakeKeyHook(void);
+static void KGInstallSceneTrace(void);
+static void KGInstallGuestSceneActivationHook(void);
+static void KGInstallGuestAppDelegateTabHooks(Class delegateClass);
+static void KGInstallGuestAppDelegateSettingsHook(Class delegateClass);
+static void KGInstallGuestToolbarHooks(void);
+static void KGInstallGuestHomeGestures(UIWindow *window);
+static UIView *KGFindGuestTerminalKeyInput(UIView *view, NSUInteger depth);
+static void KGDumpGuestViewTree(UIView *root);
+static void KGDumpGuestViewText(UIView *view, NSUInteger depth, int *budget);
+static void KGInstallGuestActivationHooks(UIWindowScene *scene);
+static void KGInstallKeyboardNotificationLogging(void);
+static void KGInstallFBUpdatePatch(void);
+static void KGInstallKeyboardSceneDelegate(void);
+static void KGInstallNoSystemKeyboardHook(void);
+static void KGInstallGuestFieldFocusHook(void);
+static unsigned long KGKeyboardWillShowCount(void);
+static unsigned long KGKeyboardDidShowCount(void);
+static UIView *KGFindFirstTextInput(UIView *view, NSUInteger depth);
+static void KGInstallGuestTransitionHooks(void);
+static void KGStartMainQueueWatch(void);
+static void KGScheduleGuestUIProbe(void);
+static void KGLogKeyboardState(const char *tag, UIView *field);
 extern BOOL g_sbhSuppressMakeKey;
 
 // ---------------------------------------------------------------------------------------------
@@ -131,32 +131,32 @@ extern BOOL g_sbhSuppressMakeKey;
 // so it can never swallow touches meant for the guest UI. (An earlier full-screen overlay with a
 // pass-through hitTest did swallow them.)
 // ---------------------------------------------------------------------------------------------
-static void SBHGuestUIReturnHome(void);   // fwd
-static void SBHScheduleAutoSequence(void); // fwd
-static void SBHInstallWindowsOrderHook(void); // fwd
-static void SBHGuestKeyboardPrepare(void);
-static void SBHGuestKeyboardToggle(void);
-static void SBHGuestKeyboardHide(void);
-static UIView *SBHGuestKeyboardInputTarget(void);
-static BOOL SBHIsTerminalKeyInput(UIView *view);
+static void KGGuestUIReturnHome(void);   // fwd
+static void KGScheduleAutoSequence(void); // fwd
+static void KGInstallWindowsOrderHook(void); // fwd
+static void KGGuestKeyboardPrepare(void);
+static void KGGuestKeyboardToggle(void);
+static void KGGuestKeyboardHide(void);
+static UIView *KGGuestKeyboardInputTarget(void);
+static BOOL KGIsTerminalKeyInput(UIView *view);
 static BOOL g_kbdShift, g_kbdCtrl;
 
 // Host-built on-screen keyboard for the in-process guest. It is the fallback used when the
 // system keyboard is suppressed (KAGURA_NO_SYSKEYBOARD=1): keys are injected into the focused
 // responder via -insertText:/-deleteBackward. It is not an IME: conversion, selection UI and
 // secure-input semantics are out of scope. With the default configuration UIKit's own keyboard
-// is requested instead (see SBHSystemKeyboardSuppressed).
-@interface SBHKeyboardTarget : NSObject @end
-@implementation SBHKeyboardTarget
+// is requested instead (see KGSystemKeyboardSuppressed).
+@interface KGKeyboardTarget : NSObject @end
+@implementation KGKeyboardTarget
 + (void)keyTapped:(UIButton *)button {
     NSString *key = button.titleLabel.text ?: @"";
-    UIView *input = SBHGuestKeyboardInputTarget();
+    UIView *input = KGGuestKeyboardInputTarget();
     if (!input) { GUI_LOG("guest keyboard: key '%s' dropped (no focused responder)", key.UTF8String); return; }
-    if ([key isEqualToString:@"Hide"]) { SBHGuestKeyboardHide(); return; }
+    if ([key isEqualToString:@"Hide"]) { KGGuestKeyboardHide(); return; }
     if ([key isEqualToString:@"⇧"]) { g_kbdShift = !g_kbdShift; button.backgroundColor = g_kbdShift ? [UIColor colorWithWhite:0.55 alpha:1] : [UIColor colorWithWhite:0.3 alpha:1]; return; }
     if ([key isEqualToString:@"Ctrl"]) { g_kbdCtrl = !g_kbdCtrl; button.backgroundColor = g_kbdCtrl ? [UIColor colorWithWhite:0.55 alpha:1] : [UIColor colorWithWhite:0.3 alpha:1]; return; }
 
-    BOOL terminal = SBHIsTerminalKeyInput(input);
+    BOOL terminal = KGIsTerminalKeyInput(input);
     NSString *send = key;
     if ([key isEqualToString:@"Space"]) send = @" ";
     else if ([key isEqualToString:@"Tab"]) send = @"\t";
@@ -185,7 +185,7 @@ static BOOL g_kbdShift, g_kbdCtrl;
                 handled = YES;
             }
             [input resignFirstResponder];
-            SBHGuestKeyboardHide();
+            KGGuestKeyboardHide();
             GUI_LOG("guest keyboard: return -> resign text client (delegate handled=%d)", handled);
             return;
         }
@@ -203,7 +203,7 @@ static BOOL g_kbdShift, g_kbdCtrl;
 // Long-press on backspace repeats deletion (terminal usability).
 + (void)backspaceHeld:(UILongPressGestureRecognizer *)gesture {
     if (gesture.state != UIGestureRecognizerStateBegan) return;
-    if (!SBHGuestKeyboardInputTarget()) return;
+    if (!KGGuestKeyboardInputTarget()) return;
     __block BOOL stopped = NO;
     dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
                                                      dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
@@ -213,7 +213,7 @@ static BOOL g_kbdShift, g_kbdCtrl;
         if (stopped) return;
         dispatch_async(dispatch_get_main_queue(), ^{
             if (stopped) return;
-            UIView *target = SBHGuestKeyboardInputTarget();
+            UIView *target = KGGuestKeyboardInputTarget();
             if (target) ((void (*)(id, SEL))objc_msgSend)(target, @selector(deleteBackward));
         });
     });
@@ -233,80 +233,80 @@ static BOOL g_kbdShift, g_kbdCtrl;
 }
 @end
 
-@interface SBHHomeBarTarget : NSObject
+@interface KGHomeBarTarget : NSObject
 @end
-@implementation SBHHomeBarTarget
+@implementation KGHomeBarTarget
 + (void)tap:(id)sender {
     (void)sender;
     GUI_LOG("home bar tap guest=%d backgrounded=%d visible=%d", g_guestWindow != nil,
             (int)g_guestBackgrounded, (int)g_guestVisible);
-    if (g_guestWindow && !g_guestBackgrounded && g_guestVisible) SBHGuestUIReturnHome();
+    if (g_guestWindow && !g_guestBackgrounded && g_guestVisible) KGGuestUIReturnHome();
 }
-+ (void)doubleTap:(id)sender { (void)sender; SBHGuestUIShowAppSwitcher(); }
++ (void)doubleTap:(id)sender { (void)sender; KGGuestUIShowAppSwitcher(); }
 + (void)homeSwipe:(UIPanGestureRecognizer *)gesture {
     if (gesture.state != UIGestureRecognizerStateEnded || !g_guestWindow || g_guestBackgrounded || !g_guestVisible) return;
     CGPoint delta = [gesture translationInView:gesture.view];
     CGPoint velocity = [gesture velocityInView:gesture.view];
     GUI_LOG("home-bar pan ended delta=%.1f,%.1f velocity=%.1f,%.1f", delta.x, delta.y, velocity.x, velocity.y);
-    if (delta.y < -22.0 || velocity.y < -120.0) SBHGuestUIReturnHome();
+    if (delta.y < -22.0 || velocity.y < -120.0) KGGuestUIReturnHome();
 }
 @end
 
-@interface SBHAppSwitcherTarget : NSObject
+@interface KGAppSwitcherTarget : NSObject
 @end
 
 // Attach a bottom-edge recognizer to the guest as well as the overlay: UIKit may
 // deliver the initial touch to the guest window rather than the narrow overlay.
-static void SBHInstallGuestHomeGestures(UIWindow *window) {
+static void KGInstallGuestHomeGestures(UIWindow *window) {
     if (!window) return;
     for (UIGestureRecognizer *existing in window.gestureRecognizers) {
-        if ([existing.name isEqualToString:@"SBHGuestHomeEdge"]) return;
+        if ([existing.name isEqualToString:@"KGGuestHomeEdge"]) return;
     }
     UIScreenEdgePanGestureRecognizer *edge = [[UIScreenEdgePanGestureRecognizer alloc]
-        initWithTarget:SBHHomeBarTarget.class action:@selector(homeSwipe:)];
-    edge.name = @"SBHGuestHomeEdge";
+        initWithTarget:KGHomeBarTarget.class action:@selector(homeSwipe:)];
+    edge.name = @"KGGuestHomeEdge";
     edge.edges = UIRectEdgeBottom;
     [window addGestureRecognizer:edge];
     GUI_LOG("guest bottom-edge home gesture installed");
 }
-@implementation SBHAppSwitcherTarget
-+ (void)dismissSwitcher:(id)sender { (void)sender; SBHHideAppSwitcher(); }
+@implementation KGAppSwitcherTarget
++ (void)dismissSwitcher:(id)sender { (void)sender; KGHideAppSwitcher(); }
 + (void)selectCard:(id)sender {
     (void)sender;
-    SBHHideAppSwitcher();
+    KGHideAppSwitcher();
     if (!g_guestWindow) return;
     g_guestBackgrounded = NO;
     if (g_homeWindow) g_homeWindow.hidden = NO;
-    SBHAnimateGuestIn(g_hostScene, g_launchIconView);
+    KGAnimateGuestIn(g_hostScene, g_launchIconView);
 }
 + (void)closeCard:(id)sender {
     (void)sender;
     if (g_guestWindow) { g_guestWindow.hidden = YES; g_guestBackgrounded = YES; }
     if (g_homeWindow) [g_homeWindow makeKeyAndVisible];
-    SBHHideAppSwitcher();
+    KGHideAppSwitcher();
     GUI_LOG("switcher: guest moved to the background");
 }
 @end
 
 // Public: install the home bar / switcher strip as soon as the host home exists, so the switcher
 // is reachable from the home screen too.
-void SBHGuestUIInstallHomeBar(UIWindowScene *scene) {
+void KGGuestUIInstallHomeBar(UIWindowScene *scene) {
     if (scene) g_hostScene = scene;
-    SBHInstallOverlay(scene);
+    KGInstallOverlay(scene);
     if (g_overlayWindow) g_overlayWindow.hidden = NO;
-    SBHPreparePlaceholderWindow();
-    SBHPrepareSwitcherWindow();
-    SBHGuestKeyboardPrepare();
+    KGPreparePlaceholderWindow();
+    KGPrepareSwitcherWindow();
+    KGGuestKeyboardPrepare();
     // Counters used by the P0 hostfield probe; without the observer willShow/didShow stay 0.
     if (KGRGetenv("KAGURA_KEYBOARD_DEBUG") || KGRGetenv("KAGURA_UI_PROBE"))
-        SBHInstallKeyboardNotificationLogging();
+        KGInstallKeyboardNotificationLogging();
     // P0 probes (hostfield/scenediag) must run even without a guest launch.
-    if (KGRGetenv("KAGURA_UI_PROBE")) SBHScheduleGuestUIProbe();
+    if (KGRGetenv("KAGURA_UI_PROBE")) KGScheduleGuestUIProbe();
 }
 
 // Windows created long after launch never render in this host, so the launch placeholder and the
 // app switcher are created here (hidden) and only populated/shown later.
-static void SBHPreparePlaceholderWindow(void) {
+static void KGPreparePlaceholderWindow(void) {
     if (g_launchWindow) return;
     CGSize screen = [UIScreen mainScreen].bounds.size;
     UIWindow *w = [[UIWindow alloc] init];
@@ -345,7 +345,7 @@ static void SBHPreparePlaceholderWindow(void) {
     GUI_LOG("placeholder: window prepared");
 }
 
-static void SBHPrepareSwitcherWindow(void) {
+static void KGPrepareSwitcherWindow(void) {
     if (g_switcherWindow) return;
     CGSize screen = [UIScreen mainScreen].bounds.size;
     UIWindow *w = [[UIWindow alloc] init];
@@ -366,7 +366,7 @@ static void SBHPrepareSwitcherWindow(void) {
 // Host keyboard window: prepared early (windows created after launch may not render in this
 // host), shown/hidden by the NewTerm key toolbar tap.
 static UIWindow *g_kbdWindow;
-static void SBHGuestKeyboardPrepare(void) {
+static void KGGuestKeyboardPrepare(void) {
     if (g_kbdWindow) return;
     CGSize screen = [UIScreen mainScreen].bounds.size;
     CGFloat height = 280.0;
@@ -399,11 +399,11 @@ static void SBHGuestKeyboardPrepare(void) {
             b.titleLabel.font = [UIFont systemFontOfSize:18.0];
             b.backgroundColor = [UIColor colorWithWhite:0.3 alpha:1.0];
             b.layer.cornerRadius = 6.0;
-            [b addTarget:[SBHKeyboardTarget class] action:@selector(keyTapped:)
+            [b addTarget:[KGKeyboardTarget class] action:@selector(keyTapped:)
                 forControlEvents:UIControlEventTouchUpInside];
             if ([title isEqualToString:@"⌫"]) {
                 UILongPressGestureRecognizer *hold = [[UILongPressGestureRecognizer alloc]
-                    initWithTarget:[SBHKeyboardTarget class] action:@selector(backspaceHeld:)];
+                    initWithTarget:[KGKeyboardTarget class] action:@selector(backspaceHeld:)];
                 hold.minimumPressDuration = 0.4;
                 [b addGestureRecognizer:hold];
             }
@@ -421,7 +421,7 @@ static void SBHGuestKeyboardPrepare(void) {
 // separate window (not a UIKit input view), so UIKit will not inset the guest for it; add the
 // overlap above the guest's existing bottom safe area explicitly. With the system keyboard
 // (the default) UIKit and the guest's own keyboardLayoutGuide handle this.
-static void SBHGuestKeyboardApplyInset(BOOL shown) {
+static void KGGuestKeyboardApplyInset(BOOL shown) {
     if (!g_guestWindow) return;
     UIViewController *root = g_guestWindow.rootViewController;
     if (!root) return;
@@ -437,16 +437,16 @@ static void SBHGuestKeyboardApplyInset(BOOL shown) {
     }
 }
 
-static void SBHGuestKeyboardToggle(void) {
-    SBHGuestKeyboardPrepare();
+static void KGGuestKeyboardToggle(void) {
+    KGGuestKeyboardPrepare();
     g_kbdWindow.hidden = !g_kbdWindow.hidden;
-    SBHGuestKeyboardApplyInset(!g_kbdWindow.hidden);
+    KGGuestKeyboardApplyInset(!g_kbdWindow.hidden);
     GUI_LOG("guest keyboard %s", g_kbdWindow.hidden ? "hidden" : "shown");
 }
 
-static void SBHGuestKeyboardHide(void) {
+static void KGGuestKeyboardHide(void) {
     if (g_kbdWindow) g_kbdWindow.hidden = YES;
-    SBHGuestKeyboardApplyInset(NO);
+    KGGuestKeyboardApplyInset(NO);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -457,7 +457,7 @@ static void SBHGuestKeyboardHide(void) {
 // queue never opens. Tap handling therefore lives on the window: a tap inside the popup bar's
 // frame opens the popup and cancels the touch, and every other tap is left alone.
 // ---------------------------------------------------------------------------------------------
-static UIView *SBHFindPopupBarView(UIView *root) {
+static UIView *KGFindPopupBarView(UIView *root) {
     if (!root) return nil;
     NSMutableArray *stack = [NSMutableArray arrayWithObject:root];
     int seen = 0;
@@ -472,7 +472,7 @@ static UIView *SBHFindPopupBarView(UIView *root) {
     return nil;
 }
 
-static UIView *SBHFindViewNamed(UIView *root, const char *needle) {
+static UIView *KGFindViewNamed(UIView *root, const char *needle) {
     if (!root) return nil;
     NSMutableArray *stack = [NSMutableArray arrayWithObject:root];
     int seen = 0;
@@ -494,7 +494,7 @@ static UIView *SBHFindViewNamed(UIView *root, const char *needle) {
 // never hit and taps land on an empty shadow view. Both the container and the full screen ancestor
 // share the window's coordinate space, so the popup views can be moved to the ancestor without
 // touching a single frame.
-static BOOL SBHPopupInsideTabBarContainer(UIView *content) {
+static BOOL KGPopupInsideTabBarContainer(UIView *content) {
     for (UIView *v = content.superview; v; v = v.superview) {
         const char *name = class_getName(v.class);
         if (name && strstr(name, "_UITabBarContainer")) return YES;
@@ -502,10 +502,10 @@ static BOOL SBHPopupInsideTabBarContainer(UIView *content) {
     return NO;
 }
 
-static void SBHReparentPopupContent(UIWindow *w) {
-    UIView *content = SBHFindViewNamed(w, "LNPopupContentView");
+static void KGReparentPopupContent(UIWindow *w) {
+    UIView *content = KGFindViewNamed(w, "LNPopupContentView");
     if (!content || !content.superview) return;
-    if (!SBHPopupInsideTabBarContainer(content)) return;
+    if (!KGPopupInsideTabBarContainer(content)) return;
     UIView *dest = nil;
     for (UIView *v = content.superview; v; v = v.superview) {
         const char *name = class_getName(v.class);
@@ -513,7 +513,7 @@ static void SBHReparentPopupContent(UIWindow *w) {
         if (CGRectEqualToRect([v convertRect:v.bounds toView:w], w.bounds)) { dest = v; break; }
     }
     if (!dest) return;
-    UIView *bar = SBHFindPopupBarView(w);
+    UIView *bar = KGFindPopupBarView(w);
     CGRect contentFrame = content.frame;
     CGRect barFrame = bar ? bar.frame : CGRectZero;
     [content removeFromSuperview];
@@ -532,11 +532,11 @@ static void SBHReparentPopupContent(UIWindow *w) {
 // Puts the popup content back directly under its bar and makes it interactive. A popup that is
 // painted but deaf is one whose content lost its place in the container's subview order or had
 // interaction switched off, so both are asserted rather than relying on the library's bookkeeping.
-static void SBHRepairPopup(void) {
+static void KGRepairPopup(void) {
     UIWindow *w = g_guestWindow;
     if (!w) return;
-    UIView *bar = SBHFindPopupBarView(w);
-    UIView *content = SBHFindViewNamed(w, "LNPopupContentView");
+    UIView *bar = KGFindPopupBarView(w);
+    UIView *content = KGFindViewNamed(w, "LNPopupContentView");
     if (!content) {
         GUI_LOG("popup: repair skipped (no popup content in the guest)");
         return;
@@ -553,17 +553,17 @@ static void SBHRepairPopup(void) {
     }
     NSUInteger ci = content.superview ? [content.superview.subviews indexOfObject:content] : NSNotFound;
     NSUInteger bi = (bar && bar.superview == content.superview) ? [content.superview.subviews indexOfObject:bar] : NSNotFound;
-    SBHReparentPopupContent(w);
+    KGReparentPopupContent(w);
     GUI_LOG("popup: repair content=%s frame=%.0f,%.0f,%.0f,%.0f order=%ld bar=%ld interactionWasOff=%d",
             class_getName(content.class), content.frame.origin.x, content.frame.origin.y,
             content.frame.size.width, content.frame.size.height, (long)ci, (long)bi, (int)wasOff);
 }
 
-static void SBHPopupDiagnose(CGPoint probe) {
+static void KGPopupDiagnose(CGPoint probe) {
     UIWindow *w = g_guestWindow;
     if (!w) return;
-    UIView *bar = SBHFindPopupBarView(w);
-    UIView *content = SBHFindViewNamed(w, "LNPopupContentView");
+    UIView *bar = KGFindPopupBarView(w);
+    UIView *content = KGFindViewNamed(w, "LNPopupContentView");
     GUI_LOG("popupdiag: window=%.0fx%.0f bar=%p frame=%.0f,%.0f,%.0f,%.0f hidden=%d",
             w.bounds.size.width, w.bounds.size.height, bar,
             bar ? bar.frame.origin.x : -1, bar ? bar.frame.origin.y : -1,
@@ -617,7 +617,7 @@ static void SBHPopupDiagnose(CGPoint probe) {
                 (unsigned long)content.superview.subviews.count);
     }
     {
-        UIView *table = SBHFindViewNamed(w, "EditableTableView");
+        UIView *table = KGFindViewNamed(w, "EditableTableView");
         GUI_LOG("popupdiag: queue table=%p", table);
         int i = 0;
         for (UIView *v = table; v && i < 12; v = v.superview, i++)
@@ -657,14 +657,14 @@ static void SBHPopupDiagnose(CGPoint probe) {
                 v.frame.size.width, v.frame.size.height, (int)v.userInteractionEnabled);
 }
 
-@interface SBHPopupTapTarget : NSObject <UIGestureRecognizerDelegate>
+@interface KGPopupTapTarget : NSObject <UIGestureRecognizerDelegate>
 @end
 
-@implementation SBHPopupTapTarget
+@implementation KGPopupTapTarget
 
 - (UIView *)popupBarFor:(UIGestureRecognizer *)g {
     UIWindow *search = g_guestWindow ?: g.view.window;
-    return SBHFindPopupBarView(search);
+    return KGFindPopupBarView(search);
 }
 
 - (CGRect)popupBarFrameIn:(UIView *)view bar:(UIView *)bar {
@@ -693,12 +693,12 @@ static void SBHPopupDiagnose(CGPoint probe) {
             CGPoint probe = [g locationInView:g.view];
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
-                SBHRepairPopup();
-                SBHPopupDiagnose(probe);
+                KGRepairPopup();
+                KGPopupDiagnose(probe);
             });
         } else {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{ SBHRepairPopup(); });
+                           dispatch_get_main_queue(), ^{ KGRepairPopup(); });
         }
     } else {
         GUI_LOG("popup: %s does not respond to openPopupAnimated:",
@@ -721,10 +721,10 @@ static IMP o_window_hitTest;
 // the bar. Its drawing escapes that container (nothing clips) but hit testing does not, so a touch
 // anywhere above the tab bar falls through to the page underneath. Feed those touches to the popup
 // content directly while the popup is open.
-static UIView *SBHPopupOpenContent(UIWindow *w) {
-    UIView *content = SBHFindViewNamed(w, "LNPopupContentView");
+static UIView *KGPopupOpenContent(UIWindow *w) {
+    UIView *content = KGFindViewNamed(w, "LNPopupContentView");
     if (!content || content.hidden || content.alpha < 0.05) return nil;
-    UIView *bar = SBHFindPopupBarView(w);
+    UIView *bar = KGFindPopupBarView(w);
     BOOL barOffscreen = NO;
     if (bar) {
         CGRect br = [bar convertRect:bar.bounds toView:w];
@@ -734,8 +734,8 @@ static UIView *SBHPopupOpenContent(UIWindow *w) {
     return content;
 }
 
-__attribute__((unused)) static UIView *SBHPopupHitForWindow(UIWindow *w, CGPoint point, UIEvent *event) {
-    UIView *content = SBHPopupOpenContent(w);
+__attribute__((unused)) static UIView *KGPopupHitForWindow(UIWindow *w, CGPoint point, UIEvent *event) {
+    UIView *content = KGPopupOpenContent(w);
     if (!content) return nil;
     CGRect r = [content convertRect:content.bounds toView:w];
     if (!CGRectContainsPoint(r, point)) return nil;
@@ -768,9 +768,9 @@ static UIView *h_window_hitTest(UIWindow *self, SEL _cmd, CGPoint point, UIEvent
     {
         // Self healing: the first touch after the popup opens also moves it out of the tab bar
         // container, so the touch that triggers the move lands where the user aimed it.
-        UIView *content = SBHPopupOpenContent(self);
-        if (content && SBHPopupInsideTabBarContainer(content)) {
-            SBHReparentPopupContent(self);
+        UIView *content = KGPopupOpenContent(self);
+        if (content && KGPopupInsideTabBarContainer(content)) {
+            KGReparentPopupContent(self);
             return ((UIView *(*)(id, SEL, CGPoint, UIEvent *))o_window_hitTest)(self, _cmd, point, event);
         }
     }
@@ -789,7 +789,7 @@ static UIView *h_window_hitTest(UIWindow *self, SEL _cmd, CGPoint point, UIEvent
     return again;
 }
 
-static void SBHInstallScrollEdgeFix(void) {
+static void KGInstallScrollEdgeFix(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         Method inherited = class_getInstanceMethod([UIView class], @selector(hitTest:withEvent:));
@@ -805,12 +805,12 @@ static void SBHInstallScrollEdgeFix(void) {
     });
 }
 
-static void SBHInstallPopupTapFix(UIWindow *window) {
-    SBHInstallScrollEdgeFix();
+static void KGInstallPopupTapFix(UIWindow *window) {
+    KGInstallScrollEdgeFix();
     if (!window) return;
     static const void *kTarget = &kTarget;
     if (objc_getAssociatedObject(window, kTarget)) return;
-    SBHPopupTapTarget *target = [SBHPopupTapTarget new];
+    KGPopupTapTarget *target = [KGPopupTapTarget new];
     UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:target action:@selector(tap:)];
     tap.delegate = target;
     tap.cancelsTouchesInView = YES;
@@ -819,7 +819,7 @@ static void SBHInstallPopupTapFix(UIWindow *window) {
     GUI_LOG("popup: tap fix installed on window=%p", window);
 }
 
-static void SBHInstallOverlay(UIWindowScene *scene) {
+static void KGInstallOverlay(UIWindowScene *scene) {
     if (g_overlayWindow) return;
     // The hit area is the home-indicator strip itself: full width, 34pt tall, entirely below the
     // guest's own tab bar (whose bottom edge is the 34pt safe-area inset), so it is easy to hit
@@ -842,13 +842,13 @@ static void SBHInstallOverlay(UIWindowScene *scene) {
         vc.view.layer.borderWidth = 1.0;
     }
     w.rootViewController = vc;
-    UITapGestureRecognizer *singleTap = [[UITapGestureRecognizer alloc] initWithTarget:[SBHHomeBarTarget class] action:@selector(tap:)];
-    UITapGestureRecognizer *doubleTap = [[UITapGestureRecognizer alloc] initWithTarget:[SBHHomeBarTarget class] action:@selector(doubleTap:)];
+    UITapGestureRecognizer *singleTap = [[UITapGestureRecognizer alloc] initWithTarget:[KGHomeBarTarget class] action:@selector(tap:)];
+    UITapGestureRecognizer *doubleTap = [[UITapGestureRecognizer alloc] initWithTarget:[KGHomeBarTarget class] action:@selector(doubleTap:)];
     doubleTap.numberOfTapsRequired = 2;
     [singleTap requireGestureRecognizerToFail:doubleTap];
     [vc.view addGestureRecognizer:singleTap];
     [vc.view addGestureRecognizer:doubleTap];
-    UIPanGestureRecognizer *homeSwipe = [[UIPanGestureRecognizer alloc] initWithTarget:[SBHHomeBarTarget class]
+    UIPanGestureRecognizer *homeSwipe = [[UIPanGestureRecognizer alloc] initWithTarget:[KGHomeBarTarget class]
                                                                                 action:@selector(homeSwipe:)];
     homeSwipe.minimumNumberOfTouches = 1;
     homeSwipe.maximumNumberOfTouches = 1;
@@ -860,7 +860,7 @@ static void SBHInstallOverlay(UIWindowScene *scene) {
     bar.userInteractionEnabled = NO;
     [vc.view addSubview:bar];
 
-    SBHInstallPopupTapFix(w);
+    KGInstallPopupTapFix(w);
     g_overlayWindow = w;
     GUI_LOG("overlay: installed window=%p level=%g frame=%.0f,%.0f,%.0f,%.0f bar=%.0f,%.0f debugTint=%d",
             w, (double)w.windowLevel, w.frame.origin.x, w.frame.origin.y, w.frame.size.width, w.frame.size.height,
@@ -870,11 +870,11 @@ static void SBHInstallOverlay(UIWindowScene *scene) {
 // ---------------------------------------------------------------------------------------------
 // Show / hide
 // ---------------------------------------------------------------------------------------------
-void SBHGuestUISetHomeWindow(UIWindow *window) {
+void KGGuestUISetHomeWindow(UIWindow *window) {
     g_homeWindow = window;
 }
 
-BOOL SBHGuestUIIsRunning(void) {
+BOOL KGGuestUIIsRunning(void) {
     return g_guestWindow != nil;
 }
 
@@ -886,15 +886,15 @@ BOOL SBHGuestUIIsRunning(void) {
 // (close) — the same shape of transition SpringBoard uses. `KAGURA_ANIM_SLOW=1` stretches the
 // durations so the transition can be captured mid-flight.
 // ---------------------------------------------------------------------------------------------
-static double SBHAnimScale(void) { return KGRGetenv("KAGURA_ANIM_SLOW") ? 6.0 : 1.0; }
-static CGFloat SBHIconCornerRadius(UIView *iconView) {
+static double KGAnimScale(void) { return KGRGetenv("KAGURA_ANIM_SLOW") ? 6.0 : 1.0; }
+static CGFloat KGIconCornerRadius(UIView *iconView) {
     CGFloat side = MIN(iconView.bounds.size.width, iconView.bounds.size.height);
     return side > 1 ? side * 0.2237 : 0;
 }
 
 // Frame of the tapped icon in the guest window's coordinate space (both windows are full screen in
 // the same scene, so the conversion is exact).
-static BOOL SBHIconFrameInWindow(UIView *iconView, UIWindow *window, CGRect *outFrame) {
+static BOOL KGIconFrameInWindow(UIView *iconView, UIWindow *window, CGRect *outFrame) {
     if (!iconView || !iconView.window || !window) return NO;
     CGRect frame = [iconView convertRect:iconView.bounds toView:window];
     if (frame.size.width < 2 || frame.size.height < 2) return NO;
@@ -902,7 +902,7 @@ static BOOL SBHIconFrameInWindow(UIView *iconView, UIWindow *window, CGRect *out
     return YES;
 }
 
-static void SBHAnimateGuestIn(UIWindowScene *scene, UIView *iconView) {
+static void KGAnimateGuestIn(UIWindowScene *scene, UIView *iconView) {
     UIWindow *g = g_guestWindow;
     if (!g) return;
     CGSize screen = [UIScreen mainScreen].bounds.size;
@@ -925,11 +925,11 @@ static void SBHAnimateGuestIn(UIWindowScene *scene, UIView *iconView) {
     UIView *content = g.rootViewController.view;
     CGPoint targetCenter = CGPointMake(screen.width / 2.0, screen.height / 2.0);
     CGRect iconFrame = CGRectZero;
-    BOOL haveIcon = SBHIconFrameInWindow(iconView, g, &iconFrame);
+    BOOL haveIcon = KGIconFrameInWindow(iconView, g, &iconFrame);
     CGFloat startScaleX = haveIcon ? iconFrame.size.width / screen.width : 0.92;
     CGFloat startScaleY = haveIcon ? iconFrame.size.height / screen.height : 0.92;
     CGPoint startCenter = haveIcon ? CGPointMake(CGRectGetMidX(iconFrame), CGRectGetMidY(iconFrame)) : targetCenter;
-    CGFloat startRadius = haveIcon ? SBHIconCornerRadius(iconView) : 0;
+    CGFloat startRadius = haveIcon ? KGIconCornerRadius(iconView) : 0;
 
     if (content) {
         content.layer.masksToBounds = YES;
@@ -940,7 +940,7 @@ static void SBHAnimateGuestIn(UIWindowScene *scene, UIView *iconView) {
     }
 
     g_launchIconView = iconView;
-    double dur = 0.5 * SBHAnimScale();
+    double dur = 0.5 * KGAnimScale();
     GUI_LOG("anim: open from %s (scale %.2fx%.2f radius %.1f dur %.2fs)", haveIcon ? "icon" : "center",
             startScaleX, startScaleY, startRadius, dur);
     [UIView animateWithDuration:dur delay:0 usingSpringWithDamping:0.86 initialSpringVelocity:0.35
@@ -966,18 +966,18 @@ static void SBHAnimateGuestIn(UIWindowScene *scene, UIView *iconView) {
     g_guestBackgrounded = NO;
 }
 
-void SBHGuestUIShow(UIWindowScene *scene) {
-    SBHAnimateGuestIn(scene, nil);
+void KGGuestUIShow(UIWindowScene *scene) {
+    KGAnimateGuestIn(scene, nil);
 }
 
-static void SBHGuestUIReturnHome(void) {
+static void KGGuestUIReturnHome(void) {
     UIWindow *g = g_guestWindow;
     if (!g) return;
     CGSize screen = [UIScreen mainScreen].bounds.size;
     g_guestVisible = NO;
     g_guestBackgrounded = YES;
     [g endEditing:YES];
-    SBHGuestKeyboardHide();
+    KGGuestKeyboardHide();
     if (g_homeWindow) {
         g_homeWindow.hidden = NO;
         [g_homeWindow makeKeyAndVisible];
@@ -986,18 +986,18 @@ static void SBHGuestUIReturnHome(void) {
     UIView *content = g.rootViewController.view;
     UIView *iconView = g_launchIconView;
     CGRect iconFrame = CGRectZero;
-    BOOL haveIcon = SBHIconFrameInWindow(iconView, g, &iconFrame);
+    BOOL haveIcon = KGIconFrameInWindow(iconView, g, &iconFrame);
     CGFloat endScaleX = haveIcon ? iconFrame.size.width / screen.width : 0.92;
     CGFloat endScaleY = haveIcon ? iconFrame.size.height / screen.height : 0.92;
     CGPoint endCenter = haveIcon ? CGPointMake(CGRectGetMidX(iconFrame), CGRectGetMidY(iconFrame))
                                  : CGPointMake(screen.width / 2.0, screen.height / 2.0);
-    CGFloat endRadius = haveIcon ? SBHIconCornerRadius(iconView) : 0;
+    CGFloat endRadius = haveIcon ? KGIconCornerRadius(iconView) : 0;
 
     if (content) {
         content.layer.masksToBounds = YES;
         content.layer.cornerCurve = kCACornerCurveContinuous;
     }
-    double dur = 0.34 * SBHAnimScale();
+    double dur = 0.34 * KGAnimScale();
     GUI_LOG("anim: close to %s (dur %.2fs)", haveIcon ? "icon" : "center", dur);
     [UIView animateWithDuration:dur delay:0 options:UIViewAnimationOptionCurveEaseInOut animations:^{
         if (content) {
@@ -1017,7 +1017,7 @@ static void SBHGuestUIReturnHome(void) {
         }
         if (iconView) {
             iconView.transform = CGAffineTransformMakeScale(1.12, 1.12);
-            [UIView animateWithDuration:0.28 * SBHAnimScale() delay:0 usingSpringWithDamping:0.55
+            [UIView animateWithDuration:0.28 * KGAnimScale() delay:0 usingSpringWithDamping:0.55
                   initialSpringVelocity:0.6 options:0 animations:^{
                 iconView.transform = CGAffineTransformIdentity;
             } completion:nil];
@@ -1029,7 +1029,7 @@ static void SBHGuestUIReturnHome(void) {
 // ---------------------------------------------------------------------------------------------
 // Guest delegate discovery
 // ---------------------------------------------------------------------------------------------
-static Class SBHFindGuestDelegateClass(NSBundle *appBundle) {
+static Class KGFindGuestDelegateClass(NSBundle *appBundle) {
     // 1) Sileo is a Swift app: NSClassFromString resolves "Module.Class".
     NSString *module = appBundle.infoDictionary[@"CFBundleName"];
     NSMutableArray *names = [NSMutableArray arrayWithObjects:@"SileoAppDelegate", @"AppDelegate", nil];
@@ -1081,7 +1081,7 @@ static void h_exc_raise(NSException *self, SEL _cmd) {
     GUI_LOG("exception stack: %s", [[self.callStackSymbols componentsJoinedByString:@" | "] UTF8String]);
     if (o_exc_raise) ((void (*)(id, SEL))o_exc_raise)(self, _cmd);
 }
-static void SBHInstallGuestSafetyHooks(void) {
+static void KGInstallGuestSafetyHooks(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         Method m1 = class_getInstanceMethod([NSObject class], @selector(valueForUndefinedKey:));
@@ -1095,26 +1095,26 @@ static void SBHInstallGuestSafetyHooks(void) {
 // ---------------------------------------------------------------------------------------------
 // Driver
 // ---------------------------------------------------------------------------------------------
-int SBHGuestUIDriverStart(NSBundle *appBundle, NSString *appName) {
+int KGGuestUIDriverStart(NSBundle *appBundle, NSString *appName) {
     @autoreleasepool {
         g_guestExecutablePath = appBundle.executablePath;
         if (!KGRGetenv("KAGURA_UI_BASELINE")) {
-            SBHInstallGuestSceneActivationHook();
-            SBHInstallGuestTransitionHooks();
+            KGInstallGuestSceneActivationHook();
+            KGInstallGuestTransitionHooks();
         }
         if (KGRGetenv("KAGURA_KEYBOARD_DEBUG") || KGRGetenv("KAGURA_UI_PROBE"))
-            SBHInstallKeyboardNotificationLogging();
-        SBHInstallFBUpdatePatch();
-        SBHInstallKeyboardSceneDelegate();
-        SBHInstallNoSystemKeyboardHook();
-        SBHInstallGuestFieldFocusHook();
+            KGInstallKeyboardNotificationLogging();
+        KGInstallFBUpdatePatch();
+        KGInstallKeyboardSceneDelegate();
+        KGInstallNoSystemKeyboardHook();
+        KGInstallGuestFieldFocusHook();
         UIApplication *app = [UIApplication sharedApplication];
         UIWindowScene *scene = nil;
         for (UIScene *s in app.connectedScenes) {
             if ([s isKindOfClass:[UIWindowScene class]]) { scene = (UIWindowScene *)s; break; }
         }
         g_hostScene = scene;
-        if (!KGRGetenv("KAGURA_UI_BASELINE")) SBHInstallGuestActivationHooks(scene);
+        if (!KGRGetenv("KAGURA_UI_BASELINE")) KGInstallGuestActivationHooks(scene);
         GUI_LOG("driver: start app=%s bundle=%s scene=%p windows=%lu appClass=%s sceneClass=%s",
                 appName.UTF8String ?: "-", appBundle.bundlePath.UTF8String ?: "-", scene,
                 (unsigned long)app.windows.count,
@@ -1135,7 +1135,7 @@ int SBHGuestUIDriverStart(NSBundle *appBundle, NSString *appName) {
             }
         }
 
-        Class delegateClass = SBHFindGuestDelegateClass(appBundle);
+        Class delegateClass = KGFindGuestDelegateClass(appBundle);
         if (!delegateClass) {
             GUI_LOG("driver: no UIApplicationDelegate found in the guest image");
             return -1;
@@ -1144,12 +1144,12 @@ int SBHGuestUIDriverStart(NSBundle *appBundle, NSString *appName) {
         // Scene-driven guests (NewTerm) got this in the willConnect path; legacy app-delegate
         // guests (Sileo) never did, so their dispatch_source_create/waitpid/exit stayed native.
         {
-            extern void SBHExecBridgeRebindGuestImage(void *anyAddrInGuest);
-            extern void SBHExecBridgeRebindAllNow(void);
-            extern void SBHExecBridgeInstallCrashHandlers(void);
-            SBHExecBridgeRebindGuestImage((__bridge void *)delegateClass);
-            SBHExecBridgeRebindAllNow();
-            SBHExecBridgeInstallCrashHandlers();
+            extern void KGExecBridgeRebindGuestImage(void *anyAddrInGuest);
+            extern void KGExecBridgeRebindAllNow(void);
+            extern void KGExecBridgeInstallCrashHandlers(void);
+            KGExecBridgeRebindGuestImage((__bridge void *)delegateClass);
+            KGExecBridgeRebindAllNow();
+            KGExecBridgeInstallCrashHandlers();
         }
 
         id delegate = [[delegateClass alloc] init];
@@ -1204,7 +1204,7 @@ int SBHGuestUIDriverStart(NSBundle *appBundle, NSString *appName) {
                             // "Call must be made on main thread"—diagnostic value).
                             GUI_LOG("driver: background-driving scene delegate %s", class_getName(sdcls));
                             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                                SBHInstallMakeKeyHook();
+                                KGInstallMakeKeyHook();
                                 g_sbhSuppressMakeKey = YES;
                                 @try {
                                     ((void (*)(id, SEL, id, id, id))objc_msgSend)(sdel, willConnect, scene, nil, nil);
@@ -1224,8 +1224,8 @@ int SBHGuestUIDriverStart(NSBundle *appBundle, NSString *appName) {
                                         GUI_LOG("driver(bg): adopted window %p root=%s", swin,
                                                 swin.rootViewController ? class_getName([swin.rootViewController class]) : "(nil)");
                                         g_guestWindow = swin;
-                                        SBHInstallPopupTapFix(swin);
-                                        SBHAnimateGuestIn(scene, g_launchIconView);
+                                        KGInstallPopupTapFix(swin);
+                                        KGAnimateGuestIn(scene, g_launchIconView);
                                     } else {
                                         GUI_LOG("driver(bg): delegate produced no window (%s)",
                                                 swinRaw ? NSStringFromClass([swinRaw class]).UTF8String : "(nil)");
@@ -1235,13 +1235,13 @@ int SBHGuestUIDriverStart(NSBundle *appBundle, NSString *appName) {
                         } else if (sdel && [sdel respondsToSelector:willConnect]) {
                             // Repair/probe the spawn-hook rebinds on the guest image right
                             // before its code can spawn anything (NewTerm's shell).
-                            extern void SBHExecBridgeRebindGuestImage(void *anyAddrInGuest);
-                            SBHExecBridgeRebindGuestImage((__bridge void *)sdcls);
+                            extern void KGExecBridgeRebindGuestImage(void *anyAddrInGuest);
+                            KGExecBridgeRebindGuestImage((__bridge void *)sdcls);
                             // Mark the guest scene before willConnect so UIApplication scene
                             // capability queries are answered for the in-process single scene.
                             g_guestSceneDelegate = sdel;
-                            SBHInstallMakeKeyHook();
-                            if (KGRGetenv("KAGURA_SCENE_TRACE")) SBHInstallSceneTrace();
+                            KGInstallMakeKeyHook();
+                            if (KGRGetenv("KAGURA_SCENE_TRACE")) KGInstallSceneTrace();
                             g_sbhSuppressMakeKey = YES;
                             @try {
                                 ((void (*)(id, SEL, id, id, id))objc_msgSend)(sdel, willConnect, scene, nil, nil);
@@ -1285,16 +1285,16 @@ int SBHGuestUIDriverStart(NSBundle *appBundle, NSString *appName) {
 
         g_guestWindow = window;
 
-        SBHInstallPopupTapFix(window);
+        KGInstallPopupTapFix(window);
         g_guestDelegate = delegate;
         if (!KGRGetenv("KAGURA_UI_BASELINE")) {
-            SBHInstallGuestAppDelegateTabHooks(delegateClass);
-            SBHInstallGuestAppDelegateSettingsHook(delegateClass);
-            SBHInstallGuestToolbarHooks();
-            SBHInstallGuestHomeGestures(window);
+            KGInstallGuestAppDelegateTabHooks(delegateClass);
+            KGInstallGuestAppDelegateSettingsHook(delegateClass);
+            KGInstallGuestToolbarHooks();
+            KGInstallGuestHomeGestures(window);
         }
-        SBHInstallWindowsOrderHook();
-        SBHInstallGuestSafetyHooks();
+        KGInstallWindowsOrderHook();
+        KGInstallGuestSafetyHooks();
 
         // UIKit's launch order.
         int exitJumped = setjmp(g_guestExitJmp);
@@ -1331,20 +1331,20 @@ int SBHGuestUIDriverStart(NSBundle *appBundle, NSString *appName) {
             GUI_LOG("driver: guest exit(%d) during launch trapped; host kept alive", g_guestExitCode);
         }
 
-        SBHInstallSpawnHook();
-        SBHInstallOverlay(scene);
-        SBHHideLaunchPlaceholder();
-        SBHAnimateGuestIn(scene, g_launchIconView);
-        SBHScheduleAutoSequence();
+        KGInstallSpawnHook();
+        KGInstallOverlay(scene);
+        KGHideLaunchPlaceholder();
+        KGAnimateGuestIn(scene, g_launchIconView);
+        KGScheduleAutoSequence();
         if (KGRGetenv("KAGURA_SWITCHER_AT")) {
             // Diagnostic: open the app switcher without a device double-tap.
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                SBHGuestUIShowAppSwitcher();
+                KGGuestUIShowAppSwitcher();
             });
         }
         GUI_LOG("driver: guest UI up window=%p root=%s", window,
                 window.rootViewController ? class_getName([window.rootViewController class]) : "(nil)");
-        if (KGRGetenv("KAGURA_MAIN_QUEUE_WATCH")) SBHStartMainQueueWatch();
+        if (KGRGetenv("KAGURA_MAIN_QUEUE_WATCH")) KGStartMainQueueWatch();
         // Key-window bookkeeping watch: if the guest window lost key status the event
         // pipeline drops touches silently.
         // DEADLOCK WATCH: if the main thread wedges after the guest load, touches never
@@ -1362,8 +1362,8 @@ int SBHGuestUIDriverStart(NSBundle *appBundle, NSString *appName) {
                 });
             }
         }
-        SBHScheduleAutoTap();
-        SBHScheduleGuestUIProbe();
+        KGScheduleAutoTap();
+        KGScheduleGuestUIProbe();
     }
     return 0;
 }
@@ -1371,7 +1371,7 @@ int SBHGuestUIDriverStart(NSBundle *appBundle, NSString *appName) {
 // ---------------------------------------------------------------------------------------------
 // Lifecycle forwarding (host app delegate -> guest delegate)
 // ---------------------------------------------------------------------------------------------
-static void SBHStartMainQueueWatch(void) {
+static void KGStartMainQueueWatch(void) {
     static dispatch_source_t timer;
     if (timer) return;
     static unsigned long submitted, acknowledged;
@@ -1408,7 +1408,7 @@ static void SBHStartMainQueueWatch(void) {
     dispatch_resume(timer);
 }
 
-void SBHGuestUIForwardLifecycle(const char *selectorName) {
+void KGGuestUIForwardLifecycle(const char *selectorName) {
     if (!g_guestDelegate) return;
     SEL sel = sel_registerName(selectorName);
     if (![g_guestDelegate respondsToSelector:sel]) return;
@@ -1426,7 +1426,7 @@ void SBHGuestUIForwardLifecycle(const char *selectorName) {
 // Everything (home replica + guest) lives in this process, so we can render either window to a PNG
 // and drive the full "guest -> home -> guest" round trip without touching the device.
 // ---------------------------------------------------------------------------------------------
-static void SBHCaptureWindow(UIWindow *w, NSString *name) {
+static void KGCaptureWindow(UIWindow *w, NSString *name) {
     if (!w) { GUI_LOG("capture: %s (no window)", name.UTF8String); return; }
     @try {
         UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:w.bounds.size];
@@ -1445,7 +1445,7 @@ static void SBHCaptureWindow(UIWindow *w, NSString *name) {
 
 // Finds the icon view for a bundle identifier inside a window's view tree (used by the auto
 // sequence so the resume animation starts from the real Sileo icon, like a tap would).
-static UIView *SBHFindIconViewForBundleInView(UIView *root, NSString *needle) {
+static UIView *KGFindIconViewForBundleInView(UIView *root, NSString *needle) {
     if (!root || !needle) return nil;
     NSMutableArray *stack = [NSMutableArray arrayWithObject:root];
     while (stack.count) {
@@ -1476,7 +1476,7 @@ static UIView *SBHFindIconViewForBundleInView(UIView *root, NSString *needle) {
     return nil;
 }
 
-static UIView *SBHFindIconViewForBundle(NSString *needle) {
+static UIView *KGFindIconViewForBundle(NSString *needle) {
     NSMutableArray *roots = [NSMutableArray array];
     if (g_homeWindow) [roots addObject:g_homeWindow];
     if (g_hostScene) [roots addObjectsFromArray:g_hostScene.windows];
@@ -1485,7 +1485,7 @@ static UIView *SBHFindIconViewForBundle(NSString *needle) {
     for (UIWindow *w in roots) {
         if (!w || [seen containsObject:w]) continue;
         [seen addObject:w];
-        UIView *found = SBHFindIconViewForBundleInView(w, needle);
+        UIView *found = KGFindIconViewForBundleInView(w, needle);
         if (found) return found;
     }
     return nil;
@@ -1553,7 +1553,7 @@ static id h_traceInitFrame(UIWindow *self, SEL _cmd, CGRect frame) {
     GUI_LOG("exit  initWithFrame: -> %p", r);
     return r;
 }
-static void SBHInstallSceneTrace(void) {
+static void KGInstallSceneTrace(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         Method m1 = class_getInstanceMethod([UIWindow class], @selector(setWindowScene:));
@@ -1570,7 +1570,7 @@ static void SBHInstallSceneTrace(void) {
     });
 }
 
-static void SBHInstallMakeKeyHook(void) {
+static void KGInstallMakeKeyHook(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         Method m = class_getInstanceMethod([UIWindow class], @selector(makeKeyAndVisible));
@@ -1601,7 +1601,7 @@ static BOOL h_guestSupportsMultipleScenes(UIApplication *self, SEL _cmd) {
         ? ((BOOL (*)(id, SEL))o_guestSupportsMultipleScenes)(self, _cmd) : NO;
 }
 
-static UIViewController *SBHFindGuestRootViewController(UIViewController *vc, NSUInteger depth) {
+static UIViewController *KGFindGuestRootViewController(UIViewController *vc, NSUInteger depth) {
     if (!vc || depth > 12) return nil;
     const char *image = class_getImageName([vc class]);
     const char *name = class_getName([vc class]);
@@ -1609,10 +1609,10 @@ static UIViewController *SBHFindGuestRootViewController(UIViewController *vc, NS
         strstr(image, g_guestExecutablePath.fileSystemRepresentation)) {
         return vc;
     }
-    UIViewController *found = SBHFindGuestRootViewController(vc.presentedViewController, depth + 1);
+    UIViewController *found = KGFindGuestRootViewController(vc.presentedViewController, depth + 1);
     if (found) return found;
     for (UIViewController *child in vc.childViewControllers) {
-        found = SBHFindGuestRootViewController(child, depth + 1);
+        found = KGFindGuestRootViewController(child, depth + 1);
         if (found) return found;
     }
     return nil;
@@ -1628,7 +1628,7 @@ static void h_guestRequestSceneActivation(UIApplication *self, SEL _cmd, UIScene
         // A nil session is NewTerm's new-tab/new-window request. Emulate it as a tab in the
         // current in-process scene instead of entering FrontBoard's unsupported scene path.
         if (!session) {
-            UIViewController *root = SBHFindGuestRootViewController(g_guestWindow.rootViewController, 0);
+            UIViewController *root = KGFindGuestRootViewController(g_guestWindow.rootViewController, 0);
             SEL newTab = NSSelectorFromString(@"newTab");
             if (root && [root respondsToSelector:newTab]) {
                 GUI_LOG("scene activation routed to %@.newTab", NSStringFromClass(root.class).UTF8String);
@@ -1648,7 +1648,7 @@ static void h_guestRequestSceneActivation(UIApplication *self, SEL _cmd, UIScene
     }
 }
 
-static void SBHInstallGuestSceneActivationHook(void) {
+static void KGInstallGuestSceneActivationHook(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         SEL multipleScenes = NSSelectorFromString(@"supportsMultipleScenes");
@@ -1678,7 +1678,7 @@ static IMP o_guestNavPush;
 static IMP o_guestNavPop;
 static IMP o_guestNavSetViewControllers;
 
-static BOOL SBHControllerBelongsToGuest(UIViewController *vc) {
+static BOOL KGControllerBelongsToGuest(UIViewController *vc) {
     if (!vc || !g_guestWindow) return NO;
     for (UIViewController *c = vc; c; c = c.parentViewController) {
         if (c == g_guestWindow.rootViewController) return YES;
@@ -1696,7 +1696,7 @@ static BOOL SBHControllerBelongsToGuest(UIViewController *vc) {
 static void h_guestPresentViewController(UIViewController *self, SEL _cmd,
                                          UIViewController *viewController, BOOL animated,
                                          void (^completion)(void)) {
-    if (SBHControllerBelongsToGuest(self) || SBHControllerBelongsToGuest(viewController)) {
+    if (KGControllerBelongsToGuest(self) || KGControllerBelongsToGuest(viewController)) {
         if ([viewController isKindOfClass:UIAlertController.class]) {
             UIAlertController *alert = (UIAlertController *)viewController;
             GUI_LOG("guest alert present title=%s message=%s (animation suppressed)",
@@ -1713,7 +1713,7 @@ static void h_guestPresentViewController(UIViewController *self, SEL _cmd,
 
 static void h_guestDismissViewController(UIViewController *self, SEL _cmd, BOOL animated,
                                          void (^completion)(void)) {
-    if (SBHControllerBelongsToGuest(self)) {
+    if (KGControllerBelongsToGuest(self)) {
         if (animated) GUI_LOG("guest modal dismissal animation suppressed (%s)",
                               NSStringFromClass(self.class).UTF8String);
         animated = NO;
@@ -1723,7 +1723,7 @@ static void h_guestDismissViewController(UIViewController *self, SEL _cmd, BOOL 
 
 static void h_guestNavPush(UINavigationController *self, SEL _cmd,
                            UIViewController *viewController, BOOL animated) {
-    if (SBHControllerBelongsToGuest(self) || SBHControllerBelongsToGuest(viewController)) {
+    if (KGControllerBelongsToGuest(self) || KGControllerBelongsToGuest(viewController)) {
         if (animated) GUI_LOG("guest navigation push animation suppressed (%s)",
                               NSStringFromClass(viewController.class).UTF8String);
         animated = NO;
@@ -1732,7 +1732,7 @@ static void h_guestNavPush(UINavigationController *self, SEL _cmd,
 }
 
 static UIViewController *h_guestNavPop(UINavigationController *self, SEL _cmd, BOOL animated) {
-    if (SBHControllerBelongsToGuest(self)) {
+    if (KGControllerBelongsToGuest(self)) {
         if (animated) GUI_LOG("guest navigation pop animation suppressed");
         animated = NO;
     }
@@ -1741,7 +1741,7 @@ static UIViewController *h_guestNavPop(UINavigationController *self, SEL _cmd, B
 
 static void h_guestNavSetViewControllers(UINavigationController *self, SEL _cmd,
                                         NSArray<UIViewController *> *viewControllers, BOOL animated) {
-    if (SBHControllerBelongsToGuest(self)) {
+    if (KGControllerBelongsToGuest(self)) {
         if (animated) GUI_LOG("guest navigation stack animation suppressed (%lu controllers)",
                               (unsigned long)viewControllers.count);
         animated = NO;
@@ -1749,7 +1749,7 @@ static void h_guestNavSetViewControllers(UINavigationController *self, SEL _cmd,
     ((void (*)(id, SEL, id, BOOL))o_guestNavSetViewControllers)(self, _cmd, viewControllers, animated);
 }
 
-static void SBHInstallGuestTransitionHooks(void) {
+static void KGInstallGuestTransitionHooks(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         Method present = class_getInstanceMethod(UIViewController.class,
@@ -1807,7 +1807,7 @@ static NSInteger h_guestSceneActivationState(UIScene *self, SEL _cmd) {
     return original;
 }
 
-static void SBHInstallGuestActivationHooks(UIWindowScene *scene) {
+static void KGInstallGuestActivationHooks(UIWindowScene *scene) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         // iOS 27's sharedApplication/scene may be Swift subclasses that override these
@@ -1834,8 +1834,8 @@ static unsigned long g_kbdWillShowCount, g_kbdDidShowCount;
 // Last known keyboard height from the notification stream. Used by the deadlock watchdog so a
 // focus change that keeps an already-visible keyboard up is not mistaken for a stuck request.
 static CGFloat g_kbdEndHeight;
-static unsigned long SBHKeyboardWillShowCount(void) { return g_kbdWillShowCount; }
-static unsigned long SBHKeyboardDidShowCount(void) { return g_kbdDidShowCount; }
+static unsigned long KGKeyboardWillShowCount(void) { return g_kbdWillShowCount; }
+static unsigned long KGKeyboardDidShowCount(void) { return g_kbdDidShowCount; }
 
 // Experimental (KAGURA_PATCH_FB_UPDATE=1): the keyboard/first-responder machinery schedules a
 // main-queue block that synchronously asks FrontBoard to update the scene (UIKitCore+0x6a0940,
@@ -1863,13 +1863,13 @@ static BOOL sbh_no_keyboard_for_guest(id self, SEL _cmd) {
 // System keyboard policy. Default: let UIKit request the real keyboard. The host-built
 // keyboard is opt-in with KAGURA_NO_SYSKEYBOARD=1; KAGURA_ALLOW_SYSKEYBOARD=1 forces the
 // system keyboard even if the suppression variable is also present.
-static BOOL SBHSystemKeyboardSuppressed(void) {
+static BOOL KGSystemKeyboardSuppressed(void) {
     if (KGRGetenv("KAGURA_ALLOW_SYSKEYBOARD")) return NO;
     return KGRGetenv("KAGURA_NO_SYSKEYBOARD") != NULL;
 }
 
-static void SBHInstallNoSystemKeyboardHook(void) {
-    if (!SBHSystemKeyboardSuppressed()) {
+static void KGInstallNoSystemKeyboardHook(void) {
+    if (!KGSystemKeyboardSuppressed()) {
         GUI_LOG("no-syskeyboard: NOT installed (system keyboard allowed; "
                 "KAGURA_NO_SYSKEYBOARD=1 opts into the host keyboard)");
         return;
@@ -1886,7 +1886,7 @@ static void SBHInstallNoSystemKeyboardHook(void) {
 // One-line snapshot of the whole keyboard chain: responder, window/key state, scene
 // activation, the scene's keyboard delegate, and the shared UIKeyboardImpl. Written on the
 // main thread; safe to call repeatedly.
-static void SBHLogKeyboardState(const char *tag, UIView *field) {
+static void KGLogKeyboardState(const char *tag, UIView *field) {
     UIApplication *app = [UIApplication sharedApplication];
     UIWindow *win = field.window;
     UIWindowScene *scene = g_hostScene ?: win.windowScene;
@@ -1920,23 +1920,23 @@ static void SBHLogKeyboardState(const char *tag, UIView *field) {
             kbd ? class_getName([kbd class]) : "nil",
             active ? class_getName([active class]) : "nil",
             (int)visible, (int)onScreen, g_kbdEndHeight,
-            SBHKeyboardWillShowCount(), SBHKeyboardDidShowCount());
+            KGKeyboardWillShowCount(), KGKeyboardDidShowCount());
 }
 
 // Logs the keyboard chain now, again shortly after, and dumps all threads if UIKit has not
 // posted willShow by 2.5 s. The tag must be a string literal (it is captured by a background
 // block). Nothing is scheduled when the host keyboard is the active backend.
-static void SBHNoteKeyboardRequest(UIView *field, const char *tag) {
-    SBHLogKeyboardState(tag, field);
-    if (SBHSystemKeyboardSuppressed()) return;
+static void KGNoteKeyboardRequest(UIView *field, const char *tag) {
+    KGLogKeyboardState(tag, field);
+    if (KGSystemKeyboardSuppressed()) return;
     NSString *t = @(tag);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        SBHLogKeyboardState([t stringByAppendingString:@"+0.5s"].UTF8String, field);
+        KGLogKeyboardState([t stringByAppendingString:@"+0.5s"].UTF8String, field);
     });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        SBHLogKeyboardState([t stringByAppendingString:@"+1.5s"].UTF8String, field);
+        KGLogKeyboardState([t stringByAppendingString:@"+1.5s"].UTF8String, field);
     });
     static BOOL dumped;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
@@ -1964,14 +1964,14 @@ static void sbh_guest_field_focused(UIView *field) {
 
     // Per-focus state logging is opt-in; the probes below always log. The host-keyboard path
     // still logs when it actually shows.
-    if (KGRGetenv("KAGURA_KEYBOARD_DEBUG")) SBHNoteKeyboardRequest(field, "guest-focus");
-    if (!SBHSystemKeyboardSuppressed()) return;
+    if (KGRGetenv("KAGURA_KEYBOARD_DEBUG")) KGNoteKeyboardRequest(field, "guest-focus");
+    if (!KGSystemKeyboardSuppressed()) return;
 
     dispatch_async(dispatch_get_main_queue(), ^{
-        SBHGuestKeyboardPrepare();
+        KGGuestKeyboardPrepare();
         if (g_kbdWindow) {
             g_kbdWindow.hidden = NO;
-            SBHGuestKeyboardApplyInset(YES);
+            KGGuestKeyboardApplyInset(YES);
             GUI_LOG("guest field focus -> host keyboard shown (%s)", class_getName(field.class));
         }
     });
@@ -1986,7 +1986,7 @@ static BOOL h_tv_focus(UITextView *self, SEL _cmd) {
     if (result) sbh_guest_field_focused(self);
     return result;
 }
-static void SBHInstallGuestFieldFocusHook(void) {
+static void KGInstallGuestFieldFocusHook(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         Method tf = class_getInstanceMethod(UITextField.class, @selector(becomeFirstResponder));
@@ -1998,7 +1998,7 @@ static void SBHInstallGuestFieldFocusHook(void) {
 }
 
 static void sbh_fbupdate_stub(void) {}
-static void SBHInstallFBUpdatePatch(void) {
+static void KGInstallFBUpdatePatch(void) {
     if (!KGRGetenv("KAGURA_PATCH_FB_UPDATE")) return;
     Dl_info info = {};
     if (!dladdr((const void *)UIApplicationMain, &info) || !info.dli_fbase) {
@@ -2015,7 +2015,7 @@ static void SBHInstallFBUpdatePatch(void) {
 // register the scene as a keyboard host through FrontBoard when a first responder appears —
 // the call that wedges the main thread. Give the scene its delegate up front and see whether
 // the keyboard path completes without the FB round trip.
-static void SBHInstallKeyboardSceneDelegate(void) {
+static void KGInstallKeyboardSceneDelegate(void) {
     if (!KGRGetenv("KAGURA_KBD_DELEGATE") || !g_hostScene) return;
     Class cls = NSClassFromString(@"UIKeyboardSceneDelegate");
     if (!cls) { GUI_LOG("kbd-delegate: class missing"); return; }
@@ -2059,7 +2059,7 @@ static void SBHInstallKeyboardSceneDelegate(void) {
     GUI_LOG("kbd-delegate: installed %s on scene", class_getName([delegate class]));
 }
 
-static void SBHInstallKeyboardNotificationLogging(void) {
+static void KGInstallKeyboardNotificationLogging(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSArray<NSNotificationName> *names = @[UIKeyboardWillShowNotification,
@@ -2094,7 +2094,7 @@ static void SBHInstallKeyboardNotificationLogging(void) {
 static void h_guestAppDelegateNewTab(id self, SEL _cmd) {
     (void)self;
     NSString *selectorName = NSStringFromSelector(_cmd);
-    UIViewController *root = SBHFindGuestRootViewController(g_guestWindow.rootViewController, 0);
+    UIViewController *root = KGFindGuestRootViewController(g_guestWindow.rootViewController, 0);
     SEL rootNewTab = NSSelectorFromString(@"newTab");
     if (!root || ![root respondsToSelector:rootNewTab]) {
         GUI_LOG("%s routed locally but guest RootViewController.newTab was not found", selectorName.UTF8String);
@@ -2110,7 +2110,7 @@ static void h_guestAppDelegateNewTab(id self, SEL _cmd) {
 
 static void h_guestAppDelegateOpenSettings(id self, SEL _cmd) {
     (void)self;
-    UIViewController *root = SBHFindGuestRootViewController(g_guestWindow.rootViewController, 0);
+    UIViewController *root = KGFindGuestRootViewController(g_guestWindow.rootViewController, 0);
     SEL openSettings = NSSelectorFromString(@"openSettings");
     if (!root || ![root respondsToSelector:openSettings]) {
         GUI_LOG("AppDelegate.openSettings routed locally but guest root settings action is unavailable");
@@ -2120,8 +2120,8 @@ static void h_guestAppDelegateOpenSettings(id self, SEL _cmd) {
     ((void (*)(id, SEL))objc_msgSend)(root, openSettings);
 }
 
-static void SBHInvokeGuestRootAction(const char *selectorName, const char *label) {
-    UIViewController *root = SBHFindGuestRootViewController(g_guestWindow.rootViewController, 0);
+static void KGInvokeGuestRootAction(const char *selectorName, const char *label) {
+    UIViewController *root = KGFindGuestRootViewController(g_guestWindow.rootViewController, 0);
     SEL selector = sel_registerName(selectorName);
     if (!root || ![root respondsToSelector:selector]) {
         GUI_LOG("NewTerm toolbar %s: root action %s unavailable", label, selectorName);
@@ -2133,15 +2133,15 @@ static void SBHInvokeGuestRootAction(const char *selectorName, const char *label
 
 static void h_guestToolbarAddTerminal(id self, SEL _cmd) {
     (void)self; (void)_cmd;
-    SBHInvokeGuestRootAction("newTab", "addTerminal");
+    KGInvokeGuestRootAction("newTab", "addTerminal");
 }
 
 static void h_guestToolbarOpenSettings(id self, SEL _cmd) {
     (void)self; (void)_cmd;
-    SBHInvokeGuestRootAction("openSettings", "openSettings");
+    KGInvokeGuestRootAction("openSettings", "openSettings");
 }
 
-static void SBHInstallGuestAppDelegateTabHooks(Class delegateClass) {
+static void KGInstallGuestAppDelegateTabHooks(Class delegateClass) {
     if (!delegateClass || !g_guestExecutablePath.length ||
         ![NSStringFromClass(delegateClass) containsString:@"NewTerm"]) return;
     Method newTab = class_getInstanceMethod(delegateClass, NSSelectorFromString(@"newTab"));
@@ -2152,14 +2152,14 @@ static void SBHInstallGuestAppDelegateTabHooks(Class delegateClass) {
             newTab != NULL, addWindow != NULL);
 }
 
-static void SBHInstallGuestAppDelegateSettingsHook(Class delegateClass) {
+static void KGInstallGuestAppDelegateSettingsHook(Class delegateClass) {
     if (!delegateClass || ![NSStringFromClass(delegateClass) containsString:@"NewTerm"]) return;
     Method method = class_getInstanceMethod(delegateClass, NSSelectorFromString(@"openSettings"));
     if (method) method_setImplementation(method, (IMP)h_guestAppDelegateOpenSettings);
     GUI_LOG("NewTerm settings action routed locally=%d", method != NULL);
 }
 
-static void SBHInstallGuestToolbarHooks(void) {
+static void KGInstallGuestToolbarHooks(void) {
     Class cls = NSClassFromString(@"NewTerm.TabToolbarViewController");
     if (!cls && g_guestExecutablePath.length) {
         unsigned int count = 0;
@@ -2181,19 +2181,19 @@ static void SBHInstallGuestToolbarHooks(void) {
             cls ? class_getName(cls) : "(nil)", add != NULL, settings != NULL);
 }
 
-static void SBHGuestUIDumpHierarchy(UIView *root, int depth) {
+static void KGGuestUIDumpHierarchy(UIView *root, int depth) {
     if (!root || depth > 6) return;
     NSString *cls = NSStringFromClass([root class]);
     CGRect f = [root convertRect:root.bounds toView:nil];
     GUI_LOG("tree: %*s%s @(%.0f,%.0f %.0fx%.0f)%s", depth * 2, "", cls.UTF8String,
             f.origin.x, f.origin.y, f.size.width, f.size.height,
             [root isKindOfClass:UIControl.class] ? " (control)" : "");
-    for (UIView *sv in root.subviews) SBHGuestUIDumpHierarchy(sv, depth + 1);
+    for (UIView *sv in root.subviews) KGGuestUIDumpHierarchy(sv, depth + 1);
 }
 
 // Fire whatever action machinery is attached to a view (control actions, tap gesture
 // recognizers) — the "tap a button without synthesizing touches" fallback.
-static void SBHGuestUIActivateView(UIView *v) {
+static void KGGuestUIActivateView(UIView *v) {
     if (!v) return;
     // Fire the nearest UIControl in the superview chain (buttons, cells backed by controls).
     for (UIView *u = v; u; u = u.superview) {
@@ -2220,7 +2220,7 @@ static void SBHGuestUIActivateView(UIView *v) {
     GUI_LOG("tap: no activatable control at hit=%s", class_getName([v class]));
 }
 
-static void SBHGuestUITapAtPoint(CGPoint ptInWindow) {
+static void KGGuestUITapAtPoint(CGPoint ptInWindow) {
     UIWindow *w = g_guestWindow ?: [UIApplication sharedApplication].keyWindow;
     if (!w) { GUI_LOG("tap: no guest window"); return; }
     UIView *hit = [w hitTest:ptInWindow withEvent:nil];
@@ -2260,16 +2260,16 @@ static void SBHGuestUITapAtPoint(CGPoint ptInWindow) {
         (void)hitView;
         GUI_LOG("tap: nothing activatable at point"); return;
     }
-    SBHGuestUIActivateView(v);
+    KGGuestUIActivateView(v);
 }
 
-static void SBHScheduleAutoTap(void) {
+static void KGScheduleAutoTap(void) {
     if (!KGRGetenv("KAGURA_GUEST_AUTOTAP")) return;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         UIWindow *w = g_guestWindow;
         if (!w) { GUI_LOG("autotap: no guest window yet"); return; }
         GUI_LOG("autotap: hierarchy dump of guest window");
-        SBHGuestUIDumpHierarchy(w, 0);
+        KGGuestUIDumpHierarchy(w, 0);
     });
     // Env format "x,y;x2,y2;x3,y3" — one tap per point, 6 s apart (window-local points).
     NSString *spec = @(KGRGetenv("KAGURA_GUEST_AUTOTAP"));
@@ -2280,32 +2280,32 @@ static void SBHScheduleAutoTap(void) {
         CGFloat x = [(NSString *)xy[0] doubleValue], y = [(NSString *)xy[1] doubleValue];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((10 + idx * 8) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             GUI_LOG("autotap %lu: %.0f,%.0f", (unsigned long)idx, x, y);
-            SBHGuestUITapAtPoint(CGPointMake(x, y));
+            KGGuestUITapAtPoint(CGPointMake(x, y));
         });
     }];
 }
 
-static void SBHScheduleAutoSequence(void) {
+static void KGScheduleAutoSequence(void) {
     if (!KGRGetenv("KAGURA_GUEST_AUTOSEQ")) return;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         GUI_LOG("autoseq: 1) capture guest (Sileo fullscreen)");
-        SBHCaptureWindow(g_guestWindow, @"seq1_guest");
+        KGCaptureWindow(g_guestWindow, @"seq1_guest");
         GUI_LOG("autoseq: 2) tap home overlay");
-        SBHGuestUIReturnHome();
-        SBHCaptureWindow(g_homeWindow, @"seq2_home");
+        KGGuestUIReturnHome();
+        KGCaptureWindow(g_homeWindow, @"seq2_home");
     });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(14 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         // Use the real Sileo icon view as the animation origin, like a real tap would.
-        UIView *iconView = SBHFindIconViewForBundle(@"Sileo");
+        UIView *iconView = KGFindIconViewForBundle(@"Sileo");
         GUI_LOG("autoseq: 3) re-tap Sileo icon (resume, icon=%s)", iconView ? class_getName([iconView class]) : "-");
-        SBHAnimateGuestIn(nil, iconView);
-        SBHCaptureWindow(g_guestWindow, @"seq3_resume");
+        KGAnimateGuestIn(nil, iconView);
+        KGCaptureWindow(g_guestWindow, @"seq3_resume");
         GUI_LOG("autoseq: done");
     });
 }
 
 // Opt-in, one-action probe. Does not synthesize screen touches or create new sessions.
-static void SBHScheduleGuestUIProbe(void) {
+static void KGScheduleGuestUIProbe(void) {
     const char *spec = KGRGetenv("KAGURA_UI_PROBE");
     if (!spec) return;
     static BOOL scheduled;
@@ -2319,17 +2319,17 @@ static void SBHScheduleGuestUIProbe(void) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         GUI_LOG("ui-probe action=%s enter", action.UTF8String);
         if ([action isEqualToString:@"settings"]) {
-            UIViewController *root = SBHFindGuestRootViewController(g_guestWindow.rootViewController, 0);
+            UIViewController *root = KGFindGuestRootViewController(g_guestWindow.rootViewController, 0);
             SEL selector = NSSelectorFromString(@"openSettings");
             if ([root respondsToSelector:selector])
                 ((void (*)(id, SEL))objc_msgSend)(root, selector);
         } else if ([action isEqualToString:@"kbd"]) {
-            SBHGuestKeyboardToggle();
+            KGGuestKeyboardToggle();
         } else if ([action isEqualToString:@"viewdump"]) {
-            SBHDumpGuestViewTree(g_guestWindow);
+            KGDumpGuestViewTree(g_guestWindow);
         } else if ([action isEqualToString:@"popupdump"]) {
-            __block UIViewController *root = g_guestWindow.rootViewController ?: SBHFindGuestRootViewController(g_guestWindow.rootViewController, 0);
-            if (!SBHFindPopupBarView(g_guestWindow)) {
+            __block UIViewController *root = g_guestWindow.rootViewController ?: KGFindGuestRootViewController(g_guestWindow.rootViewController, 0);
+            if (!KGFindPopupBarView(g_guestWindow)) {
                 // No queue in this launch, so stand one up by hand: the geometry and the hit testing
                 // of LNPopupController do not depend on whose controller sits inside the bar.
                 UITableViewController *tvc = [[UITableViewController alloc] initWithStyle:UITableViewStylePlain];
@@ -2356,8 +2356,8 @@ static void SBHScheduleGuestUIProbe(void) {
                 }
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
                                dispatch_get_main_queue(), ^{
-                    SBHRepairPopup();
-                    SBHPopupDiagnose(CGPointMake(195, 300));
+                    KGRepairPopup();
+                    KGPopupDiagnose(CGPointMake(195, 300));
                 });
             });
         } else if ([action isEqualToString:@"textloop"]) {
@@ -2378,22 +2378,22 @@ static void SBHScheduleGuestUIProbe(void) {
                     GUI_LOG("textdump#%d begin root=%s presented=%s", i + 1,
                             root ? class_getName(root.class) : "nil",
                             presented ? class_getName(presented.class) : "nil");
-                    SBHDumpGuestViewText(g_guestWindow, 0, &budget);
+                    KGDumpGuestViewText(g_guestWindow, 0, &budget);
                     GUI_LOG("textdump#%d end remaining=%d", i + 1, budget);
                 });
             }
         } else if ([action isEqualToString:@"textdump"]) {
             int budget = 200;
-            SBHDumpGuestViewText(g_guestWindow, 0, &budget);
+            KGDumpGuestViewText(g_guestWindow, 0, &budget);
             GUI_LOG("ui-probe textdump done remaining=%d", budget);
         } else if ([action isEqualToString:@"type"]) {
-            UIView *input = SBHFindGuestTerminalKeyInput(g_guestWindow, 0);
+            UIView *input = KGFindGuestTerminalKeyInput(g_guestWindow, 0);
             BOOL accepted = input ? [input becomeFirstResponder] : NO;
             GUI_LOG("ui-probe type input=%s accepted=%d first=%d",
                     input ? class_getName(input.class) : "nil", accepted,
                     input ? (int)input.isFirstResponder : -1);
             if (input) {
-                SBHNoteKeyboardRequest(input, "type");
+                KGNoteKeyboardRequest(input, "type");
                 const char *probeCmd = KGRGetenv("KAGURA_UI_PROBE_CMD");
                 NSString *text = (probeCmd && probeCmd[0])
                     ? [NSString stringWithFormat:@"%s\r", probeCmd]
@@ -2433,7 +2433,7 @@ static void SBHScheduleGuestUIProbe(void) {
             }
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
-                UIView *field = SBHFindFirstTextInput(g_guestWindow, 0);
+                UIView *field = KGFindFirstTextInput(g_guestWindow, 0);
                 if (!field) {
                     NSMutableArray *stack = [NSMutableArray arrayWithObject:g_guestWindow ?: (id)[NSNull null]];
                     int seen = 0;
@@ -2454,16 +2454,16 @@ static void SBHScheduleGuestUIProbe(void) {
                 GUI_LOG("ui-probe search field=%s accepted=%d first=%d",
                         field ? class_getName(field.class) : "nil", ok,
                         field ? (int)field.isFirstResponder : -1);
-                if (field) SBHNoteKeyboardRequest(field, "search");
+                if (field) KGNoteKeyboardRequest(field, "search");
             });
         } else if ([action isEqualToString:@"raw"]) {
-            extern int SBHExecBridgeRawPtyWrite(const char *bytes);
-            int wrote = SBHExecBridgeRawPtyWrite("echo raw-ok\r");
+            extern int KGExecBridgeRawPtyWrite(const char *bytes);
+            int wrote = KGExecBridgeRawPtyWrite("echo raw-ok\r");
             GUI_LOG("ui-probe raw pty write=%d", wrote);
         } else if ([action isEqualToString:@"textfocus"]) {
             // Sileo-style guests: locate the first editable text control, focus it, and record
             // the full input chain (target / first responder / key window / scene / keyboard).
-            UIView *field = SBHFindFirstTextInput(g_guestWindow, 0);
+            UIView *field = KGFindFirstTextInput(g_guestWindow, 0);
             UIApplication *app = [UIApplication sharedApplication];
             GUI_LOG("ui-probe textfocus field=%s editable=%d before=%d keyWindow=%s sceneState=%ld",
                     field ? class_getName(field.class) : "nil",
@@ -2474,7 +2474,7 @@ static void SBHScheduleGuestUIProbe(void) {
                     (long)(g_hostScene ? g_hostScene.activationState : -1));
             BOOL accepted = [field becomeFirstResponder];
             GUI_LOG("ui-probe textfocus accepted=%d first=%d", accepted, field.isFirstResponder);
-            if (field) SBHNoteKeyboardRequest(field, "textfocus");
+            if (field) KGNoteKeyboardRequest(field, "textfocus");
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
                 UIApplication *app2 = [UIApplication sharedApplication];
@@ -2487,9 +2487,9 @@ static void SBHScheduleGuestUIProbe(void) {
                         w.isKeyWindow ? @"(key)" : @""];
                 }
                 GUI_LOG("ui-probe textfocus after first=%d keyboardWindow=%d willShow=%d didShow=%d windows:%@",
-                        field.isFirstResponder, keyboardWindow, SBHKeyboardWillShowCount(),
-                        SBHKeyboardDidShowCount(), winList);
-                SBHLogKeyboardState("textfocus+1.5s", field);
+                        field.isFirstResponder, keyboardWindow, KGKeyboardWillShowCount(),
+                        KGKeyboardDidShowCount(), winList);
+                KGLogKeyboardState("textfocus+1.5s", field);
             });
         } else if ([action isEqualToString:@"selcheck"]) {
             NSArray<NSString *> *candidates = @[@"_requiresKeyboardWhenFirstResponder", @"_requiresKeyboard",
@@ -2511,12 +2511,12 @@ static void SBHScheduleGuestUIProbe(void) {
             GUI_LOG("ui-probe hostfield window=%s accepted=%d first=%d key=%d",
                     hostWindow ? class_getName(hostWindow.class) : "nil", ok,
                     field.isFirstResponder, hostWindow ? hostWindow.isKeyWindow : -1);
-            SBHLogKeyboardState("hostfield", field);
+            KGLogKeyboardState("hostfield", field);
             {
-                unsigned long before = SBHKeyboardWillShowCount();
+                unsigned long before = KGKeyboardWillShowCount();
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
                                dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-                    if (SBHKeyboardWillShowCount() == before) {
+                    if (KGKeyboardWillShowCount() == before) {
                         GUI_LOG("ui-probe hostfield: no willShow 2.5s after focus; dumping threads");
                         extern void dump_threads_pc(void);
                         dump_threads_pc();
@@ -2529,8 +2529,8 @@ static void SBHScheduleGuestUIProbe(void) {
                 for (UIWindow *w in UIApplication.sharedApplication.windows)
                     if ([NSStringFromClass(w.class) containsString:@"Keyboard"]) keyboardWindow = YES;
                 GUI_LOG("ui-probe hostfield after first=%d keyboardWindow=%d willShow=%lu didShow=%lu",
-                        field.isFirstResponder, keyboardWindow, SBHKeyboardWillShowCount(), SBHKeyboardDidShowCount());
-                SBHLogKeyboardState("hostfield+1.5s", field);
+                        field.isFirstResponder, keyboardWindow, KGKeyboardWillShowCount(), KGKeyboardDidShowCount());
+                KGLogKeyboardState("hostfield+1.5s", field);
             });
         } else if ([action isEqualToString:@"scenediag"]) {
             // P0: keyboard scene delegate + UIKeyboardImpl state + fb-call symbolication.
@@ -2581,11 +2581,11 @@ static void SBHScheduleGuestUIProbe(void) {
                     if ([NSStringFromClass(w.class) containsString:@"Keyboard"]) keyboardWindow = YES;
                 GUI_LOG("ui-probe synthfield after first=%d sceneWindows=%lu keyboardWindow=%d willShow=%lu didShow=%lu keyWindow=%s",
                         field.isFirstResponder, (unsigned long)scene.windows.count, keyboardWindow,
-                        SBHKeyboardWillShowCount(), SBHKeyboardDidShowCount(),
+                        KGKeyboardWillShowCount(), KGKeyboardDidShowCount(),
                         app2.keyWindow ? class_getName(app2.keyWindow.class) : "nil");
             });
         } else if ([action isEqualToString:@"keyboard"]) {
-            UIView *input = SBHFindGuestTerminalKeyInput(g_guestWindow, 0);
+            UIView *input = KGFindGuestTerminalKeyInput(g_guestWindow, 0);
             BOOL result = [input becomeFirstResponder];
             GUI_LOG("ui-probe keyboard input=%s accepted=%d first=%d",
                     input ? class_getName(input.class) : "nil", result, input.isFirstResponder);
@@ -2652,7 +2652,7 @@ static NSArray *h_app_windows(UIApplication *self, SEL _cmd) {
     }
     return w;
 }
-static void SBHInstallWindowsOrderHook(void) {
+static void KGInstallWindowsOrderHook(void) {
     if (KGRGetenv("KAGURA_NO_WINDOWS_HOOK")) {
         GUI_LOG("windows-hook: disabled by env (iOS 27 scene-focus live test)");
         return;
@@ -2669,12 +2669,12 @@ static void SBHInstallWindowsOrderHook(void) {
 
 // Touch-routing diagnostics: where do real taps actually land while the guest UI is up?
 static IMP o_sendEvent;
-static UIView *SBHFindFirstTextInput(UIView *view, NSUInteger depth) {
+static UIView *KGFindFirstTextInput(UIView *view, NSUInteger depth) {
     if (!view || depth > 40) return nil;
     if ([view isKindOfClass:UITextField.class] || [view isKindOfClass:UITextView.class])
         return view;
     for (UIView *child in view.subviews) {
-        UIView *found = SBHFindFirstTextInput(child, depth + 1);
+        UIView *found = KGFindFirstTextInput(child, depth + 1);
         if (found) return found;
     }
     return nil;
@@ -2683,7 +2683,7 @@ static UIView *SBHFindFirstTextInput(UIView *view, NSUInteger depth) {
 // Current text target for the host keyboard: the active first responder only. When no
 // responder is focused the key press is dropped (with one log line) — the previous
 // "first text field found in the hierarchy" fallback caused misdirected input.
-static UIView *SBHFindGuestKeyboardTarget(void) {
+static UIView *KGFindGuestKeyboardTarget(void) {
     UIView *responder = nil;
     SEL frSel = NSSelectorFromString(@"_firstResponder");
     for (UIWindow *w in UIApplication.sharedApplication.windows) {
@@ -2704,26 +2704,26 @@ static UIView *SBHFindGuestKeyboardTarget(void) {
 
 // Capability check for the terminal key input. NewTerm's class name is the one temporary
 // exception allowed by the design doc; keep it isolated here.
-static BOOL SBHIsTerminalKeyInput(UIView *view) {
+static BOOL KGIsTerminalKeyInput(UIView *view) {
     const char *name = view ? class_getName(view.class) : "";
     return name && strstr(name, "TerminalKeyInput") != NULL;
 }
 
 // Keyboard input target for the host keyboard: the focused guest responder if any, else
 // NewTerm's custom key input.
-static UIView *SBHGuestKeyboardInputTarget(void) {
-    UIView *target = SBHFindGuestKeyboardTarget();
+static UIView *KGGuestKeyboardInputTarget(void) {
+    UIView *target = KGFindGuestKeyboardTarget();
     if (target) return target;
-    return g_guestWindow ? SBHFindGuestTerminalKeyInput(g_guestWindow, 0) : nil;
+    return g_guestWindow ? KGFindGuestTerminalKeyInput(g_guestWindow, 0) : nil;
 }
 
-static UIView *SBHFindGuestTerminalKeyInput(UIView *view, NSUInteger depth) {
+static UIView *KGFindGuestTerminalKeyInput(UIView *view, NSUInteger depth) {
     if (!view || depth > 40) return nil;
     const char *name = class_getName(view.class);
     if (name && strstr(name, "TerminalKeyInput") && [view respondsToSelector:@selector(becomeFirstResponder)])
         return view;
     for (UIView *child in view.subviews) {
-        UIView *found = SBHFindGuestTerminalKeyInput(child, depth + 1);
+        UIView *found = KGFindGuestTerminalKeyInput(child, depth + 1);
         if (found) return found;
     }
     return nil;
@@ -2731,7 +2731,7 @@ static UIView *SBHFindGuestTerminalKeyInput(UIView *view, NSUInteger depth) {
 
 // Diagnostic only: find the terminal view and its terminal's cols/rows so the fake PTY
 // can report the same window size the emulator is actually rendering.
-static void SBHDumpGuestViewRec(UIView *view, NSUInteger depth) {
+static void KGDumpGuestViewRec(UIView *view, NSUInteger depth) {
     if (!view || depth > 30) return;
     const char *name = class_getName(view.class) ?: "";
     BOOL interesting = strstr(name, "Terminal") || strstr(name, "TextView") ||
@@ -2774,12 +2774,12 @@ static void SBHDumpGuestViewRec(UIView *view, NSUInteger depth) {
             }
         }
     }
-    for (UIView *child in view.subviews) SBHDumpGuestViewRec(child, depth + 1);
+    for (UIView *child in view.subviews) KGDumpGuestViewRec(child, depth + 1);
 }
 
 // Text-only walk: Sileo's package list is a table of cells whose titles are the only evidence
 // that the refresh produced data, so log the strings the guest actually renders.
-static void SBHDumpGuestViewText(UIView *view, NSUInteger depth, int *budget) {
+static void KGDumpGuestViewText(UIView *view, NSUInteger depth, int *budget) {
     if (!view || depth > 40 || *budget <= 0) return;
     for (NSString *selName in @[@"text", @"attributedText", @"accessibilityLabel", @"placeholder"]) {
         SEL sel = NSSelectorFromString(selName);
@@ -2796,12 +2796,12 @@ static void SBHDumpGuestViewText(UIView *view, NSUInteger depth, int *budget) {
         GUI_LOG("text[%lu] %s %s: %s", (unsigned long)depth, class_getName(view.class),
                 selName.UTF8String, string.UTF8String);
     }
-    for (UIView *sub in view.subviews) SBHDumpGuestViewText(sub, depth + 1, budget);
+    for (UIView *sub in view.subviews) KGDumpGuestViewText(sub, depth + 1, budget);
 }
 
-static void SBHDumpGuestViewTree(UIView *root) {
+static void KGDumpGuestViewTree(UIView *root) {
     GUI_LOG("viewdump: begin root=%s", root ? class_getName(root.class) : "nil");
-    SBHDumpGuestViewRec(root, 0);
+    KGDumpGuestViewRec(root, 0);
     GUI_LOG("viewdump: end");
 }
 
@@ -2824,7 +2824,7 @@ static void h_sendEvent(UIApplication *self, SEL _cmd, UIEvent *event) {
                 GUI_LOG("touch: point=%.0f,%.0f", p.x, p.y);
                 if (KGRGetenv("KAGURA_POPUP_DUMP")) {
                     static int sPopDumps = 0;
-                    if (sPopDumps < 4 && SBHFindPopupBarView(g_guestWindow)) { sPopDumps++; SBHPopupDiagnose(p); }
+                    if (sPopDumps < 4 && KGFindPopupBarView(g_guestWindow)) { sPopDumps++; KGPopupDiagnose(p); }
                 }
                 int depth = 0;
                 for (UIView *v = tv; v && depth < 14; v = v.superview, depth++) {
@@ -2865,16 +2865,16 @@ static void h_sendEvent(UIApplication *self, SEL _cmd, UIEvent *event) {
             if (keyboardButton) {
                 // Toggle the host keyboard instead of relying on the system one (the scene has
                 // no keyboard scene delegate and the show request wedges the main thread).
-                SBHGuestKeyboardToggle();
+                KGGuestKeyboardToggle();
                 continue;
             }
             if (!terminalCanvas) continue;
-            UIView *input = SBHFindGuestTerminalKeyInput(g_guestWindow, 0);
+            UIView *input = KGFindGuestTerminalKeyInput(g_guestWindow, 0);
             if (input) {
                 BOOL became = [input becomeFirstResponder];
-                SBHGuestKeyboardPrepare();
+                KGGuestKeyboardPrepare();
                 g_kbdWindow.hidden = NO;
-                SBHGuestKeyboardApplyInset(YES);
+                KGGuestKeyboardApplyInset(YES);
                 GUI_LOG("terminal keyboard focus source=canvas input=%s result=%d firstResponder=%d",
                         class_getName(input.class), became, input.isFirstResponder);
             } else if (KGRGetenv("KAGURA_TOUCH_DEBUG")) {
@@ -2893,7 +2893,7 @@ static void h_sendEvent(UIApplication *self, SEL _cmd, UIEvent *event) {
 static volatile int g_mtTicks;
 static int g_mtLastSeen = -1;
 static int g_mtStalled = 0;
-void SBHInstallMainThreadStallWatchdog(void) {
+void KGInstallMainThreadStallWatchdog(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         GUI_LOG("mtwatchdog: installed");
@@ -2920,7 +2920,7 @@ void SBHInstallMainThreadStallWatchdog(void) {
     });
 }
 
-void SBHInstallTouchDebugHook(void) {
+void KGInstallTouchDebugHook(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         Method m = class_getInstanceMethod([UIApplication class], @selector(sendEvent:));
@@ -2934,7 +2934,7 @@ void SBHInstallTouchDebugHook(void) {
 // The guest load (dlopen + bundle load) blocks the main thread for about a second. Showing the app
 // icon on an opaque window first makes the wait look like iOS's launch image instead of a freeze.
 // ---------------------------------------------------------------------------------------------
-static UIImage *SBHRenderIconImage(UIView *iconView) {
+static UIImage *KGRenderIconImage(UIView *iconView) {
     if (!iconView) return nil;
     CGRect b = iconView.bounds;
     if (b.size.width < 2 || b.size.height < 2) return nil;
@@ -2948,8 +2948,8 @@ static UIImage *SBHRenderIconImage(UIView *iconView) {
     }
 }
 
-static void SBHShowLaunchPlaceholder(UIWindowScene *scene, UIImage *icon, NSString *name) {
-    SBHPreparePlaceholderWindow();
+static void KGShowLaunchPlaceholder(UIWindowScene *scene, UIImage *icon, NSString *name) {
+    KGPreparePlaceholderWindow();
     if (!g_launchWindow) return;
     if (scene && !g_launchWindow.windowScene) g_launchWindow.windowScene = scene;
     g_launchIconImageView.image = icon;
@@ -2961,7 +2961,7 @@ static void SBHShowLaunchPlaceholder(UIWindowScene *scene, UIImage *icon, NSStri
     GUI_LOG("placeholder: shown (%s)", (name ?: @"-").UTF8String);
 }
 
-static void SBHHideLaunchPlaceholder(void) {
+static void KGHideLaunchPlaceholder(void) {
     if (!g_launchWindow || g_launchWindow.hidden) return;
     [g_launchSpinner stopAnimating];
     g_launchWindow.hidden = YES;
@@ -2969,10 +2969,10 @@ static void SBHHideLaunchPlaceholder(void) {
 }
 
 // A sheet with a list of the running apps (the user asked for a list, not cards).
-@interface SBHAppListViewController : UIViewController <UITableViewDataSource, UITableViewDelegate>
+@interface KGAppListViewController : UIViewController <UITableViewDataSource, UITableViewDelegate>
 @end
 
-@implementation SBHAppListViewController
+@implementation KGAppListViewController
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"実行中のアプリ";
@@ -3013,28 +3013,28 @@ static void SBHHideLaunchPlaceholder(void) {
 }
 - (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tv deselectRowAtIndexPath:indexPath animated:YES];
-    [SBHAppSwitcherTarget selectCard:nil];
+    [KGAppSwitcherTarget selectCard:nil];
 }
 - (UISwipeActionsConfiguration *)tableView:(UITableView *)tv trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
     UIContextualAction *close = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleDestructive
                                                                         title:@"バックグラウンド"
                                                                       handler:^(UIContextualAction *action, UIView *src, void (^completion)(BOOL)) {
-        [SBHAppSwitcherTarget closeCard:nil];
+        [KGAppSwitcherTarget closeCard:nil];
         completion(YES);
     }];
     return [UISwipeActionsConfiguration configurationWithActions:@[close]];
 }
 @end
 
-static void SBHGuestUIShowAppSwitcher(void) {
-    SBHPrepareSwitcherWindow();
+static void KGGuestUIShowAppSwitcher(void) {
+    KGPrepareSwitcherWindow();
     UIWindow *w = g_switcherWindow;
     if (!w || !w.rootViewController) return;
     if (w.rootViewController.presentedViewController) return;   // already showing
     w.hidden = NO;
     w.alpha = 1.0;
 
-    SBHAppListViewController *list = [SBHAppListViewController new];
+    KGAppListViewController *list = [KGAppListViewController new];
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:list];
     nav.modalPresentationStyle = UIModalPresentationPageSheet;
     if (@available(iOS 15.0, *)) {
@@ -3049,7 +3049,7 @@ static void SBHGuestUIShowAppSwitcher(void) {
     GUI_LOG("switcher: sheet presented (guest=%d backgrounded=%d)", g_guestWindow != nil, (int)g_guestBackgrounded);
 }
 
-static void SBHHideAppSwitcher(void) {
+static void KGHideAppSwitcher(void) {
     if (!g_switcherWindow) return;
     UIViewController *host = g_switcherWindow.rootViewController;
     if (host.presentedViewController) {
@@ -3073,14 +3073,14 @@ static void SBHHideAppSwitcher(void) {
 //   * the "run as root" persona attributes are dropped (a sandboxed app cannot take uid 0; the
 //     tools then run as the app user inside the container).
 // ---------------------------------------------------------------------------------------------
-extern const char *SBHBindfsRoot(void);
+extern const char *KGBindfsRoot(void);
 
 static int (*o_posix_spawn)(pid_t *, const char *, const posix_spawn_file_actions_t *,
                             const posix_spawnattr_t *, char *const[], char *const[]);
 
 static int h_posix_spawn(pid_t *pid, const char *path, const posix_spawn_file_actions_t *fileActions,
                          const posix_spawnattr_t *attr, char *const argv[], char *const envp[]) {
-    const char *root = SBHBindfsRoot();
+    const char *root = KGBindfsRoot();
     char mapped[1024];
     const char *usePath = path;
     if (root && root[0] && path && strncmp(path, "/var/jb/", 8) == 0) {
@@ -3119,50 +3119,50 @@ static int h_posix_spawn(pid_t *pid, const char *path, const posix_spawn_file_ac
     return status;
 }
 
-extern void *SBHSym(const char *name);
+extern void *KGSym(const char *name);
 extern void litehook_rebind_symbol(const mach_header_u *targetHeader, void *replacee, void *replacement,
                                    bool (*exceptionFilter)(const mach_header_u *header));
 
-static void SBHInstallSpawnHook(void) {
+static void KGInstallSpawnHook(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        // The posix_spawn interception moved into SBHExecBridge: it does the bindfs path
+        // The posix_spawn interception moved into KGExecBridge: it does the bindfs path
         // mapping, the env injection, the root-persona drop, AND the in-process dispatch for
         // registered tool dylibs (the sandbox denies real posix_spawn entirely, so every
         // spawn must be handled here).
-        SBHExecBridgeStart();
+        KGExecBridgeStart();
         // apt-get/apt ship as in-process dylibs; register them once the bridge is live so
         // Sileo's spawns (and the terminal's) run them here instead of a denied posix_spawn.
-        SBHAPTPayloadInstall();
+        KGAPTPayloadInstall();
     });
 }
 
 // ---------------------------------------------------------------------------------------------
 // Entry point used by the host (SpringBoard replica icon tap)
 // ---------------------------------------------------------------------------------------------
-void SBHGuestInProcLaunchOrResume(UIWindowScene *scene, UIWindow *homeWindow, UIView *iconView) {
-    SBHGuestUISetHomeWindow(homeWindow);
-    if (SBHGuestUIIsRunning()) {
+void KGGuestInProcLaunchOrResume(UIWindowScene *scene, UIWindow *homeWindow, UIView *iconView) {
+    KGGuestUISetHomeWindow(homeWindow);
+    if (KGGuestUIIsRunning()) {
         GUI_LOG("tap: resuming in-process guest (icon=%s)", iconView ? class_getName([iconView class]) : "-");
-        SBHAnimateGuestIn(scene, iconView);
+        KGAnimateGuestIn(scene, iconView);
         return;
     }
-    extern int SBHRunGuestAppUI(const char *appName, const char *containerUUID, int argc, char *argv[]);
+    extern int KGRunGuestAppUI(const char *appName, const char *containerUUID, int argc, char *argv[]);
     GUI_LOG("tap: loading guest in-process (icon=%s)", iconView ? class_getName([iconView class]) : "-");
     g_launchIconView = iconView;
     g_guestBackgrounded = NO;
-    g_guestIconImage = SBHRenderIconImage(iconView);
+    g_guestIconImage = KGRenderIconImage(iconView);
     if (iconView) {
         [UIView animateWithDuration:0.12 animations:^{ iconView.transform = CGAffineTransformMakeScale(0.88, 0.88); }];
     }
     // Opaque launch placeholder: the load below blocks the main thread, so show the icon (like iOS's
     // launch image) instead of a frozen screen.
-    SBHShowLaunchPlaceholder(scene, g_guestIconImage, g_guestDisplayName);
+    KGShowLaunchPlaceholder(scene, g_guestIconImage, g_guestDisplayName);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.16 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        int rc = SBHRunGuestAppUI(g_targetAppName.UTF8String, g_targetContainer.UTF8String, 1, NULL);
-        GUI_LOG("tap: SBHRunGuestAppUI returned %d (running=%d)", rc, SBHGuestUIIsRunning());
-        if (!SBHGuestUIIsRunning()) {
-            SBHHideLaunchPlaceholder();
+        int rc = KGRunGuestAppUI(g_targetAppName.UTF8String, g_targetContainer.UTF8String, 1, NULL);
+        GUI_LOG("tap: KGRunGuestAppUI returned %d (running=%d)", rc, KGGuestUIIsRunning());
+        if (!KGGuestUIIsRunning()) {
+            KGHideLaunchPlaceholder();
             if (iconView) [UIView animateWithDuration:0.2 animations:^{ iconView.transform = CGAffineTransformIdentity; }];
         }
     });

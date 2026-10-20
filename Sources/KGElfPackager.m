@@ -1,12 +1,12 @@
 //
-//  SBHElfPackager.m
-//  SBHost
+//  KGElfPackager.m
+//  KAGURA
 //
 //  ELF64(aarch64) — Mach-O wrapper packer. Runs ON DEVICE.
 //  Produces a minimal Mach-O that embeds the guest ELF **byte-for-byte** (verbatim copy —
 //  the binary itself is never modified). The wrapper exists purely so the kernel sees a
 //  team-signable object: the CodeDirectory pages cover the whole file contents, including
-//  the embedded ELF at offset E. Our own loader (SBHLinuxRuntime) takes care of exec/w
+//  the embedded ELF at offset E. Our own loader (KGLinuxRuntime) takes care of exec/w
 //  mapping and relocation baking, so the wrapper carries only:
 //     LC_SEGMENT_64 __TEXT (0..E)            ← required by Mach-O shape, tiny
 //     LC_SEGMENT_64 __DATA (E..E+elfSize)    ← the embedded ELF
@@ -35,24 +35,24 @@ static uint32_t elfProt(uint32_t flags) {
     return i;
 }
 
-@interface SBHElfPackager : NSObject
+@interface KGElfPackager : NSObject
 // Packs `elfPath` into a wrapper at `outPath` (unsigned; caller signs afterwards).
 // Returns the offset of the embedded ELF (as an NSNumber) or nil on failure.
 + (NSNumber *)packElf:(NSString *)elfPath to:(NSString *)outPath error:(NSError **)errOut;
 @end
 
-@implementation SBHElfPackager
+@implementation KGElfPackager
 
 + (NSNumber *)packElf:(NSString *)elfPath to:(NSString *)outPath error:(NSError **)errOut {
     NSData *elf = [NSData dataWithContentsOfFile:elfPath];
     if (!elf || elf.length < 64) {
-        if (errOut) *errOut = [NSError errorWithDomain:@"SBHElfPackager" code:1
+        if (errOut) *errOut = [NSError errorWithDomain:@"KGElfPackager" code:1
             userInfo:@{NSLocalizedDescriptionKey: @"ELF too small or unreadable"}];
         return nil;
     }
     const uint8_t *e = elf.bytes;
     if (memcmp(e, "\x7f" "ELF", 4) != 0 || e[4] != 2 /*ELFCLASS64*/) {
-        if (errOut) *errOut = [NSError errorWithDomain:@"SBHElfPackager" code:2
+        if (errOut) *errOut = [NSError errorWithDomain:@"KGElfPackager" code:2
             userInfo:@{NSLocalizedDescriptionKey: @"not ELF64"}];
         return nil;
     }
@@ -193,7 +193,7 @@ static uint32_t elfProt(uint32_t flags) {
 
     BOOL ok = [out writeToFile:outPath atomically:YES];
     if (!ok) {
-        if (errOut) *errOut = [NSError errorWithDomain:@"SBHElfPackager" code:3
+        if (errOut) *errOut = [NSError errorWithDomain:@"KGElfPackager" code:3
             userInfo:@{NSLocalizedDescriptionKey: @"write failed"}];
         return nil;
     }

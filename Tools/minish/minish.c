@@ -1,6 +1,6 @@
 //
 //  minish.c
-//  SBHTools
+//  KGTools
 //
 //  In-process POSIX-sh subset interpreter for the ExecBridge. Real child processes are
 //  impossible on iOS (fork/vfork/posix_spawn all EPERM for third-party apps, and arm64 PAC

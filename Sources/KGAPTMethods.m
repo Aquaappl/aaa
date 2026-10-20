@@ -1,6 +1,6 @@
 //
-//  SBHAPTMethods.m
-//  SBHost
+//  KGAPTMethods.m
+//  KAGURA
 //
 //  apt's acquire methods, implemented inside the host process.
 //
@@ -18,8 +18,8 @@
 //  expected hashes from the request are verified with CommonCrypto before a URI is reported done.
 //
 
-#import "SBHAPTMethods.h"
-#import "SBHExecBridge.h"
+#import "KGAPTMethods.h"
+#import "KGExecBridge.h"
 
 #import <Foundation/Foundation.h>
 #import <CommonCrypto/CommonDigest.h>
@@ -32,7 +32,7 @@
 #include <sys/stat.h>
 #import <unistd.h>
 
-extern const char *SBHBindfsRoot(void);
+extern const char *KGBindfsRoot(void);
 
 // Apt runs several methods at once (https and gpgv overlap during "update"), and in this
 // host every guest shares one fd table: the next spawn's dup2(..., 0/1) displaces the fds of
@@ -68,7 +68,7 @@ static void MLOG(const char *fmt, ...) {
 // guest path is resolved explicitly.
 static const char *MapPath(const char *path, char *buf, size_t cap) {
     if (!path) return NULL;
-    const char *root = SBHBindfsRoot();
+    const char *root = KGBindfsRoot();
     if (root && root[0] && strncmp(path, "/var/jb", 7) == 0 && (path[7] == '/' || path[7] == 0)) {
         snprintf(buf, cap, "%s%s", root, path);
         return buf;
@@ -153,7 +153,7 @@ static void msgSend(const char *header, const char *const *names, const char *co
     ssize_t w = write(t_methodOut, out, o);
     int pending = -1;
     if (ioctl(t_methodOut, FIONREAD, &pending) != 0) pending = -2;
-    if (w != (ssize_t)o || getenv("SBHAPT_FDTRACE"))
+    if (w != (ssize_t)o || getenv("KGAPT_FDTRACE"))
         MLOG("[aptm] write(fd=%d, %zu) -> %zd errno=%d pending=%d (%s)\n",
              t_methodOut, o, w, errno, pending, header);
 }
@@ -392,10 +392,10 @@ static int aptMethodMain(int argc, char **argv, char **envp) {
     const char *cv[] = { (strcmp(scheme, "gpgv") == 0) ? "1.0" : "1.2", "true", "true" };
     // Resolve our pipes before the banner: fd 1 belongs to whichever guest spawned last, so
     // writing the banner there works only until the next worker starts.
-    SBHExecBridgeCurrentStdio(&t_methodIn, &t_methodOut, NULL);
+    KGExecBridgeCurrentStdio(&t_methodIn, &t_methodOut, NULL);
     msgSend("100 Capabilities", cn, cv, 3);
     MLOG("[aptm] %s banner sent\n", scheme);
-    if (getenv("SBHAPT_METHOD_QUICK")) {
+    if (getenv("KGAPT_METHOD_QUICK")) {
         MLOG("[aptm] %s quick exit after banner\n", scheme);
         return 0;
     }
@@ -498,7 +498,7 @@ static int aptMethodMain(int argc, char **argv, char **envp) {
     return 0;
 }
 
-void SBHAPTMethodsInstall(void) {
+void KGAPTMethodsInstall(void) {
     static int installed = 0;
     if (installed) return;
     installed = 1;
@@ -511,10 +511,10 @@ void SBHAPTMethodsInstall(void) {
         NULL,
     };
     for (int i = 0; paths[i]; i++) {
-        SBHExecBridgeRegister(paths[i], (void *)aptMethodMain);
+        KGExecBridgeRegister(paths[i], (void *)aptMethodMain);
         // Methods outlive the spawn that started them and run beside apt itself: their stdio
         // must stay private or apt's own status output gets written into the method's pipe.
-        SBHExecBridgeMarkPrivateStdio(paths[i]);
+        KGExecBridgeMarkPrivateStdio(paths[i]);
     }
     MLOG("[aptm] registered in-process acquire methods\n");
 }

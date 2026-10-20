@@ -2,7 +2,7 @@
 //  KGRuntime.h
 //  KAGURA
 //
-//  Environment lookup for the KAGURA_* variables. The project was renamed from SBHost, and
+//  Environment lookup for the KAGURA_* variables. The project was renamed from KAGURA, and
 //  existing scripts/CI still export SBHOST_*, so the legacy name is accepted as a fallback.
 //
 #ifndef KGRuntime_h

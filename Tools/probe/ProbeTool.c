@@ -1,6 +1,6 @@
 //
 //  ProbeTool.c
-//  SBHost
+//  KAGURA
 //
 //  Standalone probe tool dylib: three C mains exercising the ExecBridge paths from a
 //  SEPARATE image (hooked: litehook rebinds this image's calls). This is structurally the

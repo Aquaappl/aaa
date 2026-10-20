@@ -1,13 +1,13 @@
 //
 //  main.m
-//  LiveProcess (SBHost)
+//  LiveProcess (KAGURA)
 //
 //  A separate-process app extension that runs a guest app (Sileo) and hands its UI back to the
-//  SBHost host process, which hosts the guest's scene fullscreen.
+//  KAGURA host process, which hosts the guest's scene fullscreen.
 //
 //  Ported and adapted from LiveContainer's LiveProcess/main.m (Apache-2.0; see LICENSE upstream).
 //  Differences from upstream:
-//    * SBHost keeps the guest runtime sources (LCBootstrap etc.) compiled directly into the
+//    * KAGURA keeps the guest runtime sources (LCBootstrap etc.) compiled directly into the
 //      extension target instead of a shared framework.
 //    * The guest payload ships inside the host bundle as `SileoPayload`; the extension copies it
 //      into its own container so no cross-process security-scoped bookmark is needed.
@@ -40,7 +40,7 @@ static NSDictionary *retrievedAppInfo;
 - (void)beginRequestWithExtensionContext:(NSExtensionContext *)context {
     extensionContext = context;
     retrievedAppInfo = [context.inputItems.firstObject userInfo];
-    SBHGuestLogf("handler: beginRequest appInfo=%@", retrievedAppInfo);
+    KGGuestLogf("handler: beginRequest appInfo=%@", retrievedAppInfo);
     // Return control to LiveProcessMain
     CFRunLoopStop(CFRunLoopGetMain());
 }
@@ -51,7 +51,7 @@ static char **_envp, **_apple = NULL;
 
 // Copy the guest payload shipped in the host bundle into this extension's container so the guest
 // runtime can load it from $LC_HOME_PATH/Documents/Applications. Returns the destination path.
-static NSString *SBHInstallGuestPayload(NSString *appName) {
+static NSString *KGInstallGuestPayload(NSString *appName) {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *home = [NSString stringWithUTF8String:getenv("HOME") ?: "/tmp"];
     NSString *appsDir = [home stringByAppendingPathComponent:@"Documents/Applications"];
@@ -64,16 +64,16 @@ static NSString *SBHInstallGuestPayload(NSString *appName) {
     NSString *payloadPath = [hostURL URLByAppendingPathComponent:@"SileoPayload"].path;
 
     if (![fm fileExistsAtPath:payloadPath]) {
-        SBHGuestLogf("payload: not found at %@", payloadPath);
+        KGGuestLogf("payload: not found at %@", payloadPath);
         return appPath;
     }
     // Always re-copy so a rebuilt payload can never leave a stale guest binary behind.
     [fm removeItemAtPath:appPath error:nil];
     NSError *error = nil;
     if (![fm copyItemAtPath:payloadPath toPath:appPath error:&error]) {
-        SBHGuestLogf("payload: copy failed %@", error.localizedDescription);
+        KGGuestLogf("payload: copy failed %@", error.localizedDescription);
     } else {
-        SBHGuestLogf("payload: copied %@ -> %@", payloadPath, appPath);
+        KGGuestLogf("payload: copied %@ -> %@", payloadPath, appPath);
     }
     return appPath;
 }
@@ -81,7 +81,7 @@ static NSString *SBHInstallGuestPayload(NSString *appName) {
 // Guest apps (and the Swift runtime) write diagnostics such as `Fatal error: ...` to stderr. As an
 // app extension we have no console attached, so tee stderr into the unified log (public) where
 // idevicesyslog can read it.
-static void SBHRedirectStderrToOSLog(void) {
+static void KGRedirectStderrToOSLog(void) {
     int fds[2];
     if (pipe(fds) != 0) {
         return;
@@ -94,7 +94,7 @@ static void SBHRedirectStderrToOSLog(void) {
         ssize_t count;
         while ((count = read(readFd, buffer, sizeof(buffer) - 1)) > 0) {
             buffer[count] = '\0';
-            os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT, "[SBHStderr] %{public}s", buffer);
+            os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT, "[KGStderr] %{public}s", buffer);
         }
     });
 }
@@ -107,14 +107,14 @@ static BOOL h_wantsApplicationBehaviorAsExtension(id self, SEL _cmd) {
 }
 static void h_window_makeKeyAndVisible(UIWindow *self, SEL _cmd) {
     if (KGRGetenv("KAGURA_GUEST_PROBE")) {
-        SBHGuestLogf("probe: makeKeyAndVisible win=%s scene=%s root=%s",
+        KGGuestLogf("probe: makeKeyAndVisible win=%s scene=%s root=%s",
                      NSStringFromClass([self class]).UTF8String,
                      self.windowScene ? NSStringFromClass([self.windowScene class]).UTF8String : "nil",
                      self.rootViewController ? NSStringFromClass([self.rootViewController class]).UTF8String : "nil");
     }
     ((void (*)(id, SEL))o_window_makeKeyAndVisible)(self, _cmd);
 }
-static void SBHInstallWindowProbe(void) {
+static void KGInstallWindowProbe(void) {
     Class windowClass = NSClassFromString(@"UIWindow");
     if (windowClass && KGRGetenv("KAGURA_GUEST_PROBE")) {
         Method makeKey = class_getInstanceMethod(windowClass, @selector(makeKeyAndVisible));
@@ -132,23 +132,23 @@ static void SBHInstallWindowProbe(void) {
     Method wantsMethod = class_getClassMethod(appClass, wantsSel);
     if (wantsMethod) {
         method_setImplementation(wantsMethod, (IMP)h_wantsApplicationBehaviorAsExtension);
-        SBHGuestLogf("fix: overrode _wantsApplicationBehaviorAsExtension -> YES");
+        KGGuestLogf("fix: overrode _wantsApplicationBehaviorAsExtension -> YES");
     } else if (class_addMethod(object_getClass(appClass), wantsSel, (IMP)h_wantsApplicationBehaviorAsExtension, "B@:")) {
-        SBHGuestLogf("fix: added _wantsApplicationBehaviorAsExtension -> YES");
+        KGGuestLogf("fix: added _wantsApplicationBehaviorAsExtension -> YES");
     } else {
-        SBHGuestLogf("fix: could not install _wantsApplicationBehaviorAsExtension");
+        KGGuestLogf("fix: could not install _wantsApplicationBehaviorAsExtension");
     }
 }
 
 int LiveProcessMain(int argc, char *argv[]) {
-    SBHRedirectStderrToOSLog();
-    SBHInstallWindowProbe();
+    KGRedirectStderrToOSLog();
+    KGInstallWindowProbe();
     // Let NSExtensionContext initialize, once it's done it will call CFRunLoopStop
     CFRunLoopRun();
     // Ensure app info is delivered
     NSDictionary *appInfo = LiveProcessHandler.retrievedAppInfo;
     if (!appInfo) {
-        SBHGuestLogf("liveprocess: no app info delivered");
+        KGGuestLogf("liveprocess: no app info delivered");
         return 1;
     }
 
@@ -164,7 +164,7 @@ int LiveProcessMain(int argc, char *argv[]) {
         }
     }
 
-    SBHGuestLogf("liveprocess: appInfo=%@", appInfo);
+    KGGuestLogf("liveprocess: appInfo=%@", appInfo);
     // Keep our own home so the guest runs entirely inside this extension's container.
     setenv("LP_HOME_PATH", getenv("HOME") ?: "/tmp", 1);
     const char *overrideHomePath = [appInfo[@"lcHomePath"] fileSystemRepresentation];
@@ -181,14 +181,14 @@ int LiveProcessMain(int argc, char *argv[]) {
 
     NSString *appName = appInfo[@"selected"];
     if (appName.length) {
-        NSString *appPath = SBHInstallGuestPayload(appName);
+        NSString *appPath = KGInstallGuestPayload(appName);
         // Tell the guest loader which SDK the guest binary was built with. The process main
         // executable is the extension (built with the iOS 27 SDK), so without this UIKit would
-        // refuse the guest's legacy (non-UIScene) lifecycle. See SBGuestDyldHooks.m.
+        // refuse the guest's legacy (non-UIScene) lifecycle. See KGGuestDyldHooks.m.
         NSString *exeName = [NSDictionary dictionaryWithContentsOfFile:[appPath stringByAppendingPathComponent:@"Info.plist"]][@"CFBundleExecutable"]
             ?: appName.stringByDeletingPathExtension;
-        uint32_t guestSDKVersion = SBHGuestAppSDKVersionAtPath([appPath stringByAppendingPathComponent:exeName].fileSystemRepresentation);
-        SBHGuestLogf("liveprocess: guest=%s sdk=%#x", exeName.UTF8String, guestSDKVersion);
+        uint32_t guestSDKVersion = KGGuestAppSDKVersionAtPath([appPath stringByAppendingPathComponent:exeName].fileSystemRepresentation);
+        KGGuestLogf("liveprocess: guest=%s sdk=%#x", exeName.UTF8String, guestSDKVersion);
 
         NSMutableDictionary *guestInfo = [@{
             @"LCDataUUID": appInfo[@"selectedContainer"] ?: @"SileoData",
@@ -222,7 +222,7 @@ int LiveProcessMain(int argc, char *argv[]) {
                     id rootVC = [w performSelector:@selector(rootViewController)];
                     [desc appendFormat:@"%s/%s ", NSStringFromClass([w class]).UTF8String, rootVC ? NSStringFromClass([rootVC class]).UTF8String : "nil"];
                 }
-                SBHGuestLogf("probe[%d]: main=%s sb=%s scene=%d win=%lu [%s]", i,
+                KGGuestLogf("probe[%d]: main=%s sb=%s scene=%d win=%lu [%s]", i,
                              mainBundle.bundleIdentifier.UTF8String ?: "(nil)",
                              [info[@"UIMainStoryboardFile"] UTF8String] ?: "(nil)",
                              info[@"UIApplicationSceneManifest"] != nil,

@@ -35,10 +35,10 @@ bool isLiveProcess = false;
 bool isSharedBundle = false;
 bool isSideStore = false;
 bool sideStoreExist = false;
-// SBHost Phase 3: when true, invokeAppMain() drives the guest's UI in-process instead of calling
+// KAGURA Phase 3: when true, invokeAppMain() drives the guest's UI in-process instead of calling
 // the guest's main() (see LCGuestUI.m).
 bool g_sbhInProcUIDriver = false;
-static int SBHRunGuestAppInternal(const char *appName, const char *containerUUID, int argc, char *argv[], bool inProcUI);
+static int KGRunGuestAppInternal(const char *appName, const char *containerUUID, int argc, char *argv[], bool inProcUI);
 
 @implementation NSUserDefaults(LiveContainer)
 + (instancetype)lcUserDefaults {
@@ -119,7 +119,7 @@ void overwriteMainCFBundle(void) {
     
 #if !TARGET_OS_SIMULATOR
     if(@available(iOS 27.0, *)) {
-        SBHGuestLogf("cfbundle: using iOS 27+ (tbz) layout branch");
+        KGGuestLogf("cfbundle: using iOS 27+ (tbz) layout branch");
         // at least in iOS 27.0 db1, the logic is inversed and the __mainBundle is right after the first tbz instruction
         while (true) {
             bool isTbz = ((*pc) & 0x7F000000) == 0x36000000;
@@ -228,7 +228,7 @@ int hook__NSGetExecutablePath_overwriteExecPath(DyldAPI* dyldApiInstancePtr, cha
 }
 
 void overwriteExecPath(const char *newExecPath) {
-    // SBHost: LiveContainer's dyld API hooking (Tweaks/Dyld.m) is not ported, and calling the real
+    // KAGURA: LiveContainer's dyld API hooking (Tweaks/Dyld.m) is not ported, and calling the real
     // _NSGetExecutablePath with a NULL size crashes, so skip rewriting dyld's exec path for now.
     (void)newExecPath;
     return;
@@ -282,7 +282,7 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
             appError = @"JIT was not enabled. If you want to use LiveContainer without JIT, setup JITLess mode in settings.";
             return appError;
         }
-        SBHGuestLogf("JIT available (CS_DEBUGGED) - running with JIT");
+        KGGuestLogf("JIT available (CS_DEBUGGED) - running with JIT");
     }
 
     NSFileManager *fm = NSFileManager.defaultManager;
@@ -664,11 +664,11 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
     // Go!
     NSLog(@"[LCBootstrap] jumping to main %p", appMain);
     if (g_sbhInProcUIDriver) {
-        // SBHost Phase 3: instead of running the guest's UIApplicationMain (which would take over
+        // KAGURA Phase 3: instead of running the guest's UIApplicationMain (which would take over
         // the whole process), drive the guest's UIApplicationDelegate inside the host's own app.
         // The driver lives in LCGuestUI.m, which is only linked into the host app (the appex has
         // no UIApplication), so resolve it dynamically.
-        int (*driverStart)(NSBundle *, NSString *) = (int (*)(NSBundle *, NSString *))dlsym(RTLD_DEFAULT, "SBHGuestUIDriverStart");
+        int (*driverStart)(NSBundle *, NSString *) = (int (*)(NSBundle *, NSString *))dlsym(RTLD_DEFAULT, "KGGuestUIDriverStart");
         if (!driverStart) return @"guest UI driver is not linked into this binary";
         int rc = driverStart(appBundle, selectedApp);
         return [NSString stringWithFormat:@"guest UI driver returned %d", rc];
@@ -915,16 +915,16 @@ int callAppMain(int argc, char *argv[], char *envp[]) {
 }
 #endif
 
-// --- SBHost integration -----------------------------------------------------
+// --- KAGURA integration -----------------------------------------------------
 // Run a guest app (e.g. Sileo) from $HOME/Documents/Applications/<name>. The guest must already be
 // signed by the host's certificate (iOS 26+ cannot use the dyld bypass).
-// Progress goes to stderr and $TMPDIR/kagura.log via SBHGuestLogf (defined in SBGuestDyldHooks.m).
-#define SBHG_LOG(...) SBHGuestLogf(__VA_ARGS__)
+// Progress goes to stderr and $TMPDIR/kagura.log via KGGuestLogf (defined in KGGuestDyldHooks.m).
+#define KG_LOG(...) KGGuestLogf(__VA_ARGS__)
 
 // Diagnostic: once the guest's run loop is going, report what is actually on screen (scenes,
 // windows, key window's root view controller). This is how we verify the guest UI came up.
 // With KAGURA_GUEST_SCREENSHOT=1 it also writes a PNG of the key window to $TMPDIR.
-static void SBHScheduleGuestUIProbe(void) {
+static void KGScheduleGuestUIProbe(void) {
     BOOL takeScreenshot = KGRGetenv("KAGURA_GUEST_SCREENSHOT") != NULL;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         @try {
@@ -936,7 +936,7 @@ static void SBHScheduleGuestUIProbe(void) {
             id rootViewController = [keyWindow performSelector:sel_registerName("rootViewController")];
             BOOL hidden = [[keyWindow valueForKey:@"hidden"] boolValue];
             CGRect frame = [[keyWindow valueForKey:@"frame"] CGRectValue];
-            SBHG_LOG("ui-probe: scenes=%lu windows=%lu key=%s hidden=%d frame=%.0fx%.0f rootVC=%s",
+            KG_LOG("ui-probe: scenes=%lu windows=%lu key=%s hidden=%d frame=%.0fx%.0f rootVC=%s",
                      (unsigned long)scenes.count, (unsigned long)windows.count,
                      keyWindow ? object_getClassName(keyWindow) : "(nil)",
                      (int)hidden, frame.size.width, frame.size.height,
@@ -945,7 +945,7 @@ static void SBHScheduleGuestUIProbe(void) {
             // Confirm the main-bundle swap took effect (the guest's NSBundle/CFBundle is now "main").
             CFBundleRef cfMainBundle = CFBundleGetMainBundle();
             CFStringRef cfMainBundleId = cfMainBundle ? CFBundleGetIdentifier(cfMainBundle) : NULL;
-            SBHG_LOG("ui-probe: NSBundle.mainBundle=%s id=%s CFBundle.main=%s",
+            KG_LOG("ui-probe: NSBundle.mainBundle=%s id=%s CFBundle.main=%s",
                      NSBundle.mainBundle.bundlePath.UTF8String,
                      NSBundle.mainBundle.bundleIdentifier.UTF8String ?: "(nil)",
                      cfMainBundleId ? [(__bridge NSString *)cfMainBundleId UTF8String] : "(nil)");
@@ -959,26 +959,26 @@ static void SBHScheduleGuestUIProbe(void) {
                 const char *tmpDir = getenv("TMPDIR");
                 NSString *path = [NSString stringWithFormat:@"%s/sileo_probe.png", tmpDir ?: "/tmp"];
                 BOOL wrote = [png writeToFile:path atomically:YES];
-                SBHG_LOG("ui-probe: screenshot %s bytes=%lu -> %s",
+                KG_LOG("ui-probe: screenshot %s bytes=%lu -> %s",
                          wrote ? "written" : "FAILED", (unsigned long)png.length, path.UTF8String);
             }
         } @catch (NSException *exception) {
-            SBHG_LOG("ui-probe: exception %s", exception.reason.UTF8String);
+            KG_LOG("ui-probe: exception %s", exception.reason.UTF8String);
         }
     });
 }
 
-int SBHRunGuestApp(const char *appName, const char *containerUUID, int argc, char *argv[]) {
-    return SBHRunGuestAppInternal(appName, containerUUID, argc, argv, false);
+int KGRunGuestApp(const char *appName, const char *containerUUID, int argc, char *argv[]) {
+    return KGRunGuestAppInternal(appName, containerUUID, argc, argv, false);
 }
 
-// Same as SBHRunGuestApp, but the guest's UI is driven inside this (host) process instead of
+// Same as KGRunGuestApp, but the guest's UI is driven inside this (host) process instead of
 // running the guest's UIApplicationMain. Returns 0 when the driver returned (guest UI is up).
-int SBHRunGuestAppUI(const char *appName, const char *containerUUID, int argc, char *argv[]) {
+int KGRunGuestAppUI(const char *appName, const char *containerUUID, int argc, char *argv[]) {
     // The in-process path is entered from the running host (icon tap), where no certificate
     // password/JIT set-up exists; the guest is already signed by this app's certificate.
     setenv("KAGURA_SKIP_CERT_CHECK", "1", 0);
-    return SBHRunGuestAppInternal(appName, containerUUID, argc, argv, true);
+    return KGRunGuestAppInternal(appName, containerUUID, argc, argv, true);
 }
 
 // Host-side snapshots, filled at main() entry (see main.m) before LC hooks run.
@@ -988,7 +988,7 @@ char g_sbhHostAppBundle[1024] = {0};
 // Also capture at constructor time: LiveProcess.appex links this file but has no main.m,
 // and LC hooks only run later (inside invokeAppMain), so a constructor is early enough
 // for both binaries.
-__attribute__((constructor)) static void SBHHostSnapshotCtor(void) {
+__attribute__((constructor)) static void KGHostSnapshotCtor(void) {
     if (!g_sbhHostHome[0]) {
         const char *h = getenv("HOME");
         if (h) strlcpy(g_sbhHostHome, h, sizeof(g_sbhHostHome));
@@ -996,7 +996,7 @@ __attribute__((constructor)) static void SBHHostSnapshotCtor(void) {
     if (!g_sbhHostAppBundle[0]) {
         char buf[1024]; uint32_t sz = sizeof(buf);
         if (_NSGetExecutablePath(buf, &sz) == 0) {
-            // buf = <...>/SBHost.app/SBHost (or LiveProcess.appex/LiveProcess)
+            // buf = <...>/KAGURA.app/KAGURA (or LiveProcess.appex/LiveProcess)
             char *slash = strrchr(buf, '/');
             if (slash) *slash = 0;
             strlcpy(g_sbhHostAppBundle, buf, sizeof(g_sbhHostAppBundle));
@@ -1004,9 +1004,9 @@ __attribute__((constructor)) static void SBHHostSnapshotCtor(void) {
     }
 }
 
-static int SBHRunGuestAppInternal(const char *appName, const char *containerUUID, int argc, char *argv[], bool inProcUI) {
+static int KGRunGuestAppInternal(const char *appName, const char *containerUUID, int argc, char *argv[], bool inProcUI) {
     @autoreleasepool {
-        SBHGuestLogf("snapshot: home=%s bundle=%s", g_sbhHostHome, g_sbhHostAppBundle);
+        KGGuestLogf("snapshot: home=%s bundle=%s", g_sbhHostHome, g_sbhHostAppBundle);
         g_sbhInProcUIDriver = inProcUI;
         lcUserDefaults = [NSUserDefaults standardUserDefaults];
         lcMainBundle = [NSBundle mainBundle];
@@ -1038,30 +1038,30 @@ static int SBHRunGuestAppInternal(const char *appName, const char *containerUUID
                 NSNumber *bindSize = [fm attributesOfItemAtPath:bindExe error:nil][NSFileSize];
                 NSNumber *stagedSize = [fm attributesOfItemAtPath:stagedExe error:nil][NSFileSize];
                 if (!(bindSize && stagedSize && [bindSize isEqualToNumber:stagedSize])) {
-                    SBHG_LOG("staging dpkg guest %s -> %s", bindfsAppPath.UTF8String, appPath.UTF8String);
+                    KG_LOG("staging dpkg guest %s -> %s", bindfsAppPath.UTF8String, appPath.UTF8String);
                     if (![fm fileExistsAtPath:bindExe]) {
-                        SBHG_LOG("staging: original executable missing at %s", bindExe.UTF8String);
+                        KG_LOG("staging: original executable missing at %s", bindExe.UTF8String);
                     } else {
                         [fm removeItemAtPath:appPath error:nil];
                         NSError *cerr = nil;
                         if (![fm copyItemAtPath:bindfsAppPath toPath:appPath error:&cerr]) {
-                            SBHG_LOG("staging copy failed: %@", cerr.localizedDescription);
+                            KG_LOG("staging copy failed: %@", cerr.localizedDescription);
                         } else {
                             __block BOOL segMismatch = false;
                             NSString *perr = LCParseMachO(stagedExe.fileSystemRepresentation, false,
                                 ^(const char *p2, struct mach_header_64 *hdr, int fd2, void *fp2) {
                                     int rc = LCPatchExecSlice(p2, hdr, false);
-                                    SBHG_LOG("exec→dylib patch rc=%d (bit2=segCountMismatch)", rc);
+                                    KG_LOG("exec→dylib patch rc=%d (bit2=segCountMismatch)", rc);
                                     if (rc & PATCH_EXEC_RESULT_SEG_COUNT_MISMATCH) segMismatch = true;
                                 });
                             if (perr) {
-                                SBHG_LOG("patch failed: %@", perr);
+                                KG_LOG("patch failed: %@", perr);
                             } else {
                                 NSString *p12Path = [lcMainBundle.bundlePath stringByAppendingPathComponent:@"P12/devidentity.p12"];
                                 NSData *p12 = [NSData dataWithContentsOfFile:p12Path];
-                                // dynamic lookup: SBHCSigner is compiled into the SBHost app only
+                                // dynamic lookup: KGCSigner is compiled into the KAGURA app only
                                 // (the LiveProcess.appex target does not link it).
-                                Class signerCls = NSClassFromString(@"SBHCSigner");
+                                Class signerCls = NSClassFromString(@"KGCSigner");
                                 SEL signSel = NSSelectorFromString(@"signFileAt:p12:pass:error:");
                                 NSDictionary *signLog = nil;
                                 NSError *serr = nil;
@@ -1070,17 +1070,17 @@ static int SBHRunGuestAppInternal(const char *appName, const char *containerUUID
                                         (signerCls, signSel, stagedExe, p12, @"7216", &serr);
                                 }
                                 if (!signLog) {
-                                    SBHG_LOG("staged re-sign failed: %@ (p12=%@ signer=%@)",
+                                    KG_LOG("staged re-sign failed: %@ (p12=%@ signer=%@)",
                                              serr.localizedDescription ?: @"-", p12 ?: @"missing", signerCls ?: @"(nil)");
                                 } else {
-                                    SBHG_LOG("staged re-sign ok");
+                                    KG_LOG("staged re-sign ok");
                                 }
                             }
                             stagedSegMismatch = segMismatch;
                         }
                     }
                 } else {
-                    SBHG_LOG("staged copy current (%s %llu bytes)", gExe.UTF8String, stagedSize.unsignedLongLongValue);
+                    KG_LOG("staged copy current (%s %llu bytes)", gExe.UTF8String, stagedSize.unsignedLongLongValue);
                 }
             }
         }
@@ -1129,17 +1129,17 @@ static int SBHRunGuestAppInternal(const char *appName, const char *containerUUID
                                                                   error:nil];
                 if (payloadSize && destSize && [payloadSize isEqualToNumber:destSize]
                     && wantStamp && [wantStamp isEqualToString:haveStamp]) {
-                    SBHG_LOG("payload already current (Sileo=%llu bytes); skipping copy", payloadSize.unsignedLongLongValue);
+                    KG_LOG("payload already current (Sileo=%llu bytes); skipping copy", payloadSize.unsignedLongLongValue);
                 } else {
                     if ([fm fileExistsAtPath:appPath]) [fm removeItemAtPath:appPath error:nil];
                     [fm copyItemAtPath:payload toPath:appPath error:&e];
                     if (wantStamp && !e) {
                         [wantStamp writeToFile:stampPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
                     }
-                    SBHG_LOG("copied payload -> %s err=%s", appPath.UTF8String, e.localizedDescription.UTF8String ?: "(nil)");
+                    KG_LOG("copied payload -> %s err=%s", appPath.UTF8String, e.localizedDescription.UTF8String ?: "(nil)");
                 }
             } else {
-                SBHG_LOG("payload not found at %s", payload.UTF8String);
+                KG_LOG("payload not found at %s", payload.UTF8String);
             }
         }
         NSString *uuid = containerUUID ? [NSString stringWithUTF8String:containerUUID] : @"SileoData";
@@ -1152,12 +1152,12 @@ static int SBHRunGuestAppInternal(const char *appName, const char *containerUUID
         }
 
         // Tell the guest loader which SDK the guest binary was built with. The process main
-        // executable is SBHost (built with the iOS 27 SDK), so without this UIKit would refuse the
-        // guest's legacy (non-UIScene) lifecycle. See SBGuestDyldHooks.m.
+        // executable is KAGURA (built with the iOS 27 SDK), so without this UIKit would refuse the
+        // guest's legacy (non-UIScene) lifecycle. See KGGuestDyldHooks.m.
         NSString *exeName = [NSDictionary dictionaryWithContentsOfFile:[appPath stringByAppendingPathComponent:@"Info.plist"]][@"CFBundleExecutable"]
             ?: appNameStr.stringByDeletingPathExtension;
-        uint32_t guestSDKVersion = SBHGuestAppSDKVersionAtPath([appPath stringByAppendingPathComponent:exeName].fileSystemRepresentation);
-        SBHG_LOG("guest executable=%s sdk=%#x (%u.%u)", exeName.UTF8String, guestSDKVersion, guestSDKVersion >> 16, (guestSDKVersion >> 8) & 0xff);
+        uint32_t guestSDKVersion = KGGuestAppSDKVersionAtPath([appPath stringByAppendingPathComponent:exeName].fileSystemRepresentation);
+        KG_LOG("guest executable=%s sdk=%#x (%u.%u)", exeName.UTF8String, guestSDKVersion, guestSDKVersion >> 16, (guestSDKVersion >> 8) & 0xff);
 
         // The guest identity is the one ITS bundle declares (Sileo's old hardcode would claim
         // a NewTerm install inside the Sileo plist and break delegation).
@@ -1174,12 +1174,12 @@ static int SBHRunGuestAppInternal(const char *appName, const char *containerUUID
         NSString *container = [doc stringByAppendingPathComponent:[NSString stringWithFormat:@"Data/Application/%@", uuid]];
         [fm createDirectoryAtPath:[container stringByAppendingPathComponent:@"Library/Preferences"] withIntermediateDirectories:YES attributes:nil error:nil];
         [fm createDirectoryAtPath:[container stringByAppendingPathComponent:@"Documents"] withIntermediateDirectories:YES attributes:nil error:nil];
-        SBHG_LOG("app=%s container=%s", appPath.UTF8String, container.UTF8String);
+        KG_LOG("app=%s container=%s", appPath.UTF8String, container.UTF8String);
 
-        SBHG_LOG("calling invokeAppMain app=%s uuid=%s", appNameStr.UTF8String, uuid.UTF8String);
-        SBHScheduleGuestUIProbe();
+        KG_LOG("calling invokeAppMain app=%s uuid=%s", appNameStr.UTF8String, uuid.UTF8String);
+        KGScheduleGuestUIProbe();
         NSString *err = invokeAppMain(appNameStr, uuid, argc, argv);
-        SBHG_LOG("invokeAppMain returned: %s", err.UTF8String ?: "(nil)");
+        KG_LOG("invokeAppMain returned: %s", err.UTF8String ?: "(nil)");
     }
     return 0;
 }

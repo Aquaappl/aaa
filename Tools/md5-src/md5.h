@@ -3,8 +3,8 @@
  * (MD5Init/MD5Update/MD5Final and MD5_CTX with uint32 buffer/state/count).
  */
 
-#ifndef SBH_MD5_H
-#define SBH_MD5_H
+#ifndef KG_MD5_H
+#define KG_MD5_H
 
 #include <sys/types.h>
 #include <stdint.h>
@@ -21,4 +21,4 @@ extern void MD5Init(MD5_CTX *ctx);
 extern void MD5Update(MD5_CTX *ctx, const unsigned char *input, size_t len);
 extern void MD5Final(unsigned char digest[MD5_DIGEST_LENGTH], MD5_CTX *ctx);
 
-#endif /* SBH_MD5_H */
+#endif /* KG_MD5_H */

@@ -1,5 +1,5 @@
 #define _XOPEN_SOURCE 700
-// main.m - SBHost: launch the REAL SpringBoard as an app (iOS 27 simulator port)
+// main.m - KAGURA: launch the REAL SpringBoard as an app (iOS 27 simulator port)
 #import <UIKit/UIKit.h>
 #import "KGRuntime.h"
 #import <Foundation/Foundation.h>
@@ -10,7 +10,7 @@ extern OSStatus SecStaticCodeCreateWithPath(CFURLRef path, uint32_t flags, SecSt
 extern OSStatus SecCodeCheckValidity(SecStaticCodeRefI code, uint32_t flags, void *requirement);
 extern OSStatus SecCodeCopySigningInformation(SecStaticCodeRefI code, uint32_t flags, CFDictionaryRef *info);
 extern CFStringRef SecCopyErrorMessageString(OSStatus status, void *unused);
-#define SBH_SEC_VALIDATION_FLAGS 0u
+#define KG_SEC_VALIDATION_FLAGS 0u
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -43,12 +43,12 @@ extern CFStringRef SecCopyErrorMessageString(OSStatus status, void *unused);
 
 extern char **environ;
 #import "GuestHost.h"
-#import "SBHStatusBar.h"
-#import "SBHLinuxRuntime.h"
-#import "SBHExecBridge.h"
-#import "SBHAPTPayload.h"
-#import "SBHCSigner.h"
-#import "SBHElfPackager.h"
+#import "KGStatusBar.h"
+#import "KGLinuxRuntime.h"
+#import "KGExecBridge.h"
+#import "KGAPTPayload.h"
+#import "KGCSigner.h"
+#import "KGElfPackager.h"
 #import <CommonCrypto/CommonDigest.h>
 
 typedef int (*SBSystemAppMain_t)(int, char**, char**);
@@ -65,7 +65,7 @@ typedef int (*SBSystemAppMain_t)(int, char**, char**);
 - (void)setRequestInterruptionBlock:(void (^)(NSUUID *uuid))callback;
 @property (nonatomic, strong, readwrite) NSArray *preferredLanguages;
 @end
-static NSString *const kSBHLiveProcessExtensionIdentifier = @"jp.amania.kagura.LiveProcess";
+static NSString *const kKGLiveProcessExtensionIdentifier = @"jp.amania.kagura.LiveProcess";
 
 
 // last-resort: survive deliberate traps (bs_set_crash_log_message + brk) inside SB init
@@ -137,7 +137,7 @@ static void PLOG(const char* fmt, ...) {
     // The virtual child shares the host's process-wide fd table. While a guest PTY is
     // active, stderr is redirected to the terminal, so keep host diagnostics off that
     // stream (they are still appended to kagura.log below).
-    if (SBHExecBridgePTYActive() == 0) {
+    if (KGExecBridgePTYActive() == 0) {
         write(2, line, strlen(line)); write(2, "\n", 1);
     }
     os_log(OS_LOG_DEFAULT, "[probe-log] %{public}s", line);
@@ -145,20 +145,20 @@ static void PLOG(const char* fmt, ...) {
 
 // SecStaticCode validation with explicit requirement (APIs not in iOS SDK headers)
 extern OSStatus SecRequirementCreateWithString(CFStringRef text, uint32_t flags, void **reqOut);
-static void SBHVerifyFileOnDevice(NSString *path, NSString *tag) {
+static void KGVerifyFileOnDevice(NSString *path, NSString *tag) {
     NSURL *url = [NSURL fileURLWithPath:path];
     SecStaticCodeRefI code = NULL;
-    OSStatus st = SecStaticCodeCreateWithPath((__bridge CFURLRef)url, SBH_SEC_VALIDATION_FLAGS, &code);
+    OSStatus st = SecStaticCodeCreateWithPath((__bridge CFURLRef)url, KG_SEC_VALIDATION_FLAGS, &code);
     PLOG("verify[%s]: create=%d", tag.UTF8String, (int)st);
     if (st != errSecSuccess) return;
     void *req = NULL;
     OSStatus rst = SecRequirementCreateWithString((__bridge CFStringRef)@"anchor apple generic",
-                                                 SBH_SEC_VALIDATION_FLAGS, &req);
+                                                 KG_SEC_VALIDATION_FLAGS, &req);
     PLOG("verify[%s]: reqCreate=%d", tag.UTF8String, (int)rst);
     if (rst == errSecSuccess) {
-        extern OSStatus SBHSecCodeCheckValidity(SecStaticCodeRefI code, uint32_t flags, void *requirement);
+        extern OSStatus KGSecCodeCheckValidity(SecStaticCodeRefI code, uint32_t flags, void *requirement);
     }
-    OSStatus vst = ((OSStatus (*)(SecStaticCodeRefI, uint32_t, void *))SecCodeCheckValidity)(code, SBH_SEC_VALIDATION_FLAGS, req);
+    OSStatus vst = ((OSStatus (*)(SecStaticCodeRefI, uint32_t, void *))SecCodeCheckValidity)(code, KG_SEC_VALIDATION_FLAGS, req);
     if (vst != errSecSuccess) {
         NSString *msg = CFBridgingRelease(SecCopyErrorMessageString(vst, NULL));
         PLOG("verify[%s]: validity=%d msg=%s", tag.UTF8String, (int)vst, msg.UTF8String ?: "-");
@@ -187,7 +187,7 @@ static void CLOG(const char* fmt, ...) {    char line[768];
     }
     // CLOG remains in kagura.log, but not in stderr while the PTY runner has
     // process-wide fd 2 redirected to NewTerm's terminal socket.
-    if (SBHExecBridgePTYActive() == 0) {
+    if (KGExecBridgePTYActive() == 0) {
         write(2, line, strlen(line)); write(2, "\n", 1);
     }
     static int fd = -1;
@@ -211,7 +211,7 @@ static void LOG(NSString* fmt, ...) {
     }
     vsnprintf(buf, sizeof(buf), cfmt ? cfmt : "", ap);
     va_end(ap);
-    write(2, "[SBHOST] ", 9); write(2, buf, strlen(buf)); write(2, "\n", 1);
+    write(2, "[KAGURA] ", 9); write(2, buf, strlen(buf)); write(2, "\n", 1);
     static int fd = -1;
     if (fd < 0) {
         char p[512];
@@ -348,8 +348,8 @@ static id h_listenerWithConfig(id s, SEL c, id cfg) {
 }
 static id h_listenerWithMgr(id s, SEL c, id mgr, id cfg, id h) { CLOG("[stub] +[BSServiceConnectionListener _listenerWithManager:...] -> nil"); return nil; }
 
-// scene config: 2nd app-role scene -> SBLCSceneDelegate
-// scene config: app-role scene -> SBLCSceneDelegate (declared below)
+// scene config: 2nd app-role scene -> KGLCSceneDelegate
+// scene config: app-role scene -> KGLCSceneDelegate (declared below)
 static id h_sb_sceneconfig(id s, SEL c, id app, id session, id opts) {
     NSString* role = nil;
     if ([session respondsToSelector:sel_registerName("role")]) role = ((id(*)(id,SEL))objc_msgSend)(session, sel_registerName("role"));
@@ -375,15 +375,15 @@ static id h_sb_sceneconfig(id s, SEL c, id app, id session, id opts) {
     if (!known) {
         UISceneConfiguration* c2 = [[UISceneConfiguration alloc] initWithName:@"KAGURA Scene"
                                                                   sessionRole:role ?: @"UIWindowSceneSessionRoleApplication"];
-        c2.delegateClass = NSClassFromString(@"SBLCSceneDelegate");
-        CLOG("[hook] UNKNOWN session pid=%p role=%p -> safe config (SBLCSceneDelegate)", pid, role);
+        c2.delegateClass = NSClassFromString(@"KGLCSceneDelegate");
+        CLOG("[hook] UNKNOWN session pid=%p role=%p -> safe config (KGLCSceneDelegate)", pid, role);
         return c2;
     }
     id cfg = nil;
     if (KGRGetenv("KAGURA_HIJACK") && [role isEqualToString:@"UIWindowSceneSessionRoleApplication"]) {
         UISceneConfiguration* c2 = [[UISceneConfiguration alloc] initWithName:@"KAGURA Scene" sessionRole:role];
-        c2.delegateClass = NSClassFromString(@"SBLCSceneDelegate");
-        CLOG("[hook] role=%p -> OUR SBLCSceneDelegate", role);
+        c2.delegateClass = NSClassFromString(@"KGLCSceneDelegate");
+        CLOG("[hook] role=%p -> OUR KGLCSceneDelegate", role);
         return c2;
     }
     cfg = o_sb_sceneconfig ? ((id(*)(id,SEL,id,id,id))o_sb_sceneconfig)(s,c,app,session,opts) : nil;
@@ -920,8 +920,8 @@ void dump_threads_pc(void) {
         if (thread_get_state(threads[i], ARM_THREAD_STATE64, (thread_state_t)&st, &c) != KERN_SUCCESS) continue;
         uint64_t pc = st.__pc; uint64_t lr = st.__lr;
         Dl_info a; Dl_info b;
-#define SBH_IMG(di) (di.dli_fname ? ({ const char* q = strrchr(di.dli_fname,'/'); q ? q+1 : di.dli_fname; }) : "?")
-#define SBH_OFF(di, addr) ((unsigned long long)(di.dli_fbase ? (uintptr_t)(addr)-(uintptr_t)di.dli_fbase : 0))
+#define KG_IMG(di) (di.dli_fname ? ({ const char* q = strrchr(di.dli_fname,'/'); q ? q+1 : di.dli_fname; }) : "?")
+#define KG_OFF(di, addr) ((unsigned long long)(di.dli_fbase ? (uintptr_t)(addr)-(uintptr_t)di.dli_fbase : 0))
         (void)a; (void)b;
         char b1[128], b2[128];
         sbh_img_of((uintptr_t)pc, b1, sizeof(b1));
@@ -1022,7 +1022,7 @@ static void dump_who_has(const char* selname) {
     free(cs);
 }
 
-// ---------- SBLCSceneDelegate: bind SB root window to our scene ----------
+// ---------- KGLCSceneDelegate: bind SB root window to our scene ----------
 static void sblc_bind(UIWindowScene* ws) {
     if (!ws) return;
     Class cls = NSClassFromString(@"SBMainDisplayRootWindowScenePresentationBinder");
@@ -1042,8 +1042,8 @@ static void sblc_bind(UIWindowScene* ws) {
     CLOG("[lc] bound SB rootWindow to our scene");
 }
 
-@interface SBLCSceneDelegate : UIResponder <UIWindowSceneDelegate> @end
-@implementation SBLCSceneDelegate
+@interface KGLCSceneDelegate : UIResponder <UIWindowSceneDelegate> @end
+@implementation KGLCSceneDelegate
 - (void)scene:(UIScene*)scene willConnectToSession:(UISceneSession*)session options:(UISceneConnectionOptions*)opts {
     CLOG("[lc] scene willConnect: %p", scene);
     UIWindowScene* ws = (UIWindowScene*)scene;
@@ -1071,7 +1071,7 @@ static void sblc_bind(UIWindowScene* ws) {
     if (KGRGetenv("KAGURA_GUEST_AUTOLAUNCH") && sbh_guest_backend_is_apex()) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             NSString* err = nil;
-            BOOL ok = [[SBHGuestHost shared] launchOrResumeInWindowScene:ws error:&err];
+            BOOL ok = [[KGGuestHost shared] launchOrResumeInWindowScene:ws error:&err];
             CLOG("[lc] guest autolaunch ok=%d err=%s", ok, err.UTF8String ?: "(nil)");
         });
     }
@@ -1094,8 +1094,8 @@ static void sblc_bind(UIWindowScene* ws) {
 
 
 // ---------- control experiment: SB-free minimal app ----------
-@interface SBHAppDelegate : UIResponder <UIApplicationDelegate> @end
-@implementation SBHAppDelegate
+@interface KGAppDelegate : UIResponder <UIApplicationDelegate> @end
+@implementation KGAppDelegate
 - (BOOL)application:(UIApplication*)app didFinishLaunchingWithOptions:(NSDictionary*)opts {
     CLOG("[min] didFinishLaunching; scenes=%lu windows=%lu", (unsigned long)app.connectedScenes.count, (unsigned long)app.windows.count);
     return YES;
@@ -1107,15 +1107,15 @@ static void sblc_bind(UIWindowScene* ws) {
             UIWindowScene* ws = nil;
             for (UIScene* s in app.connectedScenes) { if ([s isKindOfClass:[UIWindowScene class]]) { ws = (UIWindowScene*)s; break; } }
             NSString* err = nil;
-            BOOL ok = [[SBHGuestHost shared] launchOrResumeInWindowScene:ws error:&err];
+            BOOL ok = [[KGGuestHost shared] launchOrResumeInWindowScene:ws error:&err];
             CLOG("[min] guest autolaunch ok=%d err=%s", ok, err.UTF8String ?: "(nil)");
         });
     }
 }
 - (UISceneConfiguration*)application:(UIApplication*)app configurationForConnectingSceneSession:(UISceneSession*)s options:(UISceneConnectionOptions*)o {
     UISceneConfiguration* c = [[UISceneConfiguration alloc] initWithName:@"min" sessionRole:s.role];
-    c.delegateClass = NSClassFromString(@"SBLCSceneDelegate");
-    CLOG("[min] configurationForConnectingSceneSession role=%p -> SBLCSceneDelegate", s.role);
+    c.delegateClass = NSClassFromString(@"KGLCSceneDelegate");
+    CLOG("[min] configurationForConnectingSceneSession role=%p -> KGLCSceneDelegate", s.role);
     return c;
 }
 @end
@@ -1339,9 +1339,9 @@ static int a64_is_pcrel(uint32_t in) {
     return 0;
 }
 
-#define SBH_TRAMPS 24
-static const char* g_tramp_name[SBH_TRAMPS];
-static void*       g_tramp_addr[SBH_TRAMPS];
+#define KG_TRAMPS 24
+static const char* g_tramp_name[KG_TRAMPS];
+static void*       g_tramp_addr[KG_TRAMPS];
 static int         g_tramp_n = 0;
 
 static void* trampFor(const char* name) {
@@ -1391,7 +1391,7 @@ static void* hookCFuncTramp(const char* name, void* replacement) {
                                   VM_PROT_READ|VM_PROT_EXECUTE);
     if (k2 != KERN_SUCCESS) { WW("[hook] vm_protect exec FAIL\n"); return NULL; }
     sys_icache_invalidate((void*)page, 32);
-    if (g_tramp_n < SBH_TRAMPS) {
+    if (g_tramp_n < KG_TRAMPS) {
         g_tramp_name[g_tramp_n] = strdup(name);
         g_tramp_addr[g_tramp_n] = (void*)page;
         g_tramp_n++;
@@ -1399,9 +1399,9 @@ static void* hookCFuncTramp(const char* name, void* replacement) {
     }
     return (void*)page;
 }
-@interface SBHFakeTask : NSObject
+@interface KGFakeTask : NSObject
 @end
-@implementation SBHFakeTask
+@implementation KGFakeTask
 - (BOOL)hasEntitlement:(id)e {
     if (![e isKindOfClass:[NSString class]]) return NO;
     return [e isEqualToString:@"platform-application"] || [e isEqualToString:@"get-task-allow"];
@@ -1419,7 +1419,7 @@ static void* hookCFuncTramp(const char* name, void* replacement) {
 @end
 static id g_fakeTask;
 static id sbh_BSSecTask_current(id self, SEL _cmd) {
-    if (!g_fakeTask) g_fakeTask = [SBHFakeTask new];
+    if (!g_fakeTask) g_fakeTask = [KGFakeTask new];
     return g_fakeTask;
 }
 static void install_bssec_fake(void) {
@@ -1448,14 +1448,14 @@ extern kern_return_t mach_vm_remap(vm_map_t, mach_vm_address_t*, mach_vm_size_t,
 #include "mach_excServer.c"
 
 struct sbh_hook { uint64_t target; uint64_t replacement; };
-#define SBH_MAXHOOKS 6
-static struct sbh_hook g_hooks[SBH_MAXHOOKS];
+#define KG_MAXHOOKS 6
+static struct sbh_hook g_hooks[KG_MAXHOOKS];
 static int g_hook_count = 0;
 static mach_port_t g_exc_port = MACH_PORT_NULL;
 
 struct sbh_arm_dbg64 { uint64_t bvr[16], bcr[16], wvr[16], wcr[16], mdscr_el1; };
-#define SBH_ARM_DEBUG_STATE64 15
-#define SBH_ARM_DEBUG_STATE64_COUNT ((mach_msg_type_number_t)(sizeof(struct sbh_arm_dbg64)/sizeof(uint32_t)))
+#define KG_ARM_DEBUG_STATE64 15
+#define KG_ARM_DEBUG_STATE64_COUNT ((mach_msg_type_number_t)(sizeof(struct sbh_arm_dbg64)/sizeof(uint32_t)))
 static struct sbh_arm_dbg64 g_dbg;
 
 kern_return_t catch_mach_exception_raise(mach_port_t p, mach_port_t th, mach_port_t tk,
@@ -1558,11 +1558,11 @@ static void sbh_apply_debug_state(void) {
     thread_act_array_t ths = NULL; mach_msg_type_number_t cnt = 0;
     if (task_threads(mach_task_self(), &ths, &cnt) != KERN_SUCCESS) return;
     for (unsigned i = 0; i < cnt; i++)
-        thread_set_state(ths[i], SBH_ARM_DEBUG_STATE64, (thread_state_t)&g_dbg, SBH_ARM_DEBUG_STATE64_COUNT);
+        thread_set_state(ths[i], KG_ARM_DEBUG_STATE64, (thread_state_t)&g_dbg, KG_ARM_DEBUG_STATE64_COUNT);
 }
 
 static void sbh_jitless_hook(void* target, void* replacement) {
-    if (g_hook_count >= SBH_MAXHOOKS || !target) return;
+    if (g_hook_count >= KG_MAXHOOKS || !target) return;
     if (g_exc_port == MACH_PORT_NULL) {
         if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &g_exc_port) != KERN_SUCCESS)
             { WW("[jitless] port alloc failed\n"); return; }
@@ -1703,7 +1703,7 @@ static void sbh_prog(const char* fmt, ...) {
     int n = vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
     if (n <= 0) return;
-    write(2, "[SBHOST] ", 9); write(2, buf, n);
+    write(2, "[KAGURA] ", 9); write(2, buf, n);
     static int fd = -1;
     if (fd < 0) {
         char p[512];
@@ -1714,18 +1714,18 @@ static void sbh_prog(const char* fmt, ...) {
 }
 
 static bool sbh_os_variant_has_internal_content(const char* subsystem) { return true; }
-extern int SBHGuestUIHandleExit(int code);
+extern int KGGuestUIHandleExit(int code);
 static void sbh_die(const char* what) {
-    if (SBHGuestUIHandleExit(1)) return;   /* guest UI is launching: unwind instead of dying */
+    if (KGGuestUIHandleExit(1)) return;   /* guest UI is launching: unwind instead of dying */
     sbh_prog("[prog] %s called\n", what);
-    write(2, "[SBHOST] ", 9); write(2, what, strlen(what)); write(2, " called\n", 8);
+    write(2, "[KAGURA] ", 9); write(2, what, strlen(what)); write(2, " called\n", 8);
     void* bt[40]; int f = backtrace(bt, 40);
     for (int i = 0; i < f && i < 20; i++) {
         Dl_info di; memset(&di, 0, sizeof(di));
         const char* img = "?";
         if (dladdr(bt[i], &di) && di.dli_fname) { const char* p = strrchr(di.dli_fname, '/'); img = p ? p+1 : di.dli_fname; }
         char buf[192];
-        int m = snprintf(buf, sizeof(buf), "[SBHOST]   bt %2d %-26s %s %p\n", i, img, di.dli_sname ? di.dli_sname : "-", bt[i]);
+        int m = snprintf(buf, sizeof(buf), "[KAGURA]   bt %2d %-26s %s %p\n", i, img, di.dli_sname ? di.dli_sname : "-", bt[i]);
         write(2, buf, m); sbh_prog("%s", buf);
     }
     _exit(0);
@@ -1738,16 +1738,16 @@ static void sbh_assert_rtn(const char* fn, const char* file, int line, const cha
 }
 // SpringBoard's static initializers can call exit() when a precondition fails; log the caller.
 static void sbh_exit(int code) {
-    if (SBHGuestUIHandleExit(code)) return;   /* guest UI is launching: unwind instead of dying */
+    if (KGGuestUIHandleExit(code)) return;   /* guest UI is launching: unwind instead of dying */
     char buf[192];
-    int n = snprintf(buf, sizeof(buf), "[SBHOST] exit(%d) called\n", code);
+    int n = snprintf(buf, sizeof(buf), "[KAGURA] exit(%d) called\n", code);
     write(2, buf, n);
     void* bt[40]; int f = backtrace(bt, 40);
     for (int i = 0; i < f && i < 20; i++) {
         Dl_info di; memset(&di, 0, sizeof(di));
         const char* img = "?";
         if (dladdr(bt[i], &di) && di.dli_fname) { const char* p = strrchr(di.dli_fname, '/'); img = p ? p+1 : di.dli_fname; }
-        int m = snprintf(buf, sizeof(buf), "[SBHOST]   exitbt %2d %-26s %s %p\n", i, img,
+        int m = snprintf(buf, sizeof(buf), "[KAGURA]   exitbt %2d %-26s %s %p\n", i, img,
                          di.dli_sname ? di.dli_sname : "-", bt[i]);
         write(2, buf, m);
     }
@@ -1771,7 +1771,7 @@ static void (*g_real_abort)(void);
 static volatile int g_in_abort;
 static void sbh_i_abort(void) {
     /* returning from abort() lets __assert_rtn's caller continue past the assertion */
-    WW("[SBHOST] abort ignored\n");
+    WW("[KAGURA] abort ignored\n");
     g_in_abort++;
     if (g_in_abort > 8 && g_real_abort) g_real_abort();
 }
@@ -1781,7 +1781,7 @@ static void sbh_i_assert_rtn(const char* fn, const char* file, int line, const c
     /* do not die: let the caller continue past the assertion when we are the ones being asserted */
     if (g_in_assert >= 64 && g_real_assert_rtn) { g_real_assert_rtn(fn, file, line, msg); return; }
     g_in_assert++;
-    write(2, "[SBHOST] assert ignored\n", 25);
+    write(2, "[KAGURA] assert ignored\n", 25);
     g_in_assert--;
     return;
 }
@@ -1908,20 +1908,20 @@ __attribute__((section("__DATA,__interpose"))) = {
     { (const void*)sbh_i_pthread_create,                (const void*)pthread_create },
 };
 // csops(CS_OPS_STATUS) -> pretend CS_PLATFORM_BINARY
-#define SBH_CS_OPS_STATUS 0u
-#define SBH_CS_PLATFORM_BINARY 0x00000400u
+#define KG_CS_OPS_STATUS 0u
+#define KG_CS_PLATFORM_BINARY 0x00000400u
 static int (*g_orig_csops)(int, unsigned int, void*, unsigned long);
 static int sbh_csops(int pid, unsigned int ops, void* addr, unsigned long size) {
     static int logged = 0; if (!logged) { logged = 1; CLOG("[csops] sbh_csops called! ops=%u size=%lu", ops, size); }
     int r = g_orig_csops ? g_orig_csops(pid, ops, addr, size) : -1;
-    if (ops == SBH_CS_OPS_STATUS && addr && size >= 4) *(uint32_t*)addr |= SBH_CS_PLATFORM_BINARY;
+    if (ops == KG_CS_OPS_STATUS && addr && size >= 4) *(uint32_t*)addr |= KG_CS_PLATFORM_BINARY;
     return r;
 }
 static int (*g_orig_csops_audittoken)(int, unsigned int, void*, unsigned long, void*);
 static int sbh_csops_audittoken(int pid, unsigned int ops, void* addr, unsigned long size, void* tok) {
     static int logged = 0; if (!logged) { logged = 1; CLOG("[csops] sbh_csops_audittoken called! ops=%u size=%lu", ops, size); }
     int r = g_orig_csops_audittoken ? g_orig_csops_audittoken(pid, ops, addr, size, tok) : -1;
-    if (ops == SBH_CS_OPS_STATUS && addr && size >= 4) *(uint32_t*)addr |= SBH_CS_PLATFORM_BINARY;
+    if (ops == KG_CS_OPS_STATUS && addr && size >= 4) *(uint32_t*)addr |= KG_CS_PLATFORM_BINARY;
     return r;
 }
 static int (*g_orig_proc_pidinfo)(int, int, uint64_t, void*, int);
@@ -2015,7 +2015,7 @@ static void sbh_crash_handler(int sig, siginfo_t* info, void* uap) {
     char hdr[256];
     int n1 = snprintf(hdr, sizeof(hdr), "\n=== SIGNAL %d addr=%p ===\n", sig, info ? info->si_addr : NULL);
     if (fd >= 0) write(fd, hdr, n1);
-    write(2, "[SBHOST] ", 9); write(2, hdr, n1);
+    write(2, "[KAGURA] ", 9); write(2, hdr, n1);
     void* frames[80];
     int n = backtrace(frames, 80);
     for (int i = 0; i < n; i++) {
@@ -2033,7 +2033,7 @@ static void sbh_crash_handler(int sig, siginfo_t* info, void* uap) {
                          (unsigned long long)(base ? pc - base : 0),
                          (di.dli_sname ? di.dli_sname : "-"));
         if (fd >= 0) write(fd, line, m);
-        if (i < 16) { write(2, "[SBHOST] ", 9); write(2, line, m); }
+        if (i < 16) { write(2, "[KAGURA] ", 9); write(2, line, m); }
         if (img && strstr(img, "SpringBoard") && fd >= 0) {
             uintptr_t start = pc > 96 ? pc - 96 : 0;
             char db[1400]; int p2 = snprintf(db, sizeof(db), "DUMP %s %#llx ", img, (unsigned long long)start);
@@ -2058,11 +2058,11 @@ static void install_crash_handler(void) {
 }
 
 // ---------------- a1 mode: normal UIKit scene, then host SpringBoard's home screen ----------------
-@interface SBA1SceneDelegate : UIResponder <UIWindowSceneDelegate>
+@interface KGA1SceneDelegate : UIResponder <UIWindowSceneDelegate>
 @property (nonatomic, strong) UIWindow* window;
 @end
 
-@implementation SBA1SceneDelegate
+@implementation KGA1SceneDelegate
 - (void)scene:(UIScene*)scene willConnectToSession:(UISceneSession*)session options:(UISceneConnectionOptions*)opts {
     CLOG("[a1] willConnect role=%@ sceneClass=%@", session.role, NSStringFromClass([scene class]));
     if (![scene isKindOfClass:[UIWindowScene class]]) { CLOG("[a1] scene is not UIWindowScene"); return; }
@@ -2103,10 +2103,10 @@ static void install_crash_handler(void) {
 }
 @end
 
-@interface SBA1AppDelegate : UIResponder <UIApplicationDelegate>
+@interface KGA1AppDelegate : UIResponder <UIApplicationDelegate>
 @end
 
-@implementation SBA1AppDelegate
+@implementation KGA1AppDelegate
 - (BOOL)application:(UIApplication*)app didFinishLaunchingWithOptions:(NSDictionary*)o {
     CLOG("[a1] didFinishLaunching appClass=%@", NSStringFromClass([app class]));
     return YES;
@@ -2114,14 +2114,14 @@ static void install_crash_handler(void) {
 - (UISceneConfiguration*)application:(UIApplication*)app configurationForConnectingSceneSession:(UISceneSession*)s options:(UISceneConnectionOptions*)o {
     CLOG("[a1] configurationForConnecting role=%@", s.role);
     UISceneConfiguration* c = [[UISceneConfiguration alloc] initWithName:@"Default Configuration" sessionRole:s.role];
-    c.delegateClass = [SBA1SceneDelegate class];
+    c.delegateClass = [KGA1SceneDelegate class];
     return c;
 }
 @end
 
 static void sbh_a1_run(int argc, char** argv) {
-    WW("[a1] UIApplicationMain with SBA1AppDelegate\n");
-    UIApplicationMain(argc, argv, nil, @"SBA1AppDelegate");
+    WW("[a1] UIApplicationMain with KGA1AppDelegate\n");
+    UIApplicationMain(argc, argv, nil, @"KGA1AppDelegate");
 }
 
 // a2: no scene, no UIApplicationMain. Plain UIWindow + SpringBoard's own views.
@@ -2530,7 +2530,7 @@ static void sbh_a3_run(void) {
 // MSHookMessageEx  -> ObjC method swizzle (metadata only; proven to work on device)
 // MSHookFunction   -> HW-breakpoint hook + a JIT trampoline returned in *old so tweaks can call
 //                     through to the original implementation.
-typedef struct { const void* replacement; const void* replacee; } SBHInterpose;
+typedef struct { const void* replacement; const void* replacee; } KGInterpose;
 
 typedef void (*MSHookFunction_t)(void* symbol, void* hook, void** old);
 typedef void (*MSHookMessageEx_t)(Class klass, SEL selector, void* hook, void** old);
@@ -2670,7 +2670,7 @@ static char  g_bindfs_root[512];
 static int (*g_bindfs_real_stat)(const char*, struct stat*);
 // Exposed to the guest side (LCGuestUI.m): the real directory the bindfs maps into, e.g.
 // <app container>/Documents/bindfs. `/var/jb/...` becomes <root>/var/jb/... for spawned tools.
-const char *SBHBindfsRoot(void) { return g_bindfs_root; }
+const char *KGBindfsRoot(void) { return g_bindfs_root; }
 static char  g_bindfs_prefixes[16][256];
 static int   g_bindfs_n = 0;
 
@@ -2809,7 +2809,7 @@ static const char* sbh_bind(const char* path, char* buf, size_t n) {
 // reliably intercepted by litehook/interpose) can map guest paths explicitly. Callers:
 //   applyActions' fd actions, EBLOG file dump. forceCreate: with O_CREAT, always map a bindfs
 // prefix path into the fake tree even when the file does not exist yet (writes must stay local).
-const char* SBHBindfsMapPath(const char* path, char* buf, size_t n, int forceCreate) {
+const char* KGBindfsMapPath(const char* path, char* buf, size_t n, int forceCreate) {
     // Data containers are never inside the jailbreak root (see sbh_bind_data).
     {
         char db[1024];
@@ -3729,13 +3729,13 @@ static void sbh_bindfs_rebind_c(void) {
     }
 }
 
-// Re-runs the C-API rebinds AFTER the guest tool dylib (SBHTools) has been
+// Re-runs the C-API rebinds AFTER the guest tool dylib (KGTools) has been
 // dlopen'ed. litehook only patches the bindings of images that were loaded when
 // the rebind ran: SJHTools lazy-binds stat/fopen/open/mkdir/... on first use and
 // so would bypass this mapping for every guest that lives in that dylib (dpkg
 // failed exactly like that: fopen("/var/jb/...") went to the real libc).
 // Called with g_bindfs_prefixes already initialized by the startup rebind.
-void SBHBindfsRebindCGuests(void) {
+void KGBindfsRebindCGuests(void) {
     static int applied = 0;
     if (applied) return;
     applied = 1;
@@ -3749,7 +3749,7 @@ void SBHBindfsRebindCGuests(void) {
 // calls this right after a late dlopen (libBusyBox.dylib) so the busybox GOT entries for
 // open/stat/opendir/... are redirected too; relying on the dyld add-image callback alone
 // missed that image on iOS 27.
-void SBHBindfsRebindCNow(void) {
+void KGBindfsRebindCNow(void) {
     if (!g_bindfs_n) return;
     sbh_bindfs_rebind_c();
 }
@@ -3864,7 +3864,7 @@ static void* sbh_sym(const char* n) {
 }
 
 // Exposed to the guest side (LCGuestUI.m) so it can resolve real implementations too.
-void *SBHSym(const char *name) { return sbh_sym(name); }
+void *KGSym(const char *name) { return sbh_sym(name); }
 
 static void sbh_bindfs_init(void) __attribute__((constructor));
 static void sbh_bindfs_init(void) {
@@ -4468,8 +4468,8 @@ static void sbh_install_sileo_icon_data_hooks(void) {
 // SpringBoard's whole SBApplicationController / placeholder-controller surface, these stand-ins
 // answer unknown selectors with a zeroed value of the *correct* type (signature borrowed from the
 // real class when available) so the initialiser can proceed.
-@interface SBHTolerantInfoStub : NSObject @end
-@implementation SBHTolerantInfoStub
+@interface KGTolerantInfoStub : NSObject @end
+@implementation KGTolerantInfoStub
 - (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector {
     NSMethodSignature *s = [super methodSignatureForSelector:aSelector];
     if (s) return s;
@@ -4497,8 +4497,8 @@ static void sbh_install_sileo_icon_data_hooks(void) {
 }
 @end
 
-@interface SBHLocalApplicationInfoController : SBHTolerantInfoStub @end
-@implementation SBHLocalApplicationInfoController
+@interface KGLocalApplicationInfoController : KGTolerantInfoStub @end
+@implementation KGLocalApplicationInfoController
 - (NSArray*)applications {
     return g_sbh_local_apps ?: @[];
 }
@@ -4515,8 +4515,8 @@ static void sbh_install_sileo_icon_data_hooks(void) {
 - (id)restrictionController { return nil; }
 - (id)applicationRestrictionController { return nil; }
 @end
-@interface SBHLocalPlaceholderInfoController : SBHTolerantInfoStub @end
-@implementation SBHLocalPlaceholderInfoController
+@interface KGLocalPlaceholderInfoController : KGTolerantInfoStub @end
+@implementation KGLocalPlaceholderInfoController
 // SBIconRepositoryInfoProvider / SBHIconRepository call -allValues / keyed lookups on these,
 // so they must be dictionaries (returning @[] made SBHIconRepository -icons throw
 // "-[__NSArray0 allValues]"). Empty dictionary is the correct "no placeholders" answer.
@@ -4551,7 +4551,7 @@ static void sbh_prepare_local_sileo_proxy(id proxy) {
     if (!g_sbh_sileo_proxy_class && urlMethod && idMethod) {
         g_sbh_ls_bundle_url_original=method_getImplementation(urlMethod);
         g_sbh_ls_bundle_id_original=method_getImplementation(idMethod);
-        g_sbh_sileo_proxy_class=objc_allocateClassPair(proxyClass,"SBHLocalSileoApplicationProxy",0);
+        g_sbh_sileo_proxy_class=objc_allocateClassPair(proxyClass,"KGLocalSileoApplicationProxy",0);
         if (g_sbh_sileo_proxy_class) {
             class_addMethod(g_sbh_sileo_proxy_class,sel_registerName("bundleURL"),(IMP)sbh_local_sileo_bundle_url,method_getTypeEncoding(urlMethod));
             class_addMethod(g_sbh_sileo_proxy_class,sel_registerName("bundleIdentifier"),(IMP)sbh_local_sileo_bundle_id,method_getTypeEncoding(idMethod));
@@ -4570,7 +4570,7 @@ static void sbh_prepare_local_sileo_proxy(id proxy) {
             if ([info respondsToSelector:resSel]) @try { ((void(*)(id,SEL,id))objc_msgSend)(info,resSel,g_sbh_sileo_physical_url); } @catch(NSException* e){}
             if (!g_sbh_sileo_bound_icon_info_class) {
                 Class base=object_getClass(info);
-                g_sbh_sileo_bound_icon_info_class=objc_allocateClassPair(base,"SBHLocalSileoBoundIconInfo",0);
+                g_sbh_sileo_bound_icon_info_class=objc_allocateClassPair(base,"KGLocalSileoBoundIconInfo",0);
                 if (g_sbh_sileo_bound_icon_info_class) {
                     Method m=class_getInstanceMethod(base,boundSel);
                     class_addMethod(g_sbh_sileo_bound_icon_info_class,boundSel,(IMP)sbh_local_sileo_bound_icons,m?method_getTypeEncoding(m):"@@:");
@@ -4598,7 +4598,7 @@ static id sbh_catalog_type(id self, SEL cmd) { return @"User"; }
 
 static void sbh_prepare_catalog_proxy(id proxy, NSDictionary *record) {
     Class base = object_getClass(proxy);
-    NSString *className = [@"SBHLocalGuest_" stringByAppendingString:NSStringFromClass(base)];
+    NSString *className = [@"KGLocalGuest_" stringByAppendingString:NSStringFromClass(base)];
     Class local = NSClassFromString(className);
     if (!local) {
         local = objc_allocateClassPair(base, className.UTF8String, 0);
@@ -4630,7 +4630,7 @@ static void sbh_prepare_catalog_proxy(id proxy, NSDictionary *record) {
             if ([info respondsToSelector:resources])
                 ((void (*)(id, SEL, id))objc_msgSend)(info, resources, sbh_catalog_url(proxy, NULL));
             Class infoBase = object_getClass(info);
-            NSString *infoName = [@"SBHLocalGuestIcons_" stringByAppendingString:NSStringFromClass(infoBase)];
+            NSString *infoName = [@"KGLocalGuestIcons_" stringByAppendingString:NSStringFromClass(infoBase)];
             Class infoLocal = NSClassFromString(infoName);
             if (!infoLocal) {
                 infoLocal = objc_allocateClassPair(infoBase, infoName.UTF8String, 0);
@@ -5035,7 +5035,7 @@ static NSURL* sbh_install_sileo_bindfs_bundle(void) {
 }
 
 
-@interface SBHShowSceneDelegate : UIResponder <UIWindowSceneDelegate>
+@interface KGShowSceneDelegate : UIResponder <UIWindowSceneDelegate>
 @property (nonatomic, strong) UIWindow* window;
 @end
 // --- custom icon drag (move / folder) -------------------------------------
@@ -5132,15 +5132,15 @@ static BOOL sbh_guest_backend_is_apex(void) {
 static void sbh_set_guest_target_for_bundle(NSString* bundleId) {
     if (!bundleId) return;
     if (sbh_bundle_is_sileo(bundleId)) return;   // Sileo remains the default target
-    extern void SBHGuestUISetLaunchTarget(const char* appName, const char* containerUUID, const char* displayName);
+    extern void KGGuestUISetLaunchTarget(const char* appName, const char* containerUUID, const char* displayName);
     NSDictionary* record = g_sbh_guest_catalog[bundleId];
     if (record) {
-        SBHGuestUISetLaunchTarget([record[@"app"] UTF8String], [record[@"container"] UTF8String],
+        KGGuestUISetLaunchTarget([record[@"app"] UTF8String], [record[@"container"] UTF8String],
                                   [record[@"name"] UTF8String]);
     } else if ([bundleId hasPrefix:@"ws.hbang"]) {
-        SBHGuestUISetLaunchTarget("NewTerm.app", "NewTermData", "NewTerm");
+        KGGuestUISetLaunchTarget("NewTerm.app", "NewTermData", "NewTerm");
     } else if ([bundleId isEqualToString:@"app.uikit.sbhost.newterm"] || [bundleId hasSuffix:@"Terminal"]) {
-        SBHGuestUISetLaunchTarget("NewTerm.app", "NewTermData", "NewTerm");
+        KGGuestUISetLaunchTarget("NewTerm.app", "NewTermData", "NewTerm");
     }
 }
 static void sbh_set_guest_target_from_env(void) {
@@ -5148,8 +5148,8 @@ static void sbh_set_guest_target_from_env(void) {
     if (!t || !t[0]) return;
     NSString* s = [NSString stringWithUTF8String:t];
     NSArray<NSString*>* parts = [s componentsSeparatedByString:@":"];
-    extern void SBHGuestUISetLaunchTarget(const char* appName, const char* containerUUID, const char* displayName);
-    SBHGuestUISetLaunchTarget(parts.count > 0 ? [(NSString*)parts[0] UTF8String] : NULL,
+    extern void KGGuestUISetLaunchTarget(const char* appName, const char* containerUUID, const char* displayName);
+    KGGuestUISetLaunchTarget(parts.count > 0 ? [(NSString*)parts[0] UTF8String] : NULL,
                               parts.count > 1 ? [(NSString*)parts[1] UTF8String] : NULL,
                               parts.count > 2 ? [(NSString*)parts[2] UTF8String] : NULL);
 }
@@ -5166,9 +5166,9 @@ static void sbh_strip_drag_interactions(UIView* v) {
 // `hit=SBIconView underHv=1`). Every SBIconView therefore gets its own tap recogniser — added when
 // it moves into a window, plus a sweep over the icons that are already placed.
 // ---------------------------------------------------------------------------------------------
-@interface SBHIconTapGesture : UITapGestureRecognizer
+@interface KGIconTapGesture : UITapGestureRecognizer
 @end
-@implementation SBHIconTapGesture
+@implementation KGIconTapGesture
 @end
 
 static __weak id g_sbh_scene_delegate = nil;
@@ -5176,9 +5176,9 @@ static __weak id g_sbh_scene_delegate = nil;
 static void sbh_augment_icon_view(UIView* icv) {
     if (!icv || !g_sbh_scene_delegate) return;
     for (UIGestureRecognizer* g in icv.gestureRecognizers) {
-        if ([g isKindOfClass:[SBHIconTapGesture class]]) return;
+        if ([g isKindOfClass:[KGIconTapGesture class]]) return;
     }
-    SBHIconTapGesture* t = [[SBHIconTapGesture alloc] initWithTarget:g_sbh_scene_delegate action:@selector(sbhIconTap:)];
+    KGIconTapGesture* t = [[KGIconTapGesture alloc] initWithTarget:g_sbh_scene_delegate action:@selector(sbhIconTap:)];
     t.cancelsTouchesInView = NO;
     [icv addGestureRecognizer:t];
     CLOG("[sbhome] icon tap gesture added to %s", class_getName([icv class]));
@@ -5218,7 +5218,7 @@ static void sbh_install_icon_tap_hook(void) {
     });
 }
 
-@implementation SBHShowSceneDelegate
+@implementation KGShowSceneDelegate
 - (void)sbhHomeLongPress:(UILongPressGestureRecognizer*)g {
     UIView* hv = g.view;
     CGPoint pt = [g locationInView:hv];
@@ -5271,8 +5271,8 @@ static void sbh_install_icon_tap_hook(void) {
     CLOG("[guest] icon-tap bundle=%s", bundleId.UTF8String ?: "(nil)");
     sbh_set_guest_target_for_bundle(bundleId);
     if (!sbh_bundle_is_sileo(bundleId) && ![bundleId hasPrefix:@"ws.hbang"] && !g_sbh_guest_catalog[bundleId]) return;
-    extern void SBHGuestInProcLaunchOrResume(UIWindowScene* scene, UIWindow* homeWindow, UIView* iconView);
-    SBHGuestInProcLaunchOrResume(icv.window.windowScene, icv.window, icv);
+    extern void KGGuestInProcLaunchOrResume(UIWindowScene* scene, UIWindow* homeWindow, UIView* iconView);
+    KGGuestInProcLaunchOrResume(icv.window.windowScene, icv.window, icv);
 }
 - (void)sbhHomeTap:(UITapGestureRecognizer*)g {    UIView* hv = g.view;
     CGPoint pt = [g locationInView:hv];
@@ -5286,13 +5286,13 @@ static void sbh_install_icon_tap_hook(void) {
     // Phase 3 (in-process guest UI) is the working path; the LiveProcess.appex scene-hosting path
     // (Phase 2) is kept for reference and needs KAGURA_GUEST_APEX=1.
     if (!sbh_guest_backend_is_apex()) {
-        extern void SBHGuestInProcLaunchOrResume(UIWindowScene* scene, UIWindow* homeWindow, UIView* iconView);
-        SBHGuestInProcLaunchOrResume(hv.window.windowScene, hv.window, icv);
+        extern void KGGuestInProcLaunchOrResume(UIWindowScene* scene, UIWindow* homeWindow, UIView* iconView);
+        KGGuestInProcLaunchOrResume(hv.window.windowScene, hv.window, icv);
         return;
     }
     UIWindowScene* windowScene = hv.window.windowScene;
     NSString* error = nil;
-    BOOL ok = [[SBHGuestHost shared] launchOrResumeInWindowScene:windowScene error:&error];
+    BOOL ok = [[KGGuestHost shared] launchOrResumeInWindowScene:windowScene error:&error];
     CLOG("[guest] launchOrResume ok=%d err=%s", ok, error.UTF8String ?: "(nil)");
 }
 - (void)sbhMoveIcon:(id)icon toPoint:(CGPoint)ptInHv {
@@ -5385,7 +5385,7 @@ static void sbh_install_icon_tap_hook(void) {
     } else {
         w = [[UIWindow alloc] initWithFrame:CGRectMake(0,0,402,874)];
     }
-    UIViewController* root = [[SBHStatusBarHostVC alloc] init];
+    UIViewController* root = [[KGStatusBarHostVC alloc] init];
     root.view.backgroundColor = nil;   // let the SpringBoard home view show through
     {
         // Wallpaper behind the home view: the Clear (glass) icons sample this backdrop.
@@ -5405,11 +5405,11 @@ static void sbh_install_icon_tap_hook(void) {
     if (KGRGetenv("KAGURA_MINIMAL") && KGRGetenv("KAGURA_GUEST_AUTOLAUNCH") && sbh_guest_backend_is_apex()) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             NSString* err = nil;
-            BOOL ok = [[SBHGuestHost shared] launchOrResumeInWindowScene:(UIWindowScene*)scene error:&err];
+            BOOL ok = [[KGGuestHost shared] launchOrResumeInWindowScene:(UIWindowScene*)scene error:&err];
             CLOG("[show] minimal guest autolaunch ok=%d err=%s", ok, err.UTF8String ?: "(nil)");
         });
     }
-    if (KGRGetenv("KAGURA_SBHOME")) {
+    if (KGRGetenv("KAGURA_HOME")) {
         CLOG("[sbhome] loading SpringBoard frameworks");
         dlopen("/System/Library/PrivateFrameworks/SpringBoardHome.framework/SpringBoardHome", RTLD_NOW|RTLD_GLOBAL);
         dlopen("/System/Library/PrivateFrameworks/SpringBoardUI.framework/SpringBoardUI", RTLD_NOW|RTLD_GLOBAL);
@@ -5420,7 +5420,7 @@ static void sbh_install_icon_tap_hook(void) {
              dump_classes_like("IconViewProvider");
              dump_classes_like("IconViewMap");
              dump_classes_like("IconModel");
-             const char* viewClasses[] = {"SBIconViewMap", "SBHIconViewMap", "SBIconViewProvider",
+             const char* viewClasses[] = {"SBIconViewMap", "KGIconViewMap", "SBIconViewProvider",
                                           "SBIconViewFactory", "SBIconController", "SBDockIconListView",
                                           "SBHIconModel", "SBIconRepository", "SBHApplicationIcon",
                                           "SBIconImageInfo", "SBIconImageCache", "SBHIconImageCache",
@@ -5454,7 +5454,7 @@ static void sbh_install_icon_tap_hook(void) {
                  }
              }
          }
-           if (KGRGetenv("KAGURA_TRY_APPICON") || KGRGetenv("KAGURA_SBHOME")) {
+           if (KGRGetenv("KAGURA_TRY_APPICON") || KGRGetenv("KAGURA_HOME")) {
                 Class lsp = NSClassFromString(@"LSApplicationProxy");
                 Class sbac = NSClassFromString(@"SBApplication");
                 id proxy = nil;
@@ -5531,8 +5531,8 @@ static void sbh_install_icon_tap_hook(void) {
           Class infoProviderClass = NSClassFromString(@"SBIconRepositoryInfoProvider");
           Class repoC = NSClassFromString(@"SBHIconRepository");
           id st = nil, mdl = nil, rf = nil, iconRepository = nil;
-           id applicationController = [SBHLocalApplicationInfoController new];
-           id placeholderController = [SBHLocalPlaceholderInfoController new];
+           id applicationController = [KGLocalApplicationInfoController new];
+           id placeholderController = [KGLocalPlaceholderInfoController new];
            id infoProvider = nil;
            CLOG("[sbhome] applicationController=%p (%s)", applicationController, applicationController ? class_getName([applicationController class]) : "-");
            CLOG("[sbhome] placeholderController=%p (%s)", placeholderController, placeholderController ? class_getName([placeholderController class]) : "-");
@@ -5572,13 +5572,13 @@ static void sbh_install_icon_tap_hook(void) {
              // applicationPlaceholderController@0xe8, analyticsClient@0xf0, iconRepository@0xf8,
              // lockScreenCoordinator@0x100) and asserts on the first nil. We used to pass nil for
              // analyticsClient + lockScreenCoordinator, which trapped us in .cold.3 / .cold.1.
-             id analyticsClient = [SBHTolerantInfoStub new];
+             id analyticsClient = [KGTolerantInfoStub new];
              id lockCoord = nil;
              // SBLockScreenCoordinator's own -init performs real lock-screen setup and deadlocks
              // in this partial host, so pass a tolerant non-nil stand-in: SBIconController's
              // initialiser only nil-checks this argument (it trapped in .cold.1 when it was nil)
              // and then messages it (-widgetMetricsProvider etc.), which the stub answers.
-             lockCoord = [SBHTolerantInfoStub new];
+             lockCoord = [KGTolerantInfoStub new];
              CLOG("[native-ic] analytics=%p(%s) lockCoord=%p(%s)", analyticsClient, class_getName([analyticsClient class]), lockCoord, class_getName([lockCoord class]));
              CLOG("[native-ic] before init icc=%p responds=%d", icc, (int)(icc && [icc instancesRespondToSelector:fullInit]));
              if (icc && [icc instancesRespondToSelector:fullInit]) {
@@ -5862,7 +5862,7 @@ static void sbh_install_icon_tap_hook(void) {
                 if (KGRGetenv("KAGURA_GUEST_AUTOLAUNCH") && sbh_guest_backend_is_apex()) {
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                         NSString* err = nil;
-                        BOOL ok = [[SBHGuestHost shared] launchOrResumeInWindowScene:hv.window.windowScene error:&err];
+                        BOOL ok = [[KGGuestHost shared] launchOrResumeInWindowScene:hv.window.windowScene error:&err];
                         CLOG("[guest] autolaunch ok=%d err=%s", ok, err.UTF8String ?: "(nil)");
                     });
                 }
@@ -6079,10 +6079,10 @@ static void sbh_install_icon_tap_hook(void) {
                                     @try { ((void(*)(id,SEL,id))objc_msgSend)(child, sicv, g_sbh_icon_image_cache); } @catch (NSException* e) {}
                                 if (class_getInstanceMethod([imageView class], sicv))
                                     @try { ((void(*)(id,SEL,id))objc_msgSend)(imageView, sicv, g_sbh_icon_image_cache); } @catch (NSException* e) {}
-                                typedef struct { CGSize size; double scale; double cr; } SBHSIII2;
-                                SBHSIII2 ii2; memset(&ii2, 0, sizeof(ii2));
+                                typedef struct { CGSize size; double scale; double cr; } KGSIII2;
+                                KGSIII2 ii2; memset(&ii2, 0, sizeof(ii2));
                                 if (class_getInstanceMethod([imageView class], sel_registerName("iconImageInfo")))
-                                    ii2 = ((SBHSIII2(*)(id,SEL))objc_msgSend)(imageView, sel_registerName("iconImageInfo"));
+                                    ii2 = ((KGSIII2(*)(id,SEL))objc_msgSend)(imageView, sel_registerName("iconImageInfo"));
                                 UIView* iv2 = (UIView*)imageView;
                                 if (ii2.cr > 0.5 && !KGRGetenv("KAGURA_NOMASK")) {
                                     iv2.layer.cornerRadius = (CGFloat)ii2.cr;
@@ -6111,18 +6111,18 @@ static void sbh_install_icon_tap_hook(void) {
     self.window = w;
     [w makeKeyAndVisible];
     CLOG("[show] scene window shown %p", w);
-    if (KGRGetenv("KAGURA_SBHOME")) {
-        // The replica draws its own status bar (the system one is hidden by SBHStatusBarHostVC).
+    if (KGRGetenv("KAGURA_HOME")) {
+        // The replica draws its own status bar (the system one is hidden by KGStatusBarHostVC).
         // Never let a status-bar problem take the whole home down.
         @try {
-            [SBHReplicaStatusBar installInView:root.view];
+            [KGReplicaStatusBar installInView:root.view];
             CLOG("[show] replica status bar installed on home view");
         } @catch (NSException* e) {
             CLOG("[show] replica status bar failed: %s", e.reason.UTF8String);
         }
         // Home bar / app switcher strip (single tap = home, double tap = running apps).
-        extern void SBHGuestUIInstallHomeBar(UIWindowScene* scene);
-        @try { SBHGuestUIInstallHomeBar((UIWindowScene*)scene); CLOG("[show] home bar installed"); }
+        extern void KGGuestUIInstallHomeBar(UIWindowScene* scene);
+        @try { KGGuestUIInstallHomeBar((UIWindowScene*)scene); CLOG("[show] home bar installed"); }
         @catch (NSException* e) { CLOG("[show] home bar failed: %s", e.reason.UTF8String); }
     }
     if (KGRGetenv("KAGURA_ICON_DEBUG")) {
@@ -6189,8 +6189,8 @@ static void sbh_install_icon_tap_hook(void) {
                      icv ? class_getName([icv class]) : "nil",
                      (sbh_icon_bundle_id(sbh_icv_icon(icv)) ?: @"-").UTF8String);
                 if (icv && sbh_bundle_is_sileo(sbh_icon_bundle_id(sbh_icv_icon(icv)))) {
-                    extern void SBHGuestInProcLaunchOrResume(UIWindowScene* scene, UIWindow* homeWindow, UIView* iconView);
-                    SBHGuestInProcLaunchOrResume((UIWindowScene*)self.window.windowScene, self.window, icv);
+                    extern void KGGuestInProcLaunchOrResume(UIWindowScene* scene, UIWindow* homeWindow, UIView* iconView);
+                    KGGuestInProcLaunchOrResume((UIWindowScene*)self.window.windowScene, self.window, icv);
                     CLOG("[tap-at] guest launch requested");
                 }
                 (void)hv2;
@@ -6198,37 +6198,37 @@ static void sbh_install_icon_tap_hook(void) {
         });
     }
     if (KGRGetenv("KAGURA_GUEST_AUTOLAUNCH") && !sbh_guest_backend_is_apex()) {
-        extern void SBHGuestInProcLaunchOrResume(UIWindowScene* scene, UIWindow* homeWindow, UIView* iconView);
+        extern void KGGuestInProcLaunchOrResume(UIWindowScene* scene, UIWindow* homeWindow, UIView* iconView);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             CLOG("[show] inproc guest autolaunch (window=%p)", w);
             sbh_set_guest_target_from_env();
-            SBHGuestInProcLaunchOrResume((UIWindowScene*)scene, w, nil);
+            KGGuestInProcLaunchOrResume((UIWindowScene*)scene, w, nil);
             CLOG("[show] inproc guest autolaunch done");
         });
     }
 }
 @end
 
-@interface SBHShowDelegate : UIResponder <UIApplicationDelegate>
+@interface KGShowDelegate : UIResponder <UIApplicationDelegate>
 @property (nonatomic, strong) UIWindow* win;
 @end
-@implementation SBHShowDelegate
+@implementation KGShowDelegate
 - (BOOL)application:(UIApplication*)app willFinishLaunchingWithOptions:(NSDictionary*)o { CLOG("[show] willFinishLaunching"); return YES; }
 - (BOOL)application:(UIApplication*)app didFinishLaunchingWithOptions:(NSDictionary*)o {
     CLOG("[show] didFinishLaunching class=%@", NSStringFromClass([app class]));
     self.win = [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 402, 874)];
-    UIViewController* root = [[SBHStatusBarHostVC alloc] init];
+    UIViewController* root = [[KGStatusBarHostVC alloc] init];
     self.win.rootViewController = root;
     [self.win makeKeyAndVisible];
     CLOG("[show] window shown %p bounds=%.0fx%.0f", self.win, self.win.bounds.size.width, self.win.bounds.size.height);
     return YES;
 }
 // Forward lifecycle events to an in-process guest delegate (Phase 3). No-op until a guest is up.
-extern void SBHGuestUIForwardLifecycle(const char* selectorName);
-- (void)applicationDidBecomeActive:(UIApplication*)app { SBHGuestUIForwardLifecycle("applicationDidBecomeActive:"); }
-- (void)applicationWillResignActive:(UIApplication*)app { SBHGuestUIForwardLifecycle("applicationWillResignActive:"); }
-- (void)applicationDidEnterBackground:(UIApplication*)app { SBHGuestUIForwardLifecycle("applicationDidEnterBackground:"); }
-- (void)applicationWillEnterForeground:(UIApplication*)app { SBHGuestUIForwardLifecycle("applicationWillEnterForeground:"); }
+extern void KGGuestUIForwardLifecycle(const char* selectorName);
+- (void)applicationDidBecomeActive:(UIApplication*)app { KGGuestUIForwardLifecycle("applicationDidBecomeActive:"); }
+- (void)applicationWillResignActive:(UIApplication*)app { KGGuestUIForwardLifecycle("applicationWillResignActive:"); }
+- (void)applicationDidEnterBackground:(UIApplication*)app { KGGuestUIForwardLifecycle("applicationDidEnterBackground:"); }
+- (void)applicationWillEnterForeground:(UIApplication*)app { KGGuestUIForwardLifecycle("applicationWillEnterForeground:"); }
 @end
 static void sbh_show_run(void) {
     UIWindow* w = [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 402, 874)];
@@ -6346,11 +6346,11 @@ static void sbh_fix_bundle(void) {
 // ---------- LiveProcess extension spawn test (Phase 2 bring-up) ----------
 // Verifies that the separate-process guest extension can be discovered and spawned, and reports its
 // pid, before any scene hosting is wired in.
-static int SBHExtensionSpawnTest(void) {
+static int KGExtensionSpawnTest(void) {
     @autoreleasepool {
-        CLOG("[ext-test] resolving extension %s", kSBHLiveProcessExtensionIdentifier.UTF8String);
+        CLOG("[ext-test] resolving extension %s", kKGLiveProcessExtensionIdentifier.UTF8String);
         NSError *error = nil;
-        id extension = [NSClassFromString(@"NSExtension") extensionWithIdentifier:kSBHLiveProcessExtensionIdentifier error:&error];
+        id extension = [NSClassFromString(@"NSExtension") extensionWithIdentifier:kKGLiveProcessExtensionIdentifier error:&error];
         CLOG("[ext-test] extension=%p error=%s", extension, error.localizedDescription.UTF8String ?: "(nil)");
         if (!extension) {
             return 2;
@@ -6376,7 +6376,7 @@ static int SBHExtensionSpawnTest(void) {
 
 // Probe mains for the ExecBridge engine test. Registered as fake guests so the whole
 // spawn->runner->file-actions->waitpid path is verified without any real tool dylibs yet.
-static int SBHProbeMain(int argc, char **argv, char **envp) {
+static int KGProbeMain(int argc, char **argv, char **envp) {
     for (int i = 0; i < argc; i++) printf("probe: argv[%d]=%s\n", i, argv[i] ?: "?");
     const char *ad = getenv("DPKG_ADMINDIR");
     const char *pa = getenv("PATH");
@@ -6385,12 +6385,12 @@ static int SBHProbeMain(int argc, char **argv, char **envp) {
     fflush(stdout);
     return 7;
 }
-static int SBHProbeExitMain(int argc, char **argv, char **envp) {
+static int KGProbeExitMain(int argc, char **argv, char **envp) {
     (void)argc; (void)argv; (void)envp;
     printf("probe-exit: before exit\n"); fflush(stdout);
     exit(11);   // must unwind to the runner, not kill the host
 }
-static int SBHProbeExecMain(int argc, char **argv, char **envp) {
+static int KGProbeExecMain(int argc, char **argv, char **envp) {
     (void)argc; (void)argv; (void)envp;
     printf("probe-exec: exec-ing dpkg\n"); fflush(stdout);
     char *nargv[] = { "dpkg", "--probe-exec", NULL };
@@ -6398,18 +6398,18 @@ static int SBHProbeExecMain(int argc, char **argv, char **envp) {
     printf("probe-exec: execve returned!\n"); fflush(stdout);
     return 99;
 }
-static void SBHRunBridgeProbe(const char *path, char *const argv[], const char *tag) {
+static void KGRunBridgeProbe(const char *path, char *const argv[], const char *tag) {
     int fds[2]; if (pipe(fds) != 0) { PLOG("pipe failed"); return; }
-    posix_spawn_file_actions_t fa; SBHExecBridgeFaInit(&fa);
-    SBHExecBridgeFaAddDup2(&fa, fds[1], 1);
-    SBHExecBridgeFaAddDup2(&fa, fds[1], 2);   // stderr: capture guest diagnostics too
-    SBHExecBridgeFaAddClose(&fa, fds[0]);
-    SBHExecBridgeFaAddClose(&fa, fds[1]);
+    posix_spawn_file_actions_t fa; KGExecBridgeFaInit(&fa);
+    KGExecBridgeFaAddDup2(&fa, fds[1], 1);
+    KGExecBridgeFaAddDup2(&fa, fds[1], 2);   // stderr: capture guest diagnostics too
+    KGExecBridgeFaAddClose(&fa, fds[0]);
+    KGExecBridgeFaAddClose(&fa, fds[1]);
     pid_t pid = -1;
     // Calls from within our own binary are not intercepted by litehook (it skips the source
     // image by design), so guest dylibs must route through the bridge API directly here.
-    int r = SBHExecBridgePosixSpawn(&pid, path, &fa, NULL, argv, environ);
-    SBHExecBridgeFaDestroy(&fa);
+    int r = KGExecBridgePosixSpawn(&pid, path, &fa, NULL, argv, environ);
+    KGExecBridgeFaDestroy(&fa);
     close(fds[1]);
     char buf[4096] = {0};
     size_t got = 0;
@@ -6421,7 +6421,7 @@ static void SBHRunBridgeProbe(const char *path, char *const argv[], const char *
     }
     buf[got] = 0;
     close(fds[0]);
-    int st = 0; SBHExecBridgeWaitPid(pid, &st, 0);
+    int st = 0; KGExecBridgeWaitPid(pid, &st, 0);
     PLOG("bridge %s: spawn=%d pid=%d st=%#x code=%d out=[%s]", tag, r, (int)pid, st,
          WEXITSTATUS(st), buf);
 }
@@ -6436,12 +6436,12 @@ extern char g_sbhHostAppBundle[1024];
 int main(int argc, char** argv, char** envp) {
     // Touch routing diagnostics must span the WHOLE app lifetime (home screen AND guest UI),
     // so install before anything else runs.
-    { extern void SBHInstallTouchDebugHook(void); SBHInstallTouchDebugHook(); }
-    if (KGRGetenv("KAGURA_MT_WATCHDOG")) { extern void SBHInstallMainThreadStallWatchdog(void); SBHInstallMainThreadStallWatchdog(); }
+    { extern void KGInstallTouchDebugHook(void); KGInstallTouchDebugHook(); }
+    if (KGRGetenv("KAGURA_MT_WATCHDOG")) { extern void KGInstallMainThreadStallWatchdog(void); KGInstallMainThreadStallWatchdog(); }
     if (KGRGetenv("KAGURA_MAP_PROBE")) {
         @autoreleasepool {
             NSString *bp = NSBundle.mainBundle.bundlePath;
-            NSString *src = [bp stringByAppendingPathComponent:@"Frameworks/SBHProbeTool.framework/SBHProbeTool"];
+            NSString *src = [bp stringByAppendingPathComponent:@"Frameworks/KGProbeTool.framework/KGProbeTool"];
             NSData *bytes = [NSData dataWithContentsOfFile:src];
             NSString *tmp = [NSTemporaryDirectory() stringByAppendingPathComponent:@"mapprobe.bin"];
             [bytes writeToFile:tmp atomically:YES];
@@ -6528,7 +6528,7 @@ int main(int argc, char** argv, char** envp) {
     if (KGRGetenv("KAGURA_SIG_PROBE")) {
         @autoreleasepool {
             NSString *bp = NSBundle.mainBundle.bundlePath;
-            NSString *teamPath = [bp stringByAppendingPathComponent:@"Frameworks/SBHProbeTool.framework/SBHProbeTool"];
+            NSString *teamPath = [bp stringByAppendingPathComponent:@"Frameworks/KGProbeTool.framework/KGProbeTool"];
             void *t = dlopen(teamPath.fileSystemRepresentation, RTLD_NOW);
             PLOG("sigprobe team-signed dlopen=%p err=%s", t, dlerror() ?: "-");
             NSString *adPath = [bp stringByAppendingPathComponent:@"Resources-AdHoc/AdHocProbe"];
@@ -6544,7 +6544,7 @@ int main(int argc, char** argv, char** envp) {
     if (KGRGetenv("KAGURA_RESIGN")) {
         @autoreleasepool {
             // differential: take a KNOWN-DLOPENABLE file (dl_probe / real ld-linked dylib),
-            // strip nothing, re-sign it with OUR OWN SBHCSigner over the existing reserved
+            // strip nothing, re-sign it with OUR OWN KGCSigner over the existing reserved
             // blob, and dlopen. If this passes, our CMS/CD encoding is fine and the wrapper
             // Mach-O shape (not the signer) is what iOS 27 rejects.
             NSString *bp = NSBundle.mainBundle.bundlePath;
@@ -6558,7 +6558,7 @@ int main(int argc, char** argv, char** envp) {
             }
             NSData *p12 = [NSData dataWithContentsOfFile:[bp stringByAppendingPathComponent:@"P12/devidentity.p12"]];
             NSError *serr = nil;
-            NSDictionary *log = [SBHCSigner signFileAt:workPath p12:p12 pass:@"7216" error:&serr];
+            NSDictionary *log = [KGCSigner signFileAt:workPath p12:p12 pass:@"7216" error:&serr];
             if (!log) { PLOG("resign sign failed: %@", serr.localizedDescription); return 2; }
             PLOG("resign sign ok: %@", log);
             void *h = dlopen(workPath.UTF8String, RTLD_NOW);
@@ -6570,8 +6570,8 @@ int main(int argc, char** argv, char** envp) {
                 NSString *ctrl = [docs stringByAppendingPathComponent:@"ControlGood.dylib"];
                 [[NSFileManager defaultManager] removeItemAtPath:ctrl error:nil];
                 [[NSFileManager defaultManager] copyItemAtPath:src toPath:ctrl error:nil];
-                SBHVerifyFileOnDevice(ctrl, @"ctrl");
-                SBHVerifyFileOnDevice(workPath, @"ours");
+                KGVerifyFileOnDevice(ctrl, @"ctrl");
+                KGVerifyFileOnDevice(workPath, @"ours");
             }
         }
         return 0;
@@ -6595,10 +6595,10 @@ int main(int argc, char** argv, char** envp) {
             char *argv[] = { (char*)"sh", (char*)"-c", cmdBuf, NULL };
             char *envp[] = { (char*)"PATH=/bin:/usr/bin:/var/jb/bin:/var/jb/usr/bin", NULL };
             pid_t pid = -1;
-            int r = SBHExecBridgePosixSpawn(&pid, "/bin/sh", NULL, NULL, argv, envp);
+            int r = KGExecBridgePosixSpawn(&pid, "/bin/sh", NULL, NULL, argv, envp);
             if (r != 0) { PLOG("bbtest: spawn failed r=%d", r); return 0; }
             int st = 0;
-            SBHExecBridgeWaitPid(pid, &st, 0);
+            KGExecBridgeWaitPid(pid, &st, 0);
             PLOG("bbtest: busybox ls -la /var/jb pid=%d status=%#x", pid, st);
         }
         return 0;
@@ -6620,8 +6620,8 @@ int main(int argc, char** argv, char** envp) {
             void *h = dlopen(workPath.UTF8String, RTLD_NOW);
             PLOG("prebuilt dlopen=%p err=%s", h, dlerror() ?: "-");
             if (!h) return 2;
-            [SBHLinuxRuntime setRootPath:[NSString stringWithFormat:@"%s/Documents/bindfs", NSHomeDirectory()]];
-            [SBHLinuxRuntime launch:workPath
+            [KGLinuxRuntime setRootPath:[NSString stringWithFormat:@"%s/Documents/bindfs", NSHomeDirectory()]];
+            [KGLinuxRuntime launch:workPath
                                 argv:@[@"busybox", @"ls", @"/"]
                                envp:@{@"PATH": @"/usr/bin:/bin"}
                              onOutput:nil];
@@ -6631,24 +6631,24 @@ int main(int argc, char** argv, char** envp) {
     if (KGRGetenv("KAGURA_SIGN_PROBE")) {
         @autoreleasepool {
             // on-device end-to-end: ELF → Mach-O wrapper (packager) → team-sign (own signer)
-            // → jump via SBHLinuxRuntime's kernel-validated file-backed pages.
+            // → jump via KGLinuxRuntime's kernel-validated file-backed pages.
             NSString *bp = NSBundle.mainBundle.bundlePath;
             NSString *elfPath = [bp stringByAppendingPathComponent:@"LinuxBinaries/busybox"];
             // NB:さんの NSTemporaryDirectory() was rejected by AMFI's tmpDir restrictions; use Documents.
             NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
             NSString *workPath = [docs stringByAppendingPathComponent:@"BBoxWrap.dylib"];
             NSError *err = nil;
-            NSNumber *elfOff = [SBHElfPackager packElf:elfPath to:workPath error:&err];
+            NSNumber *elfOff = [KGElfPackager packElf:elfPath to:workPath error:&err];
             if (!elfOff) { PLOG("pack failed: %@", err.localizedDescription); return 1; }
             NSData *p12 = [NSData dataWithContentsOfFile:[bp stringByAppendingPathComponent:@"P12/devidentity.p12"]];
             if (!p12) { PLOG("no P12 resource"); return 1; }
-            NSDictionary *signLog = [SBHCSigner signFileAt:workPath p12:p12 pass:@"7216" error:&err];
+            NSDictionary *signLog = [KGCSigner signFileAt:workPath p12:p12 pass:@"7216" error:&err];
             if (!signLog) { PLOG("sign failed: %@", err.localizedDescription); return 2; }
             PLOG("sign ok: %@ elfOff=%@", signLog, elfOff);
             // exec via the guest-side stack (no dlopen needed: file-backed exec pages are
-            // directly accessed by SBHLinuxRuntime through the wrapper's TeamSign).
-            [SBHLinuxRuntime setRootPath:[NSString stringWithFormat:@"%s/Documents/bindfs", NSHomeDirectory()]];
-            [SBHLinuxRuntime launch:workPath
+            // directly accessed by KGLinuxRuntime through the wrapper's TeamSign).
+            [KGLinuxRuntime setRootPath:[NSString stringWithFormat:@"%s/Documents/bindfs", NSHomeDirectory()]];
+            [KGLinuxRuntime launch:workPath
                                 argv:@[@"busybox", @"ls", @"/"]
                                envp:@{@"PATH": @"/usr/bin:/bin"}
                              onOutput:nil];
@@ -6661,7 +6661,7 @@ int main(int argc, char** argv, char** envp) {
         int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fd >= 0) { const char* hdr = "[log] truncated by KAGURA_LOG_RESET\n"; ssize_t w = write(fd, hdr, strlen(hdr)); (void)w; close(fd); }
     }
-    // Plain launch (no SBHost mode env): default to the SpringBoard-replica home, from which the
+    // Plain launch (no KAGURA mode env): default to the SpringBoard-replica home, from which the
     // Sileo icon launches the in-process guest. KAGURA_SBMAIN=1 keeps the older
     // "run SpringBoard's own main in-process" experiment.
     {
@@ -6673,7 +6673,7 @@ int main(int argc, char** argv, char** envp) {
             setenv("KAGURA_SHOW", "1", 0);
             setenv("KAGURA_FIXBUNDLE", "1", 0);
             setenv("KAGURA_BINDFS", "/var/mobile/Library/SpringBoard,/Applications,/var/jb", 0);
-            setenv("KAGURA_SBHOME", "1", 0);
+            setenv("KAGURA_HOME", "1", 0);
             setenv("KAGURA_NATIVE_ICON_CONTROLLER", "1", 0);
         }
     }
@@ -6686,10 +6686,10 @@ int main(int argc, char** argv, char** envp) {
     }
     // LiveContainer guest mode: run a guest app (e.g. Sileo) instead of the SpringBoard host UI.
     if (KGRGetenv("KAGURA_GUEST")) {
-        extern int SBHRunGuestApp(const char *appName, const char *containerUUID, int argc, char *argv[]);
-        return SBHRunGuestApp(KGRGetenv("KAGURA_GUEST_APP"), KGRGetenv("KAGURA_GUEST_CONTAINER"), argc, argv);
+        extern int KGRunGuestApp(const char *appName, const char *containerUUID, int argc, char *argv[]);
+        return KGRunGuestApp(KGRGetenv("KAGURA_GUEST_APP"), KGRGetenv("KAGURA_GUEST_CONTAINER"), argc, argv);
     }
-    if (KGRGetenv("KAGURA_EXT_TEST")) return SBHExtensionSpawnTest();
+    if (KGRGetenv("KAGURA_EXT_TEST")) return KGExtensionSpawnTest();
     if (KGRGetenv("KAGURA_LINUX_TEST")) {
         @autoreleasepool {
             // ---- Process-model probes (decide the ExecBridge design) ----
@@ -6741,56 +6741,56 @@ int main(int argc, char** argv, char** envp) {
                          st > 0 ? (int)WEXITSTATUS(st) : -1);
                 }
             }
-            // ---- ExecBridge engine test: probe mains live in the SBHProbeTool framework
+            // ---- ExecBridge engine test: probe mains live in the KGProbeTool framework
             // (a separate image, so litehook rebinds their exit/exec calls — exactly like the
             // future dpkg/dash tool dylibs). NOTE: probe paths set apart from the real tool
             // paths (the bridge loader registers the real dpkg/dash entries).
-            SBHExecBridgeStart();
+            KGExecBridgeStart();
             {
-                NSString *fw = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Frameworks/SBHProbeTool.framework/SBHProbeTool"];
+                NSString *fw = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Frameworks/KGProbeTool.framework/KGProbeTool"];
                 void *h = dlopen(fw.fileSystemRepresentation, RTLD_NOW);
                 PLOG("probe tool dlopen=%p path=%s err=%s", h, fw.fileSystemRepresentation, dlerror() ?: "-");
                 void *mProbe = dlsym(h, "probe_main");
                 void *mExit  = dlsym(h, "probe_exit_main");
                 void *mExec  = dlsym(h, "probe_exec_main");
                 void *mWrite = dlsym(h, "probe_write_main");
-                SBHExecBridgeRegister("/var/jb/usr/bin/probe-dpkg", mProbe);
-                SBHExecBridgeRegister("/var/jb/usr/bin/probe-exit", mExit);
-                SBHExecBridgeRegister("/var/jb/usr/bin/probe-exec", mExec);
-                SBHExecBridgeRegister("/var/jb/usr/bin/probwr",  mWrite);
+                KGExecBridgeRegister("/var/jb/usr/bin/probe-dpkg", mProbe);
+                KGExecBridgeRegister("/var/jb/usr/bin/probe-exit", mExit);
+                KGExecBridgeRegister("/var/jb/usr/bin/probe-exec", mExec);
+                KGExecBridgeRegister("/var/jb/usr/bin/probwr",  mWrite);
                 char *a1[] = { "probe-dpkg", "--probe-simple", NULL };
-                SBHRunBridgeProbe("/var/jb/usr/bin/probe-dpkg", a1, "simple");
+                KGRunBridgeProbe("/var/jb/usr/bin/probe-dpkg", a1, "simple");
                 char *a2[] = { "probe-exit", NULL };
-                SBHRunBridgeProbe("/var/jb/usr/bin/probe-exit", a2, "exit-hook");
+                KGRunBridgeProbe("/var/jb/usr/bin/probe-exit", a2, "exit-hook");
                 char *a3[] = { "probe-exec", NULL };
-                SBHRunBridgeProbe("/var/jb/usr/bin/probe-exec", a3, "exec-hook");
+                KGRunBridgeProbe("/var/jb/usr/bin/probe-exec", a3, "exec-hook");
                 char *a4[] = { "probwr", NULL };
-                SBHRunBridgeProbe("/var/jb/usr/bin/probwr", a4, "write-hook");
+                KGRunBridgeProbe("/var/jb/usr/bin/probwr", a4, "write-hook");
                 // REAL sh: /var/jb/bin/sh is now the converted dash dylib. Fork-free scripts
                 // (dash's pipelines need fork(), which the sandbox denies - documented limit).
                 {
                     char *shcmd[] = { "sh", "-c", "echo dash-real: $HOME; x=hello; y=${x}world; echo vars: $y; printf 'pct=%d %s\n' 42 Bye; test -f /var/jb/usr/bin/dpkg && echo dpkg-present; exit 21", NULL };
-                    SBHRunBridgeProbe("/var/jb/bin/sh", shcmd, "dash-sh");
+                    KGRunBridgeProbe("/var/jb/bin/sh", shcmd, "dash-sh");
                 }
                 // REAL dpkg: converted 1.22.6 in the same dylib. Reading the bundled db
                 // (DPKG_ADMINDIR points at <bindfs>/var/jb/Library/dpkg).
                 {
                     char *dpkgVersion[] = { "dpkg", "--version", NULL };
-                    SBHRunBridgeProbe("/var/jb/usr/bin/dpkg", dpkgVersion, "dpkg-version");
+                    KGRunBridgeProbe("/var/jb/usr/bin/dpkg", dpkgVersion, "dpkg-version");
                     char *dpkgQuery[] = { "dpkg-query", "-W", "-f", "pkg=${Package} ver=${Version} arch=${Architecture}\n", NULL };
-                    SBHRunBridgeProbe("/var/jb/usr/bin/dpkg-query", dpkgQuery, "dpkg-query-w");
+                    KGRunBridgeProbe("/var/jb/usr/bin/dpkg-query", dpkgQuery, "dpkg-query-w");
                     char *dpkgL[] = { "dpkg", "-l", NULL };
-                    SBHRunBridgeProbe("/var/jb/usr/bin/dpkg", dpkgL, "dpkg-list");
+                    KGRunBridgeProbe("/var/jb/usr/bin/dpkg", dpkgL, "dpkg-list");
                 }
-                PLOG("bridge probes done, active=%d", SBHExecBridgeActiveCount());
+                PLOG("bridge probes done, active=%d", KGExecBridgeActiveCount());
             }
             NSString *busybox = [[NSBundle mainBundle] pathForResource:@"busybox" ofType:nil inDirectory:@"LinuxBinaries"];
             if (busybox && KGRGetenv("KAGURA_LINUX_ELF")) {
                 // Foreign-ELF route (dev-only: requires CS_DEBUGGED under a debugger; a normal
                 // launch dies with CODESIGNING/Invalid Page at the guest entry).
                 CLOG("[linux] busybox at %s", busybox.UTF8String);
-                [SBHLinuxRuntime setRootPath:[NSString stringWithFormat:@"%s/Documents/bindfs", NSHomeDirectory()]];
-                [SBHLinuxRuntime launch:busybox argv:@[@"busybox", @"ls", @"/"] envp:@{@"PATH": @"/usr/bin:/bin"} onOutput:nil];
+                [KGLinuxRuntime setRootPath:[NSString stringWithFormat:@"%s/Documents/bindfs", NSHomeDirectory()]];
+                [KGLinuxRuntime launch:busybox argv:@[@"busybox", @"ls", @"/"] envp:@{@"PATH": @"/usr/bin:/bin"} onOutput:nil];
             } else if (!busybox) {
                 CLOG("[linux] no bundled busybox");
             }
@@ -6798,31 +6798,31 @@ int main(int argc, char** argv, char** envp) {
         return 0;
     }
     if (KGRGetenv("KAGURA_FIXBUNDLE")) sbh_fix_bundle();
-    // Start the exec bridge EARLY: (1) [NSBundle mainBundle] is still the real SBHost.app
-    // here, so the SBHTools dylib loads from the right Frameworks/ (in-process guests
+    // Start the exec bridge EARLY: (1) [NSBundle mainBundle] is still the real KAGURA.app
+    // here, so the KGTools dylib loads from the right Frameworks/ (in-process guests
     // distort the bundle state and the late bridge start picked a staging dir, leaving
     // the registry empty); (2) guest code that spawns (NewTerm's shell session inside its
     // scene-delegate callbacks) runs before the guest driver's late install — with the
     // bridge in place those spawns map to in-process tools instead of a sandbox-denied
     // real posix_spawn (the "Operation not permitted" alert).
     if (KGRGetenv("KAGURA_BINDFS") || KGRGetenv("KAGURA_SHOW")) {
-        SBHExecBridgeStart();
+        KGExecBridgeStart();
         CLOG("[bridge] early start done");
     }
     // apt probe: load the shipped apt-get/apt dylibs and run one command in-process. Kept out of
     // the guest path so a broken apt payload cannot regress Sileo/NewTerm launches.
     if (KGRGetenv("KAGURA_APT_PROBE")) {
-        if (!KGRGetenv("KAGURA_BINDFS") && !KGRGetenv("KAGURA_SHOW")) SBHExecBridgeStart();
-        SBHAPTPayloadInstall();
+        if (!KGRGetenv("KAGURA_BINDFS") && !KGRGetenv("KAGURA_SHOW")) KGExecBridgeStart();
+        KGAPTPayloadInstall();
         // Run the probe off the main thread and let the app start normally: a blocked main
         // thread with no UI gets the process suspended, which freezes the diagnostics too.
-        SBHAPTPayloadProbe();
+        KGAPTPayloadProbe();
         return 0;
     }
     if (KGRGetenv("KAGURA_SHOW2")) { sbh_fix_bundle(); sbh_install_exc_port(); sbh_start_hb(); sbh_show2_run(); return 0; }
-    if (KGRGetenv("KAGURA_SHOW")) { CLOG("[show] entering UIApplicationMain"); sbh_install_exc_port(); sbh_start_hb(); sbh_install_bs_trace(); _dyld_register_func_for_add_image(sbh_patch_springboard_image); if (KGRGetenv("KAGURA_FBSHACK")) { sbh_hook_fbs_callout(); sbh_guard_nil_arrays(); } UIApplicationMain(argc, argv, nil, @"SBHShowDelegate"); return 0; }
+    if (KGRGetenv("KAGURA_SHOW")) { CLOG("[show] entering UIApplicationMain"); sbh_install_exc_port(); sbh_start_hb(); sbh_install_bs_trace(); _dyld_register_func_for_add_image(sbh_patch_springboard_image); if (KGRGetenv("KAGURA_FBSHACK")) { sbh_hook_fbs_callout(); sbh_guard_nil_arrays(); } UIApplicationMain(argc, argv, nil, @"KGShowDelegate"); return 0; }
     if (KGRGetenv("KAGURA_SHOW2")) { sbh_install_exc_port(); sbh_show2_run(); return 0; }
-    if (KGRGetenv("KAGURA_SHOW")) {            // plain foreground app, no SBHost machinery
+    if (KGRGetenv("KAGURA_SHOW")) {            // plain foreground app, no KAGURA machinery
         CLOG("[show] entering UIApplicationMain"); WW("[show] entering UIApplicationMain\n");
         sbh_install_exc_port();              // let the brk-skip handler absorb framework asserts
         NSSetUncaughtExceptionHandler(&sbh_uncaught);
@@ -6831,7 +6831,7 @@ int main(int argc, char** argv, char** envp) {
         signal(SIGABRT, sbh_abort_bt);
         signal(SIGSEGV, sbh_abort_bt);
         signal(SIGTRAP, sbh_abort_bt);
-        UIApplicationMain(argc, argv, nil, @"SBHShowDelegate");
+        UIApplicationMain(argc, argv, nil, @"KGShowDelegate");
         return 0;
     }
     if (KGRGetenv("KAGURA_JIT26")) {
@@ -6875,7 +6875,7 @@ CLOG("[boot] 1 main entered");
                 if (sysctl(mib, 4, &kp, &sz, NULL, 0) == 0 && (kp.kp_proc.p_flag & P_TRACED)) break;
                 usleep(500000);
             }
-            write(2, "[SBHOST] debugger attach window done\n", 36);
+            write(2, "[KAGURA] debugger attach window done\n", 36);
             CLOG("[boot] 1b debugger window done");
         }
         install_crash_handler();
@@ -6898,7 +6898,7 @@ CLOG("[boot] 1 main entered");
         if (KGRGetenv("KAGURA_PRELOAD")) {
             sbh_prog("[prog] PRELOAD start\n");
             void* hh = dlopen("/System/Library/PrivateFrameworks/SpringBoardHome.framework/SpringBoardHome", RTLD_GLOBAL|RTLD_NOW);
-            sbh_prog("[prog] PRELOAD SBH=%p err=%s\n", hh, hh?"":dlerror());
+            sbh_prog("[prog] PRELOAD KG=%p err=%s\n", hh, hh?"":dlerror());
             void* hs = dlopen("/System/Library/PrivateFrameworks/SpringBoard.framework/SpringBoard", RTLD_GLOBAL|RTLD_NOW);
             sbh_prog("[prog] PRELOAD SB=%p err=%s\n", hs, hs?"":dlerror());
         }
@@ -6910,7 +6910,7 @@ CLOG("[boot] 1 main entered");
         CLOG("[boot] 4 parity + defaults done");
         if (KGRGetenv("KAGURA_MINIMAL")) {
             CLOG("[min] === minimal control run: no SpringBoard ===");
-            int r = UIApplicationMain(argc, argv, nil, @"SBHAppDelegate");
+            int r = UIApplicationMain(argc, argv, nil, @"KGAppDelegate");
             CLOG("[min] UIApplicationMain returned %d", r);
             return r;
         }
@@ -6931,15 +6931,15 @@ CLOG("[boot] 1 main entered");
         swizzle(NSClassFromString(@"CALayer"), "setFrame:", (IMP)h_cl_setFrame, &o_cl_setFrame);
         swizzle(NSClassFromString(@"UIView"), "setBounds:", (IMP)h_uv_setBounds, &o_uv_setBounds);
         swizzle(NSClassFromString(@"CALayer"), "setBounds:", (IMP)h_cl_setBounds, &o_cl_setBounds);
-        CLOG("=== SBHost main: launching real SpringBoard ===");
-        if (KGRGetenv("KAGURA_DUMPENT")) { NSLog(@"[SBHOST] mark: before dump_entitlements"); dump_entitlements(); NSLog(@"[SBHOST] mark: after dump_entitlements"); }
+        CLOG("=== KAGURA main: launching real SpringBoard ===");
+        if (KGRGetenv("KAGURA_DUMPENT")) { NSLog(@"[KAGURA] mark: before dump_entitlements"); dump_entitlements(); NSLog(@"[KAGURA] mark: after dump_entitlements"); }
 
         /* prefer our own pre-patched + self-signed copy (no runtime code patching needed) */
         void* hsb = dlopen("@executable_path/Frameworks/SpringBoard.framework/SpringBoard", RTLD_GLOBAL|RTLD_NOW);
-        if (hsb) { write(2, "[SBHOST] using BUNDLED SpringBoard\n", 34); }
+        if (hsb) { write(2, "[KAGURA] using BUNDLED SpringBoard\n", 34); }
         else {
             const char* e = dlerror();
-            char eb[320]; int en = snprintf(eb, sizeof(eb), "[SBHOST] bundled failed: %s\n", e ? e : "(nil)");
+            char eb[320]; int en = snprintf(eb, sizeof(eb), "[KAGURA] bundled failed: %s\n", e ? e : "(nil)");
             write(2, eb, en);
             hsb = dlopen("/System/Library/PrivateFrameworks/SpringBoard.framework/SpringBoard", RTLD_GLOBAL|RTLD_NOW);
         void* hhome = dlopen("/System/Library/PrivateFrameworks/SpringBoardHome.framework/SpringBoardHome", RTLD_GLOBAL|RTLD_NOW);

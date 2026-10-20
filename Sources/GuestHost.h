@@ -1,6 +1,6 @@
 //
 //  GuestHost.h
-//  SBHost
+//  KAGURA
 //
 //  Hosts a guest app (Sileo) that runs in the separate LiveProcess.appex extension process.
 //  The host spawns the extension, then presents the guest's scene fullscreen in its own window.
@@ -9,7 +9,7 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-@interface SBHGuestHost : NSObject
+@interface KGGuestHost : NSObject
 
 + (instancetype)shared;
 

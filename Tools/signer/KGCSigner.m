@@ -1,6 +1,6 @@
 //
-//  SBHCSigner.m
-//  SBHost
+//  KGCSigner.m
+//  KAGURA
 //
 //  In-app Mach-O team-signer. Replaces codesign(1)/zsign for file-backed loads:
 //   * loads the bundled PKCS#12 (Resources/P12/devidentity.p12) via SecPKCS12Import
@@ -13,7 +13,7 @@
 //  over DER(signedAttrs), exactly matching Apple's libsecurity_codesigning output shape.
 //
 
-#import "SBHCSigner.h"
+#import "KGCSigner.h"
 #import <Foundation/Foundation.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <Security/Security.h>
@@ -23,13 +23,13 @@ static NSString *CSignLog = nil;
 #define CSLOG(fmt, ...) do { if (CSignLog) [CSignLog appendFormat:fmt, ##__VA_ARGS__]; } while (0)
 
 // ---------- blob constants (from XNU cs_blobs.h) ----------
-#define SBH_MAGIC_EMBEDDED_SIGNATURE 0xfade0cc0u
-#define SBH_MAGIC_CODEDIRECTORY      0xfade0c02u
-#define SBH_MAGIC_REQUIREMENTS       0xfade0c01u
-#define SBH_SLOT_CODEDIRECTORY       0x0000u
-#define SBH_SLOT_INFOPLIST_SLOT      0x0001u
-#define SBH_SLOT_REQUIREMENTS        0x0002u
-#define SBH_SLOT_CMS                 0x10000u
+#define KG_MAGIC_EMBEDDED_SIGNATURE 0xfade0cc0u
+#define KG_MAGIC_CODEDIRECTORY      0xfade0c02u
+#define KG_MAGIC_REQUIREMENTS       0xfade0c01u
+#define KG_SLOT_CODEDIRECTORY       0x0000u
+#define KG_SLOT_INFOPLIST_SLOT      0x0001u
+#define KG_SLOT_REQUIREMENTS        0x0002u
+#define KG_SLOT_CMS                 0x10000u
 
 static const uint32_t CD_PAGE_Z = 12;              // log2(4096)
 static const uint32_t CD_PAGE   = 1 << CD_PAGE_Z;
@@ -39,7 +39,7 @@ static const uint32_t CD_VERSION = 0x00020400;
 
 // ---------- CodeDirectory (canonical field order) ----------
 #pragma pack(push, 1)
-struct SBH_CodeDirectory {
+struct KG_CodeDirectory {
     uint32_t magic;          // 0xfade0c02
     uint32_t length;         // of this blob
     uint32_t version;        // 0x00020400
@@ -89,7 +89,7 @@ static const uint8_t OID_msgDigest[]     = {0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 
 static const uint8_t OID_sha256[]        = {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01};
 static const uint8_t OID_sha256RSA[]     = {0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B};
 
-@implementation SBHCSigner
+@implementation KGCSigner
 
 // Load P12 -> (identity, leaf cert, team OU)
 + (NSDictionary *)loadIdentityFromP12:(NSData *)p12 pass:(NSString *)pass error:(NSError **)err {
@@ -97,7 +97,7 @@ static const uint8_t OID_sha256RSA[]     = {0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 
     CFArrayRef items = NULL;
     OSStatus st = SecPKCS12Import((__bridge CFDataRef)p12, (__bridge CFDictionaryRef)opts, &items);
     if (st != errSecSuccess || items == nil || CFArrayGetCount(items) == 0) {
-        if (err) *err = [NSError errorWithDomain:@"SBHCSigner" code:1 userInfo:
+        if (err) *err = [NSError errorWithDomain:@"KGCSigner" code:1 userInfo:
                          @{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"SecPKCS12Import %d", (int)st]}];
         return nil;
     }
@@ -136,18 +136,18 @@ static const uint8_t OID_sha256RSA[]     = {0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 
     const char *teamC  = team.UTF8String;  size_t teamLen  = strlen(teamC) + 1;
     size_t nSpecial = 3;  // -1 info (zeros), -2 requirements hash, -3 reserved(zeros)
 
-    size_t cdSize = sizeof(struct SBH_CodeDirectory) + identLen
+    size_t cdSize = sizeof(struct KG_CodeDirectory) + identLen
                   + (nSpecial + nPages) * CD_HASHLEN + teamLen;
     NSMutableData *cd = [NSMutableData dataWithCapacity:cdSize + 64];
     [cd increaseLengthBy:cdSize];
     uint8_t *B = cd.mutableBytes;
     memset(B, 0, cdSize);
-    struct SBH_CodeDirectory *h = (struct SBH_CodeDirectory *)B;
-    size_t identOff = sizeof(struct SBH_CodeDirectory);
+    struct KG_CodeDirectory *h = (struct KG_CodeDirectory *)B;
+    size_t identOff = sizeof(struct KG_CodeDirectory);
     size_t hashOff  = identOff + identLen;
     size_t teamOff  = hashOff + (nSpecial + nPages) * CD_HASHLEN;
 
-    h->magic  = be32(SBH_MAGIC_CODEDIRECTORY);
+    h->magic  = be32(KG_MAGIC_CODEDIRECTORY);
     h->length = be32((uint32_t)cdSize);
     h->version= be32(CD_VERSION);
     h->flags  = be32(0x00000000);
@@ -187,7 +187,7 @@ static const uint8_t OID_sha256RSA[]     = {0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 
 // Requirements blob with zero requirements
 + (NSData *)emptyRequirements {
     NSMutableData *r = [NSMutableData data];
-    uint32_t hdr[3] = { be32(SBH_MAGIC_REQUIREMENTS), be32(8), be32(0) };
+    uint32_t hdr[3] = { be32(KG_MAGIC_REQUIREMENTS), be32(8), be32(0) };
     [r appendBytes:hdr length:12];
     return r;
 }
@@ -231,7 +231,7 @@ static const uint8_t OID_sha256RSA[]     = {0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 
                             kSecKeyAlgorithmRSASignatureMessagePKCS1SHA256,
                             (__bridge CFDataRef)attrs, (CFErrorRef *)&se));
     if (sig == nil) {
-        if (err) *err = se ?: [NSError errorWithDomain:@"SBHCSigner" code:2 userInfo:nil];
+        if (err) *err = se ?: [NSError errorWithDomain:@"KGCSigner" code:2 userInfo:nil];
         return nil;
     }
 
@@ -277,13 +277,13 @@ static const uint8_t OID_sha256RSA[]     = {0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 
 + (NSData *)buildSuperBlobCD:(NSData *)cd requirements:(NSData *)req cms:(NSData *)cms {
     uint32_t blobLen = 12 + 3 * 8 + (uint32_t)cd.length + (uint32_t)req.length + (uint32_t)cms.length;
     NSMutableData *blob = [NSMutableData dataWithCapacity:blobLen];
-    struct { uint32_t magic, length, count; } hdr = { be32(SBH_MAGIC_EMBEDDED_SIGNATURE), be32(blobLen), be32(3) };
+    struct { uint32_t magic, length, count; } hdr = { be32(KG_MAGIC_EMBEDDED_SIGNATURE), be32(blobLen), be32(3) };
     [blob appendBytes:&hdr length:12];
     uint32_t off = 12 + 3 * 8;
     struct { uint32_t type, offset; } e;
-    e = (typeof(e)){ be32(SBH_SLOT_CODEDIRECTORY), be32(off) };  [blob appendBytes:&e length:8]; off += (uint32_t)cd.length;
-    e = (typeof(e)){ be32(SBH_SLOT_REQUIREMENTS),  be32(off) };  [blob appendBytes:&e length:8]; off += (uint32_t)req.length;
-    e = (typeof(e)){ be32(SBH_SLOT_CMS),          be32(off) };  [blob appendBytes:&e length:8]; off += (uint32_t)cms.length; (void)off;
+    e = (typeof(e)){ be32(KG_SLOT_CODEDIRECTORY), be32(off) };  [blob appendBytes:&e length:8]; off += (uint32_t)cd.length;
+    e = (typeof(e)){ be32(KG_SLOT_REQUIREMENTS),  be32(off) };  [blob appendBytes:&e length:8]; off += (uint32_t)req.length;
+    e = (typeof(e)){ be32(KG_SLOT_CMS),          be32(off) };  [blob appendBytes:&e length:8]; off += (uint32_t)cms.length; (void)off;
     [blob appendData:cd]; [blob appendData:req]; [blob appendData:cms];
     return blob;
 }
@@ -299,7 +299,7 @@ static const uint8_t OID_sha256RSA[]     = {0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 
     log = [log stringByAppendingFormat:@"team=%@; ", team];
 
     NSData *file = [NSData dataWithContentsOfFile:path];
-    if (!file || file.length < 64) { if (err) *err = [NSError errorWithDomain:@"SBHCSigner" code:3 userInfo:@{NSLocalizedDescriptionKey: @"file too small"}]; return nil; }
+    if (!file || file.length < 64) { if (err) *err = [NSError errorWithDomain:@"KGCSigner" code:3 userInfo:@{NSLocalizedDescriptionKey: @"file too small"}]; return nil; }
     struct mach_header_64 mh; memcpy(&mh, file.bytes, sizeof(mh));
     uint32_t coff = 0, csize = 0;
     { uint8_t *ptr = (uint8_t*)file.bytes + sizeof(mh);
@@ -308,7 +308,7 @@ static const uint8_t OID_sha256RSA[]     = {0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 
           if (led->cmd == LC_CODE_SIGNATURE) { coff = led->dataoff; csize = led->datasize; }
           ptr += led->cmdsize;
       } }
-    if (!coff) { if (err) *err = [NSError errorWithDomain:@"SBHCSigner" code:4 userInfo:@{NSLocalizedDescriptionKey: @"no LC_CODE_SIGNATURE"}]; return nil; }
+    if (!coff) { if (err) *err = [NSError errorWithDomain:@"KGCSigner" code:4 userInfo:@{NSLocalizedDescriptionKey: @"no LC_CODE_SIGNATURE"}]; return nil; }
     log = [log stringByAppendingFormat:@"coff=%u csize=%u; ", coff, csize];
 
     NSData *codePrefix = [file subdataWithRange:NSMakeRange(0, coff)];

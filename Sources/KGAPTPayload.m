@@ -1,6 +1,6 @@
 //
-//  SBHAPTPayload.m
-//  SBHost
+//  KGAPTPayload.m
+//  KAGURA
 //
 //  apt-get/apt as in-process programs.
 //
@@ -11,10 +11,10 @@
 //  spawn of /var/jb/usr/bin/apt-get or apt to their `main`, exactly like dpkg.
 //
 
-#import "SBHAPTPayload.h"
+#import "KGAPTPayload.h"
 #import "KGRuntime.h"
-#import "SBHAPTMethods.h"
-#import "SBHExecBridge.h"
+#import "KGAPTMethods.h"
+#import "KGExecBridge.h"
 
 #import <Foundation/Foundation.h>
 #import <dlfcn.h>
@@ -31,7 +31,7 @@
 
 extern char g_sbhHostHome[1024];
 
-static void SBHAPTPLog(const char *fmt, ...) {
+static void KGAPTPLog(const char *fmt, ...) {
     char line[1200];
     va_list ap;
     va_start(ap, fmt);
@@ -53,7 +53,7 @@ static void SBHAPTPLog(const char *fmt, ...) {
     }
 }
 
-static NSString *SBHAptStageDir(void) {
+static NSString *KGAptStageDir(void) {
     NSString *home = g_sbhHostHome[0] ? [NSString stringWithUTF8String:g_sbhHostHome]
                                       : NSHomeDirectory();
     return [[home stringByAppendingPathComponent:@"Documents"] stringByAppendingPathComponent:@"aptpayload"];
@@ -61,19 +61,19 @@ static NSString *SBHAptStageDir(void) {
 
 // Copy the bundled payload into the container once per payload version. The stamp is the payload
 // binary's size plus modification time, because a rebuilt payload can keep the same byte count.
-static BOOL SBHAptStage(void) {
+static BOOL KGAptStage(void) {
     NSFileManager *fm = NSFileManager.defaultManager;
-    NSString *hostBundle = SBHHostBundlePath();
+    NSString *hostBundle = KGHostBundlePath();
     NSString *src = [(hostBundle ?: NSBundle.mainBundle.bundlePath)
                      stringByAppendingPathComponent:@"APTPayload"];
     NSString *srcBin = [src stringByAppendingPathComponent:@"apt-get"];
     NSDictionary *attrs = [fm attributesOfItemAtPath:srcBin error:nil];
     if (!attrs) {
-        SBHAPTPLog("[apt] payload missing at %s\n", src.UTF8String);
+        KGAPTPLog("[apt] payload missing at %s\n", src.UTF8String);
         return NO;
     }
 
-    NSString *dst = SBHAptStageDir();
+    NSString *dst = KGAptStageDir();
     NSString *dstBin = [dst stringByAppendingPathComponent:@"apt-get"];
     NSString *stampPath = [[dst stringByDeletingLastPathComponent]
         stringByAppendingPathComponent:@".aptpayload.stamp"];
@@ -86,36 +86,36 @@ static BOOL SBHAptStage(void) {
     [fm removeItemAtPath:dst error:nil];
     NSError *e = nil;
     if (![fm copyItemAtPath:src toPath:dst error:&e]) {
-        SBHAPTPLog("[apt] staging failed: %s\n", (e.localizedDescription.UTF8String ?: "?"));
+        KGAPTPLog("[apt] staging failed: %s\n", (e.localizedDescription.UTF8String ?: "?"));
         return NO;
     }
     [want writeToFile:stampPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    SBHAPTPLog("[apt] staged payload -> %s\n", dst.UTF8String);
+    KGAPTPLog("[apt] staged payload -> %s\n", dst.UTF8String);
     return YES;
 }
 
-static void SBHAptRebindImages(void) {
-    const char *stage = SBHAptStageDir().fileSystemRepresentation;
+static void KGAptRebindImages(void) {
+    const char *stage = KGAptStageDir().fileSystemRepresentation;
     uint32_t n = _dyld_image_count();
     for (uint32_t i = 0; i < n; i++) {
         const char *name = _dyld_get_image_name(i);
         if (!name || !strstr(name, stage)) continue;
-        SBHExecBridgeRebindGuestImage((void *)_dyld_get_image_header(i));
-        SBHAPTPLog("[apt] rebound spawn hooks in %s\n", name);
+        KGExecBridgeRebindGuestImage((void *)_dyld_get_image_header(i));
+        KGAPTPLog("[apt] rebound spawn hooks in %s\n", name);
     }
 }
 
-static void *SBHAptLoadMain(const char *name) {
-    NSString *path = [SBHAptStageDir() stringByAppendingPathComponent:
+static void *KGAptLoadMain(const char *name) {
+    NSString *path = [KGAptStageDir() stringByAppendingPathComponent:
                       [NSString stringWithUTF8String:name]];
     void *h = dlopen(path.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
     if (!h) {
-        SBHAPTPLog("[apt] dlopen %s failed: %s\n", path.UTF8String, dlerror());
+        KGAPTPLog("[apt] dlopen %s failed: %s\n", path.UTF8String, dlerror());
         return NULL;
     }
     void *m = dlsym(h, "main");
-    SBHAPTPLog("[apt] loaded %s handle=%p main=%p\n", name, h, m);
-    SBHAptRebindImages();
+    KGAPTPLog("[apt] loaded %s handle=%p main=%p\n", name, h, m);
+    KGAptRebindImages();
     return m;
 }
 
@@ -123,22 +123,22 @@ static int (*g_aptGetMain)(int, char **, char **);
 static int (*g_aptMain)(int, char **, char **);
 static int (*g_aptConfigMain)(int, char **, char **);
 
-static int SBHAptGetEntry(int argc, char **argv, char **envp) {
-    if (!g_aptGetMain) g_aptGetMain = (int (*)(int, char **, char **))SBHAptLoadMain("apt-get");
+static int KGAptGetEntry(int argc, char **argv, char **envp) {
+    if (!g_aptGetMain) g_aptGetMain = (int (*)(int, char **, char **))KGAptLoadMain("apt-get");
     if (!g_aptGetMain) return 100;
     return g_aptGetMain(argc, argv, envp);
 }
 
-static int SBHAptEntry(int argc, char **argv, char **envp) {
-    if (!g_aptMain) g_aptMain = (int (*)(int, char **, char **))SBHAptLoadMain("apt");
+static int KGAptEntry(int argc, char **argv, char **envp) {
+    if (!g_aptMain) g_aptMain = (int (*)(int, char **, char **))KGAptLoadMain("apt");
     if (!g_aptMain) return 100;
     return g_aptMain(argc, argv, envp);
 }
 
 // Sileo's APT wrapper asks apt-config for the effective configuration before anything else.
-static int SBHAptConfigEntry(int argc, char **argv, char **envp) {
+static int KGAptConfigEntry(int argc, char **argv, char **envp) {
     if (!g_aptConfigMain)
-        g_aptConfigMain = (int (*)(int, char **, char **))SBHAptLoadMain("apt-config");
+        g_aptConfigMain = (int (*)(int, char **, char **))KGAptLoadMain("apt-config");
     if (!g_aptConfigMain) return 100;
     return g_aptConfigMain(argc, argv, envp);
 }
@@ -146,7 +146,7 @@ static int SBHAptConfigEntry(int argc, char **argv, char **envp) {
 // apt reads the dpkg CPU/tuple tables through std::ifstream, and libc++'s open() lives in the
 // dyld shared cache, so path mapping never sees them. Point those three tables at the real
 // bindfs location with a generated config file instead (apt.conf.d is read after APT_CONFIG).
-static void SBHAptWriteDpkgTablesConf(void) {
+static void KGAptWriteDpkgTablesConf(void) {
     NSString *home = g_sbhHostHome[0] ? [NSString stringWithUTF8String:g_sbhHostHome]
                                       : NSHomeDirectory();
     NSString *root = [[home stringByAppendingPathComponent:@"Documents"]
@@ -154,7 +154,7 @@ static void SBHAptWriteDpkgTablesConf(void) {
     NSString *dir = [root stringByAppendingPathComponent:@"etc/apt/apt.conf.d"];
     NSFileManager *fm = NSFileManager.defaultManager;
     if (![fm fileExistsAtPath:dir]) {
-        SBHAPTPLog("[apt] no apt.conf.d at %s\n", dir.UTF8String);
+        KGAPTPLog("[apt] no apt.conf.d at %s\n", dir.UTF8String);
         return;
     }
     // apt expects the archive and list scratch directories to exist (dpkg normally maintains
@@ -166,7 +166,7 @@ static void SBHAptWriteDpkgTablesConf(void) {
     }
 
     NSString *body = [NSString stringWithFormat:
-        @"// Generated by SBHost on launch: apt streams the dpkg tables with libc++ ifstream,\n"
+        @"// Generated by KAGURA on launch: apt streams the dpkg tables with libc++ ifstream,\n"
         @"// whose open() bypasses the /var/jb path mapping.\n"
         @"Dir::dpkg::cputable \"%@/usr/share/dpkg/cputable\";\n"
         @"Dir::dpkg::tupletable \"%@/usr/share/dpkg/tupletable\";\n"
@@ -184,26 +184,26 @@ static void SBHAptWriteDpkgTablesConf(void) {
         root, root, root];
     NSString *path = [dir stringByAppendingPathComponent:@"00-sbhost.conf"];
     if ([body writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil])
-        SBHAPTPLog("[apt] wrote %s\n", path.UTF8String);
+        KGAPTPLog("[apt] wrote %s\n", path.UTF8String);
     else
-        SBHAPTPLog("[apt] failed to write %s\n", path.UTF8String);
+        KGAPTPLog("[apt] failed to write %s\n", path.UTF8String);
 }
 
 // apt asks ischroot(1) whether it is running inside a chroot; there is no such binary here and
 // the sandbox cannot spawn one, so answer in-process. Exit 1 = "not a chroot".
-static int SBHAptIsChrootMain(int argc, char **argv, char **envp) {
+static int KGAptIsChrootMain(int argc, char **argv, char **envp) {
     (void)argc; (void)argv; (void)envp;
-    SBHAPTPLog("[apt] ischroot -> 1 (not a chroot)\n");
+    KGAPTPLog("[apt] ischroot -> 1 (not a chroot)\n");
     return 1;
 }
 
-void SBHAPTPayloadInstall(void) {
+void KGAPTPayloadInstall(void) {
     static int installed = 0;
     if (installed) return;
-    if (!SBHAptStage()) return;
+    if (!KGAptStage()) return;
     installed = 1;
-    SBHAptWriteDpkgTablesConf();
-    SBHAPTMethodsInstall();
+    KGAptWriteDpkgTablesConf();
+    KGAPTMethodsInstall();
 
     static const char *aptGetPaths[] = {
         "/var/jb/usr/bin/apt-get", "/usr/bin/apt-get", "/bin/apt-get",
@@ -212,22 +212,22 @@ void SBHAPTPayloadInstall(void) {
         "/var/jb/usr/bin/apt", "/usr/bin/apt", "/bin/apt",
     };
     for (size_t i = 0; i < sizeof(aptGetPaths) / sizeof(aptGetPaths[0]); i++)
-        SBHExecBridgeRegister(aptGetPaths[i], (void *)SBHAptGetEntry);
+        KGExecBridgeRegister(aptGetPaths[i], (void *)KGAptGetEntry);
     for (size_t i = 0; i < sizeof(aptPaths) / sizeof(aptPaths[0]); i++)
-        SBHExecBridgeRegister(aptPaths[i], (void *)SBHAptEntry);
+        KGExecBridgeRegister(aptPaths[i], (void *)KGAptEntry);
 
     static const char *aptConfigPaths[] = {
         "/var/jb/usr/bin/apt-config", "/usr/bin/apt-config", "/bin/apt-config",
     };
     for (size_t i = 0; i < sizeof(aptConfigPaths) / sizeof(aptConfigPaths[0]); i++)
-        SBHExecBridgeRegister(aptConfigPaths[i], (void *)SBHAptConfigEntry);
+        KGExecBridgeRegister(aptConfigPaths[i], (void *)KGAptConfigEntry);
     static const char *ischrootPaths[] = {
         "/usr/bin/ischroot", "/usr/sbin/ischroot",
         "/var/jb/usr/bin/ischroot", "/var/jb/usr/sbin/ischroot",
     };
     for (size_t i = 0; i < sizeof(ischrootPaths) / sizeof(ischrootPaths[0]); i++)
-        SBHExecBridgeRegister(ischrootPaths[i], (void *)SBHAptIsChrootMain);
-    SBHAPTPLog("[apt] registered in-process apt-get/apt/ischroot\n");
+        KGExecBridgeRegister(ischrootPaths[i], (void *)KGAptIsChrootMain);
+    KGAPTPLog("[apt] registered in-process apt-get/apt/ischroot\n");
 }
 
 
@@ -235,7 +235,7 @@ void SBHAPTPayloadInstall(void) {
 // Hang diagnostics: if a command is still running after a while, dump every thread's PC chain.
 // Sandboxed iOS gives us no sample(1), and a hung watchdog kill leaves no usable log behind.
 // ---------------------------------------------------------------------------------------------
-static void SBHAptWatchdogLog(const char *fmt, ...) {
+static void KGAptWatchdogLog(const char *fmt, ...) {
     char line[1200];
     va_list ap;
     va_start(ap, fmt);
@@ -248,15 +248,15 @@ static void SBHAptWatchdogLog(const char *fmt, ...) {
     if (fd >= 0) { write(fd, line, (size_t)n); close(fd); }
 }
 
-static void SBHAptExitCanary(void) {
-    SBHAptWatchdogLog("[apt] atexit: process is exiting\n");
+static void KGAptExitCanary(void) {
+    KGAptWatchdogLog("[apt] atexit: process is exiting\n");
 }
 
-static void *SBHAptWatchdog(void *arg) {
+static void *KGAptWatchdog(void *arg) {
     int seconds = (int)(intptr_t)arg;
-    SBHAptWatchdogLog("[apt] watchdog thread alive, sleeping %ds\n", seconds);
+    KGAptWatchdogLog("[apt] watchdog thread alive, sleeping %ds\n", seconds);
     sleep((unsigned)seconds);
-    SBHAptWatchdogLog("[apt] watchdog: still running after %ds, dumping threads\n", seconds);
+    KGAptWatchdogLog("[apt] watchdog: still running after %ds, dumping threads\n", seconds);
     thread_act_array_t threads = NULL;
     mach_msg_type_number_t count = 0;
     if (task_threads(mach_task_self(), &threads, &count) != KERN_SUCCESS) return NULL;
@@ -270,7 +270,7 @@ static void *SBHAptWatchdog(void *arg) {
         Dl_info di = {0};
         dladdr((void *)pc, &di);
         const char *bn = di.dli_fname ? strrchr(di.dli_fname, '/') : NULL;
-        SBHAptWatchdogLog("[apt]   thread %u pc=%p %s+%ld\n", i, (void *)pc, bn ? bn + 1 : "?",
+        KGAptWatchdogLog("[apt]   thread %u pc=%p %s+%ld\n", i, (void *)pc, bn ? bn + 1 : "?",
                    di.dli_fbase ? (long)(pc - (uint64_t)di.dli_fbase) : -1L);
         for (int d = 0; d < 10 && fp > 0x1000; d++) {
             uint64_t *frame = (uint64_t *)fp;
@@ -279,7 +279,7 @@ static void *SBHAptWatchdog(void *arg) {
             Dl_info r = {0};
             dladdr((void *)ret, &r);
             const char *rb = r.dli_fname ? strrchr(r.dli_fname, '/') : NULL;
-            SBHAptWatchdogLog("[apt]     #%d %p %s+%ld\n", d, (void *)ret, rb ? rb + 1 : "?",
+            KGAptWatchdogLog("[apt]     #%d %p %s+%ld\n", d, (void *)ret, rb ? rb + 1 : "?",
                        r.dli_fbase ? (long)(ret - (uint64_t)r.dli_fbase) : -1L);
             if (next <= fp) break;
             fp = next;
@@ -289,21 +289,21 @@ static void *SBHAptWatchdog(void *arg) {
     return NULL;
 }
 
-static void SBHAptStartWatchdog(int seconds) {
+static void KGAptStartWatchdog(int seconds) {
     pthread_t t;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    pthread_create(&t, &attr, SBHAptWatchdog, (void *)(intptr_t)seconds);
+    pthread_create(&t, &attr, KGAptWatchdog, (void *)(intptr_t)seconds);
     pthread_attr_destroy(&attr);
 }
 
 // Diagnostic: what do libapt-pkg's call sites actually point at? A hook that is installed but
 // bypassed looks very different from a slot that was rewritten to garbage.
-static void SBHAptDumpForkSlot(const char *tag) {
-    void *forkHook = SBHExecBridgeDebugHook("fork");
-    void *ieHook = SBHExecBridgeDebugHook("ie_execv");
-    SBHAPTPLog("[apt] %s hooks: h_fork=%p h_ie_execv=%p ie_execv=%p fork=%p\n", tag, forkHook, ieHook,
+static void KGAptDumpForkSlot(const char *tag) {
+    void *forkHook = KGExecBridgeDebugHook("fork");
+    void *ieHook = KGExecBridgeDebugHook("ie_execv");
+    KGAPTPLog("[apt] %s hooks: h_fork=%p h_ie_execv=%p ie_execv=%p fork=%p\n", tag, forkHook, ieHook,
                dlsym(RTLD_DEFAULT, "ie_execv"), dlsym(RTLD_DEFAULT, "fork"));
     uint32_t n = _dyld_image_count();
     for (uint32_t i = 0; i < n; i++) {
@@ -312,11 +312,11 @@ static void SBHAptDumpForkSlot(const char *tag) {
         uintptr_t base = (uintptr_t)_dyld_get_image_header(i);
         void *forkSlot = *(void **)(base + 0x1a46e0);
         void *ieSlot = *(void **)(base + 0x1a4858);
-        SBHAPTPLog("[apt] %s slot: base=%p fork=%p ie_execv=%p\n", tag, (void *)base, forkSlot, ieSlot);
+        KGAPTPLog("[apt] %s slot: base=%p fork=%p ie_execv=%p\n", tag, (void *)base, forkSlot, ieSlot);
     }
 }
 
-void SBHAPTPayloadProbe(void) {
+void KGAPTPayloadProbe(void) {
     // Capture into a file, not a pipe: apt's run emits far more than a pipe buffer worth of
     // tracing, and a full pipe would block whichever thread writes next (guest or host).
     char outPath[700];
@@ -350,22 +350,22 @@ void SBHAPTPayloadProbe(void) {
     // stdin, which is /dev/null here, so it exits after printing its capabilities banner.
     if (strncmp(argbuf, "methodtest", 10) == 0) {
         char *ma[] = { (char *)"/var/jb/usr/libexec/apt/methods/https", NULL };
-        int ms = SBHExecBridgeRunSync("/var/jb/usr/libexec/apt/methods/https", ma, environ);
-        SBHAPTPLog("[apt] methodtest status=%d\n", ms);
+        int ms = KGExecBridgeRunSync("/var/jb/usr/libexec/apt/methods/https", ma, environ);
+        KGAPTPLog("[apt] methodtest status=%d\n", ms);
         dup2(saved1, 1); dup2(saved2, 2); close(saved1); close(saved2);
         struct stat mb;
         long long mbytes = (stat(outPath, &mb) == 0) ? (long long)mb.st_size : -1;
-        SBHAPTPLog("[apt] methodtest bytes=%lld\n", mbytes);
+        KGAPTPLog("[apt] methodtest bytes=%lld\n", mbytes);
         return;
     }
-    SBHAptLoadMain("apt-get");   // make sure the payload images exist before probing their slots
-    SBHAptDumpForkSlot("before");
-    atexit(SBHAptExitCanary);
-    SBHAptStartWatchdog(15);
-    int st = SBHExecBridgeRunSync("/var/jb/usr/bin/apt-get", argv, environ);
+    KGAptLoadMain("apt-get");   // make sure the payload images exist before probing their slots
+    KGAptDumpForkSlot("before");
+    atexit(KGAptExitCanary);
+    KGAptStartWatchdog(15);
+    int st = KGExecBridgeRunSync("/var/jb/usr/bin/apt-get", argv, environ);
     fflush(stdout);
     fflush(stderr);
-    SBHAptDumpForkSlot("after");
+    KGAptDumpForkSlot("after");
 
     dup2(saved1, 1);
     dup2(saved2, 2);
@@ -374,6 +374,6 @@ void SBHAPTPayloadProbe(void) {
 
     struct stat sb;
     long long bytes = (stat(outPath, &sb) == 0) ? (long long)sb.st_size : -1;
-    SBHAPTPLog("[apt] argv=[%s] status=%d bytes=%lld -> %s\n", argbuf, st, bytes, outPath);
+    KGAPTPLog("[apt] argv=[%s] status=%d bytes=%lld -> %s\n", argbuf, st, bytes, outPath);
 }
 

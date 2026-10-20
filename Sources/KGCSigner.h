@@ -1,6 +1,6 @@
 //
-//  SBHCSigner.h
-//  SBHost
+//  KGCSigner.h
+//  KAGURA
 //
 //  In-app Mach-O team-signer (zsign/codesign replacement). Page-hashes the file, builds
 //  CodeDirectory + Requirements + CMS (hand DER), and writes the SuperBlob into an
@@ -14,7 +14,7 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-@interface SBHCSigner : NSObject
+@interface KGCSigner : NSObject
 
 // team-signs the Mach-O at `path` (must carry an LC_CODE_SIGNATURE reservation).
 // Returns a log dictionary, or nil with *err populated.

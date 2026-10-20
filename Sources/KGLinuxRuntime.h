@@ -1,6 +1,6 @@
 //
-//  SBHLinuxRuntime.h
-//  SBHost
+//  KGLinuxRuntime.h
+//  KAGURA
 //
 //  linux-support PoC: run a static aarch64 Linux binary (busybox) inside this process.
 //  The binary's `svc #0` instructions are turned into exceptions, which a dedicated Mach
@@ -10,7 +10,7 @@
 
 #import <Foundation/Foundation.h>
 
-@interface SBHLinuxRuntime : NSObject
+@interface KGLinuxRuntime : NSObject
 
 // Load `path` (ELF64 aarch64, static) and run it with argv/envp in a dedicated thread.
 // Returns the virtual PID (>0) or -1. `outputBlock` receives anything the program writes.

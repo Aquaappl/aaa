@@ -1,6 +1,6 @@
 //
-//  SBHElfPackager.h
-//  SBHost
+//  KGElfPackager.h
+//  KAGURA
 //
 //  ELF64(aarch64) -> Mach-O wrapper packer (runs on-device). The ELF bytes are embedded
 //  VERBATIM — the input binary is never modified. The wrapper exists so the kernel can
@@ -17,7 +17,7 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-@interface SBHElfPackager : NSObject
+@interface KGElfPackager : NSObject
 // Packs `elfPath` into a wrapper at `outPath` (unsigned; caller signs afterwards).
 // Returns the embedded ELF offset (as NSNumber) or nil on failure with err populated.
 + (nullable NSNumber *)packElf:(NSString *)elfPath to:(NSString *)outPath error:(NSError **)errOut;

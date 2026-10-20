@@ -1,6 +1,6 @@
 //
-//  SBHExecBridge.h
-//  SBHost
+//  KGExecBridge.h
+//  KAGURA
 //
 //  In-process process engine: iOS denies fork/vfork/posix_spawn entirely (probed on-device:
 //  EPERM for all three), so "child processes" become pthreads that run converted Mach-O
@@ -16,63 +16,63 @@
 NS_ASSUME_NONNULL_BEGIN
 
 // Install the spawn/exit/wait hooks. Idempotent. Call once at host startup.
-void SBHExecBridgeStart(void);
+void KGExecBridgeStart(void);
 // Explicitly rebind the spawn family inside a JUST-LOADED guest image (any code address
 // in it). Logs pre/post GOT reference counts to the exec-bridge log.
-void SBHExecBridgeRebindGuestImage(void *anyAddrInGuest);
+void KGExecBridgeRebindGuestImage(void *anyAddrInGuest);
 
 // Diagnostic: address of one of the bridge hooks ("fork", "ie_execv", "execve"), or NULL.
-void *SBHExecBridgeDebugHook(const char *name);
-void SBHExecBridgeGetSpawnHookCounts(uint64_t *spawn, uint64_t *spawnp);
+void *KGExecBridgeDebugHook(const char *name);
+void KGExecBridgeGetSpawnHookCounts(uint64_t *spawn, uint64_t *spawnp);
 
 // Register an in-process implementation for an executable path (bindfs-absolute, e.g.
 // "/var/jb/usr/bin/dpkg"). mainFn has C main semantics: int main(int argc, char *argv[], char *envp[]).
 // Re-registering a path replaces the previous implementation.
-void SBHExecBridgeRegister(const char *path, void *mainFn);
+void KGExecBridgeRegister(const char *path, void *mainFn);
 
 // Run a registered program synchronously in-process (no hook involvement). Returns the
 // program's exit status, or -1 with errno=ENOENT if not registered. Used by the Terminal
 // guest and by tests.
-int SBHExecBridgeRunSync(const char *path, char *const argv[], char *const envp[]);
+int KGExecBridgeRunSync(const char *path, char *const argv[], char *const envp[]);
 
 // Register an isolated guest: each spawn gets a PRIVATE copy of the tool dylib (fresh
 // globals - the in-process replacement for fork()'s address-space isolation). symbol is
-// the C entry exported by SBHTools ("<tool>_main").
-void SBHExecBridgeRegisterIsolated(const char *path, const char *symbol);
+// the C entry exported by KGTools ("<tool>_main").
+void KGExecBridgeRegisterIsolated(const char *path, const char *symbol);
 
 // Direct runner access for callers that already hold the file actions (Sileo path keeps
 // using posix_spawn, which dispatches here).
 // Direct runner access for callers inside the host binary (litehook cannot rebind calls from
 // the image the hooks live in). Sileo and other guest dylibs keep using plain posix_spawn /
 // waitpid — their calls ARE intercepted.
-int SBHExecBridgePosixSpawn(pid_t *pid, const char *path,
+int KGExecBridgePosixSpawn(pid_t *pid, const char *path,
                             const posix_spawn_file_actions_t *file_actions,
                             const posix_spawnattr_t *attr,
                             char *const argv[], char *const envp[]);
-int  SBHExecBridgeWaitPid(pid_t pid, int *status, int options);
-void SBHExecBridgeFaInit(posix_spawn_file_actions_t *a);
-void SBHExecBridgeFaAddDup2(posix_spawn_file_actions_t *a, int newfd, int target);
-void SBHExecBridgeFaAddClose(posix_spawn_file_actions_t *a, int fd);
-void SBHExecBridgeFaAddOpen(posix_spawn_file_actions_t *a, int fd, const char *path, int oflag, mode_t mode);
-void SBHExecBridgeFaAddChdir(posix_spawn_file_actions_t *a, const char *path);
-void SBHExecBridgeFaDestroy(posix_spawn_file_actions_t *a);
+int  KGExecBridgeWaitPid(pid_t pid, int *status, int options);
+void KGExecBridgeFaInit(posix_spawn_file_actions_t *a);
+void KGExecBridgeFaAddDup2(posix_spawn_file_actions_t *a, int newfd, int target);
+void KGExecBridgeFaAddClose(posix_spawn_file_actions_t *a, int fd);
+void KGExecBridgeFaAddOpen(posix_spawn_file_actions_t *a, int fd, const char *path, int oflag, mode_t mode);
+void KGExecBridgeFaAddChdir(posix_spawn_file_actions_t *a, const char *path);
+void KGExecBridgeFaDestroy(posix_spawn_file_actions_t *a);
 
 // Number of guest programs currently running (diagnostics).
-int SBHExecBridgeActiveCount(void);
+int KGExecBridgeActiveCount(void);
 
 // Private stdin/stdout/stderr for the guest running on this thread (the spawn's dup2
 // sources), so a long-lived in-process method is not disturbed when another guest starts.
-void SBHExecBridgeCurrentStdio(int *inFd, int *outFd, int *errFd);
+void KGExecBridgeCurrentStdio(int *inFd, int *outFd, int *errFd);
 
 // Register a command whose guest only reads/writes its private stdio descriptors. Required
 // for long-lived in-process programs that run concurrently with their own parent (apt's
 // acquire methods): the spawn's dup2 onto 0/1/2 would otherwise hijack the parent's stdout
 // for as long as the guest lives.
-void SBHExecBridgeMarkPrivateStdio(const char *path);
+void KGExecBridgeMarkPrivateStdio(const char *path);
 
 // Absolute path of the host .app bundle (safe to call while a guest is running).
-NSString *SBHHostBundlePath(void);
+NSString *KGHostBundlePath(void);
 // True while the in-process terminal bridge owns a fake PTY master descriptor.
-int SBHExecBridgePTYActive(void);
+int KGExecBridgePTYActive(void);
 
 NS_ASSUME_NONNULL_END

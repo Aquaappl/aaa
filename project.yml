@@ -41,10 +41,10 @@ targets:
       - target: LiveProcess
         embed: true
         codeSign: true
-      - target: SBHProbeTool
+      - target: KGProbeTool
         embed: true
         codeSign: true
-      - target: SBHTools
+      - target: KGTools
         embed: true
         codeSign: true
     scheme:
@@ -79,7 +79,7 @@ targets:
         SKIP_INSTALL: YES
         ENABLE_DEBUG_DYLIB: NO
         LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks"
-  SBHProbeTool:
+  KGProbeTool:
     type: framework
     platform: iOS
     deploymentTarget: "17.0"
@@ -87,11 +87,11 @@ targets:
       - path: Tools/probe
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: jp.amania.kagura.SBHProbeTool
+        PRODUCT_BUNDLE_IDENTIFIER: jp.amania.kagura.KGProbeTool
         GENERATE_INFOPLIST_FILE: YES
         SKIP_INSTALL: YES
         LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
-  SBHTools:
+  KGTools:
     type: framework
     platform: iOS
     deploymentTarget: "17.0"
@@ -105,7 +105,7 @@ targets:
           # are plain links (members pulled only as needed)
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: jp.amania.kagura.SBHTools
+        PRODUCT_BUNDLE_IDENTIFIER: jp.amania.kagura.KGTools
         GENERATE_INFOPLIST_FILE: YES
         GCC_PREPROCESSOR_DEFINITIONS: "$(inherited) HAVE_CONFIG_H=1 SMALL=1 SHELL=1 _DARWIN_C_SOURCE=1"
         OTHER_CFLAGS: "$(inherited) -fvisibility=hidden -fcommon -Wno-implicit-function-declaration -Wno-visibility -include config.h"

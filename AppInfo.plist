@@ -214,7 +214,7 @@
 					<key>UISceneConfigurationName</key>
 					<string>Default Configuration</string>
 					<key>UISceneDelegateClassName</key>
-					<string>SBHShowSceneDelegate</string>
+					<string>KGShowSceneDelegate</string>
 				</dict>
 			</array>
 		</dict>

@@ -1,6 +1,6 @@
 //
-//  SBHLinuxRuntime.m
-//  SBHost
+//  KGLinuxRuntime.m
+//  KAGURA
 //
 //  linux-support PoC: a static aarch64 Linux binary (busybox) runs inside this process.
 //
@@ -17,7 +17,7 @@
 //  logged so the surface can be grown deliberately.
 //
 
-#import "SBHLinuxRuntime.h"
+#import "KGLinuxRuntime.h"
 #import <Foundation/Foundation.h>
 #import <mach/mach.h>
 #import <mach/mach_types.h>
@@ -61,10 +61,10 @@ static void LinuxLog(NSString *format, ...) {
 // ---------------------------------------------------------------------------------------------
 static int g_wxx_mode = 0;    // 0=none 1=plain RWX 2=MAP_JIT dance
 static char g_linux_root[1024];      // e.g. <container>/Documents/bindfs
-void SBHLinuxSetRoot(const char *root) {
+void KGLinuxSetRoot(const char *root) {
     snprintf(g_linux_root, sizeof(g_linux_root), "%s", root ?: "");
 }
-const char *SBHLinuxRoot(void) { return g_linux_root; }
+const char *KGLinuxRoot(void) { return g_linux_root; }
 
 // /proc and /dev are synthesised, everything else falls through to the bindfs mapping when the
 // mapped path exists (so the guest sees the shipped rootfs plus the host's own fake trees).
@@ -106,7 +106,7 @@ typedef struct {
 static const char *kElfFail = NULL;
 
 static BOOL sbh_linux_load_elf(const char *path, uint64_t *entryOut, NSString **error) {
-    // Two-stage load: if the file is a Mach-O wrapper produced by SBHElfPackager, its
+    // Two-stage load: if the file is a Mach-O wrapper produced by KGElfPackager, its
     // embedded ELF starts at the offset recorded in the load commands (we locate the
     // "\x7fELF" magic inside the file and pass through to that point).
     FILE *f = fopen(path, "rb");
@@ -177,7 +177,7 @@ static BOOL sbh_linux_load_elf(const char *path, uint64_t *entryOut, NSString **
     g_guestSize = span + 0x40000;   // extra 256 KiB tail: guest stack, not covered by PT_LOAD
     LinuxLog(@"elf: region allocated %p size=%#llx", g_guestBase, g_guestSize);
 
-    // Detect a team-signed Mach-O wrapper (SBHElfPackager) → file-backed exec pages.
+    // Detect a team-signed Mach-O wrapper (KGElfPackager) → file-backed exec pages.
     // No anon RX needed at all: the CodeDirectory covers [0..coff) including the embedded
     // ELF, and the kernel validates each page on first map (AMFI-cleared because ours).
     int wrapperFd = -1;
@@ -528,7 +528,7 @@ static int64_t sc_uname(uint64_t utsAddr) {
     strcpy(u + 0 * 65, "Linux");
     strcpy(u + 1 * 65, "sbhost");
     strcpy(u + 2 * 65, "6.6.0-sbhost");
-    strcpy(u + 3 * 65, "#1 SBHost linux-support");
+    strcpy(u + 3 * 65, "#1 KAGURA linux-support");
     strcpy(u + 4 * 65, "aarch64");
     return 0;
 }
@@ -841,10 +841,10 @@ static void *guest_trampoline(void *unused) {
 // ---------------------------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------------------------
-@implementation SBHLinuxRuntime
+@implementation KGLinuxRuntime
 
 + (void)setRootPath:(NSString *)rootPath {
-    SBHLinuxSetRoot(rootPath.UTF8String);
+    KGLinuxSetRoot(rootPath.UTF8String);
 }
 
 + (int)launch:(NSString *)path

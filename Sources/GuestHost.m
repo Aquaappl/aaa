@@ -1,6 +1,6 @@
 //
 //  GuestHost.m
-//  SBHost
+//  KAGURA
 //
 //  Ported in spirit from LiveContainer's MultitaskSupport/AppSceneViewController.m (Apache-2.0).
 //  It spawns the embedded LiveProcess.appex extension (a separate process that runs the guest app)
@@ -17,12 +17,12 @@
 // ---------------------------------------------------------------------------------------------
 // Logging (public so it is readable from idevicesyslog).
 // ---------------------------------------------------------------------------------------------
-static void SBHHostLogf(NSString *format, ...) {
+static void KGHostLogf(NSString *format, ...) {
     va_list args;
     va_start(args, format);
     NSString *message = [[NSString alloc] initWithFormat:format arguments:args];
     va_end(args);
-    os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT, "[SBHHost] %{public}@", message);
+    os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT, "[KGHost] %{public}@", message);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -128,7 +128,7 @@ static void SBHHostLogf(NSString *format, ...) {
 @end
 
 // ---------------------------------------------------------------------------------------------
-@interface SBHGuestHost ()
+@interface KGGuestHost ()
 @property (nonatomic, strong) NSExtension *extension;
 @property (nonatomic, strong) UIWindow *guestWindow;
 @property (nonatomic, strong) UIViewController *hostContainer;
@@ -143,13 +143,13 @@ static BOOL g_guestScenePresented = NO;
 // Implemented in main.m: PC + frame-pointer walk of every thread, written to stderr/kagura.log.
 extern void dump_threads_pc(void);
 
-@implementation SBHGuestHost
+@implementation KGGuestHost
 
 + (instancetype)shared {
-    static SBHGuestHost *shared;
+    static KGGuestHost *shared;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        shared = [SBHGuestHost new];
+        shared = [KGGuestHost new];
     });
     return shared;
 }
@@ -181,7 +181,7 @@ extern void dump_threads_pc(void);
     if (!extension) {
         self.launching = NO;
         if (errorMessage) *errorMessage = error.localizedDescription ?: @"Extension not found";
-        SBHHostLogf(@"extension lookup failed: %@", error);
+        KGHostLogf(@"extension lookup failed: %@", error);
         return NO;
     }
     self.extension = extension;
@@ -198,11 +198,11 @@ extern void dump_threads_pc(void);
 
     __weak typeof(self) weakSelf = self;
     [extension setRequestCancellationBlock:^(NSUUID *uuid, NSError *error) {
-        SBHHostLogf(@"extension request cancelled: %@", error);
+        KGHostLogf(@"extension request cancelled: %@", error);
         [weakSelf tearDownGuestWindow];
     }];
     [extension setRequestInterruptionBlock:^(NSUUID *uuid) {
-        SBHHostLogf(@"extension request interrupted");
+        KGHostLogf(@"extension request interrupted");
         [weakSelf tearDownGuestWindow];
     }];
 
@@ -211,13 +211,13 @@ extern void dump_threads_pc(void);
         if (!self) return;
         self.launching = NO;
         if (!identifier) {
-            SBHHostLogf(@"beginExtensionRequest failed (nil identifier)");
+            KGHostLogf(@"beginExtensionRequest failed (nil identifier)");
             [self tearDownGuestWindow];
             return;
         }
         self.requestIdentifier = identifier;
         self.guestPid = [extension pidForRequestIdentifier:identifier];
-        SBHHostLogf(@"guest spawned pid=%d", self.guestPid);
+        KGHostLogf(@"guest spawned pid=%d", self.guestPid);
         dispatch_async(dispatch_get_main_queue(), ^{
             [self setUpAppPresenter];
         });
@@ -243,7 +243,7 @@ extern void dump_threads_pc(void);
     if (!self.guestWindow) return;
     self.guestWindow.hidden = NO;
     [self.guestWindow makeKeyAndVisible];
-    SBHHostLogf(@"guest window shown");
+    KGHostLogf(@"guest window shown");
 }
 
 - (void)setUpAppPresenter {
@@ -260,19 +260,19 @@ extern void dump_threads_pc(void);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12 * NSEC_PER_SEC)),
                        dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
             if (!g_guestScenePresented) {
-                SBHHostLogf(@"watchdog: scene not presented after 12s - dumping threads");
+                KGHostLogf(@"watchdog: scene not presented after 12s - dumping threads");
                 dump_threads_pc();
             } else {
-                SBHHostLogf(@"watchdog: scene presented (ok)");
+                KGHostLogf(@"watchdog: scene presented (ok)");
             }
         });
     }
 }
 
 - (void)setUpAppPresenterOffMain {
-    SBHHostLogf(@"setUpAppPresenter start pid=%d (off-main)", self.guestPid);
+    KGHostLogf(@"setUpAppPresenter start pid=%d (off-main)", self.guestPid);
     if (self.guestPid <= 0) {
-        SBHHostLogf(@"no guest pid; cannot host scene");
+        KGHostLogf(@"no guest pid; cannot host scene");
         dispatch_async(dispatch_get_main_queue(), ^{ [self tearDownGuestWindow]; });
         return;
     }
@@ -281,54 +281,54 @@ extern void dump_threads_pc(void);
     if (KGRGetenv("KAGURA_IDENTITY_BY_BUNDLE")) {
         // Avoids the synchronous RBS lookups below, which hang inside the SpringBoard-replica host.
         identity = [NSClassFromString(@"RBSProcessIdentity") identityForEmbeddedApplicationIdentifier:@"jp.amania.kagura.LiveProcess"];
-        SBHHostLogf(@"identity by bundle id: %@", identity);
+        KGHostLogf(@"identity by bundle id: %@", identity);
     } else {
         RBSProcessPredicate *predicate = [NSClassFromString(@"RBSProcessPredicate") predicateMatchingIdentifier:@(self.guestPid)];
         RBSProcessHandle *processHandle = [NSClassFromString(@"RBSProcessHandle") handleForPredicate:predicate error:nil];
         if (!processHandle) {
-            SBHHostLogf(@"no RBSProcessHandle for pid %d", self.guestPid);
+            KGHostLogf(@"no RBSProcessHandle for pid %d", self.guestPid);
             dispatch_async(dispatch_get_main_queue(), ^{ [self tearDownGuestWindow]; });
             return;
         }
-        SBHHostLogf(@"got RBSProcessHandle %@", processHandle);
+        KGHostLogf(@"got RBSProcessHandle %@", processHandle);
         FBProcessManager *manager = [NSClassFromString(@"FBProcessManager") sharedInstance];
-        SBHHostLogf(@"calling auditToken");
+        KGHostLogf(@"calling auditToken");
         audit_token_t token = [processHandle auditToken];
-        SBHHostLogf(@"got auditToken; registering with FBProcessManager");
+        KGHostLogf(@"got auditToken; registering with FBProcessManager");
         if (KGRGetenv("KAGURA_SKIP_RBS_REGISTER")) {
-            SBHHostLogf(@"skipped audit token registration");
+            KGHostLogf(@"skipped audit token registration");
         } else {
             [manager registerProcessForAuditToken:token];
-            SBHHostLogf(@"registered audit token");
+            KGHostLogf(@"registered audit token");
         }
         identity = processHandle.identity;
     }
 
     UIApplicationSceneSpecification *specification = [NSClassFromString(@"UIApplicationSceneSpecification") specification];
-    SBHHostLogf(@"got scene specification");
+    KGHostLogf(@"got scene specification");
     _UISceneHostingController *hostingController = nil;
     if (KGRGetenv("KAGURA_LEGACY_HOSTING")) {
-        SBHHostLogf(@"legacy init: entering");
+        KGHostLogf(@"legacy init: entering");
         hostingController = [[NSClassFromString(@"_UISceneHostingController") alloc] initWithProcessIdentity:identity sceneSpecification:specification];
-        SBHHostLogf(@"created hosting controller (legacy init)");
+        KGHostLogf(@"created hosting controller (legacy init)");
     } else {
-        SBHHostLogf(@"advanced init: entering initWithProcessIdentity");
+        KGHostLogf(@"advanced init: entering initWithProcessIdentity");
         _UISceneHostingControllerAdvancedConfiguration *configuration =
             [[NSClassFromString(@"_UISceneHostingControllerAdvancedConfiguration") alloc] initWithProcessIdentity:identity];
-        SBHHostLogf(@"created advanced configuration");
+        KGHostLogf(@"created advanced configuration");
         configuration.sceneSpecification = specification;
-        SBHHostLogf(@"built advanced configuration");
-        SBHHostLogf(@"advanced init: entering initWithAdvancedConfiguration");
+        KGHostLogf(@"built advanced configuration");
+        KGHostLogf(@"advanced init: entering initWithAdvancedConfiguration");
         hostingController = [[NSClassFromString(@"_UISceneHostingController") alloc] initWithAdvancedConfiguration:configuration];
-        SBHHostLogf(@"created hosting controller (advanced init)");
+        KGHostLogf(@"created hosting controller (advanced init)");
     }
     if (!hostingController) {
-        SBHHostLogf(@"could not create _UISceneHostingController");
+        KGHostLogf(@"could not create _UISceneHostingController");
         dispatch_async(dispatch_get_main_queue(), ^{ [self tearDownGuestWindow]; });
         return;
     }
     self.hostingController = hostingController;
-    SBHHostLogf(@"created _UISceneHostingController");
+    KGHostLogf(@"created _UISceneHostingController");
 
     dispatch_async(dispatch_get_main_queue(), ^{
         [self presentHostedScene];
@@ -339,11 +339,11 @@ extern void dump_threads_pc(void);
     _UISceneHostingController *hostingController = self.hostingController;
     // Do NOT use hostingController.sceneView here: it breaks keyboard focus on some iOS versions.
     UIView *contentView = hostingController.sceneViewController.view;
-    SBHHostLogf(@"sceneViewController=%@ view=%@", hostingController.sceneViewController, contentView);
+    KGHostLogf(@"sceneViewController=%@ view=%@", hostingController.sceneViewController, contentView);
     contentView.clipsToBounds = NO;
     _UIScenePresenter *presenter = [contentView valueForKey:@"_scenePresenter"];
     FBScene *scene = presenter.scene;
-    SBHHostLogf(@"presenter=%@ scene=%@", presenter, scene);
+    KGHostLogf(@"presenter=%@ scene=%@", presenter, scene);
 
     CGRect frame = self.guestWindow.bounds;
     [scene configureParameters:^(FBSMutableSceneParameters *parameters) {
@@ -381,7 +381,7 @@ extern void dump_threads_pc(void);
     [self installHomeOverlay];
     [self showGuestWindow];
     g_guestScenePresented = YES;
-    SBHHostLogf(@"guest scene hosted fullscreen");
+    KGHostLogf(@"guest scene hosted fullscreen");
 }
 
 // A home-indicator style overlay sitting on top of the guest so the user can leave the guest and
@@ -406,7 +406,7 @@ extern void dump_threads_pc(void);
 - (void)returnHome {
     if (!self.guestWindow) return;
     self.guestWindow.hidden = YES;
-    SBHHostLogf(@"returned home; guest pid=%d still alive=%d", self.guestPid, self.guestRunning);
+    KGHostLogf(@"returned home; guest pid=%d still alive=%d", self.guestPid, self.guestRunning);
 }
 
 - (void)tearDownGuestWindow {
@@ -432,7 +432,7 @@ extern void dump_threads_pc(void);
     }
     [self tearDownGuestWindow];
     self.extension = nil;
-    SBHHostLogf(@"guest terminated");
+    KGHostLogf(@"guest terminated");
 }
 
 @end
