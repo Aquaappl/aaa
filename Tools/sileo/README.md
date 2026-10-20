@@ -9,13 +9,31 @@ Upstream Sileo does not build against the current SDK and expects rootful semant
 
 ## Build
 
+The checkout and its derived data live under `~/Library/Developer` (`SILEO_SRC` /
+`SILEO_BUILD` override them). They are deliberately **not** in `/tmp`: the OS clears `/tmp`, and a
+cleared tree takes every local patch with it.
+
 ```sh
+# once: fetch upstream
+mkdir -p ~/Library/Developer/sileo-src
+curl -sL https://codeload.github.com/Sileo/Sileo/zip/refs/heads/main \
+  | tar -x -C ~/Library/Developer/sileo-src
+
+cd ~/Library/Developer/sileo-src/Sileo-main
+xcodebuild -project Sileo.xcodeproj -scheme Sileo -resolvePackageDependencies \
+  -derivedDataPath ~/Library/Developer/sileo-build
+
+$ROOT/Tools/sileo/patch-sileo.sh          # all patches below, idempotent
+
 xcodebuild -project Sileo.xcodeproj -scheme Sileo -configuration Release \
   -sdk iphoneos -destination generic/platform=iOS \
-  -derivedDataPath /tmp/opencode/sileo_build \
+  -derivedDataPath ~/Library/Developer/sileo-build \
   IPHONEOS_DEPLOYMENT_TARGET=16.0 \
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
 ```
+
+`Tools/sileo/patch-sileo.sh` applies every patch in this document (plus the preflight-write and
+diagnostics patches it also documents), so the tree can always be rebuilt from a fresh checkout.
 
 `IPHONEOS_DEPLOYMENT_TARGET=16.0` is required: the project sets 11.0, below the minimum the current
 SDK accepts.

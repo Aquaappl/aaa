@@ -17,6 +17,7 @@ for i in $(seq 1 $N); do
 done
 echo "epochs placed ($N)"
 
-codesign -d --entitlements :/tmp/sbh-ent.xml "$APP/SBHost" 2>/dev/null
+ENT=$(mktemp -t sbh-ent)
+codesign -d --entitlements :"$ENT" "$APP/SBHost" 2>/dev/null
 codesign --force --sign "$IDENT" --entitlements /tmp/sbh-ent.xml "$APP" 2>/dev/null
 codesign --verify --strict "$APP" && echo "codesign OK"

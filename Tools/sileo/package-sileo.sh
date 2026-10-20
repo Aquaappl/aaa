@@ -9,17 +9,15 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 BOOT=${BOOT:-$ROOT/Resources/ProcursusBootstrap}
-SRC=/tmp/opencode/sileo_build/Build/Products/Release-iphoneos/Sileo.app
-DST=/build/______/Library/Developer/sbhost-src/Resources/SileoPayload
-PRISTINE=/tmp/opencode/SileoPayload.orig
+SRC=${SILEO_BUILD:-$HOME/Library/Developer/sileo-build}/Build/Products/Release-iphoneos/Sileo.app
+DST=$ROOT/Resources/SileoPayload
 IDENTITY="Apple Development"
 
-[ -x "$SRC/Sileo" ] || { echo "missing built app at $SRC" >&2; exit 1; }
+# Build inputs live under ~/Library/Developer on purpose. They used to sit in /tmp, the OS cleared
+# it, and the Sileo source tree together with every local patch went with it.
+[ -x "$SRC/Sileo" ] || { echo "missing built app at $SRC (build it, then re-run)" >&2; exit 1; }
 
-# keep a pristine copy of the stock payload the first time we run
-if [ ! -d "$PRISTINE" ]; then cp -R "$DST" "$PRISTINE"; fi
-
-STAGE=/tmp/opencode/SileoPayload.new
+STAGE=$(dirname "$SRC")/SileoPayload.new
 rm -rf "$STAGE"
 mkdir -p "$STAGE"
 cp -R "$SRC"/. "$STAGE"/
@@ -30,14 +28,18 @@ cp -R "$SRC"/. "$STAGE"/
 # they depend on libiosexec, which must come along.
 for d in liblzma.5.dylib libzstd.1.dylib libiosexec.1.dylib; do
   src="$BOOT/usr/lib/$d"
-  [ -e "$src" ] || src="$PRISTINE/$d"
+  [ -e "$src" ] || src="$DST/$d"
   [ -e "$src" ] && cp "$src" "$STAGE/$d"
 done
-if [ ! -e "$STAGE/PkgInfo" ] && [ -e "$PRISTINE/PkgInfo" ]; then cp "$PRISTINE/PkgInfo" "$STAGE/PkgInfo"; fi
+if [ ! -e "$STAGE/PkgInfo" ] && [ -e "$DST/PkgInfo" ]; then cp "$DST/PkgInfo" "$STAGE/PkgInfo"; fi
 
 # the source project uses com.amywhile.sileo; the host registers the guest as
 # org.coolstar.SileoStore (container name, prefs domain, icon metadata), so keep that id.
 /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier org.coolstar.SileoStore" "$STAGE/Info.plist"
+# Keep the pre-iOS 26 appearance. Built against the iOS 27 SDK the app would otherwise adopt
+# Liquid Glass, whose glass chrome and new tab bar sit oddly inside the host's own window.
+/usr/libexec/PlistBuddy -c "Add :UIDesignRequiresCompatibility bool true" "$STAGE/Info.plist" 2>/dev/null \
+  || /usr/libexec/PlistBuddy -c "Set :UIDesignRequiresCompatibility true" "$STAGE/Info.plist"
 
 python3 - "$STAGE/Sileo" <<'PY'
 import struct, sys
