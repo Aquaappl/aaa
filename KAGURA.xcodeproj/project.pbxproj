@@ -67,6 +67,7 @@
 		8DED47BF1B1D461A238EEE65 /* bltin.h in Headers */ = {isa = PBXBuildFile; fileRef = 80A130CD69F7AB64CA540D10 /* bltin.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		9316A5A9313987344C5B2037 /* litehook.c in Sources */ = {isa = PBXBuildFile; fileRef = EF30F4FAAC87404713344F0D /* litehook.c */; };
 		948C9A38BB14B897C0EBDB03 /* times.c in Sources */ = {isa = PBXBuildFile; fileRef = C666FDA68C919541FF3D44A8 /* times.c */; };
+		95DFDFB4F3FE53EF39889BB6 /* libBusyBox.dylib in Resources */ = {isa = PBXBuildFile; fileRef = F5C5746D10E3C3F9365D4B8B /* libBusyBox.dylib */; };
 		9783E71E3A7CCC7065ECB210 /* dpkg-shims.c in Sources */ = {isa = PBXBuildFile; fileRef = A0635971C9B4C05AFDF77193 /* dpkg-shims.c */; };
 		99756F649B85A0FB133263EE /* minish.c in Sources */ = {isa = PBXBuildFile; fileRef = F84DB42869718E037693FF35 /* minish.c */; };
 		9AF93F3638B0E726C0789549 /* memalloc.h in Headers */ = {isa = PBXBuildFile; fileRef = CBC34E1D2490BF38CF780B6C /* memalloc.h */; settings = {ATTRIBUTES = (Public, ); }; };
@@ -281,6 +282,7 @@
 		F18CC3DE4E9320D458FA2CF0 /* nodes.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = nodes.h; sourceTree = "<group>"; };
 		F5737E8D3A8D7EADB78C1D8C /* show.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = show.h; sourceTree = "<group>"; };
 		F5B41F9BCEA8B0C5F090BC89 /* ProbeTool.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = ProbeTool.c; sourceTree = "<group>"; };
+		F5C5746D10E3C3F9365D4B8B /* libBusyBox.dylib */ = {isa = PBXFileReference; lastKnownFileType = "compiled.mach-o.dylib"; path = libBusyBox.dylib; sourceTree = "<group>"; };
 		F7756DE705B87C1152C78D8C /* LCSharedUtils.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = LCSharedUtils.h; sourceTree = "<group>"; };
 		F84DB42869718E037693FF35 /* minish.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = minish.c; sourceTree = "<group>"; };
 		F95D105A720C675D6163CF78 /* LinuxBinaries */ = {isa = PBXFileReference; lastKnownFileType = folder; name = LinuxBinaries; path = Resources/LinuxBinaries; sourceTree = SOURCE_ROOT; };
@@ -319,6 +321,7 @@
 			isa = PBXGroup;
 			children = (
 				8FE3F22665894381700EA798 /* APTPayload */,
+				F5C5746D10E3C3F9365D4B8B /* libBusyBox.dylib */,
 				F95D105A720C675D6163CF78 /* LinuxBinaries */,
 				7272589BAB3F87040F956572 /* P12 */,
 				0BE6209395273062E8D0F1C3 /* ProcursusBootstrap */,
@@ -747,6 +750,7 @@
 				856A8E17B3D27760C52E1AC0 /* P12 in Resources */,
 				F8E5DB5441AC55947F292180 /* ProcursusBootstrap in Resources */,
 				ECC5676046E42E16D8B90926 /* SileoPayload in Resources */,
+				95DFDFB4F3FE53EF39889BB6 /* libBusyBox.dylib in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

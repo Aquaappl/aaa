@@ -31,7 +31,7 @@
 
 // KAGURA_MINISH_DEBUG (legacy: SBHOST_MINISH_DEBUG) enables the shim trace log.
 static int kg_minish_debug(void) {
-    return getenv("KAGURA_MINISH_DEBUG") != NULL || kg_minish_debug() != NULL;
+    return getenv("KAGURA_MINISH_DEBUG") != NULL || getenv("SBHOST_MINISH_DEBUG") != NULL;
 }
 
 

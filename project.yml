@@ -37,6 +37,9 @@ targets:
       - path: Resources/P12
         type: folder
         buildPhase: resources
+      # Vendored busybox 1.36.1 multi-call dylib (GPL-2.0), dlopen'ed by the exec bridge.
+      - path: Resources/libBusyBox.dylib
+        buildPhase: resources
     dependencies:
       - target: LiveProcess
         embed: true
