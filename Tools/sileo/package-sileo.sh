@@ -1,8 +1,8 @@
 #!/bin/bash
-# Package the locally built Sileo.app as SBHost's Resources/SileoPayload.
+# Package the locally built Sileo.app as KAGURA's Resources/SileoPayload.
 #
 # The in-process guest loader expects a Mach-O filetype MH_DYLIB (the shipped payload is
-# filetype 6) signed with the same Apple Development identity as SBHost, because the binary is
+# filetype 6) signed with the same Apple Development identity as KAGURA, because the binary is
 # dlopen()ed into the host process. The stock payload is prepared by hand, so replicate it:
 #   build (MH_EXECUTE) -> patch filetype 2 -> 6 -> sign -> copy into Resources/SileoPayload
 set -euo pipefail
@@ -65,6 +65,21 @@ for _ in range(ncmds):
         break
     off += size
 assert converted, 'LC_LOAD_DYLINKER not found'
+
+# UIKit decides whether the app adopts Liquid Glass from the SDK it was linked against, and on
+# iOS 27 the UIDesignRequiresCompatibility key is ignored. Report having been linked against 18.0
+# so the guest keeps the appearance its UI was written for - in particular the popup bar it uses
+# for the download queue hooks the legacy tab bar layout.
+off = 32
+for _ in range(ncmds):
+    cmd, size = struct.unpack_from('<II', b, off)
+    if cmd == 0x32:  # LC_BUILD_VERSION: platform, minos, sdk, ntools
+        sdk = struct.unpack_from('<I', b, off + 16)[0]
+        if sdk != 0x120000:
+            struct.pack_into('<I', b, off + 16, 0x120000)
+            print('patched LC_BUILD_VERSION sdk %#x -> 0x120000 (18.0)' % sdk)
+        break
+    off += size
 
 # The two codec dylibs ship next to the binary and are referenced as @rpath/..., so the binary
 # needs an "@loader_path" rpath. The app target does not emit one (the stock payload carries it
