@@ -49,6 +49,20 @@ SDK accepts.
    `UIViewController.tab: UITab?`, so the old name is an invalid override. Local variables named
    `tab` must keep their name.
 
+5. `Sileo/Backend/Repo Manager/RepoManager.swift` — do **not** delete the previously stored index
+   when a freshly downloaded one fails validation.
+
+   ```swift
+   } else if releaseFileContainsHashes && !isPackagesFileValid {
+       log("Keeping the previously stored \(packagesFileDst.lastPathComponent): the new download did not validate.", type: .warning)
+   }
+   ```
+
+   Why: the destination is `CommandPath.lists`, i.e. `/var/jb/var/lib/apt/lists/...` — the same
+   directory and the same file names apt uses. Deleting it on a failed refresh of one repository
+   wiped the package index that apt had just written, and apt then reported every package as
+   "not installable" for the rest of the session.
+
 ## Packaging
 
 `Tools/sileo/package-sileo.sh` turns the built `Sileo.app` into `Resources/SileoPayload`:
