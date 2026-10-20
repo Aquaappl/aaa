@@ -1,0 +1,124 @@
+#!/bin/bash
+# Package the locally built Sileo.app as SBHost's Resources/SileoPayload.
+#
+# The in-process guest loader expects a Mach-O filetype MH_DYLIB (the shipped payload is
+# filetype 6) signed with the same Apple Development identity as SBHost, because the binary is
+# dlopen()ed into the host process. The stock payload is prepared by hand, so replicate it:
+#   build (MH_EXECUTE) -> patch filetype 2 -> 6 -> sign -> copy into Resources/SileoPayload
+set -euo pipefail
+
+SRC=/tmp/opencode/sileo_build/Build/Products/Release-iphoneos/Sileo.app
+DST=/build/______/Library/Developer/sbhost-src/Resources/SileoPayload
+PRISTINE=/tmp/opencode/SileoPayload.orig
+IDENTITY="Apple Development"
+
+[ -x "$SRC/Sileo" ] || { echo "missing built app at $SRC" >&2; exit 1; }
+
+# keep a pristine copy of the stock payload the first time we run
+if [ ! -d "$PRISTINE" ]; then cp -R "$DST" "$PRISTINE"; fi
+
+STAGE=/tmp/opencode/SileoPayload.new
+rm -rf "$STAGE"
+mkdir -p "$STAGE"
+cp -R "$SRC"/. "$STAGE"/
+
+# codec dylibs are shipped prebuilt in Deps/ and not produced by the build
+for d in liblzma.5.dylib libzstd.1.dylib PkgInfo; do
+  if [ ! -e "$STAGE/$d" ] && [ -e "$PRISTINE/$d" ]; then cp "$PRISTINE/$d" "$STAGE/$d"; fi
+done
+
+# the source project uses com.amywhile.sileo; the host registers the guest as
+# org.coolstar.SileoStore (container name, prefs domain, icon metadata), so keep that id.
+/usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier org.coolstar.SileoStore" "$STAGE/Info.plist"
+
+python3 - "$STAGE/Sileo" <<'PY'
+import struct, sys
+p = sys.argv[1]
+b = bytearray(open(p, 'rb').read())
+magic, cpu, sub, ft, ncmds, sizeofcmds = struct.unpack_from('<IIIIII', b, 0)
+assert magic == 0xfeedfacf, hex(magic)
+
+# dyld refuses to dlopen an MH_DYLIB that has no LC_ID_DYLIB, and an executable carries
+# LC_LOAD_DYLINKER instead. Both commands are 32 bytes here, so convert in place: that keeps
+# ncmds/sizeofcmds and every following command offset intact.
+off = 32
+converted = False
+for _ in range(ncmds):
+    cmd, size = struct.unpack_from('<II', b, off)
+    if cmd == 0xe:  # LC_LOAD_DYLINKER -> LC_ID_DYLIB
+        assert size >= 32, size
+        name = b'Sileo\x00'
+        struct.pack_into('<IIIIII', b, off, 0xd, size, 24, 2, 0x10000, 0x10000)
+        b[off + 24:off + size] = b'\x00' * (size - 24)
+        b[off + 24:off + 24 + len(name)] = name
+        converted = True
+        break
+    off += size
+assert converted, 'LC_LOAD_DYLINKER not found'
+
+# The two codec dylibs ship next to the binary and are referenced as @rpath/..., so the binary
+# needs an "@loader_path" rpath. The app target does not emit one (the stock payload carries it
+# because it was patched the same way), so append it to the load command region, which sits well
+# before the first section's file offset.
+rpaths = set()
+off = 32
+for _ in range(ncmds):
+    cmd, size = struct.unpack_from('<II', b, off)
+    if cmd == 0x8000001c:  # LC_RPATH
+        pth = struct.unpack_from('<I', b, off + 8)[0]
+        rpaths.add(bytes(b[off + pth:off + size]).split(b'\x00')[0])
+    off += size
+
+if b'@loader_path' not in rpaths:
+    name = b'@loader_path\x00'
+    cmdsize = (12 + len(name) + 7) & ~7
+    end = 32 + sizeofcmds
+    # first section file offset of the __TEXT segment: hard ceiling for the header region
+    ceiling = 1 << 62
+    off = 32
+    for _ in range(ncmds):
+        cmd, size = struct.unpack_from('<II', b, off)
+        if cmd == 0x19:  # LC_SEGMENT_64
+            fileoff = struct.unpack_from('<Q', b, off + 40)[0]
+            nsects = struct.unpack_from('<I', b, off + 64)[0]
+            if fileoff == 0:
+                for s in range(nsects):
+                    sec = off + 72 + s * 80
+                    so = struct.unpack_from('<I', b, sec + 48)[0]
+                    if so:
+                        ceiling = min(ceiling, so)
+        off += size
+    assert end + cmdsize <= ceiling, (end, cmdsize, ceiling)
+    assert set(b[end:end + cmdsize]) <= {0}, 'header slack is not zero-filled'
+    struct.pack_into('<III', b, end, 0x8000001c, cmdsize, 12)
+    b[end + 12:end + 12 + len(name)] = name
+    struct.pack_into('<II', b, 16, ncmds + 1, sizeofcmds + cmdsize)
+    print('appended LC_RPATH @loader_path (cmdsize %d)' % cmdsize)
+
+if ft == 2:
+    struct.pack_into('<I', b, 12, 6)
+    print('patched MH_EXECUTE -> MH_DYLIB, LC_LOAD_DYLINKER -> LC_ID_DYLIB')
+elif ft == 6:
+    print('filetype already MH_DYLIB; LC_LOAD_DYLINKER -> LC_ID_DYLIB')
+else:
+    raise SystemExit('unexpected filetype %d' % ft)
+open(p, 'wb').write(b)
+PY
+
+# sign inner binaries first, then the bundle
+for f in "$STAGE"/*.dylib; do
+  [ -e "$f" ] && codesign -f -s "$IDENTITY" "$f"
+done
+codesign -f -s "$IDENTITY" "$STAGE/Sileo"
+rm -rf "$STAGE/_CodeSignature"
+codesign -f -s "$IDENTITY" "$STAGE"
+
+echo "--- verify ---"
+otool -h "$STAGE/Sileo" | tail -2
+codesign -dvv "$STAGE/Sileo" 2>&1 | grep -E "Identifier|Authority|TeamIdentifier" | head -4
+
+# install
+rm -rf "$DST"
+cp -R "$STAGE" "$DST"
+echo "installed -> $DST"
+du -sh "$DST"

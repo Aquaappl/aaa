@@ -2721,6 +2721,7 @@ static const char* sbh_bind_data(const char* path, char* buf, size_t n) {
 // can resolve, so Sileo runs in the ROOTFUL layout instead: /usr/bin, /etc/apt, /var/lib/apt,
 // /Library/dpkg. The bootstrap still lives at <bindfs>/var/jb on disk; the roots below are
 // bridged into it so read-only callers see the same tree as the hooks do.
+static int sbh_rootful_forced(void);
 static const char* kRootfulRoots[] = {
     // NOTE: "/usr/lib" is deliberately absent — mapping it would shadow the system dylib paths
     // for hooked callers. Only the tool/state subtrees the bootstrap actually owns are bridged.
@@ -2730,6 +2731,7 @@ static const char* kRootfulRoots[] = {
 };
 static const char* sbh_bind_rootful(const char* path, char* buf, size_t n, int force) {
     if (!g_bindfs_n || !path || path[0] != '/' || !g_bindfs_root[0]) return NULL;
+    if (!sbh_rootful_forced()) return NULL;   // rootless is the default layout
     int managed = 0;
     for (int i = 0; kRootfulRoots[i]; i++) {
         size_t L = strlen(kRootfulRoots[i]);
@@ -2743,11 +2745,17 @@ static const char* sbh_bind_rootful(const char* path, char* buf, size_t n, int f
     return NULL;
 }
 
-// The marker that selects the rootless layout. It is hidden from every file query so Sileo
-// takes the rootful branch above; .installed_dopamine stays visible, so it still resolves
-// Jailbreak.current == .dopamine and Bootstrap.bootstrap == .procursus (tool paths, APT).
+// The marker that selects the rootless layout. Rootless is the DEFAULT (Sileo's apt/dpkg paths
+// must be /var/jb/...). SBHOST_FORCE_ROOTFUL=1 hides the marker instead, which switches Sileo to
+// the rootful layout; that was the earlier workaround for a stock Sileo build whose database path
+// could not be resolved by libsqlite3. Kept as a diagnostic fallback only.
+static int sbh_rootful_forced(void) {
+    static int forced = -1;
+    if (forced < 0) forced = getenv("SBHOST_FORCE_ROOTFUL") ? 1 : 0;
+    return forced;
+}
 static int sbh_hidden(const char* p) {
-    if (!p) return 0;
+    if (!p || !sbh_rootful_forced()) return 0;
     static const char* kHidden[] = {
         "/var/jb/.procursus_strapped", "/private/var/jb/.procursus_strapped", NULL
     };
@@ -3876,6 +3884,90 @@ static id h_dict_file(id s, SEL c, NSString* path) {
 static id h_arr_file(id s, SEL c, NSString* path) {
     if (path && sbh_hidden(path.UTF8String)) return nil;
     return ((id(*)(id,SEL,NSString*))o_arr_file)(s, c, sbh_map_path(path)); }
+// Writes. Rootless Sileo writes its sources/lists under /var/jb, and those writes go through
+// Foundation, which opens the file itself — so the path has to be rewritten here (the write
+// destination usually does not exist yet, hence the write-intent mapper).
+static IMP o_data_w1, o_data_w2, o_data_w3, o_data_w4, o_str_w1, o_str_w2, o_dict_w, o_arr_w;
+static BOOL h_data_w1(id s, SEL c, NSString* p, BOOL atom) {
+    return ((BOOL(*)(id,SEL,NSString*,BOOL))o_data_w1)(s, c, sbh_map_path_w(p), atom); }
+static BOOL h_data_w2(id s, SEL c, NSString* p, NSInteger opts, NSError** e) {
+    return ((BOOL(*)(id,SEL,NSString*,NSInteger,NSError**))o_data_w2)(s, c, sbh_map_path_w(p), opts, e); }
+static NSURL* sbh_map_url_w(NSURL* u) {
+    if (!u || !u.isFileURL) return u;
+    NSString* m = sbh_map_path_w(u.path);
+    return m ? [NSURL fileURLWithPath:m] : u;
+}
+static BOOL h_data_w3(id s, SEL c, NSURL* u, BOOL atom) {
+    return ((BOOL(*)(id,SEL,NSURL*,BOOL))o_data_w3)(s, c, sbh_map_url_w(u), atom); }
+static NSInteger h_data_w4(id s, SEL c, NSURL* u, NSInteger opts, NSError** e) {
+    return ((NSInteger(*)(id,SEL,NSURL*,NSInteger,NSError**))o_data_w4)
+        (s, c, sbh_map_url_w(u), opts, e); }
+static BOOL h_str_w1(id s, SEL c, NSString* p, BOOL atom, NSUInteger enc, NSError** e) {
+    return ((BOOL(*)(id,SEL,NSString*,BOOL,NSUInteger,NSError**))o_str_w1)
+        (s, c, sbh_map_path_w(p), atom, enc, e); }
+static BOOL h_str_w2(id s, SEL c, NSURL* u, BOOL atom, NSUInteger enc, NSError** e) {
+    return ((BOOL(*)(id,SEL,NSURL*,BOOL,NSUInteger,NSError**))o_str_w2)
+        (s, c, sbh_map_url_w(u), atom, enc, e); }
+static BOOL h_dict_w(id s, SEL c, NSString* p, BOOL atom) {
+    return ((BOOL(*)(id,SEL,NSString*,BOOL))o_dict_w)(s, c, sbh_map_path_w(p), atom); }
+static BOOL h_arr_w(id s, SEL c, NSString* p, BOOL atom) {
+    return ((BOOL(*)(id,SEL,NSString*,BOOL))o_arr_w)(s, c, sbh_map_path_w(p), atom); }
+
+// URL-flavoured FileManager APIs. Foundation opens the file itself, so the path has to be
+// rewritten before the call. Evander (Sileo's networking layer) enumerates the apt sources
+// directory with `contentsOfDirectory(at:includingPropertiesForKeys:)` — the URL variant — which
+// would otherwise silently return nothing for a rootless /var/jb path.
+static NSURL* sbh_map_url_r(NSURL* u) {
+    if (!u || !u.isFileURL) return u;
+    NSString* m = sbh_map_path(u.path);
+    return m ? [NSURL fileURLWithPath:m] : u;
+}
+static IMP o_fm_contents_url, o_fm_createDir_url, o_fm_remove_url, o_fm_move_url,
+           o_fm_copy_url, o_fm_symlink_url, o_fm_enumerator_url;
+static NSArray* h_fm_contents_url(id s, SEL c, NSURL* u, NSArray* keys, NSInteger opts, NSError** e) {
+    if (u.isFileURL && u.path && sbh_hidden(u.path.UTF8String)) return @[];
+    return ((NSArray*(*)(id,SEL,NSURL*,NSArray*,NSInteger,NSError**))o_fm_contents_url)
+        (s, c, sbh_map_url_r(u), keys, opts, e); }
+static id h_fm_enumerator_url(id s, SEL c, NSURL* u, NSArray* keys, NSInteger opts, void* handler) {
+    return ((id(*)(id,SEL,NSURL*,NSArray*,NSInteger,void*))o_fm_enumerator_url)
+        (s, c, sbh_map_url_r(u), keys, opts, handler); }
+static BOOL h_fm_createDir_url(id s, SEL c, NSURL* u, BOOL inter, NSDictionary* attr, NSError** e) {
+    return ((BOOL(*)(id,SEL,NSURL*,BOOL,NSDictionary*,NSError**))o_fm_createDir_url)
+        (s, c, sbh_map_url_w(u), inter, attr, e); }
+static BOOL h_fm_remove_url(id s, SEL c, NSURL* u, NSError** e) {
+    return ((BOOL(*)(id,SEL,NSURL*,NSError**))o_fm_remove_url)(s, c, sbh_map_url_w(u), e); }
+static BOOL h_fm_move_url(id s, SEL c, NSURL* a, NSURL* b2, NSError** e) {
+    return ((BOOL(*)(id,SEL,NSURL*,NSURL*,NSError**))o_fm_move_url)
+        (s, c, sbh_map_url_r(a), sbh_map_url_w(b2), e); }
+static BOOL h_fm_copy_url(id s, SEL c, NSURL* a, NSURL* b2, NSError** e) {
+    return ((BOOL(*)(id,SEL,NSURL*,NSURL*,NSError**))o_fm_copy_url)
+        (s, c, sbh_map_url_r(a), sbh_map_url_w(b2), e); }
+static BOOL h_fm_symlink_url(id s, SEL c, NSURL* u, NSURL* dest, NSError** e) {
+    return ((BOOL(*)(id,SEL,NSURL*,NSURL*,NSError**))o_fm_symlink_url)
+        (s, c, sbh_map_url_w(u), dest, e); }
+
+// Content reads. Swift's `String(contentsOf:)` / `Data(contentsOf:)` land on Foundation's
+// NSString/NSData initialisers, which read the file themselves — again unhookable from our side,
+// so the path has to be rewritten before the call. Sileo parses sources and apt Packages files
+// this way.
+static IMP o_data_url, o_data_url_opt, o_data_init_file, o_data_init_file_opt;
+static IMP o_str_init_file_enc, o_str_init_file_used, o_str_init_url_enc, o_str_init_url_used;
+static id h_data_url(id s, SEL c, NSURL* u) {
+    return ((id(*)(id,SEL,NSURL*))o_data_url)(s, c, sbh_map_url_r(u)); }
+static id h_data_url_opt(id s, SEL c, NSURL* u, NSInteger o, NSError** e) {
+    return ((id(*)(id,SEL,NSURL*,NSInteger,NSError**))o_data_url_opt)(s, c, sbh_map_url_r(u), o, e); }
+static id h_data_init_file(id s, SEL c, NSString* p) {
+    return ((id(*)(id,SEL,NSString*))o_data_init_file)(s, c, sbh_map_path(p)); }
+static id h_data_init_file_opt(id s, SEL c, NSString* p, NSInteger o, NSError** e) {
+    return ((id(*)(id,SEL,NSString*,NSInteger,NSError**))o_data_init_file_opt)(s, c, sbh_map_path(p), o, e); }
+static id h_str_init_file_enc(id s, SEL c, NSString* p, NSUInteger enc, NSError** e) {
+    return ((id(*)(id,SEL,NSString*,NSUInteger,NSError**))o_str_init_file_enc)(s, c, sbh_map_path(p), enc, e); }
+static id h_str_init_file_used(id s, SEL c, NSString* p, NSUInteger* enc, NSError** e) {
+    return ((id(*)(id,SEL,NSString*,NSUInteger*,NSError**))o_str_init_file_used)(s, c, sbh_map_path(p), enc, e); }
+static id h_str_init_url_enc(id s, SEL c, NSURL* u, NSUInteger enc, NSError** e) {
+    return ((id(*)(id,SEL,NSURL*,NSUInteger,NSError**))o_str_init_url_enc)(s, c, sbh_map_url_r(u), enc, e); }
+static id h_str_init_url_used(id s, SEL c, NSURL* u, NSUInteger* enc, NSError** e) {
+    return ((id(*)(id,SEL,NSURL*,NSUInteger*,NSError**))o_str_init_url_used)(s, c, sbh_map_url_r(u), enc, e); }
 
 static BOOL h_url_reachable(NSURL* self, SEL _cmd, NSError** err) {
     const char* p = self.fileSystemRepresentation;
@@ -3917,7 +4009,55 @@ static void sbh_bindfs_objc_init(void) {
     swizzle(fm, "subpathsAtPath:",                (IMP)h_fm_subpaths,    &o_fm_subpaths);
     swizzle(fm, "setAttributes:ofItemAtPath:error:", (IMP)h_fm_setattrs, &o_fm_setattrs);
     swizzle([NSURL class], "checkResourceIsReachableAndReturnError:", (IMP)h_url_reachable, NULL);
+    swizzle(fm, "contentsOfDirectoryAtURL:includingPropertiesForKeys:options:error:", (IMP)h_fm_contents_url, &o_fm_contents_url);
+    if (fmReal != fm) swizzle(fmReal, "contentsOfDirectoryAtURL:includingPropertiesForKeys:options:error:", (IMP)h_fm_contents_url, NULL);
+    swizzle(fm, "enumeratorAtURL:includingPropertiesForKeys:options:errorHandler:", (IMP)h_fm_enumerator_url, &o_fm_enumerator_url);
+    swizzle(fm, "createDirectoryAtURL:withIntermediateDirectories:attributes:error:", (IMP)h_fm_createDir_url, &o_fm_createDir_url);
+    if (fmReal != fm) swizzle(fmReal, "createDirectoryAtURL:withIntermediateDirectories:attributes:error:", (IMP)h_fm_createDir_url, NULL);
+    swizzle(fm, "removeItemAtURL:error:", (IMP)h_fm_remove_url, &o_fm_remove_url);
+    if (fmReal != fm) swizzle(fmReal, "removeItemAtURL:error:", (IMP)h_fm_remove_url, NULL);
+    swizzle(fm, "moveItemAtURL:toURL:error:", (IMP)h_fm_move_url, &o_fm_move_url);
+    swizzle(fm, "copyItemAtURL:toURL:error:", (IMP)h_fm_copy_url, &o_fm_copy_url);
+    swizzle(fm, "createSymbolicLinkAtURL:withDestinationURL:error:", (IMP)h_fm_symlink_url, &o_fm_symlink_url);
+    swizzle([NSData class],      "writeToFile:atomically:",                    (IMP)h_data_w1, &o_data_w1);
+    swizzle([NSData class],      "writeToFile:options:error:",                 (IMP)h_data_w2, &o_data_w2);
+    swizzle([NSData class],      "writeToURL:atomically:",                     (IMP)h_data_w3, &o_data_w3);
+    swizzle([NSData class],      "writeToURL:options:error:",                  (IMP)h_data_w4, &o_data_w4);
+    swizzle([NSString class],    "writeToFile:atomically:encoding:error:",     (IMP)h_str_w1,  &o_str_w1);
+    swizzle([NSString class],    "writeToURL:atomically:encoding:error:",      (IMP)h_str_w2,  &o_str_w2);
+    swizzle([NSDictionary class], "writeToFile:atomically:",                   (IMP)h_dict_w,  &o_dict_w);
+    swizzle([NSArray class],     "writeToFile:atomically:",                    (IMP)h_arr_w,   &o_arr_w);
+    swizzleCls([NSData class],   "dataWithContentsOfURL:",                     (IMP)h_data_url, &o_data_url);
+    swizzleCls([NSData class],   "dataWithContentsOfURL:options:error:",       (IMP)h_data_url_opt, &o_data_url_opt);
+    swizzle([NSData class],      "initWithContentsOfFile:",                    (IMP)h_data_init_file, &o_data_init_file);
+    swizzle([NSData class],      "initWithContentsOfFile:options:error:",      (IMP)h_data_init_file_opt, &o_data_init_file_opt);
+    swizzle([NSString class],    "initWithContentsOfFile:encoding:error:",     (IMP)h_str_init_file_enc,  &o_str_init_file_enc);
+    swizzle([NSString class],    "initWithContentsOfFile:usedEncoding:error:", (IMP)h_str_init_file_used, &o_str_init_file_used);
+    swizzle([NSString class],    "initWithContentsOfURL:encoding:error:",      (IMP)h_str_init_url_enc,   &o_str_init_url_enc);
+    swizzle([NSString class],    "initWithContentsOfURL:usedEncoding:error:",  (IMP)h_str_init_url_used,  &o_str_init_url_used);
     CLOG("[fx] objc bindfs installed");
+
+    // End-to-end probe for the Foundation file APIs Sileo uses against /var/jb. Enable with
+    // SBHOST_SELFTEST_WRITE=1; it writes, reads back, enumerates and removes one source file.
+    const char* selftest = getenv("SBHOST_SELFTEST_WRITE");
+    if (selftest && selftest[0] == '1') {
+        NSString* dir = @"/var/jb/etc/apt/sources.list.d";
+        NSString* probe = [dir stringByAppendingPathComponent:@"_sbhost_probe.sources"];
+        NSString* body = @"Types: deb\nURIs: https://example.invalid/\nSuites: x\nComponents: main\n";
+        NSError* ew = nil, *er = nil, *el = nil, *ed = nil;
+        BOOL wrote = [body writeToFile:probe atomically:YES encoding:NSUTF8StringEncoding error:&ew];
+        NSString* back = [NSString stringWithContentsOfFile:probe encoding:NSUTF8StringEncoding error:&er];
+        NSArray* items = [[NSFileManager defaultManager]
+            contentsOfDirectoryAtURL:[NSURL fileURLWithPath:dir]
+            includingPropertiesForKeys:nil options:0 error:&el];
+        BOOL listed = NO;
+        for (NSURL* u in items) if ([u.lastPathComponent isEqualToString:@"_sbhost_probe.sources"]) listed = YES;
+        BOOL removed = [[NSFileManager defaultManager]
+            removeItemAtURL:[NSURL fileURLWithPath:probe] error:&ed];
+        CLOG("[selftest] write=%d(%s) readback=%lu items=%lu listed=%d removed=%d",
+             (int)wrote, wrote ? "ok" : (ew.localizedDescription.UTF8String ?: "?"),
+             (unsigned long)back.length, (unsigned long)items.count, (int)listed, (int)removed);
+    }
 }
 
 

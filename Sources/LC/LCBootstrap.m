@@ -1096,13 +1096,30 @@ static int SBHRunGuestAppInternal(const char *appName, const char *containerUUID
                 // every launch blocked the main thread for seconds and made launches feel unstable.
                 NSString *payloadBin = [payload stringByAppendingPathComponent:@"Sileo"];
                 NSString *destBin = [appPath stringByAppendingPathComponent:@"Sileo"];
-                NSNumber *payloadSize = [fm attributesOfItemAtPath:payloadBin error:nil][NSFileSize];
+                NSDictionary *pattrs = [fm attributesOfItemAtPath:payloadBin error:nil];
+                NSNumber *payloadSize = pattrs[NSFileSize];
                 NSNumber *destSize = [fm attributesOfItemAtPath:destBin error:nil][NSFileSize];
-                if (payloadSize && destSize && [payloadSize isEqualToNumber:destSize]) {
+                // Size alone is not enough to detect staleness: two builds of the same app differ
+                // only in their load commands (e.g. MH_DYLIB / LC_ID_DYLIB patching) and keep the
+                // same byte count. Stamp the payload's identity (size + mtime, which the bundle
+                // extraction refreshes on every install) in a sidecar next to the staged app.
+                NSString *stampPath = [appsDir stringByAppendingPathComponent:
+                    [NSString stringWithFormat:@".%@.payload-stamp", appNameStr]];
+                NSString *wantStamp = pattrs ? [NSString stringWithFormat:@"%llu-%.0f",
+                    payloadSize.unsignedLongLongValue,
+                    [pattrs[NSFileModificationDate] timeIntervalSince1970]] : nil;
+                NSString *haveStamp = [NSString stringWithContentsOfFile:stampPath
+                                                               encoding:NSUTF8StringEncoding
+                                                                  error:nil];
+                if (payloadSize && destSize && [payloadSize isEqualToNumber:destSize]
+                    && wantStamp && [wantStamp isEqualToString:haveStamp]) {
                     SBHG_LOG("payload already current (Sileo=%llu bytes); skipping copy", payloadSize.unsignedLongLongValue);
                 } else {
                     if ([fm fileExistsAtPath:appPath]) [fm removeItemAtPath:appPath error:nil];
                     [fm copyItemAtPath:payload toPath:appPath error:&e];
+                    if (wantStamp && !e) {
+                        [wantStamp writeToFile:stampPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                    }
                     SBHG_LOG("copied payload -> %s err=%s", appPath.UTF8String, e.localizedDescription.UTF8String ?: "(nil)");
                 }
             } else {

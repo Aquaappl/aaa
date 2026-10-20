@@ -1,0 +1,68 @@
+# Sileo payload (rootless build)
+
+SBHost ships Sileo as `Resources/SileoPayload`. The app is dlopen()ed into the host process, so the
+payload cannot be a stock `.ipa`: it has to be a re-signed `MH_DYLIB` whose paths work with the
+rootless layout (`CommandPath.prefix == "/var/jb"`).
+
+Upstream Sileo does not build against the current SDK and expects rootful semantics in one place
+(the database/cache directory), so it is built from source with a handful of small patches.
+
+## Build
+
+```sh
+xcodebuild -project Sileo.xcodeproj -scheme Sileo -configuration Release \
+  -sdk iphoneos -destination generic/platform=iOS \
+  -derivedDataPath /tmp/opencode/sileo_build \
+  IPHONEOS_DEPLOYMENT_TARGET=16.0 \
+  CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+```
+
+`IPHONEOS_DEPLOYMENT_TARGET=16.0` is required: the project sets 11.0, below the minimum the current
+SDK accepts.
+
+## Source patches
+
+1. `Sileo/AppDelegate.swift` — do **not** prefix the Evander cache directory with
+   `CommandPath.prefix`, and do not delete the unprefixed directory.
+
+   ```swift
+   EvanderNetworking.CACHE_FORCE = .libraryDirectory
+   // keep the real app-container path; see the comment in the file
+   _ = CommandPath.prefix
+   ```
+
+   Why: `DatabaseManager` and CFNetwork open the database/cache through libsqlite3, which resolves
+   paths where an in-process host cannot interpose. A `/var/jb/...` database path is therefore
+   unopenable, while everything apt/dpkg related (`sourcesListD`, `lists`, `dpkg`, `aptget`) keeps
+   using `/var/jb/...`.
+
+2. `Sileo/Backend/C Contrib/dpkgversion.h` — add `#include <sys/types.h>` (`uint` is no longer
+   pulled in transitively).
+
+3. `Sileo/Backend/C Contrib/dpkgversion.c` — replace `strrchr(".-+~:", character)` with explicit
+   character comparisons. With a constant haystack clang folds the call into `memrchr`, which
+   Darwin does not provide, so the link fails.
+
+4. `Alderis` (SPM dependency, patched in the package checkout) —
+   `Alderis/ColorPickerInnerViewController.swift`: rename the private property `tab` to
+   `alderisTab` (declaration and the single assignment in `viewDidLoad`). UIKit 26 declares
+   `UIViewController.tab: UITab?`, so the old name is an invalid override. Local variables named
+   `tab` must keep their name.
+
+## Packaging
+
+`Tools/sileo/package-sileo.sh` turns the built `Sileo.app` into `Resources/SileoPayload`:
+
+- `CFBundleIdentifier` → `org.coolstar.SileoStore` (the source project uses `com.amywhile.sileo`;
+  the host registers the guest under the SileoStore identifier)
+- keep the prebuilt `liblzma.5.dylib` / `libzstd.1.dylib` from the previous payload
+- Mach-O `filetype` 2 (`MH_EXECUTE`) → 6 (`MH_DYLIB`)
+- convert `LC_LOAD_DYLINKER` into `LC_ID_DYLIB` (same 32-byte command; dyld refuses to dlopen an
+  `MH_DYLIB` without it)
+- append `LC_RPATH @loader_path` (the two codec dylibs sit next to the binary and are referenced as
+  `@rpath/...`)
+- re-sign every inner binary and the bundle with the same Apple Development identity as SBHost
+
+The staged copy inside the app container is refreshed when the payload's size **or** modification
+time changes (`Sources/LC/LCBootstrap.m`), because two builds that differ only in load commands keep
+the same byte count.
