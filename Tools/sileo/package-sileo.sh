@@ -24,13 +24,16 @@ rm -rf "$STAGE"
 mkdir -p "$STAGE"
 cp -R "$SRC"/. "$STAGE"/
 
-# codec dylibs are shipped prebuilt in Deps/ and not produced by the build. They stay as the
-# stock app ships them: dyld identifies images by install name, so replacing them with the
-# bootstrap's copies is what forces the *payload's* apt libraries to bind to them (see
-# Tools/apt/package-apt.sh, which renames the payload's own codec libraries instead).
-for d in liblzma.5.dylib libzstd.1.dylib PkgInfo; do
-  if [ ! -e "$STAGE/$d" ] && [ -e "$PRISTINE/$d" ]; then cp "$PRISTINE/$d" "$STAGE/$d"; fi
+# The codec dylibs are prebuilt and not produced by the build. The stock app ships *stub*
+# copies (libzstd's ZSTD_createDCtx is literally "mov x0,#0; ret"), so every .zst/.xz index
+# fails to decompress and the package list stays empty. Take the real ones from the bootstrap;
+# they depend on libiosexec, which must come along.
+for d in liblzma.5.dylib libzstd.1.dylib libiosexec.1.dylib; do
+  src="$BOOT/usr/lib/$d"
+  [ -e "$src" ] || src="$PRISTINE/$d"
+  [ -e "$src" ] && cp "$src" "$STAGE/$d"
 done
+if [ ! -e "$STAGE/PkgInfo" ] && [ -e "$PRISTINE/PkgInfo" ]; then cp "$PRISTINE/PkgInfo" "$STAGE/PkgInfo"; fi
 
 # the source project uses com.amywhile.sileo; the host registers the guest as
 # org.coolstar.SileoStore (container name, prefs domain, icon metadata), so keep that id.
