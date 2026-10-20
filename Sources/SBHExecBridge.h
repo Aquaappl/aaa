@@ -20,6 +20,9 @@ void SBHExecBridgeStart(void);
 // Explicitly rebind the spawn family inside a JUST-LOADED guest image (any code address
 // in it). Logs pre/post GOT reference counts to the exec-bridge log.
 void SBHExecBridgeRebindGuestImage(void *anyAddrInGuest);
+
+// Diagnostic: address of one of the bridge hooks ("fork", "ie_execv", "execve"), or NULL.
+void *SBHExecBridgeDebugHook(const char *name);
 void SBHExecBridgeGetSpawnHookCounts(uint64_t *spawn, uint64_t *spawnp);
 
 // Register an in-process implementation for an executable path (bindfs-absolute, e.g.
@@ -56,6 +59,19 @@ void SBHExecBridgeFaDestroy(posix_spawn_file_actions_t *a);
 
 // Number of guest programs currently running (diagnostics).
 int SBHExecBridgeActiveCount(void);
+
+// Private stdin/stdout/stderr for the guest running on this thread (the spawn's dup2
+// sources), so a long-lived in-process method is not disturbed when another guest starts.
+void SBHExecBridgeCurrentStdio(int *inFd, int *outFd, int *errFd);
+
+// Register a command whose guest only reads/writes its private stdio descriptors. Required
+// for long-lived in-process programs that run concurrently with their own parent (apt's
+// acquire methods): the spawn's dup2 onto 0/1/2 would otherwise hijack the parent's stdout
+// for as long as the guest lives.
+void SBHExecBridgeMarkPrivateStdio(const char *path);
+
+// Absolute path of the host .app bundle (safe to call while a guest is running).
+NSString *SBHHostBundlePath(void);
 // True while the in-process terminal bridge owns a fake PTY master descriptor.
 int SBHExecBridgePTYActive(void);
 

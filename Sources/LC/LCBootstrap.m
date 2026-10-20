@@ -1099,6 +1099,21 @@ static int SBHRunGuestAppInternal(const char *appName, const char *containerUUID
                 NSDictionary *pattrs = [fm attributesOfItemAtPath:payloadBin error:nil];
                 NSNumber *payloadSize = pattrs[NSFileSize];
                 NSNumber *destSize = [fm attributesOfItemAtPath:destBin error:nil][NSFileSize];
+                // The binary's size/mtime alone misses payload changes that touch only the files
+                // shipped next to it (the codec dylibs), so fold every file into the signature.
+                {
+                    unsigned long long total = 0, files = 0, newest = 0;
+                    NSDirectoryEnumerator *en = [fm enumeratorAtPath:payload];
+                    for (NSString *rel in en) {
+                        NSDictionary *a = [fm attributesOfItemAtPath:[payload stringByAppendingPathComponent:rel] error:nil];
+                        if (!a) continue;
+                        files++;
+                        total += [a[NSFileSize] unsignedLongLongValue];
+                        newest = MAX(newest, (unsigned long long)[a[NSFileModificationDate] timeIntervalSince1970]);
+                    }
+                    payloadSize = @(total + files);
+                    pattrs = @{NSFileSize: payloadSize, NSFileModificationDate: [NSDate dateWithTimeIntervalSince1970:(NSTimeInterval)newest]};
+                }
                 // Size alone is not enough to detect staleness: two builds of the same app differ
                 // only in their load commands (e.g. MH_DYLIB / LC_ID_DYLIB patching) and keep the
                 // same byte count. Stamp the payload's identity (size + mtime, which the bundle

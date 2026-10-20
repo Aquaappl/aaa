@@ -7,6 +7,8 @@
 #   build (MH_EXECUTE) -> patch filetype 2 -> 6 -> sign -> copy into Resources/SileoPayload
 set -euo pipefail
 
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+BOOT=${BOOT:-$ROOT/Resources/ProcursusBootstrap}
 SRC=/tmp/opencode/sileo_build/Build/Products/Release-iphoneos/Sileo.app
 DST=/build/______/Library/Developer/sbhost-src/Resources/SileoPayload
 PRISTINE=/tmp/opencode/SileoPayload.orig
@@ -22,7 +24,10 @@ rm -rf "$STAGE"
 mkdir -p "$STAGE"
 cp -R "$SRC"/. "$STAGE"/
 
-# codec dylibs are shipped prebuilt in Deps/ and not produced by the build
+# codec dylibs are shipped prebuilt in Deps/ and not produced by the build. They stay as the
+# stock app ships them: dyld identifies images by install name, so replacing them with the
+# bootstrap's copies is what forces the *payload's* apt libraries to bind to them (see
+# Tools/apt/package-apt.sh, which renames the payload's own codec libraries instead).
 for d in liblzma.5.dylib libzstd.1.dylib PkgInfo; do
   if [ ! -e "$STAGE/$d" ] && [ -e "$PRISTINE/$d" ]; then cp "$PRISTINE/$d" "$STAGE/$d"; fi
 done

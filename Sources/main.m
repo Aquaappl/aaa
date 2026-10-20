@@ -30,6 +30,7 @@ extern CFStringRef SecCopyErrorMessageString(OSStatus status, void *unused);
 #include <sys/sysctl.h>
 #include <sys/stat.h>
 #include <sys/mount.h>
+#include <sys/statvfs.h>
 #include <dirent.h>
 #include <string.h>
 #include <errno.h>
@@ -44,6 +45,7 @@ extern char **environ;
 #import "SBHStatusBar.h"
 #import "SBHLinuxRuntime.h"
 #import "SBHExecBridge.h"
+#import "SBHAPTPayload.h"
 #import "SBHCSigner.h"
 #import "SBHElfPackager.h"
 #import <CommonCrypto/CommonDigest.h>
@@ -3056,11 +3058,24 @@ static ssize_t (*o_readlink)(const char*, char*, size_t);
 static int (*o_fstatat)(int, const char*, struct stat*, int);
 static int (*o_faccessat)(int, const char*, int, int);
 static int (*o_statfs)(const char*, struct statfs*);
+static int (*o_statvfs)(const char*, struct statvfs*);
 static ssize_t (*o_readlinkat)(int, const char*, char*, size_t);
 static int (*o_unlinkat)(int, const char*, int);
 static int (*o_renameat)(int, const char*, int, const char*);
 static int (*o_chdir)(const char*);
 static char* (*o_getcwd)(char*, size_t);
+// apt canonicalizes every list/status path with realpath() and then adjusts ownership and
+// mode with chmod(); neither went through the bindfs translation, so "update" ended with
+// "flAbsPath on /var/jb/var/lib/dpkg/status failed" and a pile of chmod warnings.
+static char* (*o_realpath)(const char*, char*);
+static char* (*o_realpath_extsn)(const char*, char*);   // realpath$DARWIN_EXTSN: what libapt binds
+static int (*o_utimes)(const char*, const struct timeval[2]);
+static int (*o_mkstemp)(char*);
+static int (*o_mkstemps)(char*, int);
+static int (*o_select)(int, fd_set*, fd_set*, fd_set*, struct timeval*);
+static int (*o_chmod)(const char*, mode_t);
+static int (*o_fchmod)(int, mode_t);
+static int (*o_rename)(const char*, const char*);
 
 // Write-mode mapping: bindfs-prefix paths ALWAYS resolve into the fake tree for
 // writers (create) even when the file/dir does not exist yet — otherwise dpkg's
@@ -3225,6 +3240,97 @@ static char* h_getcwd(char* buf, size_t n) {
     }
     return r;
 }
+// realpath() must answer in the guest's own namespace: map on the way in, strip the bindfs
+// root on the way out. apt stores the result and reopens it, and both open() and stat() are
+// translated anyway, so either form works -- the guest view keeps logs and error messages
+// readable and keeps path comparisons inside apt consistent.
+static char* h_realpath(const char* p, char* resolved) {
+    if (!o_realpath) { errno = ENOSYS; return NULL; }
+    char b[1024]; const char* q = sbh_bind(p, b, sizeof(b));
+    char* r = o_realpath(q, NULL);
+    if (!r) return NULL;
+    const char* out = r;
+    size_t L = g_bindfs_root[0] ? strlen(g_bindfs_root) : 0;
+    if (L && !strncmp(r, g_bindfs_root, L)) out = r + L;
+    char* result = NULL;
+    if (resolved) {
+        strlcpy(resolved, out, PATH_MAX);
+        result = resolved;
+    } else {
+        result = strdup(out);
+    }
+    free(r);
+    return result;
+}
+static int h_chmod(const char* p, mode_t m) {
+    char b[1024]; const char* q = sbh_bind_w(p, b, sizeof(b));
+    return o_chmod ? o_chmod(q, m) : (errno = ENOSYS, -1);
+}
+// mkstemp() must both create in the bindfs tree and hand back a name apt can reuse. Run it
+// on the mapped template, then strip the root again: the guest and mapped names differ only
+// by that prefix, so the caller's buffer (sized for the original template) is never
+// overrun -- mkstemp's random suffix has the same length either way.
+static int sbh_mkstemp_common(char* tmpl, int suffixlen) {
+    if (!tmpl) { errno = EINVAL; return -1; }
+    char b[1024];
+    const char* q = sbh_bind_w(tmpl, b, sizeof(b));
+    if (suffixlen == 0 ? !o_mkstemp : !o_mkstemps) { errno = ENOSYS; return -1; }
+    if (q == tmpl) return suffixlen == 0 ? o_mkstemp(tmpl) : o_mkstemps(tmpl, suffixlen);
+    char work[1024];
+    strlcpy(work, q, sizeof(work));
+    sbh_ensure_parent(work);
+    int fd = suffixlen == 0 ? o_mkstemp(work) : o_mkstemps(work, suffixlen);
+    if (fd < 0) return fd;
+    const char* out = work;
+    size_t L = g_bindfs_root[0] ? strlen(g_bindfs_root) : 0;
+    if (L && !strncmp(work, g_bindfs_root, L)) out = work + L;
+    strlcpy(tmpl, out, strlen(tmpl) + 1);
+    return fd;
+}
+// apt blocks in select() until a method's pipe is readable; when a fetch wedges, the only
+// way to tell "fd not in the set" from "data lost" is to see the set itself.
+static int h_select(int nfds, fd_set *r, fd_set *w, fd_set *e, struct timeval *tv) {
+    static int n = 0;
+    int k = __atomic_fetch_add(&n, 1, __ATOMIC_RELAXED);
+    if (k < 40) {
+        char rb[600] = {0}, wb[600] = {0};
+        size_t ro = 0, wo = 0;
+        for (int fd = 0; fd < nfds && fd < FD_SETSIZE; fd++) {
+            if (r && FD_ISSET(fd, r) && ro < sizeof(rb) - 8)
+                ro += (size_t)snprintf(rb + ro, sizeof(rb) - ro, "%d ", fd);
+            if (w && FD_ISSET(fd, w) && wo < sizeof(wb) - 8)
+                wo += (size_t)snprintf(wb + wo, sizeof(wb) - wo, "%d ", fd);
+        }
+        Dl_info di = {0};
+        const char *cf = "?";
+        long co = -1;
+        if (dladdr(__builtin_return_address(0), &di) && di.dli_fname) {
+            const char *bn = strrchr(di.dli_fname, '/');
+            cf = bn ? bn + 1 : di.dli_fname;
+            if (di.dli_fbase)
+                co = (long)((uintptr_t)__builtin_return_address(0) - (uintptr_t)di.dli_fbase);
+        }
+        CLOG("[sel] #%d caller=%s+%ld n=%d tv=%ld.%06d R={%s} W={%s}", k, cf, co, nfds,
+             tv ? (long)tv->tv_sec : -1L, tv ? (int)tv->tv_usec : -1, rb, wb);
+    }
+    return o_select ? o_select(nfds, r, w, e, tv) : (errno = ENOSYS, -1);
+}
+static int h_mkstemp(char* tmpl) { return sbh_mkstemp_common(tmpl, 0); }
+static int h_mkstemps(char* tmpl, int suffixlen) { return sbh_mkstemp_common(tmpl, suffixlen); }
+static int h_utimes(const char* p, const struct timeval tv[2]) {
+    char b[1024]; const char* q = sbh_bind_w(p, b, sizeof(b));
+    return o_utimes ? o_utimes(q, tv) : (errno = ENOSYS, -1);
+}
+static int h_fchmod(int fd, mode_t m) {
+    return o_fchmod ? o_fchmod(fd, m) : (errno = ENOSYS, -1);
+}
+static int h_rename(const char* from, const char* to) {
+    char b1[1024], b2[1024];
+    const char* q1 = sbh_bind_w(from, b1, sizeof(b1));
+    const char* q2 = sbh_bind_w(to, b2, sizeof(b2));
+    if (q1 != from || q2 != to) sbh_ensure_parent(q2);
+    return o_rename ? o_rename(q1, q2) : (errno = ENOSYS, -1);
+}
 static DIR* h_opendir(const char* p) {
     char b[1024]; const char* q = sbh_bind(p, b, sizeof(b));
     sbh_dbg_fs("h_opendir", p, q);
@@ -3250,6 +3356,12 @@ static int h_statfs(const char* p, struct statfs* st) {
     char b[1024]; const char* q = sbh_bind(p, b, sizeof(b));
     sbh_dbg_fs("h_statfs", p, q);
     return o_statfs ? o_statfs(q, st) : (errno = ENOSYS, -1);
+}
+// apt asks statvfs() for free space on the archives directory before downloading.
+static int h_statvfs(const char* p, struct statvfs* st) {
+    char b[1024]; const char* q = sbh_bind(p, b, sizeof(b));
+    sbh_dbg_fs("h_statvfs", p, q);
+    return o_statvfs ? o_statvfs(q, st) : (errno = ENOSYS, -1);
 }
 static ssize_t h_readlinkat(int fd, const char* p, char* out, size_t n) {
     char b[1024]; const char* q = sbh_bind(p, b, sizeof(b));
@@ -3311,11 +3423,23 @@ static void sbh_bindfs_rebind_c(void) {
     o_fstatat = sbh_real_fn("fstatat");
     o_faccessat = sbh_real_fn("faccessat");
     o_statfs = sbh_real_fn("statfs");
+    o_statvfs = sbh_real_fn("statvfs");
     o_readlinkat = sbh_real_fn("readlinkat");
     o_unlinkat = sbh_real_fn("unlinkat");
     o_renameat = sbh_real_fn("renameat");
     o_chdir = sbh_real_fn("chdir");
     o_getcwd = sbh_real_fn("getcwd");
+    o_realpath = sbh_real_fn("realpath");
+    // libapt-pkg binds the Darwin extension variant, so rebinding plain "realpath" alone
+    // leaves flAbsPath() unmapped and apt cannot find /var/jb/var/lib/dpkg/status.
+    o_realpath_extsn = sbh_real_fn("realpath$DARWIN_EXTSN");
+    o_utimes = sbh_real_fn("utimes");
+    o_mkstemp = sbh_real_fn("mkstemp");
+    o_mkstemps = sbh_real_fn("mkstemps");
+    o_select = sbh_real_fn("select");
+    o_chmod = sbh_real_fn("chmod");
+    o_fchmod = sbh_real_fn("fchmod");
+    o_rename = sbh_real_fn("rename");
     {
         Dl_info di = {0};
         if (o_opendir && dladdr((void *)o_opendir, &di))
@@ -3336,11 +3460,22 @@ static void sbh_bindfs_rebind_c(void) {
     litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_fstatat, (void *)h_fstatat, NULL);
     litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_faccessat, (void *)h_faccessat, NULL);
     litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_statfs, (void *)h_statfs, NULL);
+    if (o_statvfs) litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_statvfs, (void *)h_statvfs, NULL);
     litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_readlinkat, (void *)h_readlinkat, NULL);
     litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_unlinkat, (void *)h_unlinkat, NULL);
     litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_renameat, (void *)h_renameat, NULL);
     litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_chdir, (void *)h_chdir, NULL);
     litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_getcwd, (void *)h_getcwd, NULL);
+    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_realpath, (void *)h_realpath, NULL);
+    if (o_realpath_extsn && o_realpath_extsn != o_realpath)
+        litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_realpath_extsn, (void *)h_realpath, NULL);
+    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_utimes, (void *)h_utimes, NULL);
+    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_mkstemp, (void *)h_mkstemp, NULL);
+    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_mkstemps, (void *)h_mkstemps, NULL);
+    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_select, (void *)h_select, NULL);
+    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_chmod, (void *)h_chmod, NULL);
+    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_fchmod, (void *)h_fchmod, NULL);
+    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_rename, (void *)h_rename, NULL);
     CLOG("[fs] C rebinds installed (stat=%p access=%p fopen=%p open=%p opendir=%p fstatat=%p faccessat=%p statfs=%p)",
          o_stat, o_access, o_fopen, o_open, o_opendir, o_fstatat, o_faccessat, o_statfs);
     {
@@ -4857,9 +4992,35 @@ static NSURL* sbh_install_sileo_bindfs_bundle(void) {
     [fm createDirectoryAtPath:targetPath withIntermediateDirectories:YES attributes:nil error:&error];
     [fm createDirectoryAtPath:iconState withIntermediateDirectories:YES attributes:nil error:nil];
     NSURL* physical=[NSURL fileURLWithPath:targetPath isDirectory:YES];
-    if (![fm fileExistsAtPath:[targetPath stringByAppendingPathComponent:@"Info.plist"]]) {
+    // A staged copy survives reinstalls, and Documents persists, so an old Sileo.app would keep
+    // being launched after the payload changes. Stamp the staged copy with the payload binary's
+    // size+mtime (a rebuilt payload can keep its byte count) and re-copy when it differs.
+    // Fold every file into the signature: a payload change may only touch the codec dylibs.
+    unsigned long long total=0, files=0, newest=0;
+    {
+        NSDirectoryEnumerator* en=[fm enumeratorAtPath:source.path];
+        for (NSString* rel in en) {
+            NSDictionary* a=[fm attributesOfItemAtPath:[source.path stringByAppendingPathComponent:rel] error:nil];
+            if (!a) continue;
+            files++;
+            total+=[a[NSFileSize] unsignedLongLongValue];
+            unsigned long long mt=(unsigned long long)[a[NSFileModificationDate] timeIntervalSince1970];
+            if (mt>newest) newest=mt;
+        }
+    }
+    NSString* want=[NSString stringWithFormat:@"%llu-%llu-%llu", total, files, newest];
+    NSString* stampPath=[targetPath stringByAppendingPathComponent:@".Sileo.app.payload-stamp"];
+    NSString* have=[NSString stringWithContentsOfFile:stampPath encoding:NSUTF8StringEncoding error:nil];
+    bool staged=[fm fileExistsAtPath:[targetPath stringByAppendingPathComponent:@"Info.plist"]];
+    if (staged && want && ![want isEqualToString:have]) {
+        CLOG("[sileo-bindfs] payload changed (%s != %s), re-staging", want.UTF8String, have.UTF8String ?: "-");
+        [fm removeItemAtPath:targetPath error:nil];
+        staged = false;
+    }
+    if (!staged) {
         [fm removeItemAtPath:targetPath error:nil];
         if (![fm copyItemAtURL:source toURL:physical error:&error]) { CLOG("[sileo-bindfs] copy failed %s",error.localizedDescription.UTF8String); return nil; }
+        [want writeToFile:stampPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
     }
     g_sbh_sileo_physical_url=physical;
     g_sbh_sileo_virtual_url=[NSURL fileURLWithPath:@"/Applications/Sileo.app" isDirectory:YES];
@@ -6645,6 +6806,16 @@ int main(int argc, char** argv, char** envp) {
     if (getenv("SBHOST_BINDFS") || getenv("SBHOST_SHOW")) {
         SBHExecBridgeStart();
         CLOG("[bridge] early start done");
+    }
+    // apt probe: load the shipped apt-get/apt dylibs and run one command in-process. Kept out of
+    // the guest path so a broken apt payload cannot regress Sileo/NewTerm launches.
+    if (getenv("SBHOST_APT_PROBE")) {
+        if (!getenv("SBHOST_BINDFS") && !getenv("SBHOST_SHOW")) SBHExecBridgeStart();
+        SBHAPTPayloadInstall();
+        // Run the probe off the main thread and let the app start normally: a blocked main
+        // thread with no UI gets the process suspended, which freezes the diagnostics too.
+        SBHAPTPayloadProbe();
+        return 0;
     }
     if (getenv("SBHOST_SHOW2")) { sbh_fix_bundle(); sbh_install_exc_port(); sbh_start_hb(); sbh_show2_run(); return 0; }
     if (getenv("SBHOST_SHOW")) { CLOG("[show] entering UIApplicationMain"); sbh_install_exc_port(); sbh_start_hb(); sbh_install_bs_trace(); _dyld_register_func_for_add_image(sbh_patch_springboard_image); if (getenv("SBHOST_FBSHACK")) { sbh_hook_fbs_callout(); sbh_guard_nil_arrays(); } UIApplicationMain(argc, argv, nil, @"SBHShowDelegate"); return 0; }

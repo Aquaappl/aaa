@@ -26,6 +26,7 @@
 #import "Tweaks.h"
 #import "fishhook.h"
 #import "../SBHExecBridge.h"
+#import "../SBHAPTPayload.h"
 #include <spawn.h>
 #include <sys/stat.h>
 #include <dlfcn.h>
@@ -2612,6 +2613,9 @@ static void SBHInstallSpawnHook(void) {
         // registered tool dylibs (the sandbox denies real posix_spawn entirely, so every
         // spawn must be handled here).
         SBHExecBridgeStart();
+        // apt-get/apt ship as in-process dylibs; register them once the bridge is live so
+        // Sileo's spawns (and the terminal's) run them here instead of a denied posix_spawn.
+        SBHAPTPayloadInstall();
     });
 }
 

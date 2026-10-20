@@ -82,6 +82,17 @@ static void EBLOG(NSString *fmt, ...) {
         else if (SBHBindfsRoot) snprintf(eblogPath, sizeof(eblogPath), "%s/eblog.txt", SBHBindfsRoot());
     }
     if (eblogPath[0]) {
+        static int toStderr = -1;
+        if (toStderr < 0) {
+            const char *e = o_getenv ? o_getenv("SBHOST_EBLOG_STDERR") : getenv("SBHOST_EBLOG_STDERR");
+            toStderr = (e && e[0]) ? 1 : 0;
+        }
+        if (toStderr) {
+            const char *line = s.UTF8String;
+            write(2, "[eb] ", 5);
+            write(2, line, strlen(line));
+            write(2, "\n", 1);
+        }
         char mp[520];
         const char *q = SBHBindfsMapPath(eblogPath, mp, sizeof(mp), 1);
         int fd = open(q, O_WRONLY | O_CREAT | O_APPEND, 0666);
@@ -135,11 +146,48 @@ typedef struct {
     pthread_mutex_t applyLock;      // file actions applied in the runner (real spawn ordering)
     pthread_cond_t applyCond;
     int appliedFlag;
+    // The fd each guest sees as stdin/stdout/stderr. In-process there is one fd table, so the
+    // spawn's dup2(from -> 0/1/2) is applied globally and is undone the moment the *next*
+    // guest starts (its own actions save/restore 0/1/2). Any guest that must keep reading
+    // while another one runs — apt's acquire methods are exactly that — has to use the
+    // private source fd (from) instead of the shared 0/1/2, which this records.
+    int stdioFd[3];
+    // Set for the fork emulation only: those stdio sources were created by the emulated
+    // child (dup of the pipes), so they belong to the guest and must disappear when it
+    // exits -- otherwise apt never sees EOF on a method that quit, and closing them right
+    // after the spawn (as this used to do) made every overlapping method read EBADF.
+    int ownsStdio;
+    // In-process acquire methods must never be handed the shared 0/1/2: apt itself writes its
+    // status lines to fd 1, and while a method's dup2 was in effect those lines landed inside
+    // the method's protocol pipe ("Get:1 ... InRelease" read back as a partial message, then a
+    // blocking WaitFd). Such a guest only ever uses its private descriptors.
+    int privateStdio;
 } EBProc;
+
+// Paths whose guest is implemented in-process with private stdio (see EBProc.privateStdio).
+static NSMutableArray<NSString *> *g_privateStdioPaths;
+static int ebPathWantsPrivateStdio(const char *path) {
+    if (!path) return 0;
+    @synchronized (g_privateStdioPaths ?: (g_privateStdioPaths = [NSMutableArray array])) {
+        for (NSString *p in g_privateStdioPaths) {
+            if (strcmp(p.UTF8String, path) == 0) return 1;
+        }
+    }
+    return 0;
+}
+void SBHExecBridgeMarkPrivateStdio(const char *path) {
+    if (!path || !path[0]) return;
+    NSString *s = [NSString stringWithUTF8String:path];
+    @synchronized (g_privateStdioPaths ?: (g_privateStdioPaths = [NSMutableArray array])) {
+        if (![g_privateStdioPaths containsObject:s]) [g_privateStdioPaths addObject:s];
+    }
+    EBLOG(@"private stdio for %@", s);
+}
 
 static NSMutableArray<NSValue *> *g_procs;   // NSValue(pointer to EBProc)
 static pthread_mutex_t g_procsLock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_key_t g_tlsProc;
+static _Thread_local int tlsStdio[3] = {0, 1, 2};
 static pthread_once_t g_once = PTHREAD_ONCE_INIT;
 static _Atomic int g_activeProcCount = 0;
 static _Atomic uint64_t g_posixSpawnHookHits = 0;
@@ -204,6 +252,9 @@ static void  (*o__exit)(int);
 static void  (*o_abort)(void);
 static int   (*o_execve)(const char *, char *const[], char *const[]);
 static int   (*o_execvp)(const char *, char *const[]);
+static pid_t (*o_fork)(void);
+static int   (*o_dup2)(int, int);
+static int   (*o_fcntl)(int, int, ...);
 
 // Registered programs: logical path -> main fn
 static NSMutableDictionary<NSString *, NSValue *> *g_registered;
@@ -310,6 +361,21 @@ static void finishProc(EBProc *p, int status) {
 
 typedef struct { int fd; int saved; } EBSavedFd;
 
+// A guest's stdio needs an identity that outlives other guests. dup2-ing onto 0/1/2 makes
+// the pipes correct *now*, but the next spawn (or this guest's own exit) rewrites 0/1/2, so
+// a long-lived method holding fd 1 writes into whatever the newest spawn installed. Give the
+// proc a private dup at 64+ — above every pipe apt opens, so nothing else can ever be handed
+// that number — and have the method use that instead of 0/1/2.
+static void ebAdoptStdio(EBProc *p, int target) {
+    if (target < 0 || target > 2) return;
+    int pf = fcntl(target, F_DUPFD, 64);
+    if (pf < 0) { EBLOG(@"stdio adopt fd %d failed errno=%d", target, errno); return; }
+    if (p->stdioFd[target] > 2) close(p->stdioFd[target]);
+    p->stdioFd[target] = pf;
+    p->ownsStdio = 1;
+    EBLOG(@"stdio adopt %d -> %d (proc %d)", target, pf, p->vpid);
+}
+
 static EBSavedFd *applyActions(EBProc *p, int *nSavedOut, int *changedCwd, char cwdBackup[1024]) {
     EBSavedFd *saved = NULL; int nSaved = 0;
     for (int i = 0; i < p->nActions; i++) {
@@ -335,6 +401,20 @@ static EBSavedFd *applyActions(EBProc *p, int *nSavedOut, int *changedCwd, char 
             continue;
         }
         int target = a->fd;
+        if (p->privateStdio && target >= 0 && target <= 2) {
+            // Keep the pipes private: duplicate the child's fd instead of publishing it as
+            // the process-wide 0/1/2 (nothing is saved, so nothing is restored).
+            int pf = a->type == 2 ? fcntl(a->newfd, F_DUPFD, 64) : -1;
+            if (pf >= 0) {
+                if (p->stdioFd[target] > 2) close(p->stdioFd[target]);
+                p->stdioFd[target] = pf;
+                p->ownsStdio = 1;
+                EBLOG(@"private stdio %d -> %d (proc %d)", target, pf, p->vpid);
+            } else {
+                EBLOG(@"private stdio %d from %d failed errno=%d (proc %d)", target, a->newfd, errno, p->vpid);
+            }
+            continue;
+        }
         int already = 0;
         for (int j = 0; j < nSaved; j++) { if (saved[j].fd == target) { already = 1; break; } }
         if (!already) {
@@ -353,12 +433,14 @@ static EBSavedFd *applyActions(EBProc *p, int *nSavedOut, int *changedCwd, char 
             int fd = open(q, a->oflag, a->mode);
             if (fd >= 0) {
                 if (fd != target) { dup2(fd, target); close(fd); }
+                ebAdoptStdio(p, target);
                 EBLOG(@"apply open fd=%d -> %s fd=%d errno=%d", target, q, fd, errno);
             } else {
                 EBLOG(@"action open %@ failed errno=%d", [NSString stringWithUTF8String:q], errno);
             }
         } else if (a->type == 2) {              // dup2
             int rv = dup2(a->newfd, target);
+            if (rv >= 0) ebAdoptStdio(p, target);
             EBLOG(@"apply dup2 %d -> %d rv=%d errno=%d", a->newfd, target, rv, errno);
         }
         // type 4 (inheritfd): inherited as-is, nothing to do
@@ -384,6 +466,7 @@ static void *runnerMain(void *arg) {
     char cwdBackup[1024] = {0};
     int changedCwd = 0, nSaved = 0;
     EBSavedFd *saved = applyActions(p, &nSaved, &changedCwd, cwdBackup);
+    tlsStdio[0] = p->stdioFd[0]; tlsStdio[1] = p->stdioFd[1]; tlsStdio[2] = p->stdioFd[2];
     // Real posix_spawn applies the file actions before returning; the parent (e.g. closing its
     // pipe write end) relies on that ordering, so publish "applied" now.
     pthread_mutex_lock(&p->applyLock);
@@ -414,7 +497,12 @@ static void *runnerMain(void *arg) {
             }
             typedef int (*MainFn)(int, char **, char **);
             errno = 0;
-            int ret = ((MainFn)p->mainFn)(p->argc, p->argv, p->envp);
+            int ret = 0;
+            if (getenv("SBHOST_FORK_NOMAIN")) {
+                EBLOG(@"NOMAIN: skipping guest main for %s", p->path ?: "-");
+            } else {
+                ret = ((MainFn)p->mainFn)(p->argc, p->argv, p->envp);
+            }
             exitStatus = (ret & 0x7f) ? ((ret & 0xff) << 8) : (ret << 8);
             break;                              // program returned normally
         } else if (kind == 3) {
@@ -434,6 +522,11 @@ static void *runnerMain(void *arg) {
     }
 
     restoreActions(saved, nSaved, changedCwd, cwdBackup);
+    if (p->ownsStdio) {
+        for (int i = 0; i < 3; i++) {
+            if (p->stdioFd[i] > 2) { close(p->stdioFd[i]); p->stdioFd[i] = -1; }
+        }
+    }
     finishProc(p, exitStatus);
     return NULL;                                // record is freed at reap time
 }
@@ -504,10 +597,16 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
                 errno = ENOENT;
                 return ENOENT;
             }
+            // The fresh copy is a brand-new image: nothing has rebound its GOT yet. Without
+            // this its exit()/fork()/posix_spawn would reach libc directly, and a guest's
+            // exit() would take the whole app down instead of unwinding just the guest.
+            SBHExecBridgeRebindGuestImage(mainFn);
             // the real posix_spawn returns before the child starts; the fresh copy's file must
             // stay until the guest exits, so keep it referenced and do not preload it away
             EBLOG(@"isolated guest %@ copy=%p (globals fresh)", key, copy);
             p = (EBProc *)calloc(1, sizeof(EBProc));
+    p->stdioFd[0] = 0; p->stdioFd[1] = 1; p->stdioFd[2] = 2;
+            p->stdioFd[0] = 0; p->stdioFd[1] = 1; p->stdioFd[2] = 2;
             p->vpid = g_nextPid++;
             pthread_mutex_init(&p->lock, NULL);
             pthread_cond_init(&p->cond, NULL);
@@ -518,6 +617,7 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
             p->guestHandle = h;
             p->guestCopy = strdup(copy.fileSystemRepresentation);
             p->path = strdup(path ?: "");
+            p->privateStdio = ebPathWantsPrivateStdio(path);
             int n = 0; while (argv && argv[n]) n++;
             p->argc = n;
             p->argv = (char **)calloc((size_t)n + 1, sizeof(char *));
@@ -595,6 +695,7 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
     p->appliedFlag = 0;
     p->mainFn = [fn pointerValue];
     p->path = strdup(path ?: "");
+    p->privateStdio = ebPathWantsPrivateStdio(path);
 
     int n = 0; while (argv && argv[n]) n++;
     p->argc = n;
@@ -789,7 +890,206 @@ static int h_ioctl(int fd, unsigned long request, ...) {
     return o_ioctl ? o_ioctl(fd, request, arg) : -1;
 }
 
+// ------------------------------------------------------------------------------------------
+// fork() emulation
+//
+// iOS denies real fork, but libapt-pkg's ExecFork() is built around it: the child branch only
+// adjusts signal dispositions, marks inherited descriptors close-on-exec, then execs the method
+// (or dpkg / gpgv). We run that child branch on the calling thread, capture the descriptors it
+// dup2s onto stdin/stdout, and when it reaches exec we start the real program as an in-process
+// "process" (bridgeSpawn) and resume the parent at the fork point with the child's pid.
+//
+// The parent's frame (the caller of fork) is untouched by the child branch, which only ever
+// grows the stack downwards, so resuming with longjmp is safe as long as this function reads no
+// stack slots after the jump — hence everything lives behind the thread-local pointer.
+// ------------------------------------------------------------------------------------------
+typedef struct {
+    int active;
+    int fd_in;      // private dup of the descriptor the child wired to stdin
+    int fd_out;     // ... and to stdout
+    int fd_err;     // ... and to stderr (apt captures dpkg's diagnostics this way)
+    pid_t vpid;     // virtual pid handed back to the parent
+    // A real fork hands the child a private copy-on-write stack. Our child branch runs on
+    // the *same* stack, so everything it writes into the caller's frames (Worker::Start's
+    // Args[] array holds a heap string pointer, ExecFork's saved registers, return
+    // addresses) would be visible to the parent when we resume and can turn into a jump to
+    // a non-executable heap page. Keep a copy of the frames above the fork point and put
+    // them back before the parent continues.
+    void *stkBase;
+    size_t stkLen;
+    void *stkCopy;
+    jmp_buf jmp;
+} EBChild;
+
+static int h_fa_open(posix_spawn_file_actions_t *a, int fd, const char *path, int oflag, mode_t mode);
+static __thread EBChild *g_child;
+static _Atomic uint64_t g_forkHookHits = 0;
+
+// Copy the parent's stack frames (everything at or above the fork caller's frame base) so
+// the child branch cannot leak its writes into them. `frame' must be the caller's frame
+// base: starting at fp (not below it) leaves this function's own locals alone -- the resume
+// path reads its thread-local EBChild pointer back from a stack slot, and restoring that
+// slot would hand the parent a garbage pid.
+static void ebStackSave(EBChild *c, const void *frame) {
+    c->stkBase = NULL; c->stkLen = 0; c->stkCopy = NULL;
+    uintptr_t top = (uintptr_t)pthread_get_stackaddr_np(pthread_self());
+    uintptr_t lo = ((uintptr_t)frame & ~(uintptr_t)15u);
+    if (top <= lo) return;
+    size_t len = (size_t)(top - lo);
+    if (len > (8u << 20)) return;
+    void *copy = malloc(len);
+    if (!copy) { EBLOG(@"fork: stack snapshot alloc failed (%zu bytes)", len); return; }
+    memcpy(copy, (void *)lo, len);
+    c->stkBase = (void *)lo;
+    c->stkLen = len;
+    c->stkCopy = copy;
+}
+
+static void ebStackRestore(EBChild *c) {
+    if (!c->stkCopy) return;
+    memcpy(c->stkBase, c->stkCopy, c->stkLen);
+    free(c->stkCopy);
+    c->stkCopy = NULL;
+    c->stkBase = NULL;
+    c->stkLen = 0;
+}
+
+static EBChild *ebChildSlot(void) {
+    EBChild *c = g_child;
+    if (!c) {
+        c = (EBChild *)calloc(1, sizeof(EBChild));
+        c->fd_in = c->fd_out = c->fd_err = -1;
+        g_child = c;
+    }
+    return c;
+}
+
+// Start the program the child branch exec'd. The descriptors the child dup2'd onto 0/1 become
+// the new process's stdin/stdout through /dev/fd, so the method speaks the usual fd 0/1 protocol
+// without ever touching this process's real stdin/stdout.
+static EBProc *findProc(pid_t pid);
+
+static int ebStartForkChild(EBChild *c, const char *path, char *const argv[],
+                            char *const envp[], pid_t *out) {
+    EBLOG(@"forkChild: start %s in=%d out=%d err=%d", path ?: "-", c->fd_in, c->fd_out, c->fd_err);
+    // The child's stdin/stdout/stderr become duplicates of the descriptors the child branch
+    // dup2'd. /dev/fd/N is not usable here (the sandbox answers ENOENT), so the actions are
+    // plain dup2s; bridgeSpawn applies them before returning and saves the old fds for restore.
+    posix_spawn_file_actions_t fa;
+    SBHExecBridgeFaInit(&fa);
+    if (c->fd_in >= 0) SBHExecBridgeFaAddDup2(&fa, c->fd_in, 0);
+    if (c->fd_out >= 0) SBHExecBridgeFaAddDup2(&fa, c->fd_out, 1);
+    if (c->fd_err >= 0) SBHExecBridgeFaAddDup2(&fa, c->fd_err, 2);
+    pid_t pid = -1;
+    int r;
+    if (getenv("SBHOST_FORK_NOSPAWN")) {
+        // Diagnostic: exercise the fork/resume path without starting the exec'd program.
+        EBLOG(@"forkChild: NOSPAWN, not starting %s", path ?: "-");
+        pid = 600001;
+        r = 0;
+    } else {
+        r = bridgeSpawn(&pid, path, &fa, NULL, argv, envp ? envp : environ);
+    }
+    EBLOG(@"forkChild: bridged %s pid=%d r=%d errno=%d", path ?: "-", pid, r, errno);
+    SBHExecBridgeFaDestroy(&fa);
+    // The spawned proc holds its own private dups (ebAdoptStdio), so the child's temporary
+    // dup2 sources are no longer referenced by anyone: a real exec would have closed them.
+    if (c->fd_in > 2) { close(c->fd_in); c->fd_in = -1; }
+    if (c->fd_out > 2) { close(c->fd_out); c->fd_out = -1; }
+    if (c->fd_err > 2) { close(c->fd_err); c->fd_err = -1; }
+    if (out) *out = pid;
+    return r;
+}
+
+static pid_t h_fork(void) {
+    atomic_fetch_add_explicit(&g_forkHookHits, 1, memory_order_relaxed);
+    {
+        Dl_info di = {0};
+        void *ra = __builtin_return_address(0);
+        dladdr(ra, &di);
+        EBLOG(@"fork: enter proc=%p from %s+%ld", tlsProc(),
+              di.dli_fname ? (strrchr(di.dli_fname, '/') ? strrchr(di.dli_fname, '/') + 1 : di.dli_fname) : "?",
+              di.dli_fbase ? (long)((char *)ra - (char *)di.dli_fbase) : -1L);
+    }
+    EBProc *p = tlsProc();
+    EBChild *c = ebChildSlot();
+    if (c->active) { EBLOG(@"fork: nested child (proc %d)", p ? p->vpid : -1); errno = EAGAIN; return -1; }
+    if (!p || !p->jmpArmed || !o_fork) {
+        EBLOG(@"fork: no emulation (proc=%p armed=%d o_fork=%p)", p, p ? p->jmpArmed : -1, (void *)o_fork);
+        errno = EPERM;
+        return -1;
+    }
+
+    c->vpid = -1;
+    c->fd_in = c->fd_out = c->fd_err = -1;
+    volatile char stackMarker = 0;
+    if (setjmp(c->jmp) == 0) {
+        c->active = 1;
+        ebStackSave(c, (const void *)__builtin_frame_address(0));
+        return 0;
+    }
+    // Resumed by the exec/_exit of the child branch: everything below is stack-independent.
+    {
+        EBChild *cc = g_child;
+        cc->active = 0;
+        // Undo the child branch's writes to the caller's frames before the parent reads them.
+        ebStackRestore(cc);
+        EBLOG(@"fork: parent resumes with pid %d (stack restored)", cc->vpid);
+        return cc->vpid;
+    }
+}
+
+static int h_dup2(int oldfd, int newfd) {
+    EBChild *c = g_child;
+    if (c && c->active) {
+        if (oldfd == newfd) return newfd;
+        int d = dup(oldfd);
+        if (d < 0) return -1;
+        EBLOG(@"dup2(child): %d -> %d (dup=%d)", oldfd, newfd, d);
+        if (newfd == 0) {
+            if (c->fd_in >= 0) close(c->fd_in);
+            c->fd_in = d;
+        } else if (newfd == 1) {
+            if (c->fd_out >= 0) close(c->fd_out);
+            c->fd_out = d;
+        } else if (newfd == 2) {
+            if (c->fd_err >= 0) close(c->fd_err);
+            c->fd_err = d;
+        } else {
+            close(d);
+        }
+        return newfd;
+    }
+    return o_dup2 ? o_dup2(oldfd, newfd) : -1;
+}
+
+static int g_ioTrace = -1;
+static inline int ebIoTrace(void) {
+    int v = g_ioTrace;
+    if (v < 0) { v = getenv("SBHOST_EBLOG_IO") ? 1 : 0; g_ioTrace = v; }
+    return v;
+}
+
+static int h_fcntl(int fd, int cmd, ...) {
+    EBChild *c = g_child;
+    if (c && c->active) {
+        // ExecFork marks every inherited descriptor close-on-exec in the child; in-process
+        // there is no exec, and touching the real descriptor flags would leak to the host.
+        if (cmd == F_GETFD) return 0;
+        if (cmd == F_SETFD) return 0;
+    }
+    va_list ap;
+    va_start(ap, cmd);
+    void *arg = va_arg(ap, void *);
+    va_end(ap);
+    int r = o_fcntl ? o_fcntl(fd, cmd, arg) : -1;
+    if (ebIoTrace()) EBLOG(@"io fcntl(%d, %d) -> %d errno=%d", fd, cmd, r, errno);
+    return r;
+}
+
 static int h_close(int fd) {
+    EBChild *c = g_child;
+    if (c && c->active) return 0;   // the child's descriptor table is not the host's
     int master = atomic_load_explicit(&g_fakePtyMaster, memory_order_relaxed);
     if (fd == master && master >= 0) {
         // The parent closes its PTY master immediately after the virtual spawn returns.
@@ -802,6 +1102,7 @@ static int h_close(int fd) {
         }
     }
     int result = o_close ? o_close(fd) : close(fd);
+    if (ebIoTrace()) EBLOG(@"io close(%d) -> %d errno=%d", fd, result, errno);
     int savedErrno = errno;
     int slave = atomic_load_explicit(&g_fakePtySlave, memory_order_relaxed);
     if (fd == master || fd == slave)
@@ -965,16 +1266,37 @@ static ssize_t h_read(int fd, void *buf, size_t nbyte) {
     int master = atomic_load_explicit(&g_fakePtyMaster, memory_order_relaxed);
     if (master >= 0 && fd == master)
         return ebPtyMasterRead(fd, buf, nbyte, o_read ? o_read : read);
-    return ebPtyInputTranslate(fd, buf, nbyte,
-                               o_read ? o_read : read,
-                               o_write ? o_write : write);
+    ssize_t r = ebPtyInputTranslate(fd, buf, nbyte,
+                                    o_read ? o_read : read,
+                                    o_write ? o_write : write);
+    if (ebIoTrace()) {
+        EBLOG(@"io read(%d, %zu) -> %zd errno=%d", fd, nbyte, r, errno);
+        // A short read on a control pipe is either a complete small message or the first half
+        // of one; without the bytes a truncated message looks identical to a deadlock.
+        if (r > 0 && r < 512 && fd >= 0 && fd < 32) {
+            char prev[400]; size_t o = 0;
+            const unsigned char *b = (const unsigned char *)buf;
+            for (ssize_t i = 0; i < r && o < sizeof(prev) - 8; i++) {
+                unsigned char ch = b[i];
+                if (ch == '\n') { prev[o++] = '\\'; prev[o++] = 'n'; }
+                else if (ch == '\r') { prev[o++] = '\\'; prev[o++] = 'r'; }
+                else if (ch >= 32 && ch < 127) prev[o++] = (char)ch;
+                else o += (size_t)snprintf(prev + o, sizeof(prev) - o, "\\x%02x", ch);
+            }
+            prev[o] = 0;
+            EBLOG(@"io readbuf(%d) = %s", fd, prev);
+        }
+    }
+    return r;
 }
 
 // Output translation now happens on the master read (see ebPtyMasterRead), so direct
 // write(2) calls pass through untouched. This keeps a CRLF split across two writes
 // from being expanded twice.
 static ssize_t h_write(int fd, const void *buf, size_t nbyte) {
-    return o_write ? o_write(fd, buf, nbyte) : write(fd, buf, nbyte);
+    ssize_t r = o_write ? o_write(fd, buf, nbyte) : write(fd, buf, nbyte);
+    if (ebIoTrace()) EBLOG(@"io write(%d, %zu) -> %zd errno=%d", fd, nbyte, r, errno);
+    return r;
 }
 
 static EBProc *findProc(pid_t pid);
@@ -1158,10 +1480,36 @@ static void guestFinishFromHook(EBProc *p, int status) {
     // The longjmp skips the C runtime's atexit flush: stdio streams with pending output
     // (dash's redirected stdout etc.) would lose their buffers. Flush everything now.
     fflush(NULL);
+    // C++ streams keep their own buffers, which only the static destructors would flush.
+    // apt-get writes its results through std::cout, so flush the standard streams by hand.
+    {
+        static void (*flushFn)(void *);
+        static void *coutObj, *cerrObj;
+        static int looked;
+        if (!looked) {
+            looked = 1;
+            coutObj = dlsym(RTLD_DEFAULT, "_ZNSt3__14coutE");
+            cerrObj = dlsym(RTLD_DEFAULT, "_ZNSt3__14cerrE");
+            flushFn = (void (*)(void *))dlsym(
+                RTLD_DEFAULT, "_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEE5flushEv");
+        }
+        if (flushFn) {
+            if (coutObj) flushFn(coutObj);
+            if (cerrObj) flushFn(cerrObj);
+        }
+    }
     longjmp(p->jmp, 3);
 }
 
 static void h_exit(int code) {
+    EBChild *ch = g_child;
+    if (ch && ch->active) {
+        // _exit/exit from the forked child branch (ExecFork's exec failure path): the parent
+        // must see a child that failed to start, exactly like a failed exec.
+        ch->vpid = -1;
+        ch->active = 0;
+        longjmp(ch->jmp, 1);
+    }
     EBProc *p = tlsProc();
     {
         Dl_info di = {0};
@@ -1179,6 +1527,12 @@ static void h_exit(int code) {
     _exit(code);
 }
 static void h__exit(int code) {
+    EBChild *ch = g_child;
+    if (ch && ch->active) {
+        ch->vpid = -1;
+        ch->active = 0;
+        longjmp(ch->jmp, 1);
+    }
     EBProc *p = tlsProc();
     {
         Dl_info di = {0};
@@ -1269,6 +1623,16 @@ static int shebangResolve(const char *path, char *const argv[], char **interpPat
 }
 
 static int h_execve(const char *path, char *const argv[], char *const envp[]) {
+    EBChild *ch = g_child;
+    if (ch && ch->active) {
+        pid_t pid = -1;
+        int r = ebStartForkChild(ch, path, argv, envp, &pid);
+        EBLOG(@"fork child exec %s argv0=%s -> pid %d (r=%d errno=%d)", path ?: "-",
+              (argv && argv[0]) ? argv[0] : "-", pid, r, errno);
+        ch->vpid = (r == 0 && pid > 0) ? pid : -1;
+        ch->active = 0;
+        longjmp(ch->jmp, 1);
+    }
     EBProc *p = tlsProc();
     NSValue *fn = path ? [g_registered objectForKey:[NSString stringWithUTF8String:path]] : nil;
     if (!fn) {
@@ -1310,6 +1674,18 @@ static int h_execve(const char *path, char *const argv[], char *const envp[]) {
 }
 
 static int h_execvp(const char *file, char *const argv[]) {
+    return h_execve(file, argv, environ);
+}
+
+// libiosexec (linked by the bootstrap's apt) routes exec through ie_execv/ie_execvp; those are
+// what libapt-pkg actually imports, so they need the same treatment as the plain names.
+static int h_execv(const char *path, char *const argv[]) {
+    return h_execve(path, argv, environ);
+}
+static int h_ie_execv(const char *path, char *const argv[]) {
+    return h_execve(path, argv, environ);
+}
+static int h_ie_execvp(const char *file, char *const argv[]) {
     return h_execve(file, argv, environ);
 }
 
@@ -1406,6 +1782,9 @@ static void onceInit(void) {
     o_getenv       = (char *(*)(const char *))dlsym(RTLD_DEFAULT, "getenv");
     o_execve       = (void *)dlsym(RTLD_DEFAULT, "execve");
     o_execvp       = (void *)dlsym(RTLD_DEFAULT, "execvp");
+    o_fork         = (void *)dlsym(RTLD_DEFAULT, "fork");
+    o_dup2         = (void *)dlsym(RTLD_DEFAULT, "dup2");
+    o_fcntl        = (void *)dlsym(RTLD_DEFAULT, "fcntl");
 
     void *faOpen  = (void *)dlsym(RTLD_DEFAULT, "posix_spawn_file_actions_addopen");
     void *faDup2  = (void *)dlsym(RTLD_DEFAULT, "posix_spawn_file_actions_adddup2");
@@ -1443,6 +1822,10 @@ static void onceInit(void) {
     litehook_rebind_symbol(NULL, (void *)getenv, (void *)h_getenv, NULL);
     litehook_rebind_symbol(NULL, (void *)execve, (void *)h_execve, NULL);
     litehook_rebind_symbol(NULL, (void *)execvp, (void *)h_execvp, NULL);
+    litehook_rebind_symbol(NULL, (void *)execv, (void *)h_execv, NULL);
+    if (o_fork)  litehook_rebind_symbol(NULL, (void *)o_fork, (void *)h_fork, NULL);
+    if (o_dup2)  litehook_rebind_symbol(NULL, (void *)o_dup2, (void *)h_dup2, NULL);
+    if (o_fcntl) litehook_rebind_symbol(NULL, (void *)o_fcntl, (void *)h_fcntl, NULL);
     if (faOpen)  litehook_rebind_symbol(NULL, faOpen,  (void *)h_fa_open,  NULL);
     if (faDup2)  litehook_rebind_symbol(NULL, faDup2,  (void *)h_fa_dup2,  NULL);
     if (faClose) litehook_rebind_symbol(NULL, faClose, (void *)h_fa_close, NULL);
@@ -1728,6 +2111,16 @@ void SBHExecBridgeRebindAllNow(void) {
     EBLOG(@"rebind-all-now done images=%u", (unsigned)_dyld_image_count());
 }
 
+void *SBHExecBridgeDebugHook(const char *name) {
+    if (!name) return NULL;
+    if (!strcmp(name, "fork")) return (void *)h_fork;
+    if (!strcmp(name, "ie_execv")) return (void *)h_ie_execv;
+    if (!strcmp(name, "ie_execvp")) return (void *)h_ie_execvp;
+    if (!strcmp(name, "execve")) return (void *)h_execve;
+    if (!strcmp(name, "dup2")) return (void *)h_dup2;
+    return NULL;
+}
+
 void SBHExecBridgeRebindGuestImage(void *anyAddrInGuest) {
     SBHExecBridgeStart();
     Dl_info di = {};
@@ -1739,6 +2132,8 @@ void SBHExecBridgeRebindGuestImage(void *anyAddrInGuest) {
     const struct mach_header_64 *mh = (const struct mach_header_64 *)di.dli_fbase;
     uint32_t postSections = 0;
     uint64_t postSlots = 0;
+    long forkPre = o_fork ? ebCountPtrInImage(mh, (void *)o_fork, NULL, NULL) : -1;
+    long dup2Pre = o_dup2 ? ebCountPtrInImage(mh, (void *)o_dup2, NULL, NULL) : -1;
     long pre = ebCountPtrInImage(mh, (void *)posix_spawn, NULL, NULL);
     long preHook = ebCountPtrInImage(mh, (void *)h_posix_spawn, NULL, NULL);
     long faOriginalBefore = g_originalFaDup2
@@ -1780,6 +2175,21 @@ void SBHExecBridgeRebindGuestImage(void *anyAddrInGuest) {
     litehook_rebind_symbol((const mach_header_u *)mh, (void *)getenv, (void *)h_getenv, NULL);
     litehook_rebind_symbol((const mach_header_u *)mh, (void *)execve, (void *)h_execve, NULL);
     litehook_rebind_symbol((const mach_header_u *)mh, (void *)execvp, (void *)h_execvp, NULL);
+    litehook_rebind_symbol((const mach_header_u *)mh, (void *)execv, (void *)h_execv, NULL);
+    if (o_fork)  litehook_rebind_symbol((const mach_header_u *)mh, (void *)o_fork, (void *)h_fork, NULL);
+    if (o_dup2)  litehook_rebind_symbol((const mach_header_u *)mh, (void *)o_dup2, (void *)h_dup2, NULL);
+    if (o_fcntl) litehook_rebind_symbol((const mach_header_u *)mh, (void *)o_fcntl, (void *)h_fcntl, NULL);
+    {
+        // libiosexec is what the bootstrap's apt imports for exec.
+        void *iev = dlsym(RTLD_DEFAULT, "ie_execv");
+        void *ievp = dlsym(RTLD_DEFAULT, "ie_execvp");
+        if (iev)  litehook_rebind_symbol((const mach_header_u *)mh, iev, (void *)h_ie_execv, NULL);
+        if (ievp) litehook_rebind_symbol((const mach_header_u *)mh, ievp, (void *)h_ie_execvp, NULL);
+        EBLOG(@"guest rebind image=%s forkPre=%ld/%ld forkPost=%ld dup2Post=%ld ie_execv=%p",
+              bn, forkPre, dup2Pre,
+              ebCountPtrInImage(mh, (void *)h_fork, NULL, NULL),
+              ebCountPtrInImage(mh, (void *)h_dup2, NULL, NULL), iev);
+    }
     if (o_wait)  litehook_rebind_symbol((const mach_header_u *)mh, (void *)o_wait,  (void *)h_wait,  NULL);
     if (o_close) litehook_rebind_symbol((const mach_header_u *)mh, (void *)o_close, (void *)h_close, NULL);
 
@@ -1969,6 +2379,15 @@ void SBHExecBridgeFaAddChdir(posix_spawn_file_actions_t *a, const char *path) {
     h_fa_chdir(a, path);
 }
 void SBHExecBridgeFaDestroy(posix_spawn_file_actions_t *a) { posix_spawn_file_actions_destroy(a); }
+
+// The SBHost .app directory. [NSBundle mainBundle] answers with the *guest's* bundle while a
+// guest is running in-process, so anything that ships with the host must locate it from the
+// host executable's image instead.
+NSString *SBHHostBundlePath(void) {
+    const char *exe0 = _dyld_get_image_name(0);
+    if (!exe0) return nil;
+    return [@(exe0) stringByDeletingLastPathComponent];   // <...>/SBHost.app/SBHost -> <...>/SBHost.app
+}
 
 // Tool dylibs live in embedded frameworks (CD-signed at build time, required for dlopen).
 // Path is derived from the HOST EXECUTABLE, not [NSBundle mainBundle]: by the time a guest
@@ -2711,6 +3130,12 @@ static void SBHExecBridgeLoadBundledTools(void) {
 
 int SBHExecBridgeActiveCount(void) {
     return atomic_load_explicit(&g_activeProcCount, memory_order_relaxed);
+}
+
+void SBHExecBridgeCurrentStdio(int *inFd, int *outFd, int *errFd) {
+    if (inFd) *inFd = tlsStdio[0];
+    if (outFd) *outFd = tlsStdio[1];
+    if (errFd) *errFd = tlsStdio[2];
 }
 
 int SBHExecBridgePTYActive(void) {
