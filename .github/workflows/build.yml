@@ -1,0 +1,37 @@
+name: build
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  unsigned-ipa:
+    # KAGURA compiles against the iOS 27 SDK. Pick a runner image that ships it
+    # (or self-host); macos-latest is fine once Xcode 27 is the default.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Fetch bootstrap (optional)
+        env:
+          BOOTSTRAP_URL: ${{ secrets.BOOTSTRAP_URL }}
+        run: |
+          if [ -n "${BOOTSTRAP_URL:-}" ]; then
+            ./Tools/fetch-bootstrap.sh
+          else
+            echo "BOOTSTRAP_URL is not set; building without the bootstrap payload."
+          fi
+
+      - name: Build unsigned IPA
+        run: |
+          chmod +x Tools/make-ipa.sh Tools/fetch-bootstrap.sh
+          ./Tools/make-ipa.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: KAGURA-unsigned-ipa
+          path: dist/*.ipa
+          if-no-files-found: error

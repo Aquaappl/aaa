@@ -2,6 +2,17 @@ DerivedData/
 build/
 *.log
 *.ips
-Resources/P12/
-Config/Local.xcconfig
 .DS_Store
+Config/Local.xcconfig
+
+# Signing identity used for staging guests. Supply your own; never commit it.
+Resources/P12/*
+!Resources/P12/.gitkeep
+
+# Rootless Procursus bootstrap (large). Fetch it with Tools/fetch-bootstrap.sh.
+Resources/ProcursusBootstrap/*
+!Resources/ProcursusBootstrap/.gitkeep
+
+# Packaged output
+dist/*.ipa
+dist/Payload/

@@ -1,0 +1,144 @@
+# KAGURA
+
+KAGURA runs a complete package-management stack inside an ordinary, sandboxed iOS
+app. No jailbreak, no system modification, no `SpringBoard` injection: Sileo,
+`apt` and `dpkg` are loaded in-process as dynamic libraries and talk to an
+emulated rootless layout under `$HOME/Documents/bindfs/var/jb`.
+
+It exists to make a rootless userspace usable on stock iOS for development,
+research and sideloaded distribution.
+
+## Status
+
+| Area | State |
+| --- | --- |
+| Sileo UI (Featured/Changes/Search/queue) | works in-process |
+| `apt update` / dependency solver / archive download | works |
+| `dpkg` unpack/configure and maintainer scripts | in process via the exec bridge |
+| Rootless layout (`/var/jb`) | emulated through a bindfs-style path map |
+| Device support | iOS 27.0+ (tested on 27.0.1, iPhone 16e) |
+
+The app is a development preview. Expect rough edges, and read
+[Security](#security) before installing anything.
+
+## Requirements
+
+- macOS with Xcode 27 (the iOS 27 SDK) and [XcodeGen](https://github.com/yonaskolb/XcodeGen).
+- An iOS 27+ device. The simulator is not supported.
+- A development signing identity **with `get-task-allow`**. KAGURA loads the
+  guest binaries with `dlopen`, and the sandbox only permits that for
+  development-signed apps. This is also why KAGURA is distributed as an
+  unsigned IPA that you re-sign, rather than through TestFlight or the App Store.
+- A free Apple ID is enough: the 7-day development profile, the 3-app limit and
+  the absence of App Groups/push/background modes are all supported. When the
+  profile expires, re-sign and reinstall.
+
+## Build
+
+```sh
+# 1. Provide the rootless bootstrap (see Tools/fetch-bootstrap.sh --help).
+./Tools/fetch-bootstrap.sh /path/to/bootstrap.tar.zst
+
+# 2. Generate the Xcode project and build.
+xcodegen generate
+KAGURA_TEAM_ID=XXXXXXXXXX \
+  xcodebuild -project KAGURA.xcodeproj -scheme KAGURA \
+    -configuration Debug -destination 'generic/platform=iOS' \
+    -derivedDataPath DerivedData -allowProvisioningUpdates build
+```
+
+Nothing team-specific is committed: `DEVELOPMENT_TEAM` comes from the
+`KAGURA_TEAM_ID` build setting, and signing uses automatic provisioning.
+The app bundle is produced at
+`DerivedData/Build/Products/Debug-iphoneos/KAGURA.app`.
+
+The Debug configuration also builds `LiveProcess.appex`, `KGProbeTool` and
+`KGTools`. `KGTools` is **not** optional: it contains the in-process dash/dpkg
+payload that the exec bridge loads. Only the probe tool and the app extension
+are Debug-only.
+
+### Device install
+
+```sh
+xcrun devicectl device install app --device <UDID> \
+  DerivedData/Build/Products/Debug-iphoneos/KAGURA.app
+xcrun devicectl device process launch --device <UDID> jp.amania.kagura
+```
+
+## Using it
+
+1. Launch KAGURA. The home screen shows a Sileo icon backed by the guest payload.
+2. Tap it. Sileo starts inside the host process; packages install into the
+   emulated rootless prefix.
+3. Diagnostics are appended to `kagura.log` in the app's `tmp` directory and
+   mirrored to the unified log with the `[KGGuest]` tag.
+
+### Environment
+
+All runtime knobs use the `KAGURA_*` prefix. The previous `SBHOST_*` spelling is
+still accepted as a fallback so existing scripts keep working. Useful ones:
+
+| Variable | Meaning |
+| --- | --- |
+| `KAGURA_GUEST_AUTOLAUNCH=1` | start the guest immediately, without tapping the icon |
+| `KAGURA_GUEST_TARGET=App.app:Container:Name` | select the guest to launch |
+| `KAGURA_HOME=1` | boot straight into the SpringBoard-style home screen |
+| `KAGURA_UI_PROBE=popupdump` | dump the guest view hierarchy after launch |
+| `KAGURA_APT_PROBE="-y -f install"` | drive an apt operation in process |
+| `KAGURA_EBLOG=<path>` | mirror exec-bridge diagnostics to a file |
+
+## Packaging an IPA
+
+```sh
+./Tools/make-ipa.sh
+```
+
+This builds `Release`, removes the Debug-only pieces (`PlugIns/`, the probe
+framework and the staging identity) and the bundled bootstrap, and writes an
+**unsigned** `dist/KAGURA-<version>.ipa`. The bootstrap is left out because
+redistributing it means redistributing all of its packages; users supply one
+through the app-side import flow. AltStore, SideStore, Sideloadly and similar tools
+re-sign it with your own certificate. `dist/altstore-source.example.json` is a
+starting point for an AltStore/SideStore source.
+
+## Signing identity
+
+KAGURA does not ship a signing key. Guest binaries are re-signed while they are
+staged, so the device needs a development identity that you control:
+
+- Debug builds look for `Resources/P12/devidentity.p12` as a development
+  convenience. That directory is git-ignored; never commit a private key.
+- Importing a personal `.p12` from inside the app is intentionally left to the
+  app-side flow; the UI and the dynamic designated-requirement generation are
+  not part of this repository snapshot.
+
+## Bootstrap / firmware
+
+`Resources/ProcursusBootstrap` is a rootless Procursus bootstrap and is not
+committed (it is roughly 170 MB). Fetch or extract one before building:
+
+```sh
+./Tools/fetch-bootstrap.sh /path/to/bootstrap.tar.zst
+# or
+BOOTSTRAP_URL=https://example.invalid/bootstrap.tar.zst ./Tools/fetch-bootstrap.sh
+```
+
+`Tools/apt/package-apt.sh` converts the bootstrap's `apt`/`dpkg` binaries into
+the in-process payload under `Resources/APTPayload`. Firmware/bootstrapping UI
+is also left to the app-side flow.
+
+## Security
+
+KAGURA executes package scripts and third-party binaries inside its own process.
+Installing a package is equivalent to running its maintainer scripts with the
+app's privileges. Only add repositories and packages you trust. The guest is
+sandboxed by iOS, but it is not a security boundary against the packages you
+install.
+
+## License
+
+KAGURA is licensed under the GNU Affero General Public License v3.0 only
+(`AGPL-3.0-only`). See [LICENSE](LICENSE) and
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+Copyright (C) 2026 amania.

@@ -1,0 +1,36 @@
+{
+  "name": "KAGURA",
+  "identifier": "jp.amania.kagura.source",
+  "subtitle": "Rootless package management on stock iOS",
+  "description": "KAGURA runs Sileo, apt and dpkg inside a sandboxed app. No jailbreak required.\n\nThis IPA is unsigned. Your sideloading tool re-signs it with your own development certificate; get-task-allow is required because KAGURA loads the guest with dlopen.",
+  "iconURL": "https://example.com/kagura-icon.png",
+  "headerURL": "https://example.com/kagura-header.png",
+  "website": "https://example.com/kagura",
+  "tintColor": "#6D5DF6",
+  "sourceURL": "https://example.com/source.json",
+  "apps": [
+    {
+      "name": "KAGURA",
+      "bundleIdentifier": "jp.amania.kagura",
+      "developerName": "amania",
+      "subtitle": "Sileo and apt, in process",
+      "localizedDescription": "Runs a rootless userspace (Sileo, apt, dpkg) inside a sandboxed iOS app. Development preview.",
+      "iconURL": "https://example.com/kagura-icon.png",
+      "tintColor": "#6D5DF6",
+      "category": "utilities",
+      "versions": [
+        {
+          "version": "1.0",
+          "date": "2026-10-20",
+          "downloadURL": "https://example.com/KAGURA-1.0.ipa",
+          "size": 0,
+          "minOSVersion": "27.0"
+        }
+      ],
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {}
+      }
+    }
+  ]
+}

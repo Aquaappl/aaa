@@ -1,0 +1,45 @@
+# Third-party notices
+
+KAGURA is `AGPL-3.0-only`. It contains, links against, or ships the components
+below. This file is a summary; the authoritative license texts are in the
+upstream projects and, for the bootstrap, in its own `/usr/share/doc` tree.
+
+## Linked into the KAGURA binary
+
+| Component | License | Source |
+| --- | --- | --- |
+| LiveContainer (in-process guest runtime under `Sources/LC/`) | AGPL-3.0 | https://github.com/LiveContainer/LiveContainer |
+| fishhook (`Sources/fishhook.c`) | BSD-3-Clause | https://github.com/facebook/fishhook |
+| litehook (`Sources/litehook/`) | see upstream | https://github.com/Lakr233/litehook |
+| `mach_excServer.c` | Apple sample code terms | Apple Developer documentation |
+
+## Shipped as payload
+
+| Component | License | Source |
+| --- | --- | --- |
+| Sileo (`Resources/SileoPayload`) | GPL-3.0 | https://github.com/Sileo/Sileo |
+| LNPopupController (linked into Sileo) | MIT | https://github.com/LeoNatan/LNPopupController |
+| apt (`Resources/APTPayload`) | GPL-2.0-or-later | https://salsa.debian.org/apt-team/apt |
+| dpkg (`KGTools`, `Resources/APTPayload`) | GPL-2.0-or-later | https://salsa.debian.org/dpkg-team/dpkg |
+| dash (`KGTools`) | BSD-3-Clause | http://gondor.apana.org.au/~herbert/dash/ |
+| zstd (`libzstd`, `libzstdsbh`) | BSD-3-Clause OR GPL-2.0 | https://github.com/facebook/zstd |
+| liblzma / xz (`liblzma`, `liblzmasbh`) | 0BSD | https://tukaani.org/xz/ |
+| libiosexec | BSD-2-Clause | https://github.com/ProcursusTeam/libiosexec |
+| busybox (`Resources/LinuxBinaries`) | GPL-2.0 | https://busybox.net/ |
+
+## Procursus rootless bootstrap
+
+`Resources/ProcursusBootstrap` is not part of this repository; users supply it.
+It aggregates many packages (shells, coreutils, `libc`, `dpkg`, `apt`, and
+their dependencies) and carries its own license files. Redistributing a
+bootstrap means redistributing those packages, so keep the bootstrap's
+`/usr/share/doc` and license metadata intact and follow the terms of the
+individual packages.
+
+## Sileo modifications
+
+KAGURA patches Sileo at build time. The patch set and the packaging script live
+in `Tools/sileo/` and are the corresponding source for the modified Sileo
+payload, together with the upstream Sileo release named in
+`Tools/sileo/README.md`. If you redistribute `Resources/SileoPayload`, keep
+those scripts and this notice with it.
