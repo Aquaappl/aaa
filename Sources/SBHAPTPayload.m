@@ -12,6 +12,7 @@
 //
 
 #import "SBHAPTPayload.h"
+#import "KGRuntime.h"
 #import "SBHAPTMethods.h"
 #import "SBHExecBridge.h"
 
@@ -44,7 +45,7 @@ static void SBHAPTPLog(const char *fmt, ...) {
     const char *tmp = NSTemporaryDirectory().fileSystemRepresentation;
     if (!tmp) tmp = "/tmp";
     char p[512];
-    snprintf(p, sizeof(p), "%s/sbhost.log", tmp);
+    snprintf(p, sizeof(p), "%s/kagura.log", tmp);
     int fd = open(p, O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (fd >= 0) {
         write(fd, line, (size_t)n);
@@ -335,7 +336,7 @@ void SBHAPTPayloadProbe(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
 
-    const char *cmd = getenv("SBHOST_APT_PROBE");
+    const char *cmd = KGRGetenv("KAGURA_APT_PROBE");
     char argbuf[1024];
     snprintf(argbuf, sizeof(argbuf), "%s", (cmd && strcmp(cmd, "1") != 0) ? cmd : "--version");
     char *argv[64] = { (char *)"apt-get" };

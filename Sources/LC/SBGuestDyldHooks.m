@@ -81,7 +81,7 @@ void SBHGuestLogf(const char *format, ...) {
         return;
     }
     // A virtual child temporarily redirects process-wide stdio to its PTY. Keep host/guest
-    // diagnostics in unified log and sbhost.log, not in the terminal's byte stream.
+    // diagnostics in unified log and kagura.log, not in the terminal's byte stream.
     int (*ptyActive)(void) = (int (*)(void))dlsym(RTLD_DEFAULT, "SBHExecBridgePTYActive");
     if (!ptyActive || ptyActive() == 0)
         write(STDERR_FILENO, line, (size_t)len);
@@ -94,7 +94,7 @@ void SBHGuestLogf(const char *format, ...) {
         return;
     }
     char logPath[PATH_MAX];
-    snprintf(logPath, sizeof(logPath), "%s/sbhost.log", tmpDir);
+    snprintf(logPath, sizeof(logPath), "%s/kagura.log", tmpDir);
     int fd = open(logPath, O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (fd >= 0) {
         write(fd, line, (size_t)len);

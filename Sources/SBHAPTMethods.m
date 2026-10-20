@@ -56,7 +56,7 @@ static void MLOG(const char *fmt, ...) {
     const char *tmp = getenv("TMPDIR");
     if (!tmp) tmp = "/tmp";
     char p[512];
-    snprintf(p, sizeof(p), "%s/sbhost.log", tmp);
+    snprintf(p, sizeof(p), "%s/kagura.log", tmp);
     int fd = open(p, O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (fd >= 0) {
         write(fd, line, (size_t)n);
@@ -260,7 +260,7 @@ static long httpFetch(const char *url, const char *ifModifiedSince, NSData **out
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:u];
     req.timeoutInterval = 120;
     req.cachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
-    [req setValue:@"SBHost-apt" forHTTPHeaderField:@"User-Agent"];
+    [req setValue:@"KAGURA-apt" forHTTPHeaderField:@"User-Agent"];
     if (ifModifiedSince && ifModifiedSince[0]) {
         NSString *ims = [NSString stringWithUTF8String:ifModifiedSince];
         // apt sends an RFC 1123 date; only forward it if it looks like one.

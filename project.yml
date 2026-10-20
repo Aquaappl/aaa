@@ -1,14 +1,15 @@
-name: SBHost
+name: KAGURA
 options:
-  bundleIdPrefix: com.test
+  bundleIdPrefix: jp.amania
   createIntermediateGroups: true
 settings:
   base:
-    DEVELOPMENT_TEAM: YOUR_TEAM_ID
-    CODE_SIGN_STYLE: Manual
-    CODE_SIGN_IDENTITY: "Apple Development"
+    # Signing is per-developer: pass KAGURA_TEAM_ID=<your team> to xcodebuild (or set it in
+    # Xcode's Signing & Capabilities pane). Nothing team-specific is checked in.
+    DEVELOPMENT_TEAM: $(KAGURA_TEAM_ID)
+    CODE_SIGN_STYLE: Automatic
 targets:
-  SBHost:
+  KAGURA:
     type: application
     platform: iOS
     deploymentTarget: "17.0"
@@ -31,6 +32,11 @@ targets:
       - path: Resources/LinuxBinaries
         type: folder
         buildPhase: resources
+      # Debug-only signing identity for staged guests. The release packager strips this
+      # directory; OSS builds normally have it absent and import a p12 instead.
+      - path: Resources/P12
+        type: folder
+        buildPhase: resources
     dependencies:
       - target: LiveProcess
         embed: true
@@ -45,12 +51,12 @@ targets:
       configVariants: []
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.test.sbhost
+        PRODUCT_BUNDLE_IDENTIFIER: jp.amania.kagura
+        PRODUCT_NAME: KAGURA
         INFOPLIST_FILE: AppInfo.plist
         OTHER_LDFLAGS: "-Wl,-export_dynamic -Wl,-u,_MSHookFunction -Wl,-u,_MSHookMessageEx -Wl,-u,_MSFindSymbol -Wl,-u,_MSGetImageByName"
         TARGETED_DEVICE_FAMILY: "1"
         CODE_SIGN_ENTITLEMENTS: entitlements_device.plist
-        PROVISIONING_PROFILE_SPECIFIER: YOUR_PROVISIONING_PROFILE
         ENABLE_DEBUG_DYLIB: NO
   LiveProcess:
     type: app-extension
@@ -66,11 +72,9 @@ targets:
       - path: Sources/litehook/src
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.test.sbhost.LiveProcess
+        PRODUCT_BUNDLE_IDENTIFIER: jp.amania.kagura.LiveProcess
         INFOPLIST_FILE: LiveProcess/Info.plist
         CODE_SIGN_ENTITLEMENTS: LiveProcess/LiveProcess.entitlements
-        CODE_SIGN_STYLE: Automatic
-        CODE_SIGN_IDENTITY: "Apple Development"
         TARGETED_DEVICE_FAMILY: "1"
         SKIP_INSTALL: YES
         ENABLE_DEBUG_DYLIB: NO
@@ -83,10 +87,8 @@ targets:
       - path: Tools/probe
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.test.sbhost.SBHProbeTool
+        PRODUCT_BUNDLE_IDENTIFIER: jp.amania.kagura.SBHProbeTool
         GENERATE_INFOPLIST_FILE: YES
-        CODE_SIGN_STYLE: Manual
-        PROVISIONING_PROFILE_SPECIFIER: YOUR_PROVISIONING_PROFILE
         SKIP_INSTALL: YES
         LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
   SBHTools:
@@ -103,10 +105,8 @@ targets:
           # are plain links (members pulled only as needed)
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.test.sbhost.SBHTools
+        PRODUCT_BUNDLE_IDENTIFIER: jp.amania.kagura.SBHTools
         GENERATE_INFOPLIST_FILE: YES
-        CODE_SIGN_STYLE: Manual
-        PROVISIONING_PROFILE_SPECIFIER: YOUR_PROVISIONING_PROFILE
         GCC_PREPROCESSOR_DEFINITIONS: "$(inherited) HAVE_CONFIG_H=1 SMALL=1 SHELL=1 _DARWIN_C_SOURCE=1"
         OTHER_CFLAGS: "$(inherited) -fvisibility=hidden -fcommon -Wno-implicit-function-declaration -Wno-visibility -include config.h"
         HEADER_SEARCH_PATHS: "$(inherited) $(SRCROOT)/Tools/dash-src $(SRCROOT)/Tools/md5-src"

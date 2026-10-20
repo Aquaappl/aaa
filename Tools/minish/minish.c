@@ -28,6 +28,13 @@
 #include <spawn.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+
+// KAGURA_MINISH_DEBUG (legacy: SBHOST_MINISH_DEBUG) enables the shim trace log.
+static int kg_minish_debug(void) {
+    return getenv("KAGURA_MINISH_DEBUG") != NULL || kg_minish_debug() != NULL;
+}
+
+
 #include <ctype.h>
 #include <dirent.h>
 #include <string.h>
@@ -80,10 +87,10 @@ static void varunset(const char *name) {
 
 static char g_tmpdir[512] = "";
 
-// debug log to /var/jb/minish.log (append); enabled with SBHOST_MINISH_DEBUG=1
+// debug log to /var/jb/minish.log (append); enabled with KAGURA_MINISH_DEBUG=1
 static int dbg_open;
 static void mdlog(const char *fmt, ...) {
-    if (!getenv("SBHOST_MINISH_DEBUG")) return;
+    if (!kg_minish_debug()) return;
     if (!dbg_open) { dbg_open = open("/var/jb/minish.log", O_WRONLY | O_CREAT | O_APPEND, 0644); }
     if (dbg_open < 0) return;
     char buf[1024]; va_list ap; va_start(ap, fmt);

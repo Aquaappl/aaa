@@ -30,7 +30,7 @@ static void SBHCSignerLog(NSString *fmt, ...) {
     va_list ap; va_start(ap, fmt);
     NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
     va_end(ap);
-    os_log_t lg = os_log_create("com.test.sbhost", "probe");
+    os_log_t lg = os_log_create("jp.amania.kagura", "probe");
     os_log(lg, "[probe-log] sign: %{public}@", s);
 }
 

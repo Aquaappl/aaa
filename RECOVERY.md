@@ -3,7 +3,7 @@
 The original working source was stored under a temporary OpenCode directory and is currently missing. Do not overwrite `SBHost_sim`: it is a different, older project.
 
 Preserved locally in `recovery/`:
-- `SBHost.app`: built device app copied from Xcode DerivedData.
+- `KAGURA.app`: built device app copied from Xcode DerivedData.
 - `main.o`: compiled device object file.
 - `opencode-history.db`: consistent SQLite backup of OpenCode history. Contains private conversation data; do not publish.
 - `session-parts.jsonl`: recovered session records.
@@ -24,7 +24,7 @@ The native path now renders the Sileo artwork. `SBIconController` initialises su
 The Dock icon renders the normal Sileo artwork (opaque) on a gradient wallpaper. The iOS 26/27 Clear (Liquid Glass) icon look was investigated but not achievable in this host: `-[SBIconImageView shouldHaveGlass]` is 0 in this SpringBoardHome build, so no backdrop-sampling glass layer is created for icons (only the Dock's own glass samples the backdrop). Clear style override and glass-group forcing were removed; icon image cache supply, squircle mask and the configuration-time hook remain.
 
 ## Session 64 update
-Icon move (reorder) works via a custom long-press drag: native UIDragInteractions are stripped from the home view and a long-press gesture lifts/follows/drops the icon, applying `SBIconListModel removeIcon:` + `insertIcons:atIndex:options:`. Folder creation renders an `SBFolderIcon` but the hand-built `SBFolder` list rejects icons, so the folder is empty; it is gated behind `SBHOST_FOLDER_TEST=1` and a drop is otherwise a move. Next: LiveContainer port.
+Icon move (reorder) works via a custom long-press drag: native UIDragInteractions are stripped from the home view and a long-press gesture lifts/follows/drops the icon, applying `SBIconListModel removeIcon:` + `insertIcons:atIndex:options:`. Folder creation renders an `SBFolderIcon` but the hand-built `SBFolder` list rejects icons, so the folder is empty; it is gated behind `KAGURA_FOLDER_TEST=1` and a drop is otherwise a move. Next: LiveContainer port.
 
 ## Session 65 — Phase 2: LiveProcess.appex (separate-process guest)
 Status: **extension works end-to-end; host-side scene hosting is blocked.**
@@ -34,22 +34,22 @@ Built:
 - Guest-side fix (`LiveProcess/main.m`): swizzle `+[UIApplication _wantsApplicationBehaviorAsExtension]` to return `YES`. This is what LiveContainer's TweakLoader injects into guests; without it UIKit runs the guest's UIApplication as a pure extension and skips the normal application/window lifecycle, so Sileo's `applicationDidFinishLaunching` aborts with `FeaturedViewController.swift:277: Fatal error: Invalid Storyboard` (it requires `UIApplication.shared.windows.first.rootViewController` to be a `UITabBarController`, which is loaded from `UIMainStoryboardFile=Main`). With the swizzle the guest survives.
 - Guest stderr is teed into the unified log (`[SBHStderr]`) and diagnostics go to `[SBHGuest]` (public `os_log`) so they are readable from `idevicesyslog`.
 - `Sources/GuestHost.{h,m}` — host-side controller (ported from LiveContainer's `MultitaskSupport/AppSceneViewController.m`): spawns the extension via `NSExtension beginExtensionRequestWithInputItems:`, gets the child pid, and attempts to host the guest's UIApplication scene fullscreen via `_UISceneHostingControllerAdvancedConfiguration` + `_UISceneHostingController`. It owns a fullscreen guest `UIWindow`, a home-indicator overlay that calls `returnHome` (hides the guest window, keeps the process alive), and `terminateGuest`.
-- `Sources/main.m` — added a tap gesture on the home view that launches/resumes the guest when the tapped icon is Sileo, plus `SBHOST_GUEST_AUTOLAUNCH` for headless testing; added the `NSExtension`/`SBHGuestHost` wiring.
+- `Sources/main.m` — added a tap gesture on the home view that launches/resumes the guest when the tapped icon is Sileo, plus `KAGURA_GUEST_AUTOLAUNCH` for headless testing; added the `NSExtension`/`SBHGuestHost` wiring.
 
-Provisioning: the host signs with `YOUR_PROVISIONING_PROFILE` (manual, explicit `com.test.sbhost`). The extension (`com.test.sbhost.LiveProcess`) is covered by the Xcode-managed wildcard profile `iOS Team Provisioning Profile: *` (`YOUR_TEAM_ID.*`), so the extension target uses `CODE_SIGN_STYLE=Automatic` while the host stays manual; `xcodebuild -allowProvisioningUpdates` is required.
+Provisioning: the host signs with `YOUR_PROVISIONING_PROFILE` (manual, explicit `jp.amania.kagura`). The extension (`jp.amania.kagura.LiveProcess`) is covered by the Xcode-managed wildcard profile `iOS Team Provisioning Profile: *` (`YOUR_TEAM_ID.*`), so the extension target uses `CODE_SIGN_STYLE=Automatic` while the host stays manual; `xcodebuild -allowProvisioningUpdates` is required.
 
 Verified on device (iPhone 16e, iOS 27, build 24A5390f):
 - `LiveProcess.appex` is embedded and signed (wildcard profile, `get-task-allow`).
-- Spawn: `SBHOST_EXT_TEST=1` → `extension=… error=(nil)`, `request uuid=… pid=<child>`; the device log shows `runningboardd` launching `xpcservice<com.test.sbhost.LiveProcess…>` and `PlugInKit` "Bootstrap complete".
+- Spawn: `KAGURA_EXT_TEST=1` → `extension=… error=(nil)`, `request uuid=… pid=<child>`; the device log shows `runningboardd` launching `xpcservice<jp.amania.kagura.LiveProcess…>` and `PlugInKit` "Bootstrap complete".
 - Guest run: `payload: copied`, `guest=Sileo sdk=0x100400`, `sdk-spoof: spoof=0x100400 program_sdk_at_least=1 get_program_sdk_version=1`, `[LCBootstrap] loaded bundle`, `[LCBootstrap] jumping to main`, and the extension process stays alive (amfid validates the copied Sileo/liblzma/libzstd).
 
 Blocker (not resolved): **hosting the guest's scene hangs.** `_UISceneHostingControllerAdvancedConfiguration -initWithProcessIdentity:` (and the legacy `_UISceneHostingController -initWithProcessIdentity:sceneSpecification:`, and `FBProcessManager -registerProcessForAuditToken:`) block permanently in a synchronous `BoardServices` call (main thread sampled in `BoardServices+0x460a0` waiting in `mach_msg`; still blocked after 40 s). This reproduces:
-- in the full SpringBoard-replica host, in `SBHOST_MINIMAL` (plain app, no SpringBoard loaded), on the main thread and off it,
-- with the real `RBSProcessHandle` identity, with `RBSProcessIdentity identityForEmbeddedApplicationIdentifier:` (which returns `app<com.test.sbhost.LiveProcess((null))>` without hanging), with and without `registerProcessForAuditToken:`,
+- in the full SpringBoard-replica host, in `KAGURA_MINIMAL` (plain app, no SpringBoard loaded), on the main thread and off it,
+- with the real `RBSProcessHandle` identity, with `RBSProcessIdentity identityForEmbeddedApplicationIdentifier:` (which returns `app<jp.amania.kagura.LiveProcess((null))>` without hanging), with and without `registerProcessForAuditToken:`,
 - after removing `BSServiceDomains` from the host `AppInfo.plist` (i.e. not a conflict with the host claiming to be the frontboard system service).
 RBS itself works in the host (`runningboardd` handshake succeeds, guest handles resolve). The remaining suspect is the FrontBoard scene-hosting service path, which the host process cannot complete. This is a concrete environmental blocker; the guest scene is never created, so no fullscreen guest UI is shown yet and the home-overlay/resume behaviour, while implemented, is untested.
 
-Host env for the guest path: `SBHOST_SHOW=1 SBHOST_FIXBUNDLE=1 SBHOST_FAKEFS=/var/mobile/Library/SpringBoard,/Applications SBHOST_SBHOME=1 SBHOST_NATIVE_ICON_CONTROLLER=1` plus `SBHOST_GUEST_AUTOLAUNCH=1` (headless) or tap the Sileo icon. Build outside `Documents` with `-derivedDataPath` (e.g. `/private/var/folders/.../sbhost-local-build`).
+Host env for the guest path: `KAGURA_SHOW=1 KAGURA_FIXBUNDLE=1 KAGURA_FAKEFS=/var/mobile/Library/SpringBoard,/Applications KAGURA_SBHOME=1 KAGURA_NATIVE_ICON_CONTROLLER=1` plus `KAGURA_GUEST_AUTOLAUNCH=1` (headless) or tap the Sileo icon. Build outside `Documents` with `-derivedDataPath` (e.g. `/private/var/folders/.../sbhost-local-build`).
 
 Not done / limitations: compression libs in the payload are stubs (no package operations); the extension links the no-op `lc_stubs.m` guest hooks (not the full TweakLoader `UIKit+GuestHooks`); no packaging/deb work.
 
@@ -72,7 +72,7 @@ BoardServices  +[BSServiceConnectionEndpoint _endpointForDomain:service:instance
 
 `_endpointForDomain:service:instance:` traps on its "no endpoint found for domain/service/instance"
 assert. The lookup fails because the host's `AppInfo.plist` declares `com.apple.frontboard` in
-`BSServiceDomains` with a local mach name (`com.test.sbhost.frontboard`): that declaration is what
+`BSServiceDomains` with a local mach name (`jp.amania.kagura.frontboard`): that declaration is what
 lets the in-process SpringBoard replica create its own listeners (with *no* domains declared,
 `SBIconController`'s widget-metrics listener traps in
 `+[BSServiceConnectionListener _listenerWithManager:configuration:handler:]` and the app is killed
@@ -85,8 +85,8 @@ longer resolve the endpoint it needs. Details that matter for anyone revisiting 
   (`[swzc] NO method …` — those selectors are not ObjC methods on the runtime class).
 - The trap is not delivered to the host's `EXC_MASK_BREAKPOINT` port here (no `[exc] BRK` line); the
   thread sits at the `brk`, which is why a sampler reports `BoardServices+0x460a0` forever.
-- `SBHOST_EP_REAL_FB=1` (redirect frontboard lookups to `com.apple.frontboard.systemappservices`)
-  and `SBHOST_SKIP_RBS_REGISTER=1` were both tried on device; neither unblocks it.
+- `KAGURA_EP_REAL_FB=1` (redirect frontboard lookups to `com.apple.frontboard.systemappservices`)
+  and `KAGURA_SKIP_RBS_REGISTER=1` were both tried on device; neither unblocks it.
 - Removing `BSServiceDomains` entirely breaks the replica (see above), so the two requirements
   conflict inside one process.
 
@@ -95,7 +95,7 @@ code stays in the tree (`LiveProcess/`, `Sources/GuestHost.{h,m}`, host plist wi
 the working path is Phase 3 below.
 
 ## Session 66 — Phase 3: in-process guest UI (the working path)
-The in-process path is the default for the Sileo icon tap (`SBHOST_GUEST_APEX=1` selects the blocked
+The in-process path is the default for the Sileo icon tap (`KAGURA_GUEST_APEX=1` selects the blocked
 Phase 2 appex path instead). The guest is loaded by the same `LCBootstrap` code as Phase 1; instead
 of jumping into its `main()`, `invokeAppMain` calls `SBHGuestUIDriverStart(bundle, appName)` (in
 `Sources/LC/LCGuestUI.m`), which:
@@ -125,7 +125,7 @@ starts):
   tab-bar code reads `_badge` from `_UITabButton` via KVC; that private ivar no longer exists on
   iOS 27, so the `NSUnknownKeyException` aborted the whole host (`SBHost-…101754.ips`).
 
-Device evidence (iPhone 16e, iOS 27, 24A5390f; `SBHOST_GUEST_AUTOLAUNCH=1 SBHOST_GUEST_AUTOSEQ=1`):
+Device evidence (iPhone 16e, iOS 27, 24A5390f; `KAGURA_GUEST_AUTOLAUNCH=1 KAGURA_GUEST_AUTOSEQ=1`):
 `driver: found Sileo.SileoAppDelegate`, `driver: storyboard=Main root=Sileo.TabBarController`,
 `driver: applicationDidFinishLaunching ok`, `driver: guest UI up window=… root=Sileo.TabBarController`;
 the autosequence then captures `seq1_guest.png` (real Sileo Featured tab, fullscreen),
@@ -143,7 +143,7 @@ Transitions (Session 66 follow-up): opening the guest zooms its window from the 
 (scale + corner-radius morph with a spring, icon fades out), closing shrinks it back into the icon
 and bounces the icon, and the home-bar overlay fades in/out with the guest. A tap first gives the
 icon a short press effect while the guest loads (the dlopen blocks the main thread for ~1 s).
-`SBHOST_ANIM_SLOW=1` stretches the durations so the transition can be captured mid-flight; a plain
+`KAGURA_ANIM_SLOW=1` stretches the durations so the transition can be captured mid-flight; a plain
 launch (no mode env) defaults to the replica home so the whole flow can be driven from the device.
 
 
@@ -173,7 +173,7 @@ and the guest shows Sileo fullscreen with the system bar plus the home-bar overl
 ### Durable workspace (after a server restart wiped the temp directory)
 The working copy and build output now live outside iCloud under `~/Library/Developer/`:
 - `sbhost-src` — git working copy (sources, Sileo payload, DerivedData). Build with
-  `xcodegen generate && xcodebuild -project SBHost.xcodeproj -scheme SBHost -configuration Debug \
+  `xcodegen generate && xcodebuild -project KAGURA.xcodeproj -scheme KAGURA -configuration Debug \
   -destination id=<UDID> -derivedDataPath DerivedData -allowProvisioningUpdates build`.
 - `sbhost-backup.git` — bare repo used as a `git push` backup target.
 - `sbhost-evidence/` — device screenshots, crash logs and the payload recovered from the device.
@@ -202,8 +202,8 @@ Home-bar overlay:
   did not work: it swallowed every touch, so the guest UI was dead and only the bar area reacted.
   It is now a **small window covering only the home-indicator strip** (full width × 34pt at the
   bottom, i.e. below the guest's own tab bar), with the 140×6 bar drawn inside it.
-- `SBHOST_BAR_DEBUG=1` tints that strip red; `SBHOST_ICON_DEBUG=1` tints each icon's hit rect;
-  `SBHOST_TAP_AT="x,y"` runs the tap path at a point without a device tap; `SBHOST_DUMP_ICONVIEWS=1`
+- `KAGURA_BAR_DEBUG=1` tints that strip red; `KAGURA_ICON_DEBUG=1` tints each icon's hit rect;
+  `KAGURA_TAP_AT="x,y"` runs the tap path at a point without a device tap; `KAGURA_DUMP_ICONVIEWS=1`
   logs every icon view (frame, bundle id, hit view, whether it is under the gesture view).
 
 ## Session 68 — app switcher sheet + Procursus bootstrap
@@ -225,7 +225,7 @@ Goal: make Sileo see a real Procursus (rootless) bootstrap and use its tools.
 - Detection markers: `.procursus_strapped` (rootless) and `.installed_dopamine` (Procursus
   bootstrap) — Sileo checks both with `URL(...).exists` before it will use `/var/jb` paths.
 - Fixes needed for the fakefs to work at all (both silent before):
-  1. `sbh_fakefs_init` is a constructor and ran before main() applied the default `SBHOST_FAKEFS`,
+  1. `sbh_fakefs_init` is a constructor and ran before main() applied the default `KAGURA_FAKEFS`,
      so the prefix list was empty (`prefixes=0`). It is now called again after the env is final.
   2. The mapping check used `r_fstatat`, which never resolves on this OS (`real fstatat = 0x0`), so
      `sbh_fake` always fell back to the real path. It now probes with the dlsym-resolved `stat`.
@@ -252,7 +252,7 @@ Root cause chain:
    (fixed: `span+0x40000+0x1000`).
 2. After that fix the run still died before `SBHAnimateGuestIn`; the placeholder window was created
    but its content is only populated at show time, and `guest_trampoline` switches sp to the guest
-   stack via inline asm — the exact crash point needs a debugger run (`SBHOST_WAIT_DEBUG=1` +
+   stack via inline asm — the exact crash point needs a debugger run (`KAGURA_WAIT_DEBUG=1` +
    lldb) because the app dies before writing the post-entry log lines.
 Next step: attach lldb at the trampoline and single-step into busybox `_start` to see whether the
 svc exception port fires (the EXC_MASK_SOFTWARE port is installed on the process, and the Mach
@@ -261,7 +261,7 @@ reply path was verified to work in isolation).
 ## Session 70 — P0 findings: guest display/input backend re-design (base HEAD 47a5f5e)
 
 Four measurements were taken before starting the Apex promotion work. Code changes: probes only
-(`SBHOST_UI_PROBE=hostfield|scenediag`, probe scheduling from the home bar, no behaviour change).
+(`KAGURA_UI_PROBE=hostfield|scenediag`, probe scheduling from the home bar, no behaviour change).
 
 1. **System keyboard is dead in the HOST process, for every window.**
    A plain `UITextField` added to the host's own window (no guest involved) focuses
@@ -281,17 +281,17 @@ Four measurements were taken before starting the Apex promotion work. Code chang
 
 3. **The wedging call is confirmed inside UIKitCore.**
    `dladdr` on `UIKitCore+0x6a0940` resolves to UIKitCore with a redacted symbol (private). The
-   entry-patch experiment (`SBHOST_PATCH_FB_UPDATE=1`, `litehook_hook_function` on that address)
+   entry-patch experiment (`KAGURA_PATCH_FB_UPDATE=1`, `litehook_hook_function` on that address)
    fails with `kr=2` (KERN_PROTECTION_FAILURE), so the shared-cache page cannot be made writable
    from here; this route is closed unless a different unprotect strategy is used.
 
 4. **Apex reaches the hosting controller and blocks there.**
-   With `SBHOST_GUEST_APEX=1` the extension request succeeds and the guest runs as a separate
+   With `KAGURA_GUEST_APEX=1` the extension request succeeds and the guest runs as a separate
    process (`guest spawned pid=4275` ≠ host 4267). Progress:
    `setUpAppPresenter start` → `got RBSProcessHandle` → `calling auditToken` →
    `got auditToken; registering with FBProcessManager` → **blocked** in
    `-[FBProcessManager registerProcessForAuditToken:]` (watchdog fires at 12 s).
-   With `SBHOST_SKIP_RBS_REGISTER=1` + `SBHOST_IDENTITY_BY_BUNDLE=1` the next blocker is
+   With `KAGURA_SKIP_RBS_REGISTER=1` + `KAGURA_IDENTITY_BY_BUNDLE=1` the next blocker is
    `_UISceneHostingControllerAdvancedConfiguration -initWithProcessIdentity:` (logged
    `got scene specification`, then watchdog).
    So the P1 work item is exactly here: get past `initWithProcessIdentity:` (or find the private
@@ -306,9 +306,9 @@ re-show stable. The InProc path stays the default until P5.
 - `_UISceneHostingControllerAdvancedConfiguration -initWithProcessIdentity:` blocks in the
   FrontBoard/BSServiceConnection round trip (watchdog at 12 s; presenter thread stuck in the FB
   wait). The legacy init (`initWithProcessIdentity:sceneSpecification:`) blocks identically.
-- `SBHOST_EP_REAL_FB=1` (redirect frontboard lookups to the real `frontboard.systemappservices`)
+- `KAGURA_EP_REAL_FB=1` (redirect frontboard lookups to the real `frontboard.systemappservices`)
   does not unblock it — the sideloaded client is not answered by frontboardd either.
-- `SBHOST_SKIP_RBS_REGISTER=1` + `SBHOST_IDENTITY_BY_BUNDLE=1` get past RBS/FBProcessManager but
+- `KAGURA_SKIP_RBS_REGISTER=1` + `KAGURA_IDENTITY_BY_BUNDLE=1` get past RBS/FBProcessManager but
   the hosting-controller init still hangs. This matches the session-66 conclusion: cross-process
   scene hosting is not reachable from this sideloaded host. P2/P3 (Apex input/lifecycle) are
   therefore gated off; no further time was spent there.
@@ -329,8 +329,8 @@ re-show stable. The InProc path stays the default until P5.
 - Verified: NewTerm shell still types/executes (`echo shell-ok` twice), main queue `pending=0`.
 
 **P5 (default switch): DONE as a flag, apex stays opt-in.**
-- `SBHOST_GUEST_BACKEND=apex|inproc|auto` parsed in one place (`sbh_guest_backend_is_apex()`);
-  `SBHOST_GUEST_APEX=1` kept as a legacy alias.
+- `KAGURA_GUEST_BACKEND=apex|inproc|auto` parsed in one place (`sbh_guest_backend_is_apex()`);
+  `KAGURA_GUEST_APEX=1` kept as a legacy alias.
 - `auto` resolves to inproc with a single explicit reason line (apex hangs — see P1), per the
   "no silent fallback" rule. Default remains inproc.
 

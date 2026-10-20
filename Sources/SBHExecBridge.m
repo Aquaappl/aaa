@@ -24,6 +24,7 @@
 //
 
 #import <Foundation/Foundation.h>
+#import "KGRuntime.h"
 #import <dlfcn.h>
 #import <execinfo.h>
 #import <errno.h>
@@ -63,6 +64,19 @@ extern const char *SBHBindfsRoot(void);
 extern const char *SBHBindfsMapPath(const char *path, char *buf, size_t n, int forceCreate);
 static char *(*o_getenv)(const char *);                    // real getenv (defined below)
 
+// Environment lookup that goes through the ORIGINAL getenv (a guest's getenv hook only sees
+// that guest's envp) and accepts the pre-rename SBHOST_* spelling as a fallback.
+static const char *SBHEnvCompat(const char *name) {
+    const char *v = o_getenv ? o_getenv(name) : NULL;
+    if (v) return v;
+    if (name && strncmp(name, "KAGURA_", 7) == 0) {
+        static _Thread_local char legacy[192];
+        snprintf(legacy, sizeof legacy, "SBHOST_%s", name + 7);
+        return o_getenv ? o_getenv(legacy) : NULL;
+    }
+    return NULL;
+}
+
 static void EBLOG(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
 static void SBHScheduleSpawnHookCountSamples(void);
 static void EBLOG(NSString *fmt, ...) {
@@ -77,14 +91,14 @@ static void EBLOG(NSString *fmt, ...) {
     static int tried = 0;
     if (!tried) {
         tried = 1;
-        const char *e = o_getenv ? o_getenv("SBHOST_EBLOG") : getenv("SBHOST_EBLOG");
+        const char *e = SBHEnvCompat("KAGURA_EBLOG");
         if (e && e[0]) snprintf(eblogPath, sizeof(eblogPath), "%s", e);
         else if (SBHBindfsRoot) snprintf(eblogPath, sizeof(eblogPath), "%s/eblog.txt", SBHBindfsRoot());
     }
     if (eblogPath[0]) {
         static int toStderr = -1;
         if (toStderr < 0) {
-            const char *e = o_getenv ? o_getenv("SBHOST_EBLOG_STDERR") : getenv("SBHOST_EBLOG_STDERR");
+            const char *e = SBHEnvCompat("KAGURA_EBLOG_STDERR");
             toStderr = (e && e[0]) ? 1 : 0;
         }
         if (toStderr) {
@@ -498,7 +512,7 @@ static void *runnerMain(void *arg) {
             typedef int (*MainFn)(int, char **, char **);
             errno = 0;
             int ret = 0;
-            if (getenv("SBHOST_FORK_NOMAIN")) {
+            if (KGRGetenv("KAGURA_FORK_NOMAIN")) {
                 EBLOG(@"NOMAIN: skipping guest main for %s", p->path ?: "-");
             } else {
                 ret = ((MainFn)p->mainFn)(p->argc, p->argv, p->envp);
@@ -759,7 +773,7 @@ static int h_posix_spawn(pid_t *pid, const char *path, const posix_spawn_file_ac
     // session is active, so it must never be unconditional (it corrupts terminal output).
     {
         int an = 0; while (argv && argv[an]) an++;
-        if (o_getenv && o_getenv("SBHOST_SPAWN_DEBUG"))
+        if (SBHEnvCompat("KAGURA_SPAWN_DEBUG"))
             NSLog(@"[spawndbg] posix_spawn path=%s argc=%d fa=%p", path ?: "(null)", an, fa);
         EBLOG(@"hit posix_spawn path=%s argc=%d", path ?: "(null)", an);
     }
@@ -770,7 +784,7 @@ static int h_posix_spawnp(pid_t *pid, const char *path, const posix_spawn_file_a
     atomic_fetch_add_explicit(&g_posixSpawnpHookHits, 1, memory_order_relaxed);
     {
         int an = 0; while (argv && argv[an]) an++;
-        if (o_getenv && o_getenv("SBHOST_SPAWN_DEBUG"))
+        if (SBHEnvCompat("KAGURA_SPAWN_DEBUG"))
             NSLog(@"[spawndbg] posix_spawnp path=%s argc=%d", path ?: "(null)", an);
         EBLOG(@"hit posix_spawnp path=%s argc=%d", path ?: "(null)", an);
     }
@@ -787,7 +801,7 @@ static void SBHIgnoreSigpipe(void) {
 static int h_openpty(int *amaster, int *aslave, char *name,
                      struct termios *termp, struct winsize *winp) {
     uint64_t hit = atomic_fetch_add_explicit(&g_openptyHookHits, 1, memory_order_relaxed) + 1;
-    if (o_getenv && o_getenv("SBHOST_TERMINAL_SHELL_DISABLED")) {
+    if (SBHEnvCompat("KAGURA_TERMINAL_SHELL_DISABLED")) {
         EBLOG(@"terminal shell disabled for UI comparison (openpty returns ENOTSUP)");
         errno = ENOTSUP;
         return -1;
@@ -827,8 +841,8 @@ static int h_openpty(int *amaster, int *aslave, char *name,
                 g_ptyWinsize.ws_xpixel = 0;
                 g_ptyWinsize.ws_ypixel = 0;
             }
-            const char *colsEnv = o_getenv ? o_getenv("SBHOST_PTY_COLS") : NULL;
-            const char *rowsEnv = o_getenv ? o_getenv("SBHOST_PTY_ROWS") : NULL;
+            const char *colsEnv = SBHEnvCompat("KAGURA_PTY_COLS");
+            const char *rowsEnv = SBHEnvCompat("KAGURA_PTY_ROWS");
             if (colsEnv && atoi(colsEnv) > 0) g_ptyWinsize.ws_col = (unsigned short)atoi(colsEnv);
             if (rowsEnv && atoi(rowsEnv) > 0) g_ptyWinsize.ws_row = (unsigned short)atoi(rowsEnv);
             pthread_mutex_unlock(&g_ptyWinsizeLock);
@@ -871,7 +885,7 @@ static int h_ioctl(int fd, unsigned long request, ...) {
                  atomic_load_explicit(&g_fakePtySessionActive, memory_order_relaxed) &&
                  (fd == 0 || fd == 1 || fd == 2));
     if (isPty && (request == TIOCGWINSZ || request == TIOCSWINSZ) &&
-        o_getenv && o_getenv("SBHOST_PTY_DEBUG")) {
+        SBHEnvCompat("KAGURA_PTY_DEBUG")) {
         EBLOG(@"pty ioctl fd=%d req=%s isPty=%d arg=%p", fd,
               request == TIOCGWINSZ ? "TIOCGWINSZ" : "TIOCSWINSZ", isPty, arg);
     }
@@ -982,7 +996,7 @@ static int ebStartForkChild(EBChild *c, const char *path, char *const argv[],
     if (c->fd_err >= 0) SBHExecBridgeFaAddDup2(&fa, c->fd_err, 2);
     pid_t pid = -1;
     int r;
-    if (getenv("SBHOST_FORK_NOSPAWN")) {
+    if (KGRGetenv("KAGURA_FORK_NOSPAWN")) {
         // Diagnostic: exercise the fork/resume path without starting the exec'd program.
         EBLOG(@"forkChild: NOSPAWN, not starting %s", path ?: "-");
         pid = 600001;
@@ -1066,7 +1080,7 @@ static int h_dup2(int oldfd, int newfd) {
 static int g_ioTrace = -1;
 static inline int ebIoTrace(void) {
     int v = g_ioTrace;
-    if (v < 0) { v = getenv("SBHOST_EBLOG_IO") ? 1 : 0; g_ioTrace = v; }
+    if (v < 0) { v = KGRGetenv("KAGURA_EBLOG_IO") ? 1 : 0; g_ioTrace = v; }
     return v;
 }
 
@@ -1182,7 +1196,7 @@ static ssize_t ebPtyMasterRead(int fd, void *buf, size_t nbyte,
         return got;
     }
 
-    if (o_getenv && o_getenv("SBHOST_PTY_DEBUG")) {
+    if (SBHEnvCompat("KAGURA_PTY_DEBUG")) {
         static _Atomic int dbgRaw;
         int d = atomic_fetch_add_explicit(&dbgRaw, 1, memory_order_relaxed);
         if (d < 80) EBLOG(@"pty raw[%d] fd=%d n=%zd: %@", d, fd, got,
@@ -1198,7 +1212,7 @@ static ssize_t ebPtyMasterRead(int fd, void *buf, size_t nbyte,
                 atomic_store_explicit(&g_ptyPendingLF, 1, memory_order_relaxed);
                 atomic_store_explicit(&g_ptyPrevCR, 0, memory_order_relaxed);
                 out[0] = '\r';
-                if (o_getenv && o_getenv("SBHOST_PTY_DEBUG"))
+                if (SBHEnvCompat("KAGURA_PTY_DEBUG"))
                     EBLOG(@"pty out (1-byte split): \\r then \\n");
                 pthread_mutex_unlock(&g_ptyTranslateLock);
                 return 1;
@@ -1208,7 +1222,7 @@ static ssize_t ebPtyMasterRead(int fd, void *buf, size_t nbyte,
         out[k++] = c;
         atomic_store_explicit(&g_ptyPrevCR, c == '\r', memory_order_relaxed);
     }
-    if (o_getenv && o_getenv("SBHOST_PTY_DEBUG")) {
+    if (SBHEnvCompat("KAGURA_PTY_DEBUG")) {
         static _Atomic int dbgOut;
         int d = atomic_fetch_add_explicit(&dbgOut, 1, memory_order_relaxed);
         if (d < 80) EBLOG(@"pty out[%d] n=%zu: %@", d, k,
@@ -1839,7 +1853,7 @@ static void onceInit(void) {
     // parent before our shim has a chance to see it; the earlier SBHExecBridgeStart only
     // rebinds images loaded up to that point. (Called after invokeAppMain / guest bundle
     // dlopen completes.)
-    if (getenv("SBHOST_SPAWN_PROBE")) {
+    if (KGRGetenv("KAGURA_SPAWN_PROBE")) {
         typedef int (*SP_t)(pid_t *, const char *, const posix_spawn_file_actions_t *,
                             const posix_spawnattr_t *, char *const[], char *const[]);
         extern void *SBHSym(const char *name);
@@ -2058,7 +2072,7 @@ void SBHExecBridgeInstallCrashHandlers(void) {
     // Heartbeat: if the app vanishes with no signal and no atexit, the last beat tells us
     // whether it was a memory kill (rss climbing), a CPU/hang kill (many beats), or an
     // external SIGKILL right after a specific action.
-    if (getenv("SBHOST_HEARTBEAT")) {
+    if (KGRGetenv("KAGURA_HEARTBEAT")) {
         static int started = 0;
         if (!started) {
             started = 1;
@@ -3025,8 +3039,8 @@ static void SBHExecBridgeLoadBundledTools(void) {
     void *dash = dlsym(h, "dash_entry");
     void *minishFn = dlsym(h, "minish_main");
     // /bin/sh defaults to the in-process mini interpreter (fork-free multi-command scripts);
-    // SBHOST_MINISH=0 falls back to dash (single-command scripts still work via its exec opt).
-    void *shEntry = (minishFn && getenv("SBHOST_MINISH") == NULL) ? minishFn : (sh ?: (void *)minishFn);
+    // KAGURA_MINISH=0 falls back to dash (single-command scripts still work via its exec opt).
+    void *shEntry = (minishFn && KGRGetenv("KAGURA_MINISH") == NULL) ? minishFn : (sh ?: (void *)minishFn);
     if (shEntry) {
         SBHExecBridgeRegister("/bin/sh", shEntry);
         SBHExecBridgeRegister("/var/jb/bin/sh", shEntry);

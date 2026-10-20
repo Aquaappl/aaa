@@ -1,4 +1,5 @@
 #import "FoundationPrivate.h"
+#import "KGRuntime.h"
 #import "LCMachOUtils.h"
 #import "LCSharedUtils.h"
 #import "UIKitPrivate.h"
@@ -263,12 +264,12 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
     if([[lcUserDefaults objectForKey:@"LCWaitForDebugger"] boolValue]) {
         sleep(100);
     }
-    if (!getenv("SBHOST_SKIP_CERT_CHECK") && !LCSharedUtils.certificatePassword && !isSideStore) {
+    if (!KGRGetenv("KAGURA_SKIP_CERT_CHECK") && !LCSharedUtils.certificatePassword && !isSideStore) {
         // JIT premise: probe JIT first (CS_DEBUGGED is set when a debugger ATTACHES —
-        // e.g. lldb over the network). SBHOST_JIT_WAIT=1 extends the wait to 60s so a
+        // e.g. lldb over the network). KAGURA_JIT_WAIT=1 extends the wait to 60s so a
         // manual attach can land; then proceed with JIT.
         BOOL jit = NO;
-        int waitRounds = getenv("SBHOST_JIT_WAIT") ? 600 : 10;   /* 100ms each */
+        int waitRounds = KGRGetenv("KAGURA_JIT_WAIT") ? 600 : 10;   /* 100ms each */
         for (int i = 0; i < waitRounds && !(jit = checkJITEnabled()); i++) {
             usleep(1000*100);
         }
@@ -917,14 +918,14 @@ int callAppMain(int argc, char *argv[], char *envp[]) {
 // --- SBHost integration -----------------------------------------------------
 // Run a guest app (e.g. Sileo) from $HOME/Documents/Applications/<name>. The guest must already be
 // signed by the host's certificate (iOS 26+ cannot use the dyld bypass).
-// Progress goes to stderr and $TMPDIR/sbhost.log via SBHGuestLogf (defined in SBGuestDyldHooks.m).
+// Progress goes to stderr and $TMPDIR/kagura.log via SBHGuestLogf (defined in SBGuestDyldHooks.m).
 #define SBHG_LOG(...) SBHGuestLogf(__VA_ARGS__)
 
 // Diagnostic: once the guest's run loop is going, report what is actually on screen (scenes,
 // windows, key window's root view controller). This is how we verify the guest UI came up.
-// With SBHOST_GUEST_SCREENSHOT=1 it also writes a PNG of the key window to $TMPDIR.
+// With KAGURA_GUEST_SCREENSHOT=1 it also writes a PNG of the key window to $TMPDIR.
 static void SBHScheduleGuestUIProbe(void) {
-    BOOL takeScreenshot = getenv("SBHOST_GUEST_SCREENSHOT") != NULL;
+    BOOL takeScreenshot = KGRGetenv("KAGURA_GUEST_SCREENSHOT") != NULL;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         @try {
             Class UIApplicationClass = NSClassFromString(@"UIApplication");
@@ -976,7 +977,7 @@ int SBHRunGuestApp(const char *appName, const char *containerUUID, int argc, cha
 int SBHRunGuestAppUI(const char *appName, const char *containerUUID, int argc, char *argv[]) {
     // The in-process path is entered from the running host (icon tap), where no certificate
     // password/JIT set-up exists; the guest is already signed by this app's certificate.
-    setenv("SBHOST_SKIP_CERT_CHECK", "1", 0);
+    setenv("KAGURA_SKIP_CERT_CHECK", "1", 0);
     return SBHRunGuestAppInternal(appName, containerUUID, argc, argv, true);
 }
 

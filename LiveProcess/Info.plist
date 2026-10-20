@@ -24,10 +24,10 @@
 	<array>
 		<dict>
 			<key>CFBundleURLName</key>
-			<string>com.test.sbhost.extensionurlscheme</string>
+			<string>jp.amania.kagura.liveprocess</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
-				<string>liveprocess</string>
+				<string>kagura-liveprocess</string>
 			</array>
 		</dict>
 	</array>

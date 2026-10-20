@@ -8,6 +8,7 @@
 //  _UISceneHostingController API.
 //
 #import "GuestHost.h"
+#import "KGRuntime.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <os/log.h>
@@ -139,7 +140,7 @@ static void SBHHostLogf(NSString *format, ...) {
 
 // Set once the hosted scene is on screen; the watchdog below only dumps threads when it is not.
 static BOOL g_guestScenePresented = NO;
-// Implemented in main.m: PC + frame-pointer walk of every thread, written to stderr/sbhost.log.
+// Implemented in main.m: PC + frame-pointer walk of every thread, written to stderr/kagura.log.
 extern void dump_threads_pc(void);
 
 @implementation SBHGuestHost
@@ -176,7 +177,7 @@ extern void dump_threads_pc(void);
     self.launching = YES;
 
     NSError *error = nil;
-    NSExtension *extension = [NSClassFromString(@"NSExtension") extensionWithIdentifier:@"com.test.sbhost.LiveProcess" error:&error];
+    NSExtension *extension = [NSClassFromString(@"NSExtension") extensionWithIdentifier:@"jp.amania.kagura.LiveProcess" error:&error];
     if (!extension) {
         self.launching = NO;
         if (errorMessage) *errorMessage = error.localizedDescription ?: @"Extension not found";
@@ -252,7 +253,7 @@ extern void dump_threads_pc(void);
         [self setUpAppPresenterOffMain];
     });
     // Watchdog: if the scene never makes it on screen, dump every thread once so the hang site is
-    // visible in sbhost.log (the hosting call blocks inside BoardServices/FrontBoard).
+    // visible in kagura.log (the hosting call blocks inside BoardServices/FrontBoard).
     static int s_armed = 0;
     if (s_armed < 2) {
         s_armed++;
@@ -277,9 +278,9 @@ extern void dump_threads_pc(void);
     }
 
     RBSProcessIdentity *identity = nil;
-    if (getenv("SBHOST_IDENTITY_BY_BUNDLE")) {
+    if (KGRGetenv("KAGURA_IDENTITY_BY_BUNDLE")) {
         // Avoids the synchronous RBS lookups below, which hang inside the SpringBoard-replica host.
-        identity = [NSClassFromString(@"RBSProcessIdentity") identityForEmbeddedApplicationIdentifier:@"com.test.sbhost.LiveProcess"];
+        identity = [NSClassFromString(@"RBSProcessIdentity") identityForEmbeddedApplicationIdentifier:@"jp.amania.kagura.LiveProcess"];
         SBHHostLogf(@"identity by bundle id: %@", identity);
     } else {
         RBSProcessPredicate *predicate = [NSClassFromString(@"RBSProcessPredicate") predicateMatchingIdentifier:@(self.guestPid)];
@@ -294,7 +295,7 @@ extern void dump_threads_pc(void);
         SBHHostLogf(@"calling auditToken");
         audit_token_t token = [processHandle auditToken];
         SBHHostLogf(@"got auditToken; registering with FBProcessManager");
-        if (getenv("SBHOST_SKIP_RBS_REGISTER")) {
+        if (KGRGetenv("KAGURA_SKIP_RBS_REGISTER")) {
             SBHHostLogf(@"skipped audit token registration");
         } else {
             [manager registerProcessForAuditToken:token];
@@ -306,7 +307,7 @@ extern void dump_threads_pc(void);
     UIApplicationSceneSpecification *specification = [NSClassFromString(@"UIApplicationSceneSpecification") specification];
     SBHHostLogf(@"got scene specification");
     _UISceneHostingController *hostingController = nil;
-    if (getenv("SBHOST_LEGACY_HOSTING")) {
+    if (KGRGetenv("KAGURA_LEGACY_HOSTING")) {
         SBHHostLogf(@"legacy init: entering");
         hostingController = [[NSClassFromString(@"_UISceneHostingController") alloc] initWithProcessIdentity:identity sceneSpecification:specification];
         SBHHostLogf(@"created hosting controller (legacy init)");

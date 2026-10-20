@@ -11,7 +11,7 @@
 		<key>com.apple.frontboard</key>
 		<dict>
 			<key>MachName</key>
-			<string>com.test.sbhost.frontboard</string>
+			<string>jp.amania.kagura.frontboard</string>
 			<key>Services</key>
 			<dict>
 				<key>com.apple.AssistantIsland</key>
@@ -150,13 +150,13 @@
 	<key>BuildMachineOSBuild</key>
 	<string>26B5086k</string>
 	<key>CFBundleDisplayName</key>
-	<string>SBHost</string>
+	<string>KAGURA</string>
 	<key>CFBundleExecutable</key>
-	<string>SBHost</string>
+	<string>KAGURA</string>
 	<key>CFBundleIdentifier</key>
-	<string>com.test.sbhost</string>
+	<string>jp.amania.kagura</string>
 	<key>CFBundleName</key>
-	<string>SBHost</string>
+	<string>KAGURA</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -219,6 +219,8 @@
 			</array>
 		</dict>
 	</dict>
+	<key>UIDesignRequiresCompatibility</key>
+	<true/>
 	<key>UIDeviceFamily</key>
 	<array>
 		<integer>1</integer>

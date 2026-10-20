@@ -1,7 +1,7 @@
-recovery/
+DerivedData/
 build/
-*.xcuserstate
-xcuserdata/
-Resources/ProcursusBootstrap/
-Resources/LinuxBinaries/
-build*.log
+*.log
+*.ips
+Resources/P12/
+Config/Local.xcconfig
+.DS_Store

@@ -6,5 +6,5 @@
 void SBHAPTPayloadInstall(void);
 
 // Development probe: runs `apt-get --version` through the bridge and writes the captured output
-// to sbhost.log. Enabled with SBHOST_APT_PROBE=1.
+// to kagura.log. Enabled with KAGURA_APT_PROBE=1.
 void SBHAPTPayloadProbe(void);

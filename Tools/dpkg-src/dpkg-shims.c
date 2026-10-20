@@ -32,6 +32,13 @@ const char *sbh_dbg_map(const char *p);
 
 extern char **environ;
 
+// KAGURA_MINISH_DEBUG (legacy: SBHOST_MINISH_DEBUG) enables the shim trace log.
+static int kg_minish_debug(void) {
+    return getenv("KAGURA_MINISH_DEBUG") != NULL || kg_minish_debug() != NULL;
+}
+
+
+
 // The dpkg-family mains (dpkg, dpkg-deb, dpkg-query, dpkg-split) declare a
 // NON-static `cipaction`; the linker dedupes them into one global symbol in
 // this image. Guests reset and re-parse it on entry, so a guest's parse
@@ -77,13 +84,13 @@ void sbh_fa_chdir(void *vfa, void *ctx) {
 }
 
 pid_t sbh_dpkg_spawn(const char *path, char *const argv[], char *const envp[]) {
-    if (getenv("SBHOST_MINISH_DEBUG"))
+    if (kg_minish_debug())
         fprintf(stderr, "SBHDBG spawn %s\n", path ?: "(null)");
     posix_spawn_file_actions_t fa;
     SBHExecBridgeFaInit(&fa);
     pid_t pid = -1;
     int r = SBHExecBridgePosixSpawn(&pid, path, &fa, NULL, argv, envp);
-    if (getenv("SBHOST_MINISH_DEBUG"))
+    if (kg_minish_debug())
         fprintf(stderr, "SBHDBG spawnFA spawned r=%d pid=%d\n", r, pid);
     SBHExecBridgeFaDestroy(&fa);
     if (r == 0 && pid > 0) {
@@ -101,7 +108,7 @@ pid_t sbh_dpkg_spawn_fa(const char *path, char *const argv[], char *const envp[]
     // and can crash (e.g. unpack.c passes a 4-element cargs[]).
     int sbh_argc = 0;
     while (argv && argv[sbh_argc]) sbh_argc++;
-    if (getenv("SBHOST_MINISH_DEBUG"))
+    if (kg_minish_debug())
         fprintf(stderr, "SBHDBG spawnFA %s a1=%s a2=%s a3=%s a4=%s\n", path ?: "(null)",
                 argv && argv ? (sbh_argc > 1 ? argv[1] : "-") : "-",
                 sbh_argc > 2 ? argv[2] : "-",
@@ -112,7 +119,7 @@ pid_t sbh_dpkg_spawn_fa(const char *path, char *const argv[], char *const envp[]
     if (build) build(&fa, ctx);
     pid_t pid = -1;
     int r = SBHExecBridgePosixSpawn(&pid, path, &fa, NULL, argv, envp);
-    if (getenv("SBHOST_MINISH_DEBUG"))
+    if (kg_minish_debug())
         fprintf(stderr, "SBHDBG spawnFA spawned r=%d pid=%d\n", r, pid);
     SBHExecBridgeFaDestroy(&fa);
     if (r == 0 && pid > 0) {
@@ -167,7 +174,7 @@ const char *sbh_dpkg_tmpfile(void) {
     char tmpdir[480];
     snprintf(tmpdir, sizeof(tmpdir), "%s/tmp.ci", adm);
     int r2 = mkdir(tmpdir, 0755);                         // ignore errors
-    if (getenv("SBHOST_MINISH_DEBUG"))
+    if (kg_minish_debug())
         fprintf(stderr, "SBHDBG tmpfile=%s\n", buf);
     // strdup: callers (extracthalf) hold MULTIPLE tmpfile paths across calls
     // (member + decompressed stream); a shared static buffer aliased them, so
@@ -245,7 +252,7 @@ static const char *sh_map(const char *p, char *b, size_t n, int wr) {
 
 static int sh_dbg_tag(const char *tag, const char *p, const char *m,
                       const char *q, void *res) {
-    if (!res && getenv("SBHOST_MINISH_DEBUG"))
+    if (!res && kg_minish_debug())
         fprintf(stderr, "SBHDBG shfail %s %s (%s) -> %s errno=%d (%s)\n",
                 tag, p ?: "(null)", m ?: "-", q ?: "-", errno, strerror(errno));
     return 0;
@@ -328,7 +335,7 @@ int mkdir(const char *p, mode_t m) {
     const char *q = sh_map(p, b, sizeof(b), 1);
     errno = 0;
     int res = r(q, m);
-    if (res && (errno != EEXIST || getenv("SBHOST_MINISH_DEBUG")))
+    if (res && (errno != EEXIST || kg_minish_debug()))
         fprintf(stderr, "SBHDBG shfail mkdir %s -> %s errno=%d (%s)\n", p, q, errno, strerror(errno));
     return res;
 }
@@ -386,7 +393,7 @@ int chown(const char *p, uid_t u, gid_t g) {
 // (chown redefinition collides with an existing shim definition below.)
 __attribute__((visibility("default")))
 int fchown(int fd, uid_t u, gid_t g) {
-    if (getenv("SBHOST_MINISH_DEBUG"))
+    if (kg_minish_debug())
         fprintf(stderr, "SBHDBG fchown invoked fd=%d uid=%d\n", fd, (int)u);
     return 0;
 }

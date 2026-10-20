@@ -14,6 +14,7 @@
 //    * No SideStore/XPC server support.
 //
 #import <dlfcn.h>
+#import "KGRuntime.h"
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <mach-o/dyld.h>
@@ -105,7 +106,7 @@ static BOOL h_wantsApplicationBehaviorAsExtension(id self, SEL _cmd) {
     return YES;
 }
 static void h_window_makeKeyAndVisible(UIWindow *self, SEL _cmd) {
-    if (getenv("SBHOST_GUEST_PROBE")) {
+    if (KGRGetenv("KAGURA_GUEST_PROBE")) {
         SBHGuestLogf("probe: makeKeyAndVisible win=%s scene=%s root=%s",
                      NSStringFromClass([self class]).UTF8String,
                      self.windowScene ? NSStringFromClass([self.windowScene class]).UTF8String : "nil",
@@ -115,7 +116,7 @@ static void h_window_makeKeyAndVisible(UIWindow *self, SEL _cmd) {
 }
 static void SBHInstallWindowProbe(void) {
     Class windowClass = NSClassFromString(@"UIWindow");
-    if (windowClass && getenv("SBHOST_GUEST_PROBE")) {
+    if (windowClass && KGRGetenv("KAGURA_GUEST_PROBE")) {
         Method makeKey = class_getInstanceMethod(windowClass, @selector(makeKeyAndVisible));
         if (makeKey) {
             o_window_makeKeyAndVisible = method_getImplementation(makeKey);
@@ -169,7 +170,7 @@ int LiveProcessMain(int argc, char *argv[]) {
     const char *overrideHomePath = [appInfo[@"lcHomePath"] fileSystemRepresentation];
     setenv("LC_HOME_PATH", overrideHomePath ?: (getenv("HOME") ?: "/tmp"), 1);
     // iOS 26+ cannot use the dyld lib-validation bypass; the guest runs without a JIT certificate.
-    setenv("SBHOST_SKIP_CERT_CHECK", "1", 1);
+    setenv("KAGURA_SKIP_CERT_CHECK", "1", 1);
 
     // Pass selected app info to user defaults (LiveContainerMain reads these).
     NSUserDefaults *lcUserDefaults = NSUserDefaults.standardUserDefaults;
@@ -208,7 +209,7 @@ int LiveProcessMain(int argc, char *argv[]) {
     // Diagnostic: the guest app's bundle swap happens inside LiveContainerMain -> invokeAppMain.
     // Poll quickly from a background thread to catch whether the swap / main-storyboard load took
     // effect in this process before the guest's own window check runs.
-    if (getenv("SBHOST_GUEST_PROBE")) {
+    if (KGRGetenv("KAGURA_GUEST_PROBE")) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             for (int i = 0; i < 150; i++) {
                 usleep(1 * 1000);
