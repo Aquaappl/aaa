@@ -119,6 +119,8 @@ static unsigned long KGKeyboardWillShowCount(void);
 static unsigned long KGKeyboardDidShowCount(void);
 static UIView *KGFindFirstTextInput(UIView *view, NSUInteger depth);
 static void KGInstallGuestTransitionHooks(void);
+static BOOL KGShouldSuppressGuestTransitions(NSBundle *appBundle);
+static BOOL g_suppressGuestTransitions;
 static void KGStartMainQueueWatch(void);
 static void KGScheduleGuestUIProbe(void);
 static void KGLogKeyboardState(const char *tag, UIView *field);
@@ -1099,6 +1101,10 @@ int KGGuestUIDriverStart(NSBundle *appBundle, NSString *appName) {
     @autoreleasepool {
         g_guestExecutablePath = appBundle.executablePath;
         if (!KGRGetenv("KAGURA_UI_BASELINE")) {
+            g_suppressGuestTransitions = KGShouldSuppressGuestTransitions(appBundle);
+            GUI_LOG("driver: guest transitions %s (bundle=%s)",
+                    g_suppressGuestTransitions ? "without animations" : "animated",
+                    appBundle.bundleIdentifier.UTF8String ?: "-");
             KGInstallGuestSceneActivationHook();
             KGInstallGuestTransitionHooks();
         }
@@ -1668,10 +1674,18 @@ static void KGInstallGuestSceneActivationHook(void) {
     });
 }
 
-// Guest presentation/dismissal and navigation transitions can ask UIKit to synchronize
-// with FrontBoard. The manually hosted NewTerm scene has no independent FrontBoard session;
-// animated transitions through that path can wedge the host's main thread. Preserve each
-// transition, but execute it without animation while it belongs to the guest window.
+// A guest that declares multiple scenes (NewTerm) can ask UIKit to synchronize a transition with
+// FrontBoard. The manually hosted scene has no independent FrontBoard session, and animated
+// transitions through that path can wedge the host's main thread. Ordinary single-window guests
+// (Sileo) never take that path, so they keep their animations — suppressing them there only made
+// the whole interface feel dead.
+static BOOL KGShouldSuppressGuestTransitions(NSBundle *appBundle) {
+    if (KGRGetenv("KAGURA_SUPPRESS_GUEST_ANIMATIONS")) return YES;
+    if (KGRGetenv("KAGURA_GUEST_ANIMATIONS")) return NO;
+    NSDictionary *manifest = appBundle.infoDictionary[@"UIApplicationSceneManifest"];
+    return [manifest[@"UIApplicationSupportsMultipleScenes"] boolValue];
+}
+
 static IMP o_guestPresentViewController;
 static IMP o_guestDismissViewController;
 static IMP o_guestNavPush;
@@ -1696,7 +1710,8 @@ static BOOL KGControllerBelongsToGuest(UIViewController *vc) {
 static void h_guestPresentViewController(UIViewController *self, SEL _cmd,
                                          UIViewController *viewController, BOOL animated,
                                          void (^completion)(void)) {
-    if (KGControllerBelongsToGuest(self) || KGControllerBelongsToGuest(viewController)) {
+    if (g_suppressGuestTransitions &&
+        (KGControllerBelongsToGuest(self) || KGControllerBelongsToGuest(viewController))) {
         if ([viewController isKindOfClass:UIAlertController.class]) {
             UIAlertController *alert = (UIAlertController *)viewController;
             GUI_LOG("guest alert present title=%s message=%s (animation suppressed)",
@@ -1713,7 +1728,7 @@ static void h_guestPresentViewController(UIViewController *self, SEL _cmd,
 
 static void h_guestDismissViewController(UIViewController *self, SEL _cmd, BOOL animated,
                                          void (^completion)(void)) {
-    if (KGControllerBelongsToGuest(self)) {
+    if (g_suppressGuestTransitions && KGControllerBelongsToGuest(self)) {
         if (animated) GUI_LOG("guest modal dismissal animation suppressed (%s)",
                               NSStringFromClass(self.class).UTF8String);
         animated = NO;
@@ -1723,7 +1738,8 @@ static void h_guestDismissViewController(UIViewController *self, SEL _cmd, BOOL 
 
 static void h_guestNavPush(UINavigationController *self, SEL _cmd,
                            UIViewController *viewController, BOOL animated) {
-    if (KGControllerBelongsToGuest(self) || KGControllerBelongsToGuest(viewController)) {
+    if (g_suppressGuestTransitions &&
+        (KGControllerBelongsToGuest(self) || KGControllerBelongsToGuest(viewController))) {
         if (animated) GUI_LOG("guest navigation push animation suppressed (%s)",
                               NSStringFromClass(viewController.class).UTF8String);
         animated = NO;
@@ -1732,7 +1748,7 @@ static void h_guestNavPush(UINavigationController *self, SEL _cmd,
 }
 
 static UIViewController *h_guestNavPop(UINavigationController *self, SEL _cmd, BOOL animated) {
-    if (KGControllerBelongsToGuest(self)) {
+    if (g_suppressGuestTransitions && KGControllerBelongsToGuest(self)) {
         if (animated) GUI_LOG("guest navigation pop animation suppressed");
         animated = NO;
     }
@@ -1741,7 +1757,7 @@ static UIViewController *h_guestNavPop(UINavigationController *self, SEL _cmd, B
 
 static void h_guestNavSetViewControllers(UINavigationController *self, SEL _cmd,
                                         NSArray<UIViewController *> *viewControllers, BOOL animated) {
-    if (KGControllerBelongsToGuest(self)) {
+    if (g_suppressGuestTransitions && KGControllerBelongsToGuest(self)) {
         if (animated) GUI_LOG("guest navigation stack animation suppressed (%lu controllers)",
                               (unsigned long)viewControllers.count);
         animated = NO;

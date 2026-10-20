@@ -86,6 +86,8 @@ still accepted as a fallback so existing scripts keep working. Useful ones:
 | `KAGURA_UI_PROBE=popupdump` | dump the guest view hierarchy after launch |
 | `KAGURA_APT_PROBE="-y -f install"` | drive an apt operation in process |
 | `KAGURA_EBLOG=<path>` | mirror exec-bridge diagnostics to a file |
+| `KAGURA_SUPPRESS_GUEST_ANIMATIONS=1` | run guest transitions without animation (automatic for guests that declare multiple scenes) |
+| `KAGURA_GUEST_ANIMATIONS=1` | keep guest animations even for a multi-scene guest |
 
 ## Packaging an IPA
 
