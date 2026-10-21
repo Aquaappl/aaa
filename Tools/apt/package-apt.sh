@@ -15,13 +15,13 @@ IDENTITY=${IDENTITY:-"Apple Development"}
 rm -rf "$OUT"
 mkdir -p "$OUT"
 
-for b in apt-get apt apt-config; do
+for b in apt-get apt apt-config gpgv; do
     cp "$BOOT/usr/bin/$b" "$OUT/$b"
 done
 
 # Pull in every @rpath dependency, transitively. Everything lands in one flat directory so a
 # single "@loader_path" rpath per image resolves the whole set.
-queue=("$OUT/apt-get" "$OUT/apt" "$OUT/apt-config")
+queue=("$OUT/apt-get" "$OUT/apt" "$OUT/apt-config" "$OUT/gpgv")
 seen=""
 while [ ${#queue[@]} -gt 0 ]; do
     f="${queue[0]}"
@@ -141,8 +141,37 @@ def patch(path, want_dylib):
 for name in sorted(os.listdir(out)):
     if name.endswith('.dylib'):
         patch(os.path.join(out, name), False)
-for name in ('apt-get', 'apt', 'apt-config'):
+for name in ('apt-get', 'apt', 'apt-config', 'gpgv'):
     patch(os.path.join(out, name), True)
+PY
+
+# gpgv keeps process-global initialization state and cannot run twice in one
+# image. Provide a few uniquely-named copies so each invocation can dlopen a
+# fresh image, mirroring the KGToolsEpoch slots used for dpkg.
+python3 - "$OUT" <<'PY'
+import struct, sys
+out = sys.argv[1]
+source = out + '/gpgv'
+data = bytearray(open(source, 'rb').read())
+magic, cpu, sub, ft, ncmds, sizeofcmds = struct.unpack_from('<IIIIII', data, 0)
+assert magic == 0xfeedfacf and ft == 6
+for i in range(1, 17):
+    name = ('gpgv%d' % i).encode()
+    copy = bytearray(data)
+    off = 32
+    found = False
+    for _ in range(ncmds):
+        cmd, size = struct.unpack_from('<II', copy, off)
+        if cmd == 0xd:  # LC_ID_DYLIB
+            so = struct.unpack_from('<I', copy, off + 8)[0]
+            assert len(name) + 1 <= size - so
+            copy[off + so:off + size] = b'\0' * (size - so)
+            copy[off + so:off + so + len(name) + 1] = name + b'\0'
+            found = True
+            break
+        off += size
+    assert found, 'LC_ID_DYLIB missing'
+    open(out + '/gpgv%d' % i, 'wb').write(copy)
 PY
 
 # rename the payload's private codec copies so their install names match the rewritten deps
@@ -151,12 +180,12 @@ for pair in libzstd.1.dylib:zstdsbh.1.dylib liblzma.5.dylib:lzmasbh.5.dylib; do
     [ -e "$OUT/$src" ] && mv "$OUT/$src" "$OUT/$dst"
 done
 
-for f in "$OUT"/*.dylib "$OUT"/apt-get "$OUT"/apt "$OUT"/apt-config; do
+for f in "$OUT"/*.dylib "$OUT"/apt-get "$OUT"/apt "$OUT"/apt-config "$OUT"/gpgv*; do
     codesign -f -s "$IDENTITY" "$f" >/dev/null 2>&1
 done
 
 echo "--- verify ---"
-for f in apt-get apt apt-config; do
+for f in apt-get apt apt-config gpgv; do
     otool -h "$OUT/$f" | tail -1
     otool -l "$OUT/$f" | grep -A2 LC_ID_DYLIB | grep name
 done

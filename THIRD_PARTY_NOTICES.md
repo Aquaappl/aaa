@@ -31,6 +31,9 @@ Source: https://github.com/google/fonts/tree/main/ofl/montserratalternates
 | liblzma / xz (`liblzma`, `liblzmasbh`) | 0BSD | https://tukaani.org/xz/ |
 | libiosexec | BSD-2-Clause | https://github.com/ProcursusTeam/libiosexec |
 | busybox (`Resources/LinuxBinaries`) | GPL-2.0 | https://busybox.net/ |
+| gpgv (`Resources/APTPayload`) | GPL-3.0-or-later | https://gnupg.org/ |
+| libassuan (`Resources/APTPayload`) | LGPL-2.1-or-later | https://gnupg.org/related_software/libassuan/ |
+| libnpth (`Resources/APTPayload`) | LGPL-2.1-or-later | https://gnupg.org/related_software/npth/ |
 
 ## Procursus rootless bootstrap
 

@@ -79,7 +79,9 @@ count. VoiceOver opens Bootloader directly so the entry is not time-limited.
 `Continue` starts the home screen; `Recovery` provides log export. `Firmware`
 imports a manifest-based ZIP and `Signing` imports a p12 identity into Keychain.
 Missing firmware or a missing/expired identity opens Bootloader automatically.
-Settings is not connected yet. See [Firmware format](docs/firmware.md).
+Firmware 1.3+ includes the in-process gpgv payload and platform package setup
+(`firmware`, Sileo, substrate compatibility). Settings is not connected yet.
+See [Firmware format](docs/firmware.md).
 
 1. Launch KAGURA. The home screen shows a Sileo icon backed by the guest payload.
 2. Tap it. Sileo starts inside the host process; packages install into the

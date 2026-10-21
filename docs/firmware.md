@@ -118,6 +118,42 @@ files and host recovery logs are not removed. No firmware
 is bundled in either Debug or Release. A new import is required before startup;
 leftover staged guests cannot be launched without a selected firmware release.
 
+## Repository metadata verification
+
+Sileo verifies `Release.gpg` itself through `sh /var/jb/usr/bin/apt-key verify`.
+KAGURA now handles that exact interface on the host side: the `sh` spawn is routed
+to `kagura-gpgv-verify`, which loads the repository keyrings from
+`etc/apt/trusted.gpg` and `etc/apt/trusted.gpg.d/*.gpg`, then runs the real
+bootstrap `gpgv` in-process and forwards the `[GNUPG:]` status stream to the
+caller. apt's own gpgv method is no longer reported as successful without
+verification.
+
+`gpgv` keeps process-global initialization state and cannot be entered twice in
+one image. The apt payload therefore ships `gpgv1` … `gpgv16` copies with unique
+install names; each verification loads the next copy. This preserves whole-repo
+verification across multiple repositories and refreshes. The verifier returns
+gpgv's real exit status and does not fabricate `GOODSIG`/`VALIDSIG`.
+
+## Platform package records
+
+Setup adds three records to the candidate dpkg status:
+
+- `firmware` — the actual running iOS version (`27.0.1` on the test device).
+  Sileo intentionally hides this virtual platform package from its installed
+  list, but apt/dpkg dependency resolution can use it.
+- `org.coolstar.sileo` — the payload version physically staged by KAGURA, so
+  `essential` and packages depending on Sileo resolve.
+- `mobilesubstrate` — a compatibility package exposing KAGURA's in-process
+  `MSHookFunction`/`MSHookMessageEx`. It satisfies dependency metadata; tweak
+  execution is limited to what KAGURA's in-process SpringBoard can load.
+
+`libkrw0`, `libkrw0-plugin`, `libdimentio0` and `shshd` require kernel R/W or a
+real jailbreak and are unregistered from the candidate environment (their files
+are removed). `snaputil` remains installable because its `firmware` dependency is
+now real; it may still fail at runtime if the operation needs privileges KAGURA
+does not have. Missing package dependencies are no longer silently "satisfied" by
+fake providers.
+
 ## Signing
 
 Bootloader → Signing → Import p12. Empty passwords are supported. The previous

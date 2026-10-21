@@ -550,7 +550,30 @@ static void *runnerMain(void *arg) {
 // ------------------------------------------------------------------------------------------
 
 static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_actions_t *fa,
+                       const posix_spawnattr_t *attr, char *const argv[], char *const envp[]);
+
+// Sileo verifies repository metadata with `sh apt-key verify ...`. Running that
+// through minish loses the status-fd stream; route this exact, stable interface
+// straight to the in-process verifier while preserving the caller's file actions
+// (the stdout pipe Sileo reads). Other shell invocations keep the normal path.
+static BOOL bridgeIsAptKeyVerify(const char *path, char *const argv[]) {
+    if (!path || !argv || !argv[0] || !argv[1] || !argv[2]) return NO;
+    if (strcmp(path, "/bin/sh") && strcmp(path, "/usr/bin/sh") && strcmp(path, "/var/jb/bin/sh")) return NO;
+    if (!strstr(argv[1], "apt-key") || strcmp(argv[2], "verify")) return NO;
+    return YES;
+}
+
+static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_actions_t *fa,
                        const posix_spawnattr_t *attr, char *const argv[], char *const envp[]) {
+    if (bridgeIsAptKeyVerify(path, argv)) {
+        char *rewritten[32];
+        int count = 0;
+        rewritten[count++] = (char *)"kagura-gpgv-verify";
+        for (int i = 3; argv[i] && count < 31; i++) rewritten[count++] = argv[i];
+        rewritten[count] = NULL;
+        EBLOG(@"apt-key verify routed to in-process verifier (%d args)", count - 1);
+        return bridgeSpawn(pid, "/var/jb/usr/bin/kagura-gpgv-verify", fa, attr, rewritten, envp);
+    }
     NSString *key = [NSString stringWithUTF8String:path ?: "(null)"];
     // Isolated paths (dpkg family) take precedence: each spawn must get a fresh
     // dlopen'd copy, otherwise shared globals (fsys hash, pkg hash) leak across
@@ -697,6 +720,10 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
 
     // Non-isolated registered guest: direct main pointer from the registry.
     p = (EBProc *)calloc(1, sizeof(EBProc));
+    // No file actions means the guest inherits the caller's stdio. calloc leaves
+    // these zero, which would redirect stdout/stderr to stdin for direct tools
+    // such as gpgv and make their protocol output disappear.
+    p->stdioFd[0] = 0; p->stdioFd[1] = 1; p->stdioFd[2] = 2;
     BOOL isPTYLogin = (atomic_load_explicit(&g_fakePtyMaster, memory_order_relaxed) >= 0 &&
                        [key isEqualToString:@"/var/jb/usr/bin/login"]);
     p->vpid = isPTYLogin ? getpid() : g_nextPid++;

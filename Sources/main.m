@@ -5502,6 +5502,18 @@ static void sbh_install_icon_tap_hook(void) {
     if (self.homeStarted) return;
     self.homeStarted = YES;
     CLOG("[bootloader] continuing normal startup");
+    const char *importPath = KGRGetenv("KAGURA_IMPORT_FIRMWARE");
+    if (importPath && importPath[0]) {
+        NSString *importFile = @(importPath);
+        if (![importFile isAbsolutePath]) importFile = [NSHomeDirectory() stringByAppendingPathComponent:importFile];
+        NSError *importError = nil;
+        BOOL importOK = [KGEnvironmentStore importFirmware:[NSURL fileURLWithPath:importFile] error:&importError];
+        CLOG("[firmware] boot-time import ok=%d error=%s", importOK, importError.localizedDescription.UTF8String ?: "-");
+    } else if (KGRGetenv("KAGURA_SETUP")) {
+        NSError *setupError = nil;
+        BOOL setupOK = [KGEnvironmentStore runSetup:&setupError];
+        CLOG("[setup] boot-time run ok=%d error=%s", setupOK, setupError.localizedDescription.UTF8String ?: "-");
+    }
     // Setup has already prepared the runtime. Re-mirroring the raw bootstrap here
     // would turn Library/dpkg back into a second, stale copy of the database.
     NSError *repositoryError = nil;

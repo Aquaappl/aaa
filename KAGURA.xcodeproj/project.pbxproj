@@ -45,6 +45,7 @@
 		52FDF3295F2F2138AECB9058 /* KGExecBridge.m in Sources */ = {isa = PBXBuildFile; fileRef = A1D41F1D3E4FB91DF2D3CD90 /* KGExecBridge.m */; };
 		56A83A0DBBECF4E7903ACE01 /* KGElfPackager.m in Sources */ = {isa = PBXBuildFile; fileRef = FF744D2AE37CF6C7825D30AA /* KGElfPackager.m */; };
 		579E28F18F3348057E39FA3A /* arith_yacc.c in Sources */ = {isa = PBXBuildFile; fileRef = A341C42284A35B1386A47AD1 /* arith_yacc.c */; };
+		57A68A5FFDAF719DF93F2B69 /* KGGpgvVerify.c in Sources */ = {isa = PBXBuildFile; fileRef = EC613180C65705DE17A50841 /* KGGpgvVerify.c */; };
 		5E0BBE8906EA2BAB91EADB20 /* error.h in Headers */ = {isa = PBXBuildFile; fileRef = 982C0345780479631B3DDD8F /* error.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		62E29EA3196603D4B1815E8C /* litehook.c in Sources */ = {isa = PBXBuildFile; fileRef = EF30F4FAAC87404713344F0D /* litehook.c */; };
 		655745D57BD4E837B0FD6754 /* KGProbeTool.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = 368F831D7FB3CE98C158B318 /* KGProbeTool.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
@@ -295,6 +296,7 @@
 		E3340D15CD73E37014F05BA6 /* dyld_cache_format.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = dyld_cache_format.h; sourceTree = "<group>"; };
 		E62E8A3ECD23FA27B710B48D /* var.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = var.h; sourceTree = "<group>"; };
 		E79793B6BFF0CAFED4DF6335 /* builtins.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = builtins.c; sourceTree = "<group>"; };
+		EC613180C65705DE17A50841 /* KGGpgvVerify.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = KGGpgvVerify.c; sourceTree = "<group>"; };
 		EE8D9A70F6553CEC3818D4DE /* KGLinuxRuntime.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGLinuxRuntime.m; sourceTree = "<group>"; };
 		EF30F4FAAC87404713344F0D /* litehook.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = litehook.c; sourceTree = "<group>"; };
 		F13998CBAC74825CDAF8D684 /* init.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = init.c; sourceTree = "<group>"; };
@@ -557,6 +559,7 @@
 				A1D41F1D3E4FB91DF2D3CD90 /* KGExecBridge.m */,
 				C21CEDD196D561840E6F954F /* KGFirmwareArchive.h */,
 				92E9244EED0A48B157FCAE53 /* KGFirmwareArchive.m */,
+				EC613180C65705DE17A50841 /* KGGpgvVerify.c */,
 				79D6B024B2A5E37851D8414B /* KGLinuxRuntime.h */,
 				EE8D9A70F6553CEC3818D4DE /* KGLinuxRuntime.m */,
 				0B3F032B2AF6C700267B67FC /* KGSetupRunner.h */,
@@ -902,6 +905,7 @@
 				15E2B45BE448993B89681132 /* KGEnvironmentStore.m in Sources */,
 				52FDF3295F2F2138AECB9058 /* KGExecBridge.m in Sources */,
 				0C6AA88DEDB0FA2A97C41B99 /* KGFirmwareArchive.m in Sources */,
+				57A68A5FFDAF719DF93F2B69 /* KGGpgvVerify.c in Sources */,
 				F415EDED86ED84E6B94A3F66 /* KGGuestDyldHooks.m in Sources */,
 				3757DA9D57FDF36A90263CDA /* KGLinuxRuntime.m in Sources */,
 				443E92A7C8773C9879785716 /* KGSetupRunner.m in Sources */,

@@ -303,6 +303,75 @@ static NSArray<NSDate *> *Validity(NSData *der) {
     }
     return YES;
 }
++ (NSString *)platformPackagesAtPrefix:(NSString *)prefix sileoPayload:(NSString *)sileoPayload error:(NSError **)error {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *statusPath = [prefix stringByAppendingPathComponent:@"var/lib/dpkg/status"];
+    NSData *raw = ReadRegularFile(statusPath, 16 * 1024 * 1024);
+    if (!raw.length) { StoreError(error, @"Cannot read dpkg status for platform packages."); return nil; }
+    NSMutableArray<NSString *> *stanzas = [NSMutableArray array];
+    for (NSString *block in [[[NSString alloc] initWithData:raw encoding:NSUTF8StringEncoding]
+                             componentsSeparatedByString:@"\n\n"]) {
+        NSString *stanza = [block stringByTrimmingCharactersInSet:NSCharacterSet.newlineCharacterSet];
+        if (!stanza.length) continue;
+        NSString *name = nil;
+        for (NSString *line in [stanza componentsSeparatedByString:@"\n"])
+            if ([line hasPrefix:@"Package: "]) { name = [line substringFromIndex:9]; break; }
+        // These require kernel R/W or a real jailbreak; keeping their records makes
+        // apt report an unsatisfiable libkrw0-plugin dependency forever.
+        if ([@[@"libkrw0", @"libkrw0-plugin", @"libdimentio0", @"shshd"] containsObject:name]) continue;
+        [stanzas addObject:stanza];
+    }
+    NSOperatingSystemVersion os = NSProcessInfo.processInfo.operatingSystemVersion;
+    NSString *iosVersion = [NSString stringWithFormat:@"%ld.%ld.%ld", (long)os.majorVersion, (long)os.minorVersion, (long)os.patchVersion];
+    NSDictionary *sileoInfo = sileoPayload ? [NSDictionary dictionaryWithContentsOfFile:
+        [sileoPayload stringByAppendingPathComponent:@"Info.plist"]] : nil;
+    NSString *sileoVersion = sileoInfo[@"CFBundleShortVersionString"] ?: @"2.5.1";
+    NSArray *managed = @[
+        @[@"firmware", iosVersion, @"Actual iOS version provided by the running host (not a jailbreak)"],
+        @[@"org.coolstar.sileo", sileoVersion, @"Sileo payload staged by KAGURA"],
+        @[@"mobilesubstrate", @"99.0-kagura", @"KAGURA in-process substrate compatibility (MSHookFunction/MSHookMessageEx)"],
+    ];
+    NSMutableDictionary *existing = [NSMutableDictionary dictionary];
+    for (NSUInteger i = 0; i < managed.count; i++) {
+        NSString *name = managed[i][0];
+        for (NSString *stanza in stanzas) {
+            if ([stanza hasPrefix:[NSString stringWithFormat:@"Package: %@\n", name]] ||
+                [stanza hasPrefix:[NSString stringWithFormat:@"Package: %@\r\n", name]]) {
+                existing[name] = @([stanzas indexOfObject:stanza]);
+                break;
+            }
+        }
+    }
+    for (NSArray *entry in managed) {
+        NSString *name = entry[0], *version = entry[1], *description = entry[2];
+        NSString *stanza = [NSString stringWithFormat:
+            @"Package: %@\nStatus: install ok installed\nPriority: optional\nSection: System\n"
+             "Architecture: iphoneos-arm64\nVersion: %@\nMaintainer: KAGURA\n"
+             "X-KAGURA-Managed: platform-v1\nDescription: %@", name, version, description];
+        NSNumber *index = existing[name];
+        if (index) stanzas[index.unsignedIntegerValue] = stanza;
+        else [stanzas addObject:stanza];
+    }
+    NSString *updated = [[stanzas componentsJoinedByString:@"\n\n"] stringByAppendingString:@"\n\n"];
+    if (![updated writeToFile:statusPath atomically:YES encoding:NSUTF8StringEncoding error:error]) return nil;
+    // The three removed packages were libraries; drop their unowned files too.
+    for (NSString *directory in @[@"usr/lib", @"usr/sbin", @"Library/dpkg/info", @"var/lib/dpkg/info"]) {
+        NSString *path = [prefix stringByAppendingPathComponent:directory];
+        for (NSString *name in [fm contentsOfDirectoryAtPath:path error:nil])
+            if ([name hasPrefix:@"libkrw"] || [name hasPrefix:@"libdimentio"] || [name hasPrefix:@"shshd"])
+                [fm removeItemAtPath:[path stringByAppendingPathComponent:name] error:nil];
+    }
+    NSString *info = [prefix stringByAppendingPathComponent:@"var/lib/dpkg/info"];
+    if (![fm createDirectoryAtPath:info withIntermediateDirectories:YES attributes:nil error:error]) return nil;
+    [@"/Applications/Sileo.app\n" writeToFile:[info stringByAppendingPathComponent:@"org.coolstar.sileo.list"]
+        atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [@"" writeToFile:[info stringByAppendingPathComponent:@"mobilesubstrate.list"]
+        atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [@"" writeToFile:[info stringByAppendingPathComponent:@"firmware.list"]
+        atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    return [NSString stringWithFormat:@"packages: firmware=%@ sileo=%@ substrate=compat; unregistered libkrw0/libdimentio0/shshd", iosVersion, sileoVersion];
+}
+
 + (BOOL)checkSetupPaths:(NSString *)prefix requireDirectories:(BOOL)require error:(NSError **)error {
     char *base = realpath(prefix.fileSystemRepresentation, NULL);
     if (!base) return StoreError(error, @"Runtime directory unavailable.");
@@ -353,6 +422,34 @@ static NSArray<NSDate *> *Validity(NSData *der) {
     if (ok) ok = [self checkSetupPaths:prefix requireDirectories:YES error:error];
     if (ok) ok = [KGDpkgDatabase unifyAtPrefix:prefix error:error];
     if (ok) AppendSetupLog(log, @"setup: Sileo Library/dpkg and apt var/lib/dpkg share one database");
+    if (ok) {
+        NSString *summary = [self platformPackagesAtPrefix:prefix
+            sileoPayload:[root stringByAppendingPathComponent:[NSString stringWithFormat:@"Firmware/%@/SileoPayload", release]]
+            error:error];
+        ok = summary != nil;
+        if (ok) AppendSetupLog(log, summary);
+    }
+    if (ok) {
+        // Sileo verifies Release.gpg itself through `sh apt-key verify`. The
+        // bootstrap script assumes a real gpg/gpgv child; this shim routes the
+        // same status-fd protocol to our in-process gpgv and repository keyrings.
+        // minish is intentionally small and does not implement `[`; keep the
+        // Sileo hot path unconditional. The verifier ignores the leading word
+        // "verify", and unsupported apt-key operations fail in gpgv.
+        // minish does not implement "$@" word splitting. Sileo's fixed verify
+        // invocation is: sh apt-key verify -q --status-fd 1 <sig> <data>.
+        NSString *aptKey = @"#!/bin/sh\n"
+            "/var/jb/usr/bin/kagura-gpgv-verify \"$2\" \"$3\" \"$4\" \"$5\" \"$6\"\n"
+            "exit $?\n";
+        NSString *aptKeyDirectory = [prefix stringByAppendingPathComponent:@"usr/bin"];
+        ok = [NSFileManager.defaultManager createDirectoryAtPath:aptKeyDirectory
+                                     withIntermediateDirectories:YES attributes:nil error:error];
+        NSString *aptKeyPath = [aptKeyDirectory stringByAppendingPathComponent:@"apt-key"];
+        if (ok) ok = [aptKey writeToFile:aptKeyPath atomically:YES encoding:NSUTF8StringEncoding error:error];
+        if (ok) ok = chmod(aptKeyPath.fileSystemRepresentation, 0755) == 0;
+        if (!ok) ok = StoreError(error, @"Could not install the apt-key verification shim.");
+        else AppendSetupLog(log, @"setup: apt-key verify uses in-process gpgv");
+    }
     if (ok) {
         NSData *status = ReadRegularFile([prefix stringByAppendingPathComponent:@"var/lib/dpkg/status"], 16 * 1024 * 1024);
         if (!status.length) ok = StoreError(error, @"Bootstrap is missing its dpkg status database; setup will not invent installed packages.");

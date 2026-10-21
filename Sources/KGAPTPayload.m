@@ -126,6 +126,9 @@ static void *KGAptLoadMain(const char *name) {
 static int (*g_aptGetMain)(int, char **, char **);
 static int (*g_aptMain)(int, char **, char **);
 static int (*g_aptConfigMain)(int, char **, char **);
+static int g_gpgvSlot = 0;
+extern int KGGpgvVerifyMain(int, char **, char **);
+extern int KGGpgvProbe(void);
 
 static int KGAptGetEntry(int argc, char **argv, char **envp) {
     if (!g_aptGetMain) g_aptGetMain = (int (*)(int, char **, char **))KGAptLoadMain("apt-get");
@@ -145,6 +148,32 @@ static int KGAptConfigEntry(int argc, char **argv, char **envp) {
         g_aptConfigMain = (int (*)(int, char **, char **))KGAptLoadMain("apt-config");
     if (!g_aptConfigMain) return 100;
     return g_aptConfigMain(argc, argv, envp);
+}
+
+// gpgv keeps process-global initialization state and aborts when its main is
+// entered twice. Rotate unique dylib images (gpgv1..gpgv6, built by package-apt.sh)
+// and serialize verification so each run starts with fresh globals.
+static int KGGpgvEntry(int argc, char **argv, char **envp) {
+    g_gpgvSlot = (g_gpgvSlot % 16) + 1;
+    NSString *path = [KGAptStageDir() stringByAppendingPathComponent:
+                      [NSString stringWithFormat:@"gpgv%d", g_gpgvSlot]];
+    void *handle = dlopen(path.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
+    int status = 111;
+    if (KGRGetenv("KAGURA_GPGV_DEBUG")) KGAPTPLog("[apt] gpgv slot=%d handle=%p path=%s\n", g_gpgvSlot, handle, path.UTF8String);
+    if (handle) {
+        void *entry = dlsym(handle, "main");
+        if (entry) {
+            KGAptRebindImages();
+            status = ((int (*)(int, char **, char **))entry)(argc, argv, envp);
+        } else {
+            KGAPTPLog("[apt] gpgv symbol missing in slot %d\n", g_gpgvSlot);
+        }
+        dlclose(handle);
+    } else {
+        KGAPTPLog("[apt] gpgv slot %d dlopen failed: %s\n", g_gpgvSlot, dlerror());
+    }
+    if (KGRGetenv("KAGURA_GPGV_DEBUG")) KGAPTPLog("[apt] gpgv slot=%d status=%d\n", g_gpgvSlot, status);
+    return status;
 }
 
 // apt reads the dpkg CPU/tuple tables through std::ifstream, and libc++'s open() lives in the
@@ -236,7 +265,18 @@ void KGAPTPayloadInstall(void) {
     };
     for (size_t i = 0; i < sizeof(ischrootPaths) / sizeof(ischrootPaths[0]); i++)
         KGExecBridgeRegister(ischrootPaths[i], (void *)KGAptIsChrootMain);
-    KGAPTPLog("[apt] registered in-process apt-get/apt/ischroot\n");
+    static const char *gpgvPaths[] = {
+        "/var/jb/usr/bin/gpgv", "/usr/bin/gpgv", "/bin/gpgv",
+    };
+    for (size_t i = 0; i < sizeof(gpgvPaths) / sizeof(gpgvPaths[0]); i++)
+        KGExecBridgeRegister(gpgvPaths[i], (void *)KGGpgvEntry);
+    static const char *verifyPaths[] = {
+        "/var/jb/usr/bin/kagura-gpgv-verify", "/usr/bin/kagura-gpgv-verify",
+    };
+    for (size_t i = 0; i < sizeof(verifyPaths) / sizeof(verifyPaths[0]); i++)
+        KGExecBridgeRegister(verifyPaths[i], (void *)KGGpgvVerifyMain);
+    KGAPTPLog("[apt] registered in-process apt-get/apt/ischroot/gpgv\n");
+    if (KGRGetenv("KAGURA_GPGV_PROBE")) KGGpgvProbe();
 }
 
 
