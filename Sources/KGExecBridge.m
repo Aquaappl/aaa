@@ -280,6 +280,7 @@ static NSMutableDictionary<NSString *, NSValue *> *g_registered;
 // tables, dash's state) are private per "process" - the in-process substitute for fork().
 static NSMutableDictionary<NSString *, NSString *> *g_isolated;
 static NSString *g_toolsPath;      // KGTools binary path (copy source)
+static void *g_bashMain;           // upstream bash main, from Resources/BashPayload
 static NSString *KGToolsFrameworkPath(void); // fwd: defined near LoadBundledTools
 
 // Bindfs root (extern from main.m); "/var/jb/..." maps here for real file access.
@@ -1037,6 +1038,17 @@ typedef struct {
     size_t stkLen;
     void *stkCopy;
     jmp_buf jmp;
+    // File descriptors the child redirected with dup2. The child shares the host fd
+    // table, so apply the dup2 for real (bash builtins use fd 1 directly) and restore
+    // the parent's descriptors when the child exits or execs.
+    struct { int fd; int saved; } savedFds[16];
+    int nSavedFds;
+    // Source descriptors the child duplicated into 0/1/2 (e.g. a command-substitution
+    // pipe). In a real fork the parent closes its own copy; in-process both branches
+    // share the fd, so close the source at child exit or the parent's pipe reader never
+    // sees EOF.
+    int sourceFds[16];
+    int nSourceFds;
 } EBChild;
 
 static int h_fa_open(posix_spawn_file_actions_t *a, int fd, const char *path, int oflag, mode_t mode);
@@ -1080,6 +1092,64 @@ static EBChild *ebChildSlot(void) {
         g_child = c;
     }
     return c;
+}
+
+// A forked child that exits without exec (bash subshells, command substitution,
+// pipeline builtins) still needs to be visible to the parent as a reaped child with
+// its exit status. Create a finished virtual process record; waitpid() consumes it.
+static void closeForkChildFds(EBChild *c) {
+    if (!c) return;
+    if (c->fd_in > 2) { close(c->fd_in); c->fd_in = -1; }
+    if (c->fd_out > 2) { close(c->fd_out); c->fd_out = -1; }
+    if (c->fd_err > 2) { close(c->fd_err); c->fd_err = -1; }
+    for (int i = 0; i < c->nSourceFds; i++) {
+        if (c->sourceFds[i] > 2) close(c->sourceFds[i]);
+    }
+    c->nSourceFds = 0;
+}
+
+static void restoreChildFds(EBChild *c) {
+    if (!c) return;
+    for (int i = 0; i < c->nSavedFds; i++) {
+        if (c->savedFds[i].saved >= 0) {
+            if (o_dup2) o_dup2(c->savedFds[i].saved, c->savedFds[i].fd);
+            else dup2(c->savedFds[i].saved, c->savedFds[i].fd);
+            close(c->savedFds[i].saved);
+        } else {
+            close(c->savedFds[i].fd);
+        }
+    }
+    c->nSavedFds = 0;
+}
+
+static pid_t finishForkChildWithoutExec(int code) {
+    EBProc *q = (EBProc *)calloc(1, sizeof(EBProc));
+    if (!q) return -1;
+    pthread_mutex_init(&q->lock, NULL);
+    pthread_cond_init(&q->cond, NULL);
+    pthread_mutex_init(&q->applyLock, NULL);
+    pthread_cond_init(&q->applyCond, NULL);
+    q->vpid = g_nextPid++;
+    q->done = 1;
+    q->status = (code & 0xff) << 8;
+    pthread_mutex_lock(&g_procsLock);
+    [g_procs addObject:[NSValue valueWithPointer:q]];
+    pthread_mutex_unlock(&g_procsLock);
+    signalVirtualProcSources(q->vpid);
+    EBLOG(@"fork child finished without exec status=%d pid=%d", code, q->vpid);
+    return q->vpid;
+}
+
+// The child branch shares the parent's descriptor table, so its dup2(pipe, 1) did
+// not actually redirect the parent's fd 1. Map 0/1/2 to the child's private dups
+// for reads/writes so builtins in a pipeline write into the pipe.
+static inline int ebChildFd(int fd) {
+    EBChild *c = g_child;
+    if (!c || !c->active) return fd;
+    if (fd == 0 && c->fd_in >= 0) return c->fd_in;
+    if (fd == 1 && c->fd_out >= 0) return c->fd_out;
+    if (fd == 2 && c->fd_err >= 0) return c->fd_err;
+    return fd;
 }
 
 // Start the program the child branch exec'd. The descriptors the child dup2'd onto 0/1 become
@@ -1158,7 +1228,9 @@ static pid_t h_fork(void) {
     {
         EBChild *cc = g_child;
         cc->active = 0;
-        // Undo the child branch's writes to the caller's frames before the parent reads them.
+        // Undo the child branch's writes to the caller's frames and fd table before the
+        // parent reads them.
+        restoreChildFds(cc);
         ebStackRestore(cc);
         EBLOG(@"fork: parent resumes with pid %d (stack restored)", cc->vpid);
         return cc->vpid;
@@ -1169,9 +1241,29 @@ static int h_dup2(int oldfd, int newfd) {
     EBChild *c = g_child;
     if (c && c->active) {
         if (oldfd == newfd) return newfd;
-        int d = dup(oldfd);
+        int source = ebChildFd(oldfd);
+        int d = dup(source);
         if (d < 0) return -1;
-        EBLOG(@"dup2(child): %d -> %d (dup=%d)", oldfd, newfd, d);
+        if (source > 2) {
+            BOOL known = NO;
+            for (int i = 0; i < c->nSourceFds; i++)
+                if (c->sourceFds[i] == source) { known = YES; break; }
+            if (!known && c->nSourceFds < 16) c->sourceFds[c->nSourceFds++] = source;
+        }
+        // Apply the redirection for real for the child branch: bash builtins call
+        // write(1)/read(0) through libc internals that do not go through our GOT
+        // hooks. Save the parent's descriptor so it can be put back on resume.
+        BOOL already = NO;
+        for (int i = 0; i < c->nSavedFds; i++)
+            if (c->savedFds[i].fd == newfd) { already = YES; break; }
+        if (!already && c->nSavedFds < 16) {
+            int saved = dup(newfd);
+            c->savedFds[c->nSavedFds].fd = newfd;
+            c->savedFds[c->nSavedFds].saved = saved;
+            c->nSavedFds++;
+        }
+        int rv = o_dup2 ? o_dup2(ebChildFd(oldfd), newfd) : dup2(ebChildFd(oldfd), newfd);
+        EBLOG(@"dup2(child): %d -> %d (dup=%d) rv=%d", oldfd, newfd, d, rv);
         if (newfd == 0) {
             if (c->fd_in >= 0) close(c->fd_in);
             c->fd_in = d;
@@ -1184,7 +1276,7 @@ static int h_dup2(int oldfd, int newfd) {
         } else {
             close(d);
         }
-        return newfd;
+        return rv;
     }
     return o_dup2 ? o_dup2(oldfd, newfd) : -1;
 }
@@ -1378,6 +1470,7 @@ static ssize_t ebRawWriteSyscall(int fd, const void *buf, size_t nbyte) {
 }
 
 static ssize_t h_read_nocancel(int fd, void *buf, size_t nbyte) {
+    fd = ebChildFd(fd);
     int master = atomic_load_explicit(&g_fakePtyMaster, memory_order_relaxed);
     if (master >= 0 && fd == master)
         return ebPtyMasterRead(fd, buf, nbyte, ebRawReadSyscall);
@@ -1385,10 +1478,11 @@ static ssize_t h_read_nocancel(int fd, void *buf, size_t nbyte) {
 }
 
 static ssize_t h_write_nocancel(int fd, const void *buf, size_t nbyte) {
-    return eb_syscall(4 /* SYS_write */, fd, (long)buf, (long)nbyte);
+    return eb_syscall(4 /* SYS_write */, ebChildFd(fd), (long)buf, (long)nbyte);
 }
 
 static ssize_t h_read(int fd, void *buf, size_t nbyte) {
+    fd = ebChildFd(fd);
     int master = atomic_load_explicit(&g_fakePtyMaster, memory_order_relaxed);
     if (master >= 0 && fd == master)
         return ebPtyMasterRead(fd, buf, nbyte, o_read ? o_read : read);
@@ -1420,7 +1514,8 @@ static ssize_t h_read(int fd, void *buf, size_t nbyte) {
 // write(2) calls pass through untouched. This keeps a CRLF split across two writes
 // from being expanded twice.
 static ssize_t h_write(int fd, const void *buf, size_t nbyte) {
-    ssize_t r = o_write ? o_write(fd, buf, nbyte) : write(fd, buf, nbyte);
+    int wfd = ebChildFd(fd);
+    ssize_t r = o_write ? o_write(wfd, buf, nbyte) : write(wfd, buf, nbyte);
     if (ebIoTrace()) EBLOG(@"io write(%d, %zu) -> %zd errno=%d", fd, nbyte, r, errno);
     return r;
 }
@@ -1632,7 +1727,17 @@ static void h_exit(int code) {
     if (ch && ch->active) {
         // _exit/exit from the forked child branch (ExecFork's exec failure path): the parent
         // must see a child that failed to start, exactly like a failed exec.
-        ch->vpid = -1;
+        Dl_info di = {0};
+        void *ra = __builtin_return_address(0);
+        dladdr(ra, &di);
+        EBLOG(@"fork child exit(%d) errno=%d from %s+%ld", code, errno,
+              di.dli_fname ?: "?", di.dli_fbase ? (long)((char *)ra - (char *)di.dli_fbase) : -1L);
+        // The child is a thread, not a process: it shares stdio buffers with the parent.
+        // Flush them into the child's redirected fds before tearing the redirection down.
+        fflush(NULL);
+        closeForkChildFds(ch);
+        restoreChildFds(ch);
+        ch->vpid = finishForkChildWithoutExec(code);
         ch->active = 0;
         longjmp(ch->jmp, 1);
     }
@@ -1644,7 +1749,24 @@ static void h_exit(int code) {
         EBLOG(@"exit(%d) tls=%p from %s+%ld", code, p,
               di.dli_fname ?: "?", di.dli_fbase ? (long)((char *)ra - (char *)di.dli_fbase) : -1L);
     }
-    if (p && p->jmpArmed) guestFinishFromHook(p, code << 8);
+    // Never let an in-process guest's exit terminate KAGURA. This applies even when the
+    // runner's jmpArmed flag was cleared by a nested fork bookkeeping path; otherwise a
+    // bash builtin/subshell that calls exit takes the whole app down.
+    if (!p) {
+        EBLOG(@"HOST exit(%d) with no TLS proc; searching for an active guest", code);
+        pthread_mutex_lock(&g_procsLock);
+        for (NSValue *v in g_procs) {
+            EBProc *q = (EBProc *)[v pointerValue];
+            if (!q->done) { p = q; break; }
+        }
+        pthread_mutex_unlock(&g_procsLock);
+    }
+    if (p) {
+        if (!p->jmpArmed) EBLOG(@"guest exit with jmpArmed=0: forcing unwind proc=%d", p->vpid);
+        guestFinishFromHook(p, code << 8);
+        return;
+    }
+    EBLOG(@"HOST exit(%d) with no active guest", code);
     {
         extern int KGGuestUIHandleExit(int code);
         if (KGGuestUIHandleExit(code)) return;
@@ -1655,7 +1777,15 @@ static void h_exit(int code) {
 static void h__exit(int code) {
     EBChild *ch = g_child;
     if (ch && ch->active) {
-        ch->vpid = -1;
+        Dl_info di = {0};
+        void *ra = __builtin_return_address(0);
+        dladdr(ra, &di);
+        EBLOG(@"fork child _exit(%d) errno=%d from %s+%ld", code, errno,
+              di.dli_fname ?: "?", di.dli_fbase ? (long)((char *)ra - (char *)di.dli_fbase) : -1L);
+        fflush(NULL);
+        closeForkChildFds(ch);
+        restoreChildFds(ch);
+        ch->vpid = finishForkChildWithoutExec(code);
         ch->active = 0;
         longjmp(ch->jmp, 1);
     }
@@ -1667,7 +1797,21 @@ static void h__exit(int code) {
         EBLOG(@"_exit(%d) tls=%p from %s+%ld", code, p,
               di.dli_fname ?: "?", di.dli_fbase ? (long)((char *)ra - (char *)di.dli_fbase) : -1L);
     }
-    if (p && p->jmpArmed) guestFinishFromHook(p, code << 8);
+    if (!p) {
+        EBLOG(@"_exit(%d) with no TLS proc; searching for an active guest", code);
+        pthread_mutex_lock(&g_procsLock);
+        for (NSValue *v in g_procs) {
+            EBProc *q = (EBProc *)[v pointerValue];
+            if (!q->done) { p = q; break; }
+        }
+        pthread_mutex_unlock(&g_procsLock);
+    }
+    if (p) {
+        if (!p->jmpArmed) EBLOG(@"_exit with jmpArmed=0: forcing unwind proc=%d", p->vpid);
+        guestFinishFromHook(p, code << 8);
+        return;
+    }
+    EBLOG(@"_exit(%d) with no active guest", code);
     {
         extern int KGGuestUIHandleExit(int code);
         if (KGGuestUIHandleExit(code)) return;
@@ -1759,6 +1903,9 @@ static int h_execve(const char *path, char *const argv[], char *const envp[]) {
         EBLOG(@"fork child exec %s argv0=%s -> pid %d (r=%d errno=%d)", path ?: "-",
               (argv && argv[0]) ? argv[0] : "-", pid, r, errno);
         ch->vpid = (r == 0 && pid > 0) ? pid : -1;
+        fflush(NULL);
+        closeForkChildFds(ch);
+        restoreChildFds(ch);
         ch->active = 0;
         longjmp(ch->jmp, 1);
     }
@@ -2714,6 +2861,10 @@ static int ebCopyRecurse(const char *src, const char *dst, int force) {
     return rc;
 }
 
+static int ebNameCmp(const void *a, const void *b) {
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
 static int ebToolMain(int argc, char **argv, char **envp) {
     (void)envp;
     const char *tool = ebToolBase(argc > 0 ? argv[0] : "");
@@ -2722,6 +2873,58 @@ static int ebToolMain(int argc, char **argv, char **envp) {
         NSMutableString *ms = [NSMutableString string];
         for (int i = 0; i < argc; i++) [ms appendFormat:@"[%s]", argv[i] ? argv[i] : ""];
         EBLOG(@"  argv=%@", ms);
+    }
+
+    // ---- ls ----
+    if (!strcmp(tool, "ls")) {
+        int showAll = 0, longFmt = 0;
+        int first = 1;
+        for (int i = 1; i < argc; i++) {
+            if (!strcmp(argv[i], "--")) { first = i + 1; break; }
+            if (argv[i][0] != '-' || !argv[i][1]) { first = i; break; }
+            for (const char *p = argv[i] + 1; *p; p++) {
+                if (*p == 'a') showAll = 1;
+                else if (*p == 'l') longFmt = 1;
+            }
+        }
+        int npaths = argc - first;
+        if (npaths <= 0) { static char *dot[] = { (char *)"." }; npaths = 1; argv = dot; first = 0; }
+        int rc = 0;
+        for (int pi = 0; pi < npaths; pi++) {
+            const char *arg = argv[first + pi];
+            char mapped[2048];
+            const char *path = KGBindfsMapPath(arg, mapped, sizeof(mapped), 0);
+            struct stat st;
+            if (lstat(path, &st) != 0) { dprintf(2, "ls: %s: %s\n", arg, strerror(errno)); rc = 1; continue; }
+            if (!S_ISDIR(st.st_mode)) {
+                if (longFmt) dprintf(1, "%o %lld %s\n", (unsigned)(st.st_mode & 07777), (long long)st.st_size, arg);
+                else dprintf(1, "%s\n", arg);
+                continue;
+            }
+            DIR *dir = opendir(path);
+            if (!dir) { dprintf(2, "ls: %s: %s\n", arg, strerror(errno)); rc = 1; continue; }
+            char **names = NULL; size_t count = 0, cap = 0;
+            struct dirent *entry;
+            while ((entry = readdir(dir))) {
+                if (!showAll && entry->d_name[0] == '.') continue;
+                if (count == cap) { cap = cap ? cap * 2 : 32; names = realloc(names, cap * sizeof(char *)); }
+                names[count++] = strdup(entry->d_name);
+            }
+            closedir(dir);
+            qsort(names, count, sizeof(char *), ebNameCmp);
+            for (size_t i = 0; i < count; i++) {
+                if (longFmt) {
+                    char full[4096];
+                    snprintf(full, sizeof(full), "%s/%s", path, names[i]);
+                    struct stat es;
+                    if (lstat(full, &es) == 0) dprintf(1, "%o %lld %s\n", (unsigned)(es.st_mode & 07777), (long long)es.st_size, names[i]);
+                    else dprintf(1, "? ? %s\n", names[i]);
+                } else dprintf(1, "%s\n", names[i]);
+                free(names[i]);
+            }
+            free(names);
+        }
+        return rc;
     }
 
     // ---- mkdir ----
@@ -3119,7 +3322,7 @@ static int ebToolMain(int argc, char **argv, char **envp) {
 static void KGExecBridgeRegisterBuiltinTools(void) {
     const char *names[] = {
         "mkdir", "rmdir", "rm", "chmod", "chown", "chgrp", "ln", "cp", "mv",
-        "touch", "install", "cat", "readlink", "true", "false", "sleep",
+        "touch", "install", "cat", "ls", "readlink", "true", "false", "sleep",
         "uname", "whoami", "id", "env", NULL
     };
     const char *dirs[] = { "/var/jb/usr/bin/", "/var/jb/bin/", "/usr/bin/", "/bin/" };
@@ -3159,6 +3362,27 @@ static void KGExecBridgeLoadBundledTools(void) {
     void *sh = dlsym(h, "sh_main");
     void *dash = dlsym(h, "dash_entry");
     void *minishFn = dlsym(h, "minish_main");
+    // Ship the upstream Procursus bash as a dlopenable dylib. It is not rewritten
+    // beyond the Mach-O filetype/load-command conversion done by package-bash.sh.
+    {
+        NSString *bashDir = [KGHostBundlePath() stringByAppendingPathComponent:@"BashPayload"];
+        NSString *bashBinary = [bashDir stringByAppendingPathComponent:@"bash"];
+        void *bh = dlopen(bashBinary.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
+        if (bh) {
+            g_bashMain = dlsym(bh, "main");
+            if (g_bashMain) {
+                KGExecBridgeRegister("/var/jb/bin/bash", g_bashMain);
+                KGExecBridgeRegister("/var/jb/usr/bin/bash", g_bashMain);
+                KGExecBridgeRegister("/bin/bash", g_bashMain);
+                KGExecBridgeRegister("/usr/bin/bash", g_bashMain);
+                EBLOG(@"bash loaded from %@ main=%p", bashBinary, g_bashMain);
+            } else {
+                EBLOG(@"bash loaded but main missing: %s", dlerror() ?: "-");
+            }
+        } else {
+            EBLOG(@"bash dlopen failed: %s", dlerror() ?: "-");
+        }
+    }
     if (minishFn) KGExecBridgeRegister("/kagura/setup-sh", minishFn);
     // /bin/sh defaults to the in-process mini interpreter (fork-free multi-command scripts);
     // KAGURA_MINISH=0 falls back to dash (single-command scripts still work via its exec opt).
@@ -3173,9 +3397,11 @@ static void KGExecBridgeLoadBundledTools(void) {
     // paths; the real binaries would be denied by the sandbox, so route them to the
     // in-process shell entries as aliases.
     if (shEntry) {
-        g_loginShellTarget = shEntry;
+        // NewTerm and other terminal guests get the same upstream bash as SSH.
+        void *interactiveShell = g_bashMain ? g_bashMain : shEntry;
+        g_loginShellTarget = interactiveShell;
         // socketpair has no line discipline: use login's input-aware shell.
-        g_zshShellTarget = shEntry;
+        g_zshShellTarget = interactiveShell;
         KGExecBridgeRegister("/var/jb/usr/bin/login", (void *)ebLoginShellEntry);
         KGExecBridgeRegister("/var/jb/usr/bin/zsh", (void *)ebZshShellEntry);
         KGExecBridgeRegister("/var/jb/bin/zsh", (void *)ebZshShellEntry);
@@ -3240,11 +3466,20 @@ static void KGExecBridgeLoadBundledTools(void) {
             KGExecBridgeRegister("/var/jb/bin/busybox", mBusy);
             KGExecBridgeRegister("/var/jb/usr/bin/busybox", mBusy);
             EBLOG(@"busybox registered: %p", mBusy);
-            // Common child helpers dpkg spawns by bare name (tar unpack chain,
-            // gzip decompress). Same multi-call binary dispatches on argv[0].
-            const char *appletNames[] = { "tar", "gzip", NULL };
+            // Register the applets bash pipelines actually call. The vendored busybox
+            // exports one "<name>_main" per compiled applet; using that entry directly
+            // is quieter than relying on argv[0] dispatch through busybox_main.
+            const char *appletNames[] = {
+                "tr", "cat", "grep", "head", "tail", "wc", "sort", "uniq", "cut",
+                "seq", "sed", "tee", "find", "xargs", "basename", "dirname",
+                "expr", "cmp", "diff", "du", "od", "ps", "pwd", "readlink",
+                "mktemp", "hostname", "which", "tar", "gzip", "md5_sha1_sum",
+                NULL
+            };
+            const char *dirs[] = { "/var/jb/usr/bin/", "/var/jb/bin/", "/usr/bin/", "/bin/" };
             for (int i = 0; appletNames[i]; i++) {
-                const char *dirs[] = { "/var/jb/usr/bin/", "/var/jb/bin/", "/usr/bin/", "/bin/" };
+                // Use busy_entry, not the per-applet symbol: busybox's applet entry
+                // points depend on the dispatcher initialising applet_name/argv.
                 for (int j = 0; j < 4; j++) {
                     char p[256]; snprintf(p, sizeof(p), "%s%s", dirs[j], appletNames[i]);
                     KGExecBridgeRegister(p, mBusy);
@@ -3335,16 +3570,88 @@ int KGExecBridgeRunCaptured(const char *path, char *const argv[], char *const en
     return -1;
 }
 
-int KGSSHRunShellCommand(const char *command, int outFd, int errFd) {
-    // Use the same fork-free shell the terminal guest uses. Running dash inside a
-    // process thread is unsafe: its job table assumes a real fork and libmalloc aborts
-    // when a job's memory is torn down.
-    char *argv[] = { (char *)"/var/jb/bin/sh", (char *)"-c", (char *)command, NULL };
+int KGExecBridgeSpawnShell(const char *path, char *const argv[], char *const envp[],
+                           int *inFd, int *outFd, int *errFd, pid_t *pid) {
+    KGExecBridgeStart();
+    if (!path || !pid || !inFd || !outFd || !errFd) { errno = EINVAL; return EINVAL; }
+    if (pthread_mutex_trylock(&g_capturedRunLock) != 0) { errno = EBUSY; return EBUSY; }
+    int pin[2] = {-1, -1}, pout[2] = {-1, -1}, perr[2] = {-1, -1};
+    if (pipe(pin) || pipe(pout) || pipe(perr)) {
+        if (pin[0] >= 0) { close(pin[0]); close(pin[1]); }
+        if (pout[0] >= 0) { close(pout[0]); close(pout[1]); }
+        if (perr[0] >= 0) { close(perr[0]); close(perr[1]); }
+        pthread_mutex_unlock(&g_capturedRunLock);
+        errno = EMFILE;
+        return EMFILE;
+    }
+    // Keep private handles: the spawn's shadow close actions are skipped for in-process
+    // fds, but a real close of these descriptors would make bash see stdin EOF before
+    // the first command.
+    int holdIn = dup(pin[1]), holdOut = dup(pout[0]), holdErr = dup(perr[0]);
+    posix_spawn_file_actions_t fa;
+    KGExecBridgeFaInit(&fa);
+    KGExecBridgeFaAddDup2(&fa, pin[0], 0);
+    KGExecBridgeFaAddDup2(&fa, pout[1], 1);
+    KGExecBridgeFaAddDup2(&fa, perr[1], 2);
+    KGExecBridgeFaAddClose(&fa, pin[1]);
+    KGExecBridgeFaAddClose(&fa, pout[0]);
+    KGExecBridgeFaAddClose(&fa, perr[0]);
+    pid_t child = -1;
+    int r = KGExecBridgePosixSpawn(&child, path, &fa, NULL, argv, envp);
+    KGExecBridgeFaDestroy(&fa);
+    close(pin[0]); close(pout[1]); close(perr[1]);
+    close(pin[1]); close(pout[0]); close(perr[0]);
+    if (r != 0) {
+        if (holdIn >= 0) close(holdIn);
+        if (holdOut >= 0) close(holdOut);
+        if (holdErr >= 0) close(holdErr);
+        pthread_mutex_unlock(&g_capturedRunLock);
+        errno = r;
+        return r;
+    }
+    *inFd = holdIn;
+    *outFd = holdOut;
+    *errFd = holdErr;
+    *pid = child;
+    EBLOG(@"shell spawn pid=%d in=%d out=%d err=%d", child, holdIn, holdOut, holdErr);
+    return 0;
+}
+
+int KGExecBridgeSpawnBashShell(int *inFd, int *outFd, int *errFd, pid_t *pid) {
+    const char *shell = g_bashMain ? "/var/jb/bin/bash" : "/var/jb/bin/sh";
+    char *argv[] = { (char *)"bash", (char *)"--noprofile", (char *)"--norc", NULL };
     char *envp[] = {
         (char *)"PATH=/var/jb/usr/bin:/var/jb/usr/local/bin:/var/jb/bin:/var/jb/usr/sbin",
         (char *)"HOME=/var/mobile",
         (char *)"TERM=xterm-256color",
+        (char *)"BASH_ENV=",
+        (char *)"ENV=",
+        (char *)"PS1=",
         NULL
     };
-    return KGExecBridgeRunCaptured("/var/jb/bin/sh", argv, envp, outFd, errFd);
+    return KGExecBridgeSpawnShell(shell, argv, envp, inFd, outFd, errFd, pid);
+}
+
+void KGExecBridgeShellClose(pid_t pid) {
+    if (pid > 0) {
+        int status = 0;
+        KGExecBridgeWaitPid(pid, &status, 0);
+    }
+    pthread_mutex_unlock(&g_capturedRunLock);
+}
+
+int KGSSHRunShellCommand(const char *command, int outFd, int errFd) {
+    // Use the real, unmodified Procursus bash when its payload is available.
+    // The fallback keeps SSH usable if a firmware build omitted BashPayload.
+    const char *shell = g_bashMain ? "/var/jb/bin/bash" : "/var/jb/bin/sh";
+    char *argv[] = { (char *)shell, (char *)"-c", (char *)command, NULL };
+    char *envp[] = {
+        (char *)"PATH=/var/jb/usr/bin:/var/jb/usr/local/bin:/var/jb/bin:/var/jb/usr/sbin",
+        (char *)"HOME=/var/mobile",
+        (char *)"TERM=xterm-256color",
+        (char *)"BASH_ENV=",
+        (char *)"ENV=",
+        NULL
+    };
+    return KGExecBridgeRunCaptured(shell, argv, envp, outFd, errFd);
 }

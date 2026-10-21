@@ -41,8 +41,16 @@ int KGExecBridgeRunSync(const char *path, char *const argv[], char *const envp[]
 int KGExecBridgeRunCaptured(const char *path, char *const argv[], char *const envp[],
                             int outFd, int errFd);
 
-// Convenience for the SSH server: run `dash -c command` with the kagura PATH/HOME.
+// Convenience for the SSH server: run `bash -c command` with the kagura PATH/HOME.
 int KGSSHRunShellCommand(const char *command, int outFd, int errFd);
+
+// Long-lived shell session for SSH: stdin/stdout/stderr pipes. The caller owns
+// inFd/outFd/errFd and must call KGExecBridgeShellClose(pid) when the shell ends.
+// Only one session is allowed at a time (the bridge's fd table is process-wide).
+int KGExecBridgeSpawnShell(const char *path, char *const argv[], char *const envp[],
+                           int *inFd, int *outFd, int *errFd, pid_t *pid);
+int KGExecBridgeSpawnBashShell(int *inFd, int *outFd, int *errFd, pid_t *pid);
+void KGExecBridgeShellClose(pid_t pid);
 
 // Register an isolated guest: each spawn gets a PRIVATE copy of the tool dylib (fresh
 // globals - the in-process replacement for fork()'s address-space isolation). symbol is

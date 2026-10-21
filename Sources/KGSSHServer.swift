@@ -4,6 +4,7 @@ import Foundation
 import NIOCore
 import NIOPosix
 import NIOSSH
+import UIKit
 
 /// A small OpenSSH-compatible server built on SwiftNIO SSH. It intentionally does not
 /// try to be a general-purpose daemon: one authenticated user, local network only, and
@@ -72,6 +73,7 @@ final class KGSSHServer: NSObject {
                 self.lastError = nil
                 self.statusText = "Listening on \(KGSSHServer.localIPv4()):\(port)"
                 NSLog("[ssh] listening on 0.0.0.0:%d (%@)", port, KGSSHServer.localIPv4())
+                DispatchQueue.main.async { UIApplication.shared.isIdleTimerDisabled = true }
                 result = true
             } catch {
                 self.lastError = error.localizedDescription
@@ -92,6 +94,7 @@ final class KGSSHServer: NSObject {
             group = nil
             isRunning = false
             statusText = "Off"
+            DispatchQueue.main.async { UIApplication.shared.isIdleTimerDisabled = false }
         }
     }
 
@@ -188,6 +191,9 @@ private final class KGSSHSessionHandler: ChannelDuplexHandler {
 
     private var environment: [String: String] = [:]
     private var shellMode = false
+    private var shellStarted = false
+    private var shellPid: pid_t = -1
+    private var shellIn: Int32 = -1
     private var inputLine = [UInt8]()
     private var currentDirectory = "/var/jb"
     private let commandQueue = DispatchQueue(label: "jp.amania.kagura.ssh.command")
@@ -213,8 +219,7 @@ private final class KGSSHSessionHandler: ChannelDuplexHandler {
         case let request as SSHChannelRequestEvent.ShellRequest:
             shellMode = true
             if request.wantReply { context.triggerUserOutboundEvent(ChannelSuccessEvent(), promise: nil) }
-            send("KAGURA SSH\r\nType 'exit' to disconnect.\r\n\r\n", context: context)
-            prompt(context: context)
+            startShell(context: context)
         case is SSHChannelRequestEvent.SignalRequest:
             break
         default:
@@ -247,7 +252,11 @@ private final class KGSSHSessionHandler: ChannelDuplexHandler {
                 send("\r\n", context: context)
                 let line = String(decoding: inputLine, as: UTF8.self)
                 inputLine.removeAll(keepingCapacity: true)
-                handleLine(line, context: context)
+                if shellStarted {
+                    shellLine(line, context: context)
+                } else {
+                    handleLine(line, context: context)
+                }
             case 0x7F, 0x08:
                 if !inputLine.isEmpty {
                     inputLine.removeLast()
@@ -259,7 +268,11 @@ private final class KGSSHSessionHandler: ChannelDuplexHandler {
                 prompt(context: context)
             case 0x04:
                 if inputLine.isEmpty {
-                    context.close(promise: nil)
+                    if shellStarted {
+                        shellLine("exit", context: context)
+                    } else {
+                        context.close(promise: nil)
+                    }
                 }
             case 0x20...0x7E:
                 inputLine.append(byte)
@@ -268,6 +281,79 @@ private final class KGSSHSessionHandler: ChannelDuplexHandler {
                 break
             }
         }
+    }
+
+    private func startShell(context: ChannelHandlerContext) {
+        var inFd: Int32 = -1
+        var outFd: Int32 = -1
+        var errFd: Int32 = -1
+        var pid: pid_t = -1
+        let result = KGExecBridgeSpawnBashShell(&inFd, &outFd, &errFd, &pid)
+        guard result == 0, pid > 0 else {
+            // Keep SSH usable on a build without BashPayload: fall back to the
+            // line-oriented in-process shell.
+            send("KAGURA SSH (fallback shell)\r\nType 'exit' to disconnect.\r\n\r\n", context: context)
+            prompt(context: context)
+            return
+        }
+        shellPid = pid
+        shellIn = inFd
+        shellStarted = true
+        send("KAGURA SSH (bash)\r\nType 'exit' to disconnect.\r\n\r\n", context: context)
+        let group = DispatchGroup()
+        group.enter()
+        pump(outFd, context: context, type: .channel) { group.leave() }
+        group.enter()
+        pump(errFd, context: context, type: .stdErr) { group.leave() }
+        DispatchQueue.global(qos: .userInitiated).async {
+            group.wait()
+            KGExecBridgeShellClose(pid)
+            context.channel.triggerUserOutboundEvent(SSHChannelRequestEvent.ExitStatus(exitStatus: 0))
+                .whenComplete { _ in context.channel.close(promise: nil) }
+        }
+        prompt(context: context)
+    }
+
+    private func shellLine(_ line: String, context: ChannelHandlerContext) {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard shellIn >= 0 else { return }
+        if trimmed == "exit" || trimmed == "logout" {
+            writeShell("exit\n")
+            closeShellInput()
+            send("logout\r\n", context: context)
+            return
+        }
+        writeShell(line + "\n")
+        prompt(context: context)
+    }
+
+    private func writeShell(_ text: String) {
+        guard shellIn >= 0 else { return }
+        let bytes = Array(text.utf8)
+        bytes.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var offset = 0
+            while offset < raw.count {
+                let written = Darwin.write(shellIn, base.advanced(by: offset), raw.count - offset)
+                if written <= 0 {
+                    if errno == EINTR { continue }
+                    return
+                }
+                offset += written
+            }
+        }
+    }
+
+    private func closeShellInput() {
+        if shellIn >= 0 {
+            Darwin.close(shellIn)
+            shellIn = -1
+        }
+    }
+
+    func channelInactive(context: ChannelHandlerContext) {
+        closeShellInput()
+        context.fireChannelInactive()
     }
 
     private func handleLine(_ line: String, context: ChannelHandlerContext) {
@@ -300,7 +386,11 @@ private final class KGSSHSessionHandler: ChannelDuplexHandler {
     }
 
     private func prompt(context: ChannelHandlerContext) {
-        send("kagura:\(currentDirectory)# ", context: context)
+        if shellStarted {
+            send("kagura$ ", context: context)
+        } else {
+            send("kagura:\(currentDirectory)# ", context: context)
+        }
     }
 
     // MARK: - Command execution

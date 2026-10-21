@@ -5317,8 +5317,13 @@ static BOOL sbh_guest_backend_is_apex(void) {
 // guest we know how to drive (NewTerm 3's scene-based Swift UI lives in the bindfs).
 static void sbh_set_guest_target_for_bundle(NSString* bundleId) {
     if (!bundleId) return;
-    if (sbh_bundle_is_sileo(bundleId)) return;   // Sileo remains the default target
     extern void KGGuestUISetLaunchTarget(const char* appName, const char* containerUUID, const char* displayName);
+    if (sbh_bundle_is_sileo(bundleId)) {
+        // The launch target is global state: after opening another guest, tapping Sileo
+        // must reset it instead of retaining the previous app.
+        KGGuestUISetLaunchTarget("Sileo.app", "SileoData", "Sileo");
+        return;
+    }
     NSDictionary* record = g_sbh_guest_catalog[bundleId];
     if (record) {
         KGGuestUISetLaunchTarget([record[@"app"] UTF8String], [record[@"container"] UTF8String],

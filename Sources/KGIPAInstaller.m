@@ -2,6 +2,7 @@
 #import "KGFirmwareArchive.h"
 #import "KGEnvironmentStore.h"
 #import "KGCSigner.h"
+#import "LCMachOUtils.h"
 #import <mach-o/loader.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -11,6 +12,173 @@ static BOOL IPAError(NSError **error, NSString *message) {
     if (error) *error = [NSError errorWithDomain:@"KAGURA.IPA" code:1
                                             userInfo:@{NSLocalizedDescriptionKey:message}];
     return NO;
+}
+
+// Turn the app's MH_EXECUTE main binary into MH_DYLIB before it is placed in
+// Documents/Applications. Without this dlopen reports "cannot dlopen a main
+// executable". This is the same LiveContainer conversion used for staged dpkg guests.
+static BOOL IPARewriteExecutableRPaths(NSString *path, NSError **error) {
+    NSMutableData *data = [NSMutableData dataWithContentsOfFile:path options:0 error:error];
+    if (!data) return NO;
+    if (data.length < sizeof(struct mach_header_64)) return IPAError(error, @"Invalid app executable.");
+    struct mach_header_64 *header = (struct mach_header_64 *)data.mutableBytes;
+    if (header->magic != MH_MAGIC_64 || header->sizeofcmds > data.length - sizeof(*header))
+        return IPAError(error, @"Invalid app executable header.");
+    const uint8_t *end = (const uint8_t *)data.mutableBytes + sizeof(*header) + header->sizeofcmds;
+    uint8_t *cursor = (uint8_t *)data.mutableBytes + sizeof(*header);
+    BOOL found = NO;
+    for (uint32_t i = 0; i < header->ncmds; i++) {
+        struct load_command *command = (struct load_command *)cursor;
+        if (command->cmdsize < sizeof(*command) || cursor + command->cmdsize > end)
+            break;
+        if (command->cmd == LC_RPATH) {
+            struct rpath_command *rpath = (struct rpath_command *)command;
+            char *value = (char *)command + rpath->path.offset;
+            if (!strcmp(value, "@executable_path/Frameworks")) {
+                // dlopen()ing the IPA executable makes @executable_path point at KAGURA,
+                // not at the guest app. Resolve the app's framework directory relative
+                // to the loaded image instead.
+                const char *replacement = "@loader_path/Frameworks";
+                memset(value, 0, command->cmdsize - rpath->path.offset);
+                strlcpy(value, replacement, command->cmdsize - rpath->path.offset);
+                found = YES;
+            }
+        }
+        cursor += command->cmdsize;
+    }
+    if (!found) return YES;
+    return [data writeToFile:path options:NSDataWritingAtomic error:error];
+}
+
+static BOOL IPAThinFatFile(NSString *path, NSError **error) {
+    NSData *data = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:error];
+    if (!data || data.length < 8) return YES;
+    const uint8_t *bytes = data.bytes;
+    uint32_t magic = 0;
+    memcpy(&magic, bytes, 4);
+    if (magic != 0xcafebabe && magic != 0xbebafeca) return YES;
+    BOOL swap = (magic == 0xbebafeca);
+    uint32_t count = 0;
+    memcpy(&count, bytes + 4, 4);
+    if (swap) count = OSSwapInt32(count);
+    if (count == 0 || count > 16 || data.length < 8 + count * 20) return YES;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t cpu = 0, offset = 0, size = 0;
+        memcpy(&cpu, bytes + 8 + i * 20, 4);
+        memcpy(&offset, bytes + 8 + i * 20 + 8, 4);
+        memcpy(&size, bytes + 8 + i * 20 + 12, 4);
+        if (swap) { cpu = OSSwapInt32(cpu); offset = OSSwapInt32(offset); size = OSSwapInt32(size); }
+        if (cpu != CPU_TYPE_ARM64 && cpu != CPU_TYPE_ARM64_32) continue;
+        if ((uint64_t)offset + size > data.length) return YES;
+        NSData *slice = [data subdataWithRange:NSMakeRange(offset, size)];
+        return [slice writeToFile:path options:NSDataWritingAtomic error:error];
+    }
+    return YES;
+}
+
+static BOOL IPAThinFatFiles(NSString *directory, NSError **error) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSDirectoryEnumerator *enumerator = [fm enumeratorAtPath:directory];
+    for (NSString *relative in enumerator) {
+        if ([relative containsString:@"_CodeSignature"]) continue;
+        NSString *full = [directory stringByAppendingPathComponent:relative];
+        NSDictionary *attributes = [fm attributesOfItemAtPath:full error:nil];
+        if (![attributes[NSFileType] isEqual:NSFileTypeRegular]) continue;
+        NSFileHandle *handle = [NSFileHandle fileHandleForReadingAtPath:full];
+        NSData *magic = [handle readDataOfLength:4];
+        [handle closeFile];
+        if (magic.length != 4) continue;
+        uint32_t value = 0;
+        memcpy(&value, magic.bytes, 4);
+        if (value != 0xcafebabe && value != 0xbebafeca) continue;
+        if (!IPAThinFatFile(full, error)) return NO;
+    }
+    return YES;
+}
+
+static BOOL IPAAddLoaderRPathsToFile(NSString *path, NSError **error) {
+    NSMutableData *data = [NSMutableData dataWithContentsOfFile:path options:0 error:error];
+    if (!data || data.length < sizeof(struct mach_header_64)) return YES;
+    struct mach_header_64 *header = (struct mach_header_64 *)data.mutableBytes;
+    if (header->magic != MH_MAGIC_64 || header->filetype != MH_DYLIB) return YES;
+    if (header->sizeofcmds > data.length - sizeof(*header)) return YES;
+    const uint8_t *base = data.mutableBytes;
+    uint8_t *cursor = (uint8_t *)base + sizeof(*header);
+    uint64_t headerEnd = sizeof(*header) + header->sizeofcmds;
+    uint64_t ceiling = data.length;
+    BOOL hasLoader = NO, hasParent = NO;
+    for (uint32_t i = 0; i < header->ncmds; i++) {
+        struct load_command *command = (struct load_command *)cursor;
+        if (command->cmdsize < sizeof(*command) || (uint8_t *)command + command->cmdsize > base + headerEnd)
+            return YES;
+        if (command->cmd == LC_SEGMENT_64) {
+            struct segment_command_64 *segment = (struct segment_command_64 *)command;
+            if (segment->fileoff == 0) {
+                struct section_64 *section = (struct section_64 *)(segment + 1);
+                for (uint32_t s = 0; s < segment->nsects; s++)
+                    if (section[s].offset && section[s].offset < ceiling) ceiling = section[s].offset;
+            }
+        } else if (command->cmd == LC_RPATH) {
+            struct rpath_command *rpath = (struct rpath_command *)command;
+            const char *value = (const char *)command + rpath->path.offset;
+            if (!strcmp(value, "@loader_path")) hasLoader = YES;
+            if (!strcmp(value, "@loader_path/..")) hasParent = YES;
+        }
+        cursor += command->cmdsize;
+    }
+    const char *wanted[2] = { "@loader_path", "@loader_path/.." };
+    BOOL have[2] = { hasLoader, hasParent };
+    for (int i = 0; i < 2; i++) {
+        if (have[i]) continue;
+        size_t nameLen = strlen(wanted[i]) + 1;
+        uint32_t cmdsize = (uint32_t)((12 + nameLen + 7) & ~7);
+        if (headerEnd + cmdsize > ceiling) continue;
+        struct rpath_command *command = (struct rpath_command *)((uint8_t *)data.mutableBytes + headerEnd);
+        memset(command, 0, cmdsize);
+        command->cmd = LC_RPATH;
+        command->cmdsize = cmdsize;
+        command->path.offset = 12;
+        memcpy((uint8_t *)command + 12, wanted[i], nameLen);
+        header->ncmds++;
+        header->sizeofcmds += cmdsize;
+        headerEnd += cmdsize;
+        ceiling = headerEnd;
+    }
+    return [data writeToFile:path options:NSDataWritingAtomic error:error];
+}
+
+static BOOL IPAAddLoaderRPaths(NSString *appPath, NSError **error) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSDirectoryEnumerator *enumerator = [fm enumeratorAtPath:appPath];
+    for (NSString *relative in enumerator) {
+        if ([relative containsString:@"_CodeSignature"] || [relative hasSuffix:@".plist"]) continue;
+        NSString *full = [appPath stringByAppendingPathComponent:relative];
+        NSDictionary *attributes = [fm attributesOfItemAtPath:full error:nil];
+        if (![attributes[NSFileType] isEqual:NSFileTypeRegular]) continue;
+        NSFileHandle *handle = [NSFileHandle fileHandleForReadingAtPath:full];
+        NSData *magic = [handle readDataOfLength:4];
+        [handle closeFile];
+        if (magic.length != 4) continue;
+        uint32_t value = 0;
+        memcpy(&value, magic.bytes, 4);
+        if (value != MH_MAGIC_64) continue;
+        if (!IPAAddLoaderRPathsToFile(full, error)) return NO;
+    }
+    return YES;
+}
+
+static BOOL IPAPatchMainExecutable(NSString *path, BOOL *segMismatch, NSError **error) {
+    __block int patchResult = 0;
+    NSString *parseError = LCParseMachO(path.fileSystemRepresentation, false,
+        ^(const char *p, struct mach_header_64 *header, int fd, void *filePtr) {
+            patchResult |= LCPatchExecSlice(p, header, false);
+        });
+    if (parseError) return IPAError(error, [NSString stringWithFormat:@"Mach-O patch failed: %@", parseError]);
+    if (patchResult & PATCH_EXEC_RESULT_NO_SPACE_FOR_TWEAKLOADER)
+        return IPAError(error, @"The app executable has no room for a dylib load command.");
+    if (!IPARewriteExecutableRPaths(path, error)) return NO;
+    if (segMismatch) *segMismatch = (patchResult & PATCH_EXEC_RESULT_SEG_COUNT_MISMATCH) != 0;
+    return YES;
 }
 
 static uint32_t IPASDKVersion(NSString *executable) {
@@ -87,6 +255,26 @@ static BOOL IPASignWithDevelopmentIdentity(NSString *directory, NSError **error)
     if (fd >= 0) close(fd);
     if (!valid) { [fm removeItemAtPath:stage error:nil]; return IPAError(error, @"The IPA executable is not an arm64 Mach-O."); }
 
+    // CydiaSubstrate and some tweak dylibs are fat/unsigned. dyld will not accept an
+    // unsigned fat image, and the in-app signer works on thin arm64 slices.
+    if (!IPAThinFatFiles(source, error)) {
+        [fm removeItemAtPath:stage error:nil];
+        return NO;
+    }
+
+    BOOL segMismatch = NO;
+    if (!IPAPatchMainExecutable(executablePath, &segMismatch, error)) {
+        [fm removeItemAtPath:stage error:nil];
+        return NO;
+    }
+    // Nested dylibs often have @rpath/CydiaSubstrate-style dependencies with no
+    // @loader_path rpath. Since the guest is dlopen()ed, @executable_path points at
+    // KAGURA; teach every dylib to look next to itself instead.
+    if (!IPAAddLoaderRPaths(source, error)) {
+        [fm removeItemAtPath:stage error:nil];
+        return NO;
+    }
+
     if ([KGEnvironmentStore hasImportedIdentity]) {
         if (![KGEnvironmentStore signMachOFilesAt:source error:error]) {
             [fm removeItemAtPath:stage error:nil]; return NO;
@@ -116,6 +304,7 @@ static BOOL IPASignWithDevelopmentIdentity(NSString *directory, NSError **error)
     NSString *uuid = NSUUID.UUID.UUIDString;
     NSMutableDictionary *appInfo = [@{@"LCDataUUID": uuid,
                                      @"LCOrignalBundleIdentifier": bundleID} mutableCopy];
+    if (segMismatch) appInfo[@"segCountMismatch"] = @YES;
     uint32_t sdk = IPASDKVersion(executablePath);
     if (sdk) appInfo[@"spoofSDKVersion"] = @(sdk);
     [appInfo writeToFile:[destination stringByAppendingPathComponent:@"LCAppInfo.plist"] atomically:YES];

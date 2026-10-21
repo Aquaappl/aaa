@@ -95,16 +95,29 @@ is shown as an alert; a cold launch may need a second for the UI to appear.
 
 Bootloader → `SSH` starts an OpenSSH-compatible server on port 2222, or sets it
 to start on the next launch. The screen shows the `ssh` command, user (`mobile`)
-and a generated password, with copy actions. Commands run through the in-process
-shell and see `/var/jb` as the initial directory. Keep KAGURA in the foreground:
-iOS suspends the listener when the app leaves the foreground. This is a real SSH
-server (SwiftNIO SSH), not a spawn of the bootstrap's `sshd`; the in-process
-bridge cannot host a forking daemon. Pipelines (`cmd | cmd`), SCP/SFTP and port
-forwarding are not implemented; use a single command or a script.
+and a generated password, with copy actions. Shell sessions run the unmodified
+Procursus **bash** 5.2.21 payload (`Resources/BashPayload`), with its original
+readline/history/ncurses libraries; common external commands are provided by the
+busybox applets and native in-process tools. Interactive shells keep `cd`, shell
+variables and functions, and support pipelines and command substitution. Keep
+KAGURA in the foreground: iOS suspends the listener when the app leaves the
+foreground. This is a real SSH server (SwiftNIO SSH), not a spawn of the
+bootstrap's `sshd`; the in-process bridge cannot host a forking daemon. SCP/SFTP
+and port forwarding are not implemented.
 
 ```sh
 ssh -p 2222 mobile@<phone-ip>
 ```
+
+`Resources/BashPayload` is generated from the bootstrap with:
+
+```sh
+Tools/bash/package-bash.sh
+```
+
+The script only converts the upstream bash executable to a dlopenable dylib,
+adds an `@loader_path` rpath, bundles its `@rpath` dependencies and signs them.
+No bash source is patched.
 Missing firmware or a missing/expired identity opens Bootloader automatically.
 Firmware 1.3+ includes the in-process gpgv payload and platform package setup
 (`firmware`, Sileo, substrate compatibility). Settings is not connected yet.

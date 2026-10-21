@@ -535,6 +535,30 @@ void KGAPTPayloadProbe(void) {
         dup2(saved1, 1); dup2(saved2, 2); close(saved1); close(saved2);
         return;
     }
+    if (strncmp(argbuf, "bash|", 5) == 0) {
+        char *bargv[] = { (char *)"bash", (char *)"-c", argbuf + 5, NULL };
+        char *benv[] = {
+            (char *)"PATH=/var/jb/usr/bin:/var/jb/usr/local/bin:/var/jb/bin:/var/jb/usr/sbin",
+            (char *)"HOME=/var/mobile",
+            (char *)"TERM=xterm-256color",
+            (char *)"BASH_ENV=",
+            (char *)"ENV=",
+            NULL
+        };
+        char opath[700], epath[700];
+        snprintf(opath, sizeof(opath), "%s/Documents/bash-probe.out",
+                 g_sbhHostHome[0] ? g_sbhHostHome : "/tmp");
+        snprintf(epath, sizeof(epath), "%s/Documents/bash-probe.err",
+                 g_sbhHostHome[0] ? g_sbhHostHome : "/tmp");
+        int ofd = open(opath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        int efd = open(epath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        int bst = KGExecBridgeRunCaptured("/var/jb/bin/bash", bargv, benv, ofd, efd);
+        if (ofd >= 0) close(ofd);
+        if (efd >= 0) close(efd);
+        KGAPTPLog("[apt] bash probe status=%d", bst);
+        dup2(saved1, 1); dup2(saved2, 2); close(saved1); close(saved2);
+        return;
+    }
     if (strncmp(argbuf, "rm|", 3) == 0) {
         extern const char *KGBindfsMapPath(const char *, char *, size_t, int);
         char mapped[2048];

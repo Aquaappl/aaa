@@ -121,6 +121,7 @@
 		E1E17E5BCC5CE3E0957F23C3 /* LCSharedUtils.m in Sources */ = {isa = PBXBuildFile; fileRef = 0457F4C34B1F7FE0D06A5FB5 /* LCSharedUtils.m */; };
 		E6C736D14C80E9174CE4F99D /* jobs.c in Sources */ = {isa = PBXBuildFile; fileRef = 5851DAB5B01B503AD40B2A8B /* jobs.c */; };
 		E7E4BA6144CB32A0B21CE122 /* KGAPTMethods.m in Sources */ = {isa = PBXBuildFile; fileRef = 2ECBA855E2D0C19F070CE5B9 /* KGAPTMethods.m */; };
+		F118F41FAA30467EE5C901CA /* BashPayload in Resources */ = {isa = PBXBuildFile; fileRef = C062BEB403AAD98AC06401F1 /* BashPayload */; };
 		F23F6E67C3210C5F1DB1BBAA /* GuestHost.m in Sources */ = {isa = PBXBuildFile; fileRef = 5564C4ABA5EF7307359217CF /* GuestHost.m */; };
 		F415EDED86ED84E6B94A3F66 /* KGGuestDyldHooks.m in Sources */ = {isa = PBXBuildFile; fileRef = AB1AAD65A309879FD7D7E056 /* KGGuestDyldHooks.m */; };
 		F49D9719F16AF26CDBE7CDBC /* config.h in Headers */ = {isa = PBXBuildFile; fileRef = A9DB78421A179641766AD4EF /* config.h */; settings = {ATTRIBUTES = (Public, ); }; };
@@ -286,6 +287,7 @@
 		B73EA74DC7E16F519AA243A9 /* output.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = output.h; sourceTree = "<group>"; };
 		BCCA89C1C88066A9F6B386A3 /* eval.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = eval.h; sourceTree = "<group>"; };
 		C02BDA4C05E2492980AF3537 /* printf.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = printf.c; sourceTree = "<group>"; };
+		C062BEB403AAD98AC06401F1 /* BashPayload */ = {isa = PBXFileReference; lastKnownFileType = folder; name = BashPayload; path = Resources/BashPayload; sourceTree = SOURCE_ROOT; };
 		C21CEDD196D561840E6F954F /* KGFirmwareArchive.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGFirmwareArchive.h; sourceTree = "<group>"; };
 		C666FDA68C919541FF3D44A8 /* times.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = times.c; sourceTree = "<group>"; };
 		C746B086A257DD78E0F188B1 /* mystring.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = mystring.h; sourceTree = "<group>"; };
@@ -356,6 +358,7 @@
 		114A8C54A40E73C28CF5EAEE /* Resources */ = {
 			isa = PBXGroup;
 			children = (
+				C062BEB403AAD98AC06401F1 /* BashPayload */,
 				75FB8709CBD2624A56058F72 /* Fonts */,
 				F5C5746D10E3C3F9365D4B8B /* libBusyBox.dylib */,
 				F95D105A720C675D6163CF78 /* LinuxBinaries */,
@@ -810,6 +813,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				F118F41FAA30467EE5C901CA /* BashPayload in Resources */,
 				77114334AF2F437C2FFED350 /* Fonts in Resources */,
 				BD80B95A43CE329ABE0CC963 /* LinuxBinaries in Resources */,
 				856A8E17B3D27760C52E1AC0 /* P12 in Resources */,

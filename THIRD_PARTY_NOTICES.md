@@ -30,6 +30,10 @@ Source: https://github.com/google/fonts/tree/main/ofl/montserratalternates
 | apt (`Resources/APTPayload`) | GPL-2.0-or-later | https://salsa.debian.org/apt-team/apt |
 | dpkg (`KGTools`, `Resources/APTPayload`) | GPL-2.0-or-later | https://salsa.debian.org/dpkg-team/dpkg |
 | dash (`KGTools`) | BSD-3-Clause | http://gondor.apana.org.au/~herbert/dash/ |
+| bash (`Resources/BashPayload`) | GPL-3.0-or-later | https://www.gnu.org/software/bash/ |
+| GNU readline (`Resources/BashPayload`) | GPL-3.0-or-later | https://tiswww.case.edu/php/chet/readline/rltop.html |
+| GNU history (`Resources/BashPayload`) | GPL-3.0-or-later | https://tiswww.case.edu/php/chet/readline/history.html |
+| ncursesw (`Resources/BashPayload`) | MIT-style (X11) | https://invisible-island.net/ncurses/ |
 | zstd (`libzstd`, `libzstdsbh`) | BSD-3-Clause OR GPL-2.0 | https://github.com/facebook/zstd |
 | liblzma / xz (`liblzma`, `liblzmasbh`) | 0BSD | https://tukaani.org/xz/ |
 | libiosexec | BSD-2-Clause | https://github.com/ProcursusTeam/libiosexec |
