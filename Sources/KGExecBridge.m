@@ -441,11 +441,14 @@ static EBSavedFd *applyActions(EBProc *p, int *nSavedOut, int *changedCwd, char 
         int already = 0;
         for (int j = 0; j < nSaved; j++) { if (saved[j].fd == target) { already = 1; break; } }
         if (!already) {
+            // Record the target even when it was originally closed. At guest exit a
+            // -1 entry is closed: this is the in-process equivalent of the child's fd
+            // table going away. Without it a dup2'd pipe write end (Sileo's fd 5/6)
+            // stays open after apt exits, its DispatchSource never sees EOF, and the
+            // install queue waits forever.
             int sd = dup(target);
-            if (sd >= 0) {
-                saved = (EBSavedFd *)realloc(saved, sizeof(EBSavedFd) * (size_t)(nSaved + 1));
-                saved[nSaved++] = (EBSavedFd){ .fd = target, .saved = sd };
-            }
+            saved = (EBSavedFd *)realloc(saved, sizeof(EBSavedFd) * (size_t)(nSaved + 1));
+            saved[nSaved++] = (EBSavedFd){ .fd = target, .saved = sd };
         }
         if (a->type == 1) {                     // open
             // Explicit bindfs mapping: the main executable's own open() is NOT reliably
@@ -473,7 +476,14 @@ static EBSavedFd *applyActions(EBProc *p, int *nSavedOut, int *changedCwd, char 
 }
 
 static void restoreActions(EBSavedFd *saved, int nSaved, int changedCwd, const char *cwdBackup) {
-    for (int i = 0; i < nSaved; i++) { dup2(saved[i].saved, saved[i].fd); close(saved[i].saved); }
+    for (int i = 0; i < nSaved; i++) {
+        if (saved[i].saved >= 0) {
+            dup2(saved[i].saved, saved[i].fd);
+            close(saved[i].saved);
+        } else {
+            close(saved[i].fd);
+        }
+    }
     free(saved);
     if (changedCwd && cwdBackup[0]) chdir(cwdBackup);
 }
@@ -602,6 +612,33 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
         rewritten[count] = NULL;
         EBLOG(@"apt-key verify routed to in-process verifier (%d args)", count - 1);
         return bridgeSpawn(pid, "/var/jb/usr/bin/kagura-gpgv-verify", fa, attr, rewritten, envp);
+    }
+    // Sileo asks apt for fd 5 progress and passes fd 6 through to dpkg. Apt's
+    // PackageManagerProgressFd writes a status line before it forks dpkg; under the
+    // in-process fd model that write can wedge before any dpkg status exists, and the
+    // extra status pipe also kept Sileo's DispatchSource from seeing EOF. The install
+    // itself does not need either fd, so drop the two options and let apt use normal
+    // stdout progress. This is the in-process equivalent of a terminal session.
+    if (path && argv && (strstr(path, "apt-get") || strcmp(path, "/var/jb/usr/bin/apt") == 0 ||
+                         strcmp(path, "/usr/bin/apt") == 0)) {
+        BOOL strip = NO;
+        for (int i = 1; argv[i]; i++) {
+            if (!strncmp(argv[i], "-oAPT::Status-Fd=", 17) ||
+                !strncmp(argv[i], "-oAPT::Keep-Fds=", 16)) { strip = YES; break; }
+        }
+        if (strip) {
+            char *rewritten[128];
+            int n = 0;
+            rewritten[n++] = argv[0];
+            for (int i = 1; argv[i] && n < 127; i++) {
+                if (!strncmp(argv[i], "-oAPT::Status-Fd=", 17) ||
+                    !strncmp(argv[i], "-oAPT::Keep-Fds=", 16)) continue;
+                rewritten[n++] = argv[i];
+            }
+            rewritten[n] = NULL;
+            EBLOG(@"stripped apt status-fd options for in-process install (%d args)", n - 1);
+            return bridgeSpawn(pid, path, fa, attr, rewritten, envp);
+        }
     }
     NSString *key = [NSString stringWithUTF8String:path ?: "(null)"];
     // Isolated paths (dpkg family) take precedence: each spawn must get a fresh

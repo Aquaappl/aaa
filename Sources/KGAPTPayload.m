@@ -545,34 +545,69 @@ void KGAPTPayloadProbe(void) {
         return;
     }
     // Sileo's performOperations shape: apt-get with APT::Status-Fd=5 and
-    // APT::Keep-Fds::=6. Run it through the bridge with regular files on fds 5/6,
-    // which validates the status-channel plumbing without needing a guest spawn.
+    // APT::Keep-Fds::=6, spawned through the bridge's file-action path and with pipes
+    // on stdout/stderr/5/6 exactly as Sileo does. This tests the status-fd plumbing
+    // without needing a guest image.
     if (strncmp(argbuf, "queue|", 6) == 0) {
         char *qargv[64] = { (char *)"apt-get" };
         int qargc = 1;
         for (char *tok = strtok(argbuf + 6, "|"); tok && qargc < 63; tok = strtok(NULL, "|"))
             qargv[qargc++] = tok;
         qargv[qargc] = NULL;
-        char statusPath[700], keepPath[700];
+        int p[4][2]; BOOL pipeOK = YES;
+        for (int i = 0; i < 4; i++) if (pipe(p[i]) != 0) pipeOK = NO;
+        if (!pipeOK) { KGAPTPLog("[apt] queue pipe failed errno=%d", errno); return; }
+        int savedOut = dup(1), savedErr = dup(2);
+        posix_spawn_file_actions_t fa;
+        KGExecBridgeFaInit(&fa);
+        KGExecBridgeFaAddDup2(&fa, p[0][1], 1);
+        KGExecBridgeFaAddDup2(&fa, p[1][1], 2);
+        KGExecBridgeFaAddDup2(&fa, p[2][1], 5);
+        KGExecBridgeFaAddDup2(&fa, p[3][1], 6);
+        for (int i = 0; i < 4; i++) {
+            KGExecBridgeFaAddClose(&fa, p[i][0]);
+            KGExecBridgeFaAddClose(&fa, p[i][1]);
+        }
+        pid_t qpid = 0;
+        int rc = KGExecBridgePosixSpawn(&qpid, "/var/jb/usr/bin/apt-get", &fa, NULL, qargv, environ);
+        KGExecBridgeFaDestroy(&fa);
+        for (int i = 0; i < 4; i++) close(p[i][1]);
+        const char *names[] = { "stdout", "stderr", "status", "keep" };
+        dispatch_group_t readers = dispatch_group_create();
+        for (int i = 0; i < 4; i++) {
+            int fd = p[i][0];
+            char path[700];
+            snprintf(path, sizeof(path), "%s/Documents/apt-queue-%s.out",
+                     g_sbhHostHome[0] ? g_sbhHostHome : "/tmp", names[i]);
+            char *pathCopy = strdup(path);
+            dispatch_group_enter(readers);
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                int out = open(pathCopy, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                char buf[4096];
+                while (1) {
+                    ssize_t n = read(fd, buf, sizeof(buf));
+                    if (n <= 0) break;
+                    if (out >= 0) write(out, buf, (size_t)n);
+                }
+                if (out >= 0) close(out);
+                close(fd);
+                free(pathCopy);
+                dispatch_group_leave(readers);
+            });
+        }
+        int qstatus = 0;
+        if (rc == 0) KGExecBridgeWaitPid(qpid, &qstatus, 0);
+        dispatch_group_wait(readers, DISPATCH_TIME_FOREVER);
+        if (savedOut >= 0) { dup2(savedOut, 1); close(savedOut); }
+        if (savedErr >= 0) { dup2(savedErr, 2); close(savedErr); }
+        fflush(stdout); fflush(stderr);
+        dup2(saved1, 1); dup2(saved2, 2); close(saved1); close(saved2);
+        char statusPath[700];
         snprintf(statusPath, sizeof(statusPath), "%s/Documents/apt-queue-status.out",
                  g_sbhHostHome[0] ? g_sbhHostHome : "/tmp");
-        snprintf(keepPath, sizeof(keepPath), "%s/Documents/apt-queue-keep.out",
-                 g_sbhHostHome[0] ? g_sbhHostHome : "/tmp");
-        int sfd = open(statusPath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        int kfd = open(keepPath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        int saved5 = dup(5), saved6 = dup(6);
-        if (sfd >= 0) { dup2(sfd, 5); close(sfd); }
-        if (kfd >= 0) { dup2(kfd, 6); close(kfd); }
-        int st = KGExecBridgeRunSync("/var/jb/usr/bin/apt-get", qargv, environ);
-        fflush(stdout);
-        fflush(stderr);
-        if (saved5 >= 0) { dup2(saved5, 5); close(saved5); } else close(5);
-        if (saved6 >= 0) { dup2(saved6, 6); close(saved6); } else close(6);
-        dup2(saved1, 1); dup2(saved2, 2); close(saved1); close(saved2);
-        struct stat ss, ks;
+        struct stat ss;
         long long sbytes = (stat(statusPath, &ss) == 0) ? (long long)ss.st_size : -1;
-        long long kbytes = (stat(keepPath, &ks) == 0) ? (long long)ks.st_size : -1;
-        KGAPTPLog("[apt] queue status=%d statusfd=%lld keepfd=%lld", st, sbytes, kbytes);
+        KGAPTPLog("[apt] queue rc=%d status=%d statusfd=%lld", rc, qstatus, sbytes);
         return;
     }
     KGAptLoadMain("apt-get");   // make sure the payload images exist before probing their slots
