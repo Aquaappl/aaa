@@ -187,9 +187,10 @@ static void CLOG(const char* fmt, ...) {    char line[768];
     } else {
         snprintf(line, sizeof(line), "fmt=%p", (void*)fmt);
     }
-    // CLOG remains in kagura.log, but not in stderr while the PTY runner has
-    // process-wide fd 2 redirected to NewTerm's terminal socket.
-    if (KGExecBridgePTYActive() == 0) {
+    // Diagnostics belong in kagura.log, not in a guest's stdout/stderr: Sileo
+    // parses apt output and the terminal shows command output. Stderr mirroring
+    // is opt-in only.
+    if (getenv("KAGURA_LOG_STDERR") && KGExecBridgePTYActive() == 0) {
         write(2, line, strlen(line)); write(2, "\n", 1);
     }
     static int fd = -1;

@@ -468,5 +468,5 @@ void sbh_shims_selftest(void) {
         if (t2) { fputs("hook-ok\n", t2); fclose(t2); }
         fclose(lg);
     }
-    fprintf(stderr, "SHIMTEST done t2=%p\n", (void *)t2);
+    if (getenv("KAGURA_SHIM_DEBUG")) fprintf(stderr, "SHIMTEST done t2=%p\n", (void *)t2);
 }

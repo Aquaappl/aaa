@@ -40,7 +40,7 @@ static void KGAPTPLog(const char *fmt, ...) {
     va_end(ap);
     if (n <= 0) return;
     if (n > (int)sizeof(line) - 1) n = (int)sizeof(line) - 1;
-    write(2, line, (size_t)n);
+    if (getenv("KAGURA_LOG_STDERR")) write(2, line, (size_t)n);
 
     // getenv("TMPDIR") is not reliable here (the bridge rebinds getenv), so ask Foundation.
     const char *tmp = NSTemporaryDirectory().fileSystemRepresentation;
@@ -390,7 +390,9 @@ void KGAPTPayloadProbe(void) {
     snprintf(argbuf, sizeof(argbuf), "%s", (cmd && strcmp(cmd, "1") != 0) ? cmd : "--version");
     char *argv[64] = { (char *)"apt-get" };
     int argc = 1;
-    for (char *tok = strtok(argbuf, " \t"); tok && argc < 63; tok = strtok(NULL, " \t"))
+    // Accept either spaces or '|' so a command with spaces can be passed through
+    // environments (devicectl env values are easier to quote this way).
+    for (char *tok = strtok(argbuf, " \t|"); tok && argc < 63; tok = strtok(NULL, " \t|"))
         argv[argc++] = tok;
     argv[argc] = NULL;
 
@@ -405,6 +407,15 @@ void KGAPTPayloadProbe(void) {
         struct stat mb;
         long long mbytes = (stat(outPath, &mb) == 0) ? (long long)mb.st_size : -1;
         KGAPTPLog("[apt] methodtest bytes=%lld\n", mbytes);
+        return;
+    }
+    if (strncmp(argbuf, "rm|", 3) == 0) {
+        extern const char *KGBindfsMapPath(const char *, char *, size_t, int);
+        char mapped[2048];
+        const char *path = KGBindfsMapPath(argbuf + 3, mapped, sizeof(mapped), 0);
+        int removed = unlink(path);
+        KGAPTPLog("[apt] probe rm %s -> %d errno=%d", argbuf + 3, removed, errno);
+        dup2(saved1, 1); dup2(saved2, 2); close(saved1); close(saved2);
         return;
     }
     KGAptLoadMain("apt-get");   // make sure the payload images exist before probing their slots

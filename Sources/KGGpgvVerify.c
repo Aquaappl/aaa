@@ -34,7 +34,7 @@ static void gpgv_log(const char *format, ...) {
     va_end(ap);
     if (length <= 0) return;
     if (length > (int)sizeof(line) - 1) length = (int)sizeof(line) - 1;
-    write(2, line, (size_t)length);
+    if (getenv("KAGURA_LOG_STDERR")) write(2, line, (size_t)length);
     const char *tmp = getenv("TMPDIR");
     if (!tmp) tmp = "/tmp";
     char path[1024];

@@ -51,7 +51,7 @@ static void MLOG(const char *fmt, ...) {
     va_end(ap);
     if (n <= 0) return;
     if (n > (int)sizeof(line) - 1) n = (int)sizeof(line) - 1;
-    write(2, line, (size_t)n);
+    if (getenv("KAGURA_LOG_STDERR")) write(2, line, (size_t)n);
 
     const char *tmp = getenv("TMPDIR");
     if (!tmp) tmp = "/tmp";
