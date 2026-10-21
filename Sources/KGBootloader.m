@@ -1,0 +1,406 @@
+#import "KGBootloader.h"
+#import "KGBootGate.h"
+#import "KGRuntime.h"
+#import "KGEnvironmentStore.h"
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+
+static UIFont *KGBootFont(CGFloat size, BOOL light, UIFontTextStyle style) {
+    UIFont *font = [UIFont fontWithName:light ? @"MontserratAlternates-Light" : @"MontserratAlternates-Regular" size:size];
+    return [[UIFontMetrics metricsForTextStyle:style] scaledFontForFont:font ?: [UIFont systemFontOfSize:size weight:light ? UIFontWeightLight : UIFontWeightRegular]];
+}
+
+@interface KGBootloaderController () <UIDocumentPickerDelegate>
+@property (nonatomic, copy) void (^continuation)(void);
+@property (nonatomic, strong) NSTimer *timer;
+@property (nonatomic) KGBootGate gate;
+@property (nonatomic) CFTimeInterval lastTick;
+@property (nonatomic) BOOL showingMenu;
+@property (nonatomic) BOOL continued;
+@property (nonatomic) BOOL pickingFirmware;
+@property (nonatomic) BOOL importing;
+@end
+
+@implementation KGBootloaderController
+- (instancetype)initWithContinue:(void (^)(void))continuation {
+    if ((self = [super initWithNibName:nil bundle:nil])) {
+        _continuation = [continuation copy];
+        self.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+        NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+        [nc addObserver:self selector:@selector(resignActive) name:UIApplicationWillResignActiveNotification object:nil];
+        [nc addObserver:self selector:@selector(becomeActive) name:UIApplicationDidBecomeActiveNotification object:nil];
+    }
+    return self;
+}
+- (BOOL)prefersStatusBarHidden { return YES; }
+- (void)loadView {
+    self.view = [[UIView alloc] init];
+    self.view.backgroundColor = UIColor.blackColor;
+    UIButton *logo = [UIButton buttonWithType:UIButtonTypeCustom];
+    [logo setTitle:@"KAGURA" forState:UIControlStateNormal];
+    [logo setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    logo.titleLabel.font = KGBootFont(38, YES, UIFontTextStyleLargeTitle);
+    logo.titleLabel.adjustsFontForContentSizeCategory = YES;
+    logo.titleLabel.adjustsFontSizeToFitWidth = YES;
+    logo.titleLabel.minimumScaleFactor = 0.5;
+    logo.accessibilityLabel = @"KAGURA";
+    [logo addTarget:self action:@selector(pressLogo) forControlEvents:UIControlEventTouchDown];
+    [logo addTarget:self action:@selector(releaseLogo) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel | UIControlEventTouchDragExit];
+    logo.accessibilityCustomActions = @[[[UIAccessibilityCustomAction alloc] initWithName:@"Bootloader" target:self selector:@selector(accessibilityBootloader)]];
+    logo.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:logo];
+    NSLayoutConstraint *preferredWidth = [logo.widthAnchor constraintEqualToConstant:440];
+    preferredWidth.priority = UILayoutPriorityDefaultHigh;
+    [NSLayoutConstraint activateConstraints:@[
+        [logo.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
+        [logo.centerYAnchor constraintEqualToAnchor:self.view.centerYAnchor],
+        preferredWidth,
+        [logo.widthAnchor constraintLessThanOrEqualToAnchor:self.view.widthAnchor multiplier:0.78],
+        [logo.heightAnchor constraintGreaterThanOrEqualToConstant:80],
+    ]];
+}
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    if (self.showingMenu || self.continued || self.timer) return;
+    if (KGRGetenv("KAGURA_BOOTLOADER") || UIAccessibilityIsVoiceOverRunning() || [KGEnvironmentStore bootError]) { [self showMenu]; return; }
+    self.lastTick = CACurrentMediaTime();
+    __weak typeof(self) weakSelf = self;
+    self.timer = [NSTimer timerWithTimeInterval:0.02 repeats:YES block:^(NSTimer *timer) {
+        [weakSelf tick];
+    }];
+    [NSRunLoop.mainRunLoop addTimer:self.timer forMode:NSRunLoopCommonModes];
+}
+- (void)tick {
+    if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) {
+        self.lastTick = 0;
+        return;
+    }
+    CFTimeInterval now = CACurrentMediaTime();
+    if (!self.lastTick) { self.lastTick = now; return; }
+    KGBootGate gate = self.gate;
+    KGBootGateAdvance(&gate, now - self.lastTick);
+    self.gate = gate;
+    self.lastTick = now;
+    if (gate.decision == KGBootRecovery) [self showMenu];
+    else if (gate.decision == KGBootContinue) [self continueBoot];
+}
+- (void)pressLogo {
+    if (self.showingMenu || self.continued) return;
+    [self tick];
+    KGBootGate gate = self.gate;
+    KGBootGatePress(&gate, 1);
+    self.gate = gate;
+}
+- (void)releaseLogo {
+    if (self.showingMenu || self.continued) return;
+    [self tick];
+    KGBootGate gate = self.gate;
+    KGBootGatePress(&gate, 0);
+    self.gate = gate;
+    if (gate.decision == KGBootContinue) [self continueBoot];
+}
+- (void)resignActive {
+    self.lastTick = 0;
+    KGBootGate gate = self.gate;
+    KGBootGatePress(&gate, 0);
+    self.gate = gate;
+}
+- (void)becomeActive { self.lastTick = CACurrentMediaTime(); }
+- (BOOL)accessibilityBootloader { [self showMenu]; return YES; }
+- (void)continueBoot {
+    if (self.continued) return;
+    NSString *error = [KGEnvironmentStore bootError];
+    if (error) { [self showMenu]; [self showError:error]; return; }
+    self.continued = YES;
+    [self.timer invalidate]; self.timer = nil;
+    void (^continuation)(void) = self.continuation;
+    self.continuation = nil;
+    if (continuation) continuation();
+}
+- (UIStackView *)page:(NSString *)title back:(BOOL)back {
+    for (UIView *child in self.view.subviews) [child removeFromSuperview];
+    UIScrollView *scroll = [[UIScrollView alloc] init];
+    scroll.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:scroll];
+    UIStackView *stack = [[UIStackView alloc] init];
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.spacing = 12;
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [scroll addSubview:stack];
+    [NSLayoutConstraint activateConstraints:@[
+        [scroll.leadingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.leadingAnchor],
+        [scroll.trailingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor],
+        [scroll.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor],
+        [scroll.bottomAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.bottomAnchor],
+        [stack.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor constant:28],
+        [stack.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor constant:-28],
+        [stack.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor constant:28],
+        [stack.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor constant:-28],
+        [stack.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor constant:-56],
+    ]];
+    __weak typeof(self) weakSelf = self;
+    if (back) [self action:@"Back" in:stack handler:^{ [weakSelf showMenu]; }];
+    UILabel *heading = [[UILabel alloc] init];
+    heading.text = title;
+    heading.textColor = UIColor.whiteColor;
+    heading.font = KGBootFont(34, YES, UIFontTextStyleLargeTitle);
+    heading.adjustsFontForContentSizeCategory = YES;
+    heading.numberOfLines = 0;
+    heading.accessibilityTraits |= UIAccessibilityTraitHeader;
+    [stack addArrangedSubview:heading];
+    [stack setCustomSpacing:28 afterView:heading];
+    return stack;
+}
+- (void)action:(NSString *)title in:(UIStackView *)stack handler:(void (^)(void))handler {
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
+    UIButtonConfiguration *config = [UIButtonConfiguration plainButtonConfiguration];
+    config.title = title;
+    config.baseForegroundColor = UIColor.whiteColor;
+    config.contentInsets = NSDirectionalEdgeInsetsMake(18, 0, 18, 12);
+    config.titleLineBreakMode = NSLineBreakByWordWrapping;
+    config.titleTextAttributesTransformer = ^NSDictionary *(NSDictionary *attributes) {
+        NSMutableDictionary *result = [attributes mutableCopy];
+        result[NSFontAttributeName] = KGBootFont(22, NO, UIFontTextStyleTitle2);
+        return result;
+    };
+    button.configuration = config;
+    button.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeading;
+    button.titleLabel.adjustsFontForContentSizeCategory = YES;
+    button.configurationUpdateHandler = ^(UIButton *b) {
+        b.backgroundColor = b.highlighted ? [UIColor colorWithWhite:0.15 alpha:1] : UIColor.clearColor;
+        b.layer.borderWidth = b.focused ? 2 : 0;
+        b.layer.borderColor = UIColor.whiteColor.CGColor;
+    };
+    [button.heightAnchor constraintGreaterThanOrEqualToConstant:64].active = YES;
+    [button addAction:[UIAction actionWithHandler:^(UIAction *action) { handler(); }]
+       forControlEvents:UIControlEventTouchUpInside];
+    [stack addArrangedSubview:button];
+}
+- (void)showMenu {
+    if (self.continued) return;
+    self.showingMenu = YES;
+    [self.timer invalidate]; self.timer = nil;
+    UIStackView *stack = [self page:@"KAGURA\nBootloader" back:NO];
+    __weak typeof(self) weakSelf = self;
+    [self action:@"Continue" in:stack handler:^{ [weakSelf continueBoot]; }];
+    [self action:@"Firmware" in:stack handler:^{ [weakSelf showFirmware]; }];
+    [self action:@"Signing" in:stack handler:^{ [weakSelf showSigning]; }];
+    UILabel *settings = [[UILabel alloc] init];
+    settings.text = @"Settings";
+    settings.font = KGBootFont(22, NO, UIFontTextStyleTitle2);
+    settings.textColor = [UIColor colorWithWhite:0.7 alpha:1];
+    settings.adjustsFontForContentSizeCategory = YES;
+    settings.accessibilityTraits |= UIAccessibilityTraitNotEnabled;
+    [settings.heightAnchor constraintGreaterThanOrEqualToConstant:64].active = YES;
+    [stack addArrangedSubview:settings];
+    [self action:@"Recovery" in:stack handler:^{ [weakSelf showRecovery]; }];
+    UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, nil);
+}
+- (void)detail:(NSString *)text in:(UIStackView *)stack {
+    UILabel *label = [[UILabel alloc] init];
+    label.text = text;
+    label.numberOfLines = 0;
+    label.textColor = UIColor.whiteColor;
+    label.font = KGBootFont(17, NO, UIFontTextStyleBody);
+    label.adjustsFontForContentSizeCategory = YES;
+    [stack addArrangedSubview:label];
+}
+- (void)showFirmware {
+    UIStackView *stack = [self page:@"Firmware" back:YES];
+    NSDictionary *info = [KGEnvironmentStore firmwareInfo];
+    [self detail:info ? [NSString stringWithFormat:@"Version %@", info[@"version"]] : @"Not imported" in:stack];
+    __weak typeof(self) weakSelf = self;
+    [self action:@"Import ZIP" in:stack handler:^{ [weakSelf pickFirmware:YES]; }];
+    if (info) [self action:@"Run Setup" in:stack handler:^{ [weakSelf runSetup]; }];
+    if ([KGEnvironmentStore hasImportedFirmware]) [self action:@"Uninstall Firmware" in:stack handler:^{
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Uninstall firmware?"
+            message:@"Firmware, guest apps, app data, packages, settings and caches will be permanently deleted. Your signing identity will be kept."
+            preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"Uninstall" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+            [weakSelf uninstallFirmware];
+        }]];
+        [weakSelf presentViewController:alert animated:YES completion:nil];
+    }];
+    UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, nil);
+}
+- (void)uninstallFirmware {
+    if (self.importing) return;
+    [self busy:@"Uninstalling Firmware"];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *error = nil;
+        BOOL ok = [KGEnvironmentStore uninstallFirmware:&error];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.importing = NO;
+            [self showFirmware];
+            if (!ok) [self showError:error.localizedDescription ?: @"Could not uninstall firmware."];
+        });
+    });
+}
+- (void)runSetup {
+    if (self.importing) return;
+    [self busy:@"Setting Up Firmware"];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *error = nil;
+        BOOL ok = [KGEnvironmentStore runSetup:&error];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.importing = NO;
+            [self showFirmware];
+            if (!ok) [self showError:error.localizedDescription ?: @"Setup failed."];
+        });
+    });
+}
+- (void)showSigning {
+    UIStackView *stack = [self page:@"Signing" back:YES];
+    NSDictionary *info = [KGEnvironmentStore signingInfo];
+    if (info) {
+        NSDateFormatter *format = [[NSDateFormatter alloc] init];
+        format.locale = [NSLocale localeWithLocaleIdentifier:@"en_US"];
+        format.dateStyle = NSDateFormatterMediumStyle;
+        [self detail:[NSString stringWithFormat:@"%@\n%@\nExpires %@", info[@"name"], info[@"team"], [format stringFromDate:info[@"expires"]]] in:stack];
+    } else [self detail:@"No imported identity" in:stack];
+    __weak typeof(self) weakSelf = self;
+    [self action:@"Import p12" in:stack handler:^{ [weakSelf pickFirmware:NO]; }];
+    if (info) [self action:@"Remove Identity" in:stack handler:^{
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Remove signing identity?" message:nil preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"Remove" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+            NSError *error = nil;
+            if (![KGEnvironmentStore removeIdentity:&error]) [weakSelf showError:error.localizedDescription];
+            else [weakSelf showSigning];
+        }]];
+        [weakSelf presentViewController:alert animated:YES completion:nil];
+    }];
+    UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, nil);
+}
+- (void)pickFirmware:(BOOL)firmware {
+    if (self.importing) return;
+    self.pickingFirmware = firmware;
+    UTType *type = firmware ? UTTypeZIP : [UTType typeWithFilenameExtension:@"p12"];
+    UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[type ?: UTTypeData] asCopy:NO];
+    picker.delegate = self;
+    picker.allowsMultipleSelection = NO;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+- (void)showError:(NSString *)message {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Error" message:message preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+- (void)busy:(NSString *)title {
+    self.importing = YES;
+    UIStackView *stack = [self page:title back:NO];
+    UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleLarge];
+    spinner.color = UIColor.whiteColor;
+    [spinner startAnimating];
+    [stack addArrangedSubview:spinner];
+}
+- (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    NSURL *url = urls.firstObject;
+    if (!url || self.importing) return;
+    BOOL firmware = self.pickingFirmware;
+    if (firmware) {
+        UIAlertController *confirm = [UIAlertController alertControllerWithTitle:@"Import firmware?" message:url.lastPathComponent preferredStyle:UIAlertControllerStyleAlert];
+        [confirm addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+        __weak typeof(self) weakSelf = self;
+        [confirm addAction:[UIAlertAction actionWithTitle:@"Import" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            [weakSelf importFirmwareURL:url];
+        }]];
+        [self presentViewController:confirm animated:YES completion:nil];
+    } else {
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Import p12" message:nil preferredStyle:UIAlertControllerStyleAlert];
+        [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+            field.placeholder = @"Password"; field.secureTextEntry = YES;
+            field.autocorrectionType = UITextAutocorrectionTypeNo;
+            field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        }];
+        [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+        __weak typeof(self) weakSelf = self;
+        __weak UIAlertController *weakAlert = alert;
+        [alert addAction:[UIAlertAction actionWithTitle:@"Import" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            NSString *password = weakAlert.textFields.firstObject.text ?: @"";
+            weakAlert.textFields.firstObject.text = @"";
+            [weakSelf importIdentityURL:url password:password];
+        }]];
+        [self presentViewController:alert animated:YES completion:nil];
+    }
+}
+- (void)importFirmwareURL:(NSURL *)url {
+    [self busy:@"Installing Firmware"];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        BOOL scoped = [url startAccessingSecurityScopedResource];
+        NSError *error = nil;
+        // Coordinate cloud-provider downloads and copy into a private, fixed snapshot.
+        NSURL *snapshot = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:[NSUUID.UUID.UUIDString stringByAppendingString:@".zip"]]];
+        NSFileCoordinator *coordinator = [[NSFileCoordinator alloc] initWithFilePresenter:nil];
+        __block BOOL copied = NO;
+        __block NSError *copyError = nil;
+        [coordinator coordinateReadingItemAtURL:url options:0 error:&error byAccessor:^(NSURL *readingURL) {
+            NSNumber *size; [readingURL getResourceValue:&size forKey:NSURLFileSizeKey error:&copyError];
+            if (!size || size.unsignedLongLongValue > 1024ULL * 1024 * 1024) return;
+            copied = [NSFileManager.defaultManager copyItemAtURL:readingURL toURL:snapshot error:&copyError];
+        }];
+        if (scoped) [url stopAccessingSecurityScopedResource];
+        BOOL ok = copied && [KGEnvironmentStore importFirmware:snapshot error:&error];
+        [NSFileManager.defaultManager removeItemAtURL:snapshot error:nil];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.importing = NO;
+            [self showFirmware];
+            if (!ok) [self showError:(error ?: copyError).localizedDescription ?: @"Could not read firmware ZIP (maximum 1 GB)."];
+        });
+    });
+}
+- (void)importIdentityURL:(NSURL *)url password:(NSString *)password {
+    [self busy:@"Importing Identity"];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        BOOL scoped = [url startAccessingSecurityScopedResource];
+        NSFileCoordinator *coordinator = [[NSFileCoordinator alloc] initWithFilePresenter:nil];
+        NSError *error = nil;
+        __block NSData *p12;
+        [coordinator coordinateReadingItemAtURL:url options:0 error:&error byAccessor:^(NSURL *readingURL) {
+            NSNumber *size; [readingURL getResourceValue:&size forKey:NSURLFileSizeKey error:nil];
+            if (size && size.unsignedLongLongValue <= 4 * 1024 * 1024) p12 = [NSData dataWithContentsOfURL:readingURL];
+        }];
+        if (scoped) [url stopAccessingSecurityScopedResource];
+        BOOL ok = p12 && [KGEnvironmentStore importIdentity:p12 password:password error:&error];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.importing = NO;
+            [self showSigning];
+            if (!ok) [self showError:error.localizedDescription ?: @"Could not read p12 (maximum 4 MB)."];
+        });
+    });
+}
+- (void)showRecovery {
+    UIStackView *stack = [self page:@"Recovery" back:YES];
+    __weak typeof(self) weakSelf = self;
+    [self action:@"Export Setup Log" in:stack handler:^{
+        typeof(self) self = weakSelf;
+        if (!self) return;
+        NSString *path = [KGEnvironmentStore setupLogPath];
+        if (![NSFileManager.defaultManager fileExistsAtPath:path]) { [self showError:@"Setup log unavailable."]; return; }
+        UIActivityViewController *share = [[UIActivityViewController alloc] initWithActivityItems:@[[NSURL fileURLWithPath:path]] applicationActivities:nil];
+        share.popoverPresentationController.sourceView = self.view;
+        share.popoverPresentationController.sourceRect = CGRectMake(self.view.bounds.size.width / 2, self.view.bounds.size.height / 2, 1, 1);
+        [self presentViewController:share animated:YES completion:nil];
+    }];
+    [self action:@"Export Logs" in:stack handler:^{
+        typeof(self) self = weakSelf;
+        if (!self) return;
+        NSURL *log = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:@"kagura.log"]];
+        if (![NSFileManager.defaultManager fileExistsAtPath:log.path]) {
+            UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Log unavailable" message:nil preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+            [self presentViewController:alert animated:YES completion:nil];
+            return;
+        }
+        UIActivityViewController *share = [[UIActivityViewController alloc] initWithActivityItems:@[log] applicationActivities:nil];
+        share.popoverPresentationController.sourceView = self.view;
+        share.popoverPresentationController.sourceRect = CGRectMake(self.view.bounds.size.width / 2, self.view.bounds.size.height / 2, 1, 1);
+        [self presentViewController:share animated:YES completion:nil];
+    }];
+    UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, nil);
+}
+- (void)dealloc {
+    [_timer invalidate];
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+}
+@end

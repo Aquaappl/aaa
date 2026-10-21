@@ -67,6 +67,20 @@ xcrun devicectl device process launch --device <UDID> jp.amania.kagura
 
 ## Using it
 
+Neither Debug nor Release embeds Procursus, Sileo or apt firmware payloads.
+Import a firmware ZIP in Bootloader before continuing. Uninstalling firmware
+blocks normal startup and guest launches until firmware is imported again,
+even if staged app files remain in the data container.
+
+At startup, hold the KAGURA logo for one second to enter Bootloader. Without a
+press, startup continues after two seconds. A press pauses the startup decision;
+releasing before one second resumes normal startup. Background time does not
+count. VoiceOver opens Bootloader directly so the entry is not time-limited.
+`Continue` starts the home screen; `Recovery` provides log export. `Firmware`
+imports a manifest-based ZIP and `Signing` imports a p12 identity into Keychain.
+Missing firmware or a missing/expired identity opens Bootloader automatically.
+Settings is not connected yet. See [Firmware format](docs/firmware.md).
+
 1. Launch KAGURA. The home screen shows a Sileo icon backed by the guest payload.
 2. Tap it. Sileo starts inside the host process; packages install into the
    emulated rootless prefix.
@@ -80,6 +94,7 @@ still accepted as a fallback so existing scripts keep working. Useful ones:
 
 | Variable | Meaning |
 | --- | --- |
+| `KAGURA_BOOTLOADER=1` | open Bootloader without holding the startup logo |
 | `KAGURA_GUEST_AUTOLAUNCH=1` | start the guest immediately, without tapping the icon |
 | `KAGURA_GUEST_TARGET=App.app:Container:Name` | select the guest to launch |
 | `KAGURA_HOME=1` | boot straight into the SpringBoard-style home screen |
@@ -110,9 +125,12 @@ staged, so the device needs a development identity that you control:
 
 - Debug builds look for `Resources/P12/devidentity.p12` as a development
   convenience. That directory is git-ignored; never commit a private key.
-- Importing a personal `.p12` from inside the app is intentionally left to the
-  app-side flow; the UI and the dynamic designated-requirement generation are
-  not part of this repository snapshot.
+- Bootloader → Signing → Import p12 imports a personal identity. Its encrypted
+  p12 and password are stored together in a device-only, when-unlocked Keychain
+  item, not in Documents or preferences. Imported certificates must be valid,
+  contain an RSA signing key, and match the host provisioning profile's team.
+  Guest designated requirements are generated from the imported certificate.
+  Importing a p12 does not renew provisioning or add entitlements.
 
 ## Bootstrap / firmware
 
@@ -126,8 +144,8 @@ BOOTSTRAP_URL=https://example.invalid/bootstrap.tar.zst ./Tools/fetch-bootstrap.
 ```
 
 `Tools/apt/package-apt.sh` converts the bootstrap's `apt`/`dpkg` binaries into
-the in-process payload under `Resources/APTPayload`. Firmware/bootstrapping UI
-is also left to the app-side flow.
+the in-process payload under `Resources/APTPayload`. Bundle the prepared runtime
+with `Tools/make-firmware.py` and import it from Bootloader → Firmware.
 
 ## Security
 

@@ -20,15 +20,7 @@ targets:
           - "fishhook.c"
           - "LC/Tweaks"
           - "LC/dyld_bypass_validation.m"
-      - path: Resources/SileoPayload
-        type: folder
-        buildPhase: resources
-      - path: Resources/APTPayload
-        type: folder
-        buildPhase: resources
-      - path: Resources/ProcursusBootstrap
-        type: folder
-        buildPhase: resources
+      # Firmware is imported separately, never embedded (including Debug).
       - path: Resources/LinuxBinaries
         type: folder
         buildPhase: resources
@@ -39,6 +31,12 @@ targets:
         buildPhase: resources
       # Vendored busybox 1.36.1 multi-call dylib (GPL-2.0), dlopen'ed by the exec bridge.
       - path: Resources/libBusyBox.dylib
+        buildPhase: resources
+      - path: Resources/Fonts
+        type: folder
+        buildPhase: resources
+      - path: Resources/Setup
+        type: folder
         buildPhase: resources
     dependencies:
       - target: LiveProcess
@@ -52,12 +50,22 @@ targets:
         codeSign: true
     scheme:
       configVariants: []
+    postBuildScripts:
+      - name: Remove obsolete bundled firmware
+        basedOnDependencyAnalysis: false
+        script: |
+          set -eu
+          : "${TARGET_BUILD_DIR:?}" "${UNLOCALIZED_RESOURCES_FOLDER_PATH:?}"
+          # Also remove resources left behind by older incremental builds.
+          for component in ProcursusBootstrap SileoPayload APTPayload; do
+            rm -rf -- "${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/${component}"
+          done
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: jp.amania.kagura
         PRODUCT_NAME: KAGURA
         INFOPLIST_FILE: AppInfo.plist
-        OTHER_LDFLAGS: "-Wl,-export_dynamic -Wl,-u,_MSHookFunction -Wl,-u,_MSHookMessageEx -Wl,-u,_MSFindSymbol -Wl,-u,_MSGetImageByName"
+        OTHER_LDFLAGS: "-lz -Wl,-export_dynamic -Wl,-u,_MSHookFunction -Wl,-u,_MSHookMessageEx -Wl,-u,_MSFindSymbol -Wl,-u,_MSGetImageByName"
         TARGETED_DEVICE_FAMILY: "1"
         CODE_SIGN_ENTITLEMENTS: entitlements_device.plist
         ENABLE_DEBUG_DYLIB: NO

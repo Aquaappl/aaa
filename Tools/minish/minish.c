@@ -25,6 +25,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <spawn.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -64,9 +65,11 @@ static void sbputs(SB *s, const char *v) { sbput(s, v, strlen(v)); }
 // variables
 // ---------------------------------------------------------------------------
 #define MAXVARS 256
-static struct { char *name; char *value; int exported; } g_v[MAXVARS];
-static int g_nv = 0;
-static int g_status = 0;
+static _Thread_local struct { char *name; char *value; int exported; } g_v[MAXVARS];
+static _Thread_local int g_nv = 0;
+static _Thread_local int g_status = 0;
+static _Thread_local int g_exitRequested = 0;
+static _Thread_local int g_exitStatus = 0;
 
 static const char *varget(const char *name) {
     for (int i = g_nv - 1; i >= 0; i--) if (!strcmp(g_v[i].name, name)) return g_v[i].value;
@@ -85,13 +88,13 @@ static void varunset(const char *name) {
     }
 }
 
-static char g_tmpdir[512] = "";
+static _Thread_local char g_tmpdir[512] = "";
 
 // debug log to /var/jb/minish.log (append); enabled with KAGURA_MINISH_DEBUG=1
-static int dbg_open;
+static _Thread_local int dbg_open = -1;
 static void mdlog(const char *fmt, ...) {
     if (!kg_minish_debug()) return;
-    if (!dbg_open) { dbg_open = open("/var/jb/minish.log", O_WRONLY | O_CREAT | O_APPEND, 0644); }
+    if (dbg_open < 0) { dbg_open = open("/var/jb/minish.log", O_WRONLY | O_CREAT | O_APPEND, 0644); }
     if (dbg_open < 0) return;
     char buf[1024]; va_list ap; va_start(ap, fmt);
     vsnprintf(buf, sizeof(buf), fmt, ap);
@@ -121,7 +124,9 @@ static int spawn_bridge(const char *path, char **argv, const char *inPath, int f
     posix_spawn_file_actions_destroy(&fa);
     if (r != 0) return 254;     // spawn itself failed (unregistered -> real spawn -> EPERM)
     int st = 0;
-    waitpid(pid, &st, 0);
+    pid_t waited;
+    do { waited = waitpid(pid, &st, 0); } while (waited < 0 && errno == EINTR);
+    if (waited < 0) return 1;
     if (WIFEXITED(st)) return WEXITSTATUS(st);
     if (WIFSIGNALED(st)) return 128 + WTERMSIG(st);
     return 1;
@@ -141,14 +146,13 @@ static int exec_any(const char *cmd, char **argv, const char *inPath, int fdout,
     static const char *dirs[] = { "/bin", "/usr/bin", "/var/jb/bin", "/var/jb/usr/bin", NULL };
     char cand[1024];
     int rc = 254;
-    struct stat st;
     for (int i = 0; dirs[i]; i++) {
         snprintf(cand, sizeof(cand), "%s/%s", dirs[i], cmd);
-        if (stat(cand, &st) == 0 && !S_ISDIR(st.st_mode)) {
-            rc = spawn_bridge(cand, argv, inPath, fdout, fderr);
-            mdlog("exec PATH %s rc=%d", cand, rc);
-            if (rc != 254) return rc;
-        }
+        // Bridge builtins need not exist on the filesystem. In particular setup
+        // must be able to run mkdir/chmod before /var/jb has been installed.
+        rc = spawn_bridge(cand, argv, inPath, fdout, fderr);
+        mdlog("exec PATH %s rc=%d", cand, rc);
+        if (rc != 254) return rc;
     }
     // fallback: busybox applet (in-process; covers ~200 commands)
     int n = 0; while (argv[n]) n++;
@@ -165,13 +169,14 @@ static int exec_any(const char *cmd, char **argv, const char *inPath, int fdout,
 // ---------------------------------------------------------------------------
 // temp files for pipes / captures
 // ---------------------------------------------------------------------------
-static int tmpseq = 0;
+static _Atomic unsigned int tmpseq = 0;
 static char *tmpfile_new(void) {
     char *p = (char *)malloc(600);
     // prefer the guest TMPDIR (always writable), then the bootstrap tmp dir
     const char *t = getenv("TMPDIR");
     if (t && !t[0]) t = NULL;
-    snprintf(p, 600, "%s/.minish%d", t ? t : (g_tmpdir[0] ? g_tmpdir : "/var/jb/tmp"), ++tmpseq);
+    snprintf(p, 600, "%s/.minish%u", t ? t : (g_tmpdir[0] ? g_tmpdir : "/var/jb/tmp"),
+             atomic_fetch_add(&tmpseq, 1) + 1);
     mdlog("tmpfile: %s", p);
     return p;
 }
@@ -201,6 +206,12 @@ static void expandInto(SB *out, const char *s, size_t len, int allow_cmdsub) {
         char c = s[i];
         if (c == '$' && i + 1 < len) {
             char n = s[i + 1];
+            if (n >= '1' && n <= '9') {
+                char name[] = {n, 0};
+                const char *value = varget(name);
+                if (value) sbputs(out, value);
+                i += 2; continue;
+            }
             if (n == '?') { char b[32]; snprintf(b, sizeof(b), "%d", g_status); sbputs(out, b); i += 2; continue; }
             if (n == '$' || n == '0' || n == '#') {
                 char b[32];
@@ -337,6 +348,10 @@ static int readword(Tok *t) {
     int had = 0;
     while (s[i]) {
         char c = s[i];
+        if (c == '#' && !had) {
+            while (s[i] && s[i] != '\n') i++;
+            continue;
+        }
         if (c == '\\' && s[i + 1]) {
             char n = s[i + 1];
             if (n == '\n') { i += 2; continue; }   // line continuation
@@ -480,7 +495,12 @@ static int runBuiltin(char **argv, int fdout) {
         }
         return rc;
     }
-    if (!strcmp(c, "exit") || !strcmp(c, "return")) return argv[1] ? atoi(argv[1]) : g_status;
+    if (!strcmp(c, "exit")) {
+        g_exitRequested = 1;
+        g_exitStatus = (argv[1] ? atoi(argv[1]) : g_status) & 255;
+        return g_exitStatus;
+    }
+    if (!strcmp(c, "return")) return argv[1] ? atoi(argv[1]) : g_status;
     if (!strcmp(c, "export")) {
         for (int i = 1; argv[i]; i++) {
             char *eq = strchr(argv[i], '=');
@@ -518,8 +538,8 @@ static int runProgram(Tok *t, const char *inPath, int fdout, int stopOnStatus);
 
 // parse+run one pipeline (commands possibly joined by |). Returns status.
 // inPath: when set, the command's stdin is this file (opened by the child; addopen).
-static const char *g_pipeStdin = NULL;
-static int g_depth = 0;                 // runPipeline/runlist 入れ子の深さ(debug log用)
+static _Thread_local const char *g_pipeStdin = NULL;
+static _Thread_local int g_depth = 0;                 // runPipeline/runlist 入れ子の深さ(debug log用)
 static int runPipeline(Tok *t, int fdout) {
     int depth = ++g_depth;
     const char *effectiveIn = g_pipeStdin;
@@ -676,7 +696,7 @@ static int runProgram(Tok *t, const char *inPath, int fdout, int stopOnStatus) {
         while (t->tok != T_EOF && t->tok != T_NEWLINE && !(t->tok == T_OP && (t->op[0] == ';' || t->op[0] == '&' || t->op[0] == '|'))) tnext(t); \
         while (t->tok == T_NEWLINE) tnext(t); \
     } while (0)
-    while (t->tok != T_EOF) {
+    while (t->tok != T_EOF && !g_exitRequested) {
         if (!runNext) {
             SKIPNEXT();
             if (t->tok == T_EOF) break;
@@ -804,7 +824,7 @@ static int runProgram(Tok *t, const char *inPath, int fdout, int stopOnStatus) {
                 else if (t->tok == T_OP) { sbputs(&body, t->op); sbputs(&body, " "); }
                 tnext(t);
             }
-            for (int i = 0; i < items.n; i++) {
+            for (int i = 0; i < items.n && !g_exitRequested; i++) {
                 varset(varname, items.w[i], 0);
                 mdlog("for iter: var %s = %s", varname, items.w[i] ?: "(nil)");
                 status = runlist(body.p ? body.p : "", 0, fdout);
@@ -837,7 +857,7 @@ static int runProgram(Tok *t, const char *inPath, int fdout, int stopOnStatus) {
                 tnext(t);
             }
             int guard = 0;
-            while (runProgram2(cond.p ? cond.p : "") == 0) {
+            while (!g_exitRequested && runProgram2(cond.p ? cond.p : "") == 0 && !g_exitRequested) {
                 status = runlist(body.p ? body.p : "", 0, fdout);
                 if (++guard > 100000) break;
             }
@@ -875,8 +895,7 @@ static int runProgram2(const char *src) {
 }
 
 // entry: minish [-c cmd] [script] [args...]
-__attribute__((visibility("default")))
-int minish_main(int argc, char **argv) {
+static int minish_run(int argc, char **argv) {
     int loginShell = (argc > 0 && argv && argv[0] && argv[0][0] == '-');
     // make sure the temp dir for pipes / command substitution exists
     {
@@ -910,6 +929,7 @@ int minish_main(int argc, char **argv) {
     }
     // interactive-ish: read stdin lines (not used by maintainer scripts)
     char line[8192];
+    int skipLF = 0;
     for (;;) {
         if (loginShell) {
             // The in-process "PTY" is a socketpair without tty line discipline, so the
@@ -917,16 +937,47 @@ int minish_main(int argc, char **argv) {
             // backspace. Bytes are read/written directly (not via stdio) so the bridge's
             // fd0/1/2 emulation sees them.
             size_t len = 0;
-            fputs("\r$ ", stdout); fflush(stdout);
+            int escape = 0;
+            // Avoid libc's process-wide stdout buffer for the prompt: the bridge
+            // routes read/write imports, not libc's internal FILE operations.
+            write(STDOUT_FILENO, "\r$ ", 3);
             for (;;) {
                 char c = 0;
                 ssize_t n = read(STDIN_FILENO, &c, 1);
+                if (n < 0 && errno == EINTR) continue;
                 if (n <= 0) { if (len == 0) return g_status; break; }
-                if (c == '\r' || c == '\n') { write(STDOUT_FILENO, "\r\n", 2); break; }
-                if (c == 0x7f || c == 0x08) {
-                    if (len > 0) { len--; write(STDOUT_FILENO, "\b \b", 3); }
+                if (skipLF) { skipLF = 0; if (c == '\n') continue; }
+                // Consume CSI/SS3 key sequences rather than executing their bytes as
+                // command text. Cursor/history editing is not implemented yet.
+                if (escape) {
+                    if (escape == 1) escape = (c == '[' || c == 'O') ? 2 : 0;
+                    else if ((unsigned char)c >= 0x40 && (unsigned char)c <= 0x7e) escape = 0;
                     continue;
                 }
+                if (c == 0x1b) { escape = 1; continue; }
+                if (c == 0x03) { // cancel the input line, not the host process
+                    len = 0; g_status = 130;
+                    write(STDOUT_FILENO, "^C\r\n", 4);
+                    break;
+                }
+                if (c == 0x04) { // EOF on an empty line; submit a partial line
+                    if (len == 0) return g_status;
+                    write(STDOUT_FILENO, "\r\n", 2);
+                    break;
+                }
+                if (c == '\r' || c == '\n') {
+                    skipLF = c == '\r';
+                    write(STDOUT_FILENO, "\r\n", 2); break;
+                }
+                if (c == 0x7f || c == 0x08) {
+                    if (len > 0) {
+                        // Remove a whole UTF-8 code point, not just its final byte.
+                        do { len--; } while (len > 0 && ((unsigned char)line[len] & 0xc0) == 0x80);
+                        write(STDOUT_FILENO, "\b \b", 3);
+                    }
+                    continue;
+                }
+                if ((unsigned char)c < 0x20 && c != '\t') continue;
                 if (len < sizeof(line) - 2) {
                     line[len++] = c;
                     write(STDOUT_FILENO, &c, 1);
@@ -935,13 +986,34 @@ int minish_main(int argc, char **argv) {
             if (len == 0) continue;
             line[len] = '\n';
             line[len + 1] = '\0';
-            runlist(line, 0, 1);
+            g_status = runlist(line, 0, 1);
+            if (g_exitRequested) return g_exitStatus;
             fflush(stdout);
             continue;
         }
         if (!fgets(line, sizeof(line), stdin)) break;
-        runlist(line, 0, 1);
+        g_status = runlist(line, 0, 1);
+        if (g_exitRequested) return g_exitStatus;
         fflush(stdout);
     }
     return g_status;
+}
+
+__attribute__((visibility("default")))
+int minish_main(int argc, char **argv) {
+    g_status = 0;
+    g_exitRequested = 0;
+    g_exitStatus = 0;
+    g_pipeStdin = NULL;
+    g_depth = 0;
+    int result = minish_run(argc, argv);
+    if (g_exitRequested) result = g_exitStatus;
+    for (int i = 0; i < g_nv; i++) {
+        free(g_v[i].name);
+        free(g_v[i].value);
+        memset(&g_v[i], 0, sizeof(g_v[i]));
+    }
+    g_nv = 0;
+    if (dbg_open >= 0) { close(dbg_open); dbg_open = -1; }
+    return result;
 }

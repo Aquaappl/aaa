@@ -14,6 +14,7 @@
 #import <mach-o/loader.h>
 #import <mach/machine.h>
 #import <os/log.h>
+#include <TargetConditionals.h>
 
 // ---------- blob constants (XNU cs_blobs.h) ----------
 #define KG_MAGIC_EMBEDDED_SIGNATURE 0xfade0cc0u
@@ -476,23 +477,30 @@ static const uint8_t KG_SID_SERIAL[] = {
 
 // Load P12 -> { identity, team, leafDER, chainDERs }
 + (NSDictionary *)identityInfoForP12:(NSData *)p12 pass:(NSString *)pass error:(NSError **)err {
-    NSDictionary *opts = @{(__bridge id)kSecImportExportPassphrase: pass};
+    NSMutableDictionary *opts = [@{(__bridge id)kSecImportExportPassphrase: pass} mutableCopy];
+#if TARGET_OS_OSX
+    if (@available(macOS 15.0, *)) opts[(__bridge id)kSecImportToMemoryOnly] = @YES;
+#endif
     CFArrayRef items = NULL;
     OSStatus st = SecPKCS12Import((__bridge CFDataRef)p12, (__bridge CFDictionaryRef)opts, &items);
     if (st != errSecSuccess || items == NULL || CFArrayGetCount(items) == 0) {
         if (err) *err = [NSError errorWithDomain:@"KGCSigner" code:1 userInfo:
                          @{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"SecPKCS12Import %d", (int)st]}];
+        if (items) CFRelease(items);
         return nil;
     }
     NSDictionary *item = (__bridge NSDictionary *)CFArrayGetValueAtIndex(items, 0);
     id identObj = item[(__bridge id)kSecImportItemIdentity];
-    if (!identObj) { if (err) *err = [NSError errorWithDomain:@"KGCSigner" code:2 userInfo:nil]; return nil; }
+    if (!identObj) { if (err) *err = [NSError errorWithDomain:@"KGCSigner" code:2 userInfo:nil]; CFRelease(items); return nil; }
     SecIdentityRef ident = (__bridge SecIdentityRef)identObj;
-    CFRetain(ident);    // keep past the temp pool
+    // The returned dictionary retains the identity; no extra unmanaged retain.
 
     SecCertificateRef cert = NULL;
-    SecIdentityCopyCertificate(ident, &cert);
-    NSData *leafDER = [(__bridge NSData *)SecCertificateCopyData(cert) copy];
+    if (SecIdentityCopyCertificate(ident, &cert) != errSecSuccess || !cert) {
+        if (err) *err = [NSError errorWithDomain:@"KGCSigner" code:2 userInfo:@{NSLocalizedDescriptionKey:@"Missing signing certificate"}];
+        CFRelease(items); return nil;
+    }
+    NSData *leafDER = CFBridgingRelease(SecCertificateCopyData(cert));
     CFRelease(cert);
 
     // chain: leaf + issuer intermediates + root
@@ -501,7 +509,7 @@ static const uint8_t KG_SID_SERIAL[] = {
     for (id c in chainItems) {
         SecCertificateRef cc = (__bridge SecCertificateRef)c;
         if (!cc) continue;
-        NSData *der = [(__bridge NSData *)SecCertificateCopyData(cc) copy];
+        NSData *der = CFBridgingRelease(SecCertificateCopyData(cc));
         [chain addObject:der];
     }
     // ensure the leaf is first
@@ -539,10 +547,12 @@ static const uint8_t KG_SID_SERIAL[] = {
       } }
 
     if (err) *err = nil;
-    return @{ @"identity": (__bridge id)ident,
+    NSDictionary *result = @{ @"identity": (__bridge id)ident,
               @"leafDER": leafDER,
               @"chain": chain,
               @"team": team ?: @"" };
+    CFRelease(items);
+    return result;
 }
 
 
@@ -678,7 +688,7 @@ static const uint8_t KG_SID_SERIAL[] = {
         if (12 + (size_t)i * 8 + 8 > n) return nil;
         uint32_t type = __builtin_bswap32(*(const uint32_t*)(p + 12 + i * 8));
         uint32_t off  = __builtin_bswap32(*(const uint32_t*)(p + 12 + i * 8 + 4));
-        if (type != KG_SLOT_REQUIREMENTS || off + 12 > n) continue;
+        if (type != KG_SLOT_REQUIREMENTS || (size_t)off + 12 > n) continue;
         uint32_t rqLen = __builtin_bswap32(*(const uint32_t*)(p + off + 4));
         if (rqLen > 0x1000 || off + (size_t)rqLen > n) return nil;
         return [NSData dataWithBytes:p + off length:rqLen];
@@ -702,14 +712,14 @@ static const uint8_t KG_SID_SERIAL[] = {
         if (12 + (size_t)i * 8 + 8 > n) return nil;
         uint32_t type = __builtin_bswap32(*(const uint32_t*)(p + 12 + i * 8));
         uint32_t off  = __builtin_bswap32(*(const uint32_t*)(p + 12 + i * 8 + 4));
-        if (type != KG_SLOT_CODEDIRECTORY || off + 0x58 > n) continue;
+        if (type != KG_SLOT_CODEDIRECTORY || (size_t)off + 0x58 > n) continue;
         const uint8_t *c = p + off;
         uint32_t cdLen = __builtin_bswap32(*(const uint32_t*)(c + 4));
         if ((size_t)cdLen > n - off) return nil;
         uint32_t hashOff  = __builtin_bswap32(*(const uint32_t*)(c + 0x10));
         uint32_t identOff = __builtin_bswap32(*(const uint32_t*)(c + 0x14));
         uint32_t nSpec    = __builtin_bswap32(*(const uint32_t*)(c + 0x18));
-        if (nSpec != 3 || identOff + 256 < hashOff || hashOff > cdLen) return nil;
+        if (nSpec != 3 || identOff < 0x28 || identOff >= hashOff || hashOff - identOff > 256 || hashOff > cdLen) return nil;
         const char *ident = (const char*)(c + identOff);
         size_t identLen = strnlen(ident, hashOff - identOff);
         if (identLen == 0 || identLen >= hashOff - identOff) return nil;
@@ -934,6 +944,34 @@ static void der_indef(DERBuf *d, uint8_t tag, const void *body, size_t len) {
 }
 
 + (NSDictionary *)signFileAt:(NSString *)path p12:(NSData *)p12 pass:(NSString *)pass error:(NSError **)err {
+    return [self signFileAt:path p12:p12 pass:pass dynamicRequirements:NO error:err];
+}
+
++ (NSData *)requirementsForIdentifier:(NSString *)identifier certificate:(NSData *)certificate {
+    // Designated requirement: identifier <id> AND certificate leaf = H<sha1>.
+    // Bind to the actual imported certificate, never the development template's team.
+    NSMutableData *expression = [NSMutableData data];
+    void (^word)(uint32_t) = ^(uint32_t value) {
+        uint32_t big = be32(value); [expression appendBytes:&big length:4];
+    };
+    void (^bytes)(NSData *) = ^(NSData *data) {
+        word((uint32_t)data.length); [expression appendData:data];
+        uint8_t padding[3] = {0}; [expression appendBytes:padding length:(4 - data.length % 4) % 4];
+    };
+    word(6); // opAnd
+    word(2); // opIdent
+    bytes([identifier dataUsingEncoding:NSUTF8StringEncoding]);
+    word(4); word(0); // opAnchorHash, leaf slot
+    unsigned char hash[CC_SHA1_DIGEST_LENGTH]; CC_SHA1(certificate.bytes, (CC_LONG)certificate.length, hash);
+    bytes([NSData dataWithBytes:hash length:sizeof(hash)]);
+    uint32_t set[] = {be32(0xfade0c01), be32((uint32_t)(32 + expression.length)), be32(1), be32(3), be32(20),
+                      be32(0xfade0c00), be32((uint32_t)(12 + expression.length)), be32(1)};
+    NSMutableData *result = [NSMutableData dataWithBytes:set length:sizeof(set)];
+    [result appendData:expression];
+    return result;
+}
+
++ (NSDictionary *)signFileAt:(NSString *)path p12:(NSData *)p12 pass:(NSString *)pass dynamicRequirements:(BOOL)dynamicRequirements error:(NSError **)err {
     NSError *e = nil;
     NSDictionary *info = [self identityInfoForP12:p12 pass:pass error:&e];
     if (!info) { if (err) *err = e; return nil; }
@@ -948,14 +986,22 @@ static void der_indef(DERBuf *d, uint8_t tag, const void *body, size_t len) {
         return nil;
     }
     struct mach_header_64 mh; memcpy(&mh, file.bytes, sizeof(mh));
+    if (mh.magic != MH_MAGIC_64 || mh.sizeofcmds > file.length - sizeof(mh) || mh.ncmds > mh.sizeofcmds / 8) {
+        if (err) *err = [NSError errorWithDomain:@"KGCSigner" code:4 userInfo:@{NSLocalizedDescriptionKey:@"Invalid arm64 Mach-O header"}];
+        return nil;
+    }
     uint32_t coff = 0, csize = 0;
     { uint8_t *ptr = (uint8_t*)file.bytes + sizeof(mh);
       for (uint32_t i = 0; i < mh.ncmds; i++) {
+          size_t offset = (size_t)(ptr - (uint8_t *)file.bytes);
+          if (offset + sizeof(struct load_command) > sizeof(mh) + mh.sizeofcmds) return nil;
           struct linkedit_data_command *led = (struct linkedit_data_command*)ptr;
+          if (led->cmdsize < sizeof(struct load_command) || led->cmdsize > sizeof(mh) + mh.sizeofcmds - offset ||
+              (led->cmd == LC_CODE_SIGNATURE && led->cmdsize < sizeof(*led))) return nil;
           if (led->cmd == LC_CODE_SIGNATURE) { coff = led->dataoff; csize = led->datasize; }
           ptr += led->cmdsize;
       } }
-    if (!coff) {
+    if (!coff || coff > file.length) {
         if (err) *err = [NSError errorWithDomain:@"KGCSigner" code:4 userInfo:@{NSLocalizedDescriptionKey: @"no LC_CODE_SIGNATURE"}];
         return nil;
     }
@@ -977,6 +1023,10 @@ static void der_indef(DERBuf *d, uint8_t tag, const void *body, size_t len) {
     } else {
         req = [self templateRequirements];
         KGCSignerLog(@"fresh sign: template DR (%luB), ident %@", (unsigned long)req.length, ident);
+    }
+    if (dynamicRequirements) {
+        if (!ident.length || !cdInfo) ident = [@"jp.amania.kagura.guest." stringByAppendingString:path.lastPathComponent];
+        req = [self requirementsForIdentifier:ident certificate:leafDER];
     }
     unsigned char reqSha[CC_SHA256_DIGEST_LENGTH]; CC_SHA256(req.bytes, (CC_LONG)req.length, reqSha);
     NSData *reqHash = [NSData dataWithBytes:reqSha length:CC_SHA256_DIGEST_LENGTH];

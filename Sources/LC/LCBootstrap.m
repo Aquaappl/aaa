@@ -1005,6 +1005,11 @@ __attribute__((constructor)) static void KGHostSnapshotCtor(void) {
 }
 
 static int KGRunGuestAppInternal(const char *appName, const char *containerUUID, int argc, char *argv[], bool inProcUI) {
+    Class environmentStore = NSClassFromString(@"KGEnvironmentStore");
+    if (environmentStore) {
+        NSString *error = ((id (*)(id, SEL))objc_msgSend)(environmentStore, NSSelectorFromString(@"bootError"));
+        if (error) { KG_LOG("guest launch blocked: %@", error); return 1; }
+    }
     @autoreleasepool {
         KGGuestLogf("snapshot: home=%s bundle=%s", g_sbhHostHome, g_sbhHostAppBundle);
         g_sbhInProcUIDriver = inProcUI;
@@ -1071,7 +1076,7 @@ static int KGRunGuestAppInternal(const char *appName, const char *containerUUID,
                                 }
                                 if (!signLog) {
                                     KG_LOG("staged re-sign failed: %@ (p12=%@ signer=%@)",
-                                             serr.localizedDescription ?: @"-", p12 ?: @"missing", signerCls ?: @"(nil)");
+                                             serr.localizedDescription ?: @"-", p12 ? @"present" : @"missing", signerCls ?: @"(nil)");
                                 } else {
                                     KG_LOG("staged re-sign ok");
                                 }
@@ -1091,6 +1096,8 @@ static int KGRunGuestAppInternal(const char *appName, const char *containerUUID,
             NSString *payload = g_sbhHostAppBundle[0]
                 ? [[NSString stringWithUTF8String:g_sbhHostAppBundle] stringByAppendingPathComponent:@"SileoPayload"]
                 : [lcMainBundle.bundlePath stringByAppendingPathComponent:@"SileoPayload"];
+            Class environment = NSClassFromString(@"KGEnvironmentStore");
+            if (environment) payload = ((id (*)(id, SEL, id))objc_msgSend)(environment, NSSelectorFromString(@"componentPath:"), @"SileoPayload");
             if ([fm fileExistsAtPath:payload]) {
                 NSError *e = nil;
                 // Only copy when the destination is missing or stale: copying the ~5.7MB payload on
@@ -1124,6 +1131,7 @@ static int KGRunGuestAppInternal(const char *appName, const char *containerUUID,
                 NSString *wantStamp = pattrs ? [NSString stringWithFormat:@"%llu-%.0f",
                     payloadSize.unsignedLongLongValue,
                     [pattrs[NSFileModificationDate] timeIntervalSince1970]] : nil;
+                if (wantStamp) wantStamp = [wantStamp stringByAppendingFormat:@"-%@", payload];
                 NSString *haveStamp = [NSString stringWithContentsOfFile:stampPath
                                                                encoding:NSUTF8StringEncoding
                                                                   error:nil];
@@ -1141,6 +1149,13 @@ static int KGRunGuestAppInternal(const char *appName, const char *containerUUID,
             } else {
                 KG_LOG("payload not found at %s", payload.UTF8String);
             }
+        }
+        Class environment = NSClassFromString(@"KGEnvironmentStore");
+        if (environment && ((BOOL (*)(id, SEL))objc_msgSend)(environment, NSSelectorFromString(@"hasImportedIdentity"))) {
+            NSError *signError = nil;
+            BOOL signedOK = ((BOOL (*)(id, SEL, id, NSError **))objc_msgSend)(environment,
+                NSSelectorFromString(@"signMachOFilesAt:error:"), appPath, &signError);
+            if (!signedOK) { KG_LOG("guest signing failed: %@", signError.localizedDescription ?: @"Signing failed"); return 1; }
         }
         NSString *uuid = containerUUID ? [NSString stringWithUTF8String:containerUUID] : @"SileoData";
 

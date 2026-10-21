@@ -1,0 +1,580 @@
+#import "KGEnvironmentStore.h"
+#import "KGFirmwareArchive.h"
+#import "KGCSigner.h"
+#import "KGSetupRunner.h"
+#import "KGDpkgDatabase.h"
+#import <Security/Security.h>
+#import <CommonCrypto/CommonDigest.h>
+#include <mach-o/loader.h>
+#include <stdlib.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <errno.h>
+
+static NSString *HostBundle, *StoreRoot, *HostHome;
+static void AppendSetupLog(NSString *path, NSString *message) {
+    int fd = open(path.fileSystemRepresentation, O_WRONLY | O_APPEND | O_NOFOLLOW);
+    if (fd < 0) return;
+    NSData *bytes = [[message stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding];
+    const uint8_t *cursor = bytes.bytes;
+    NSUInteger remaining = bytes.length;
+    while (remaining) {
+        ssize_t count = write(fd, cursor, remaining);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) break;
+        cursor += count; remaining -= count;
+    }
+    close(fd);
+}
+static NSArray<NSString *> *RuntimeDirectories(void) {
+    return @[@"etc/apt/apt.conf.d", @"etc/apt/sources.list.d", @"etc/apt/trusted.gpg.d", @"usr/share/keyrings",
+             @"var/lib/apt/lists/partial", @"var/cache/apt/archives/partial", @"var/log/apt", @"var/lib/dpkg/info",
+             @"var/lib/dpkg/updates", @"var/lib/dpkg/triggers", @"var/lib/dpkg/alternatives", @"tmp"];
+}
+static NSData *ReadRegularFile(NSString *path, NSUInteger maximum) {
+    int fd = open(path.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return nil;
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > maximum) { close(fd); return nil; }
+    NSMutableData *data = [NSMutableData dataWithLength:(NSUInteger)st.st_size];
+    NSUInteger offset = 0;
+    while (offset < data.length) {
+        ssize_t result = read(fd, (char *)data.mutableBytes + offset, data.length - offset);
+        if (result < 0 && errno == EINTR) continue;
+        if (result <= 0) { close(fd); return nil; }
+        offset += result;
+    }
+    close(fd);
+    return data;
+}
+static BOOL StoreError(NSError **error, NSString *message) {
+    if (error) *error = [NSError errorWithDomain:@"KAGURA.Environment" code:1 userInfo:@{NSLocalizedDescriptionKey:message}];
+    return NO;
+}
+static NSString *Digest(NSData *data) {
+    unsigned char hash[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.bytes, (CC_LONG)data.length, hash);
+    NSMutableString *hex = [NSMutableString string];
+    for (unsigned int i = 0; i < sizeof(hash); i++) [hex appendFormat:@"%02x", hash[i]];
+    return hex;
+}
+static BOOL SafePath(id value) {
+    if (![value isKindOfClass:NSString.class] || ![value length] || [value hasPrefix:@"/"] ||
+        [value containsString:@"\\"] || [value containsString:@":"] ||
+        [value rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound) return NO;
+    for (NSString *part in [value componentsSeparatedByString:@"/"])
+        if (!part.length || [part isEqual:@"."] || [part isEqual:@".."]) return NO;
+    return YES;
+}
+static NSDictionary *KeyQuery(void) {
+    return @{(__bridge id)kSecClass:(__bridge id)kSecClassGenericPassword,
+             (__bridge id)kSecAttrService:@"jp.amania.kagura.signing", (__bridge id)kSecAttrAccount:@"identity-v1"};
+}
+static NSDictionary *Credentials(void) {
+    NSMutableDictionary *q = [KeyQuery() mutableCopy];
+    q[(__bridge id)kSecReturnData] = @YES;
+    CFTypeRef result = NULL;
+    if (SecItemCopyMatching((__bridge CFDictionaryRef)q, &result) != errSecSuccess) return nil;
+    NSData *data = CFBridgingRelease(result);
+    id credentials = [NSPropertyListSerialization propertyListWithData:data options:0 format:nil error:nil];
+    return [credentials isKindOfClass:NSDictionary.class] ? credentials : nil;
+}
+// Decode the certificate's validity sequence, not arbitrary date-looking DER bytes.
+static NSData *TLV(NSData *data, NSUInteger *offset, uint8_t *tag) {
+    const uint8_t *b = data.bytes; NSUInteger p = *offset;
+    if (p + 2 > data.length) return nil;
+    *tag = b[p++]; NSUInteger length = b[p++];
+    if (length & 0x80) {
+        NSUInteger bytes = length & 0x7f; length = 0;
+        if (!bytes || bytes > 4 || p + bytes > data.length) return nil;
+        while (bytes--) length = (length << 8) | b[p++];
+    }
+    if (length > data.length - p) return nil;
+    *offset = p + length;
+    return [data subdataWithRange:NSMakeRange(p, length)];
+}
+static NSArray<NSDate *> *Validity(NSData *der) {
+    NSUInteger p = 0; uint8_t tag;
+    NSData *outer = TLV(der, &p, &tag); if (!outer || tag != 0x30) return nil;
+    p = 0; NSData *tbs = TLV(outer, &p, &tag); if (!tbs || tag != 0x30) return nil;
+    p = 0; if (!TLV(tbs, &p, &tag)) return nil;
+    if (tag == 0xa0 && !TLV(tbs, &p, &tag)) return nil; // serial after optional version
+    for (int i = 0; i < 2; i++) if (!TLV(tbs, &p, &tag)) return nil; // signature, issuer
+    NSData *validity = TLV(tbs, &p, &tag); if (!validity || tag != 0x30) return nil;
+    p = 0; NSMutableArray *dates = [NSMutableArray array];
+    for (int i = 0; i < 2; i++) {
+        NSData *raw = TLV(validity, &p, &tag);
+        if (!raw || (tag != 0x17 && tag != 0x18)) return nil;
+        NSString *text = [[NSString alloc] initWithData:raw encoding:NSASCIIStringEncoding];
+        if (tag == 0x17 && text.length == 13) {
+            int year = [[text substringToIndex:2] intValue];
+            text = [NSString stringWithFormat:@"%d%@", year >= 50 ? 19 : 20, text];
+        }
+        NSDateFormatter *format = [[NSDateFormatter alloc] init];
+        format.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+        format.timeZone = [NSTimeZone timeZoneForSecondsFromGMT:0];
+        format.dateFormat = @"yyyyMMddHHmmss'Z'";
+        NSDate *date = [format dateFromString:text]; if (!date) return nil;
+        [dates addObject:date];
+    }
+    return dates;
+}
+
+@implementation KGEnvironmentStore
++ (void)initialize {
+    if (self != KGEnvironmentStore.class) return;
+    HostBundle = NSBundle.mainBundle.bundlePath.copy;
+    HostHome = NSHomeDirectory().copy;
+    StoreRoot = [[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/KAGURA"] copy];
+}
++ (NSDictionary *)active {
+    id json = [NSJSONSerialization JSONObjectWithData:ReadRegularFile([StoreRoot stringByAppendingPathComponent:@"active.json"], 4096) ?: [NSData data] options:0 error:nil];
+    return [json isKindOfClass:NSDictionary.class] && SafePath(json[@"release"]) && ![json[@"release"] containsString:@"/"] ? json : nil;
+}
++ (NSDictionary *)firmwareInfo {
+    NSDictionary *active = [self active];
+    if (!active) return nil;
+    NSString *path = [StoreRoot stringByAppendingPathComponent:[NSString stringWithFormat:@"Firmware/%@/manifest.json", active[@"release"]]];
+    id info = [NSJSONSerialization JSONObjectWithData:ReadRegularFile(path, 16 * 1024 * 1024) ?: [NSData data] options:0 error:nil];
+    return [info isKindOfClass:NSDictionary.class] ? info : nil;
+}
++ (BOOL)hasImportedFirmware {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    // Offer cleanup for leftovers from an older, data-preserving uninstall too.
+    for (NSString *path in @[[StoreRoot stringByAppendingPathComponent:@"Firmware"],
+                             [StoreRoot stringByAppendingPathComponent:@"Staging"],
+                             [StoreRoot stringByAppendingPathComponent:@"RuntimeStaging"],
+                             [HostHome stringByAppendingPathComponent:@"Documents/bindfs"],
+                             [HostHome stringByAppendingPathComponent:@"Documents/Applications"],
+                             [HostHome stringByAppendingPathComponent:@"Documents/Data"],
+                             [HostHome stringByAppendingPathComponent:@"Documents/aptpayload"],
+                             [HostHome stringByAppendingPathComponent:@"Library/Sileo"]])
+        if ([fm fileExistsAtPath:path]) return YES;
+    return NO;
+}
++ (BOOL)uninstallFirmware:(NSError **)error {
+    return [self uninstallFirmwareAtRoot:StoreRoot home:HostHome error:error];
+}
++ (BOOL)seedDefaultRepositories:(NSError **)error {
+    return [self seedDefaultRepositoriesAtRoot:StoreRoot home:HostHome error:error];
+}
++ (BOOL)seedDefaultRepositoriesAtRoot:(NSString *)root home:(NSString *)home error:(NSError **)error {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *marker = [home stringByAppendingPathComponent:@"Documents/bindfs/.kagura-default-repositories-v1"];
+    if ([fm fileExistsAtPath:marker]) return YES;
+    NSString *apt = [home stringByAppendingPathComponent:@"Documents/bindfs/var/jb/etc/apt"];
+    NSString *sources = [apt stringByAppendingPathComponent:@"sources.list.d"];
+    if (![fm createDirectoryAtPath:sources withIntermediateDirectories:YES attributes:nil error:error]) return NO;
+    NSMutableSet *hosts = [NSMutableSet set];
+    NSMutableArray *paths = [NSMutableArray arrayWithObject:[apt stringByAppendingPathComponent:@"sources.list"]];
+    NSArray *entries = [fm contentsOfDirectoryAtPath:sources error:error];
+    if (!entries) return NO;
+    for (NSString *name in entries) if ([@[@"list", @"sources"] containsObject:name.pathExtension])
+        [paths addObject:[sources stringByAppendingPathComponent:name]];
+    for (NSString *path in paths) {
+        NSString *text = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+        for (NSString *line in [text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
+            NSString *content = [[line componentsSeparatedByString:@"#"] firstObject];
+            for (NSString *word in [content componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceCharacterSet]) {
+                NSURL *url = [NSURL URLWithString:word];
+                if (([url.scheme.lowercaseString isEqual:@"https"] || [url.scheme.lowercaseString isEqual:@"http"]) &&
+                    (url.path.length == 0 || [url.path isEqual:@"/"]) && url.host.length)
+                    [hosts addObject:url.host.lowercaseString];
+            }
+        }
+    }
+    NSDictionary *defaults = @{@"chariz":@"repo.chariz.com", @"havoc":@"havoc.app"};
+    for (NSString *name in defaults) {
+        NSString *host = defaults[name];
+        if ([hosts containsObject:host]) continue;
+        NSString *destination = [sources stringByAppendingPathComponent:[NSString stringWithFormat:@"kagura-%@.sources", name]];
+        if ([fm fileExistsAtPath:destination])
+            destination = [sources stringByAppendingPathComponent:[NSString stringWithFormat:@"kagura-%@-%@.sources", name, NSUUID.UUID.UUIDString]];
+        NSString *body = [NSString stringWithFormat:@"Types: deb\nURIs: https://%@/\nSuites: ./\n", host];
+        if (![body writeToFile:destination atomically:YES encoding:NSUTF8StringEncoding error:error]) return NO;
+    }
+    if (![fm createDirectoryAtPath:root withIntermediateDirectories:YES attributes:nil error:error]) return NO;
+    return [@"1\n" writeToFile:marker atomically:YES encoding:NSUTF8StringEncoding error:error];
+}
++ (BOOL)uninstallFirmwareAtRoot:(NSString *)root home:(NSString *)home error:(NSError **)error {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    home = home.stringByStandardizingPath;
+    root = root.stringByStandardizingPath;
+    if (![home hasPrefix:@"/"] || [home isEqual:@"/"] || ![root hasPrefix:[home stringByAppendingString:@"/"]])
+        return StoreError(error, @"Invalid environment cleanup location.");
+    NSString *active = [root stringByAppendingPathComponent:@"active.json"];
+    // Block launch before deleting anything: a partial failure must remain in
+    // Bootloader, never boot a half-deleted package database.
+    if ([fm fileExistsAtPath:active] && ![fm removeItemAtPath:active error:error]) return NO;
+    NSMutableArray *targets = [NSMutableArray array];
+    for (NSString *relative in @[@"Firmware", @"Staging", @"RuntimeStaging", @"MissingFirmware", @"default-repositories-v1"])
+        [targets addObject:[root stringByAppendingPathComponent:relative]];
+    for (NSString *relative in @[@"Documents/bindfs", @"Documents/Applications", @"Documents/Data",
+                                 @"Documents/aptpayload", @"Documents/.aptpayload.stamp", @"Documents/sileo-refresh.log",
+                                 @"Library/Caches", @"Library/Sileo", @"Library/KAGURA/Database",
+                                 @"Library/KAGURA/Downloads", @"Library/KAGURA/Networking"])
+        [targets addObject:[home stringByAppendingPathComponent:relative]];
+    for (NSString *path in targets) {
+        struct stat st;
+        if (lstat(path.fileSystemRepresentation, &st)) {
+            if (errno == ENOENT) continue;
+            return StoreError(error, @"Could not inspect environment data.");
+        }
+        // Fixed environment-owned paths only; remove a symlink itself, not its
+        // target. Do not delete Documents/Library wholesale or touch Keychain.
+        if (![fm removeItemAtPath:path error:error]) return NO;
+    }
+    return YES;
+}
++ (NSString *)componentPath:(NSString *)component {
+    if (![@[@"ProcursusBootstrap", @"SileoPayload", @"APTPayload"] containsObject:component]) return nil;
+    NSDictionary *active = [self active];
+    if (active) return [StoreRoot stringByAppendingPathComponent:[NSString stringWithFormat:@"Firmware/%@/%@", active[@"release"], component]];
+    // No bundled fallback: stale staged guests and development payloads must not
+    // make an uninstalled environment bootable.
+    return [[StoreRoot stringByAppendingPathComponent:@"MissingFirmware"] stringByAppendingPathComponent:component];
+}
++ (BOOL)hasImportedIdentity { return Credentials() != nil; }
++ (NSDictionary *)signingInfo { return Credentials()[@"info"]; }
++ (NSString *)bootError {
+    NSDictionary *active = [self active];
+    if (!active) return @"Firmware required";
+    for (NSString *path in @[[[self componentPath:@"ProcursusBootstrap"] stringByAppendingPathComponent:@"usr/bin/dpkg"],
+                             [[self componentPath:@"SileoPayload"] stringByAppendingPathComponent:@"Sileo"],
+                             [[self componentPath:@"APTPayload"] stringByAppendingPathComponent:@"apt-get"]]) {
+        if (![NSFileManager.defaultManager fileExistsAtPath:path]) return @"Firmware required";
+    }
+    NSString *bindfs = [HostHome stringByAppendingPathComponent:@"Documents/bindfs"];
+    NSDictionary *ready = [NSJSONSerialization JSONObjectWithData:ReadRegularFile([bindfs stringByAppendingPathComponent:@".kagura-runtime.json"], 4096) ?: NSData.data options:0 error:nil];
+    if (![ready isKindOfClass:NSDictionary.class] || ![ready[@"release"] isEqual:active[@"release"]] || ![ready[@"setupVersion"] isEqual:@2])
+        return @"Firmware setup required";
+    for (NSString *relative in RuntimeDirectories()) {
+        BOOL directory = NO;
+        if (![NSFileManager.defaultManager fileExistsAtPath:[[bindfs stringByAppendingPathComponent:@"var/jb"] stringByAppendingPathComponent:relative] isDirectory:&directory] || !directory)
+            return @"Firmware setup required";
+    }
+    NSString *prefix = [bindfs stringByAppendingPathComponent:@"var/jb"];
+    if (![KGDpkgDatabase isUnifiedAtPrefix:prefix]) return @"Firmware setup required";
+    if (!ReadRegularFile([prefix stringByAppendingPathComponent:@"var/lib/dpkg/status"], 16 * 1024 * 1024).length ||
+        !ReadRegularFile([prefix stringByAppendingPathComponent:@"etc/apt/apt.conf.d/00-kagura.conf"], 4096).length)
+        return @"Firmware setup required";
+    NSDictionary *info = [self signingInfo];
+    if (info) return [info[@"expires"] timeIntervalSinceNow] <= 0 ? @"Signing certificate expired" : nil;
+#if DEBUG
+    if ([NSFileManager.defaultManager fileExistsAtPath:[HostBundle stringByAppendingPathComponent:@"P12/devidentity.p12"]]) return nil;
+#endif
+    return @"Signing identity required";
+}
++ (NSString *)setupLogPath { return [StoreRoot stringByAppendingPathComponent:@"setup.log"]; }
++ (BOOL)runSetup:(NSError **)error {
+    NSDictionary *active = [self active];
+    if (!active) return StoreError(error, @"Import firmware first.");
+    NSString *release = active[@"release"];
+    return [self installRuntimeForRelease:release root:StoreRoot home:HostHome
+        script:[HostBundle stringByAppendingPathComponent:@"Setup/setup.sh"] error:error];
+}
++ (BOOL)mergeBootstrap:(NSString *)source into:(NSString *)destination error:(NSError **)error {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSArray *entries = [fm contentsOfDirectoryAtPath:source error:error];
+    if (!entries) return NO;
+    for (NSString *name in entries) {
+        NSString *from = [source stringByAppendingPathComponent:name], *to = [destination stringByAppendingPathComponent:name];
+        struct stat src, dst;
+        if (lstat(from.fileSystemRepresentation, &src)) return StoreError(error, @"Cannot read bootstrap entry.");
+        BOOL exists = lstat(to.fileSystemRepresentation, &dst) == 0;
+        if (!exists && errno != ENOENT) return StoreError(error, @"Cannot inspect candidate runtime.");
+        if (S_ISDIR(src.st_mode)) {
+            if (exists && S_ISLNK(dst.st_mode) && [to hasSuffix:@"/Library/dpkg"] &&
+                [[fm destinationOfSymbolicLinkAtPath:to error:nil] isEqual:@"../var/lib/dpkg"]) {
+                NSString *canonical = [[to.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"../var/lib/dpkg"] stringByStandardizingPath];
+                if (![self mergeBootstrap:from into:canonical error:error]) return NO;
+                continue;
+            }
+            if (exists && !S_ISDIR(dst.st_mode)) return StoreError(error, @"Bootstrap directory conflicts with existing data. Uninstall firmware for a clean install.");
+            if (!exists && ![fm createDirectoryAtPath:to withIntermediateDirectories:NO attributes:nil error:error]) return NO;
+            if (![self mergeBootstrap:from into:to error:error]) return NO;
+        } else {
+            // Keep real package-owned files; replace host links to older payloads.
+            if (exists && !S_ISLNK(dst.st_mode)) continue;
+            if (exists && ![fm removeItemAtPath:to error:error]) return NO;
+            if (![fm copyItemAtPath:from toPath:to error:error]) return NO;
+        }
+    }
+    return YES;
+}
++ (BOOL)checkSetupPaths:(NSString *)prefix requireDirectories:(BOOL)require error:(NSError **)error {
+    char *base = realpath(prefix.fileSystemRepresentation, NULL);
+    if (!base) return StoreError(error, @"Runtime directory unavailable.");
+    NSString *boundary = [@(base) stringByAppendingString:@"/"]; free(base);
+    for (NSString *relative in RuntimeDirectories()) {
+        NSString *path = [prefix stringByAppendingPathComponent:relative];
+        NSString *probe = path;
+        struct stat st;
+        while (lstat(probe.fileSystemRepresentation, &st) && errno == ENOENT) probe = probe.stringByDeletingLastPathComponent;
+        char *resolved = realpath(probe.fileSystemRepresentation, NULL);
+        if (!resolved) return StoreError(error, @"Unsafe runtime directory link.");
+        NSString *physical = @(resolved); free(resolved);
+        if (![physical hasPrefix:boundary] && ![physical isEqual:[boundary substringToIndex:boundary.length - 1]])
+            return StoreError(error, @"Runtime setup path escapes the candidate directory.");
+        if (require) {
+            BOOL directory = NO;
+            if (![NSFileManager.defaultManager fileExistsAtPath:path isDirectory:&directory] || !directory)
+                return StoreError(error, [NSString stringWithFormat:@"Setup did not create %@.", relative]);
+            NSString *test = [path stringByAppendingPathComponent:[@".kagura-write-" stringByAppendingString:NSUUID.UUID.UUIDString]];
+            int fd = open(test.fileSystemRepresentation, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+            if (fd < 0) return StoreError(error, [NSString stringWithFormat:@"Setup directory is not writable: %@", relative]);
+            close(fd); unlink(test.fileSystemRepresentation);
+        }
+    }
+    return YES;
+}
++ (BOOL)installRuntimeForRelease:(NSString *)release root:(NSString *)root home:(NSString *)home script:(NSString *)script error:(NSError **)error {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *source = [root stringByAppendingPathComponent:[NSString stringWithFormat:@"Firmware/%@/ProcursusBootstrap", release]];
+    NSString *work = [root stringByAppendingPathComponent:[@"RuntimeStaging/" stringByAppendingString:NSUUID.UUID.UUIDString]];
+    NSString *stageHome = [work stringByAppendingPathComponent:@"Home"];
+    NSString *candidate = [stageHome stringByAppendingPathComponent:@"Documents/bindfs"];
+    NSString *current = [home stringByAppendingPathComponent:@"Documents/bindfs"];
+    NSString *backup = [work stringByAppendingPathComponent:@"PreviousBindfs"];
+    NSString *prefix = [candidate stringByAppendingPathComponent:@"var/jb"];
+    NSString *log = [root stringByAppendingPathComponent:@"setup.log"];
+    BOOL ok = [fm createDirectoryAtPath:root withIntermediateDirectories:YES attributes:nil error:error];
+    if (ok) ok = [@"setup: preparing isolated runtime\n" writeToFile:log atomically:YES encoding:NSUTF8StringEncoding error:error];
+    if (ok) ok = [fm createDirectoryAtPath:candidate.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:error];
+    struct stat currentStat;
+    BOOL hadRuntime = lstat(current.fileSystemRepresentation, &currentStat) == 0;
+    if (ok && hadRuntime && !S_ISDIR(currentStat.st_mode)) ok = StoreError(error, @"Active runtime must be a real directory.");
+    if (ok && hadRuntime) ok = [fm copyItemAtPath:current toPath:candidate error:error];
+    if (ok) ok = [fm createDirectoryAtPath:prefix withIntermediateDirectories:YES attributes:nil error:error];
+    if (ok) ok = [self mergeBootstrap:source into:prefix error:error];
+    if (ok) ok = [self checkSetupPaths:prefix requireDirectories:NO error:error];
+    if (ok) ok = [KGSetupRunner runScript:script prefix:prefix log:log error:error];
+    if (ok) ok = [self checkSetupPaths:prefix requireDirectories:YES error:error];
+    if (ok) ok = [KGDpkgDatabase unifyAtPrefix:prefix error:error];
+    if (ok) AppendSetupLog(log, @"setup: Sileo Library/dpkg and apt var/lib/dpkg share one database");
+    if (ok) {
+        NSData *status = ReadRegularFile([prefix stringByAppendingPathComponent:@"var/lib/dpkg/status"], 16 * 1024 * 1024);
+        if (!status.length) ok = StoreError(error, @"Bootstrap is missing its dpkg status database; setup will not invent installed packages.");
+    }
+    if (ok) {
+        NSString *config = @"APT::Architecture \"iphoneos-arm64\";\nAPT::Architectures { \"iphoneos-arm64\"; };\n";
+        ok = [config writeToFile:[prefix stringByAppendingPathComponent:@"etc/apt/apt.conf.d/00-kagura.conf"] atomically:YES encoding:NSUTF8StringEncoding error:error];
+    }
+    NSString *oldRepoMarker = [root stringByAppendingPathComponent:@"default-repositories-v1"];
+    NSString *newRepoMarker = [candidate stringByAppendingPathComponent:@".kagura-default-repositories-v1"];
+    if (ok && [fm fileExistsAtPath:oldRepoMarker] && ![fm fileExistsAtPath:newRepoMarker])
+        ok = [fm copyItemAtPath:oldRepoMarker toPath:newRepoMarker error:error];
+    if (ok) ok = [self seedDefaultRepositoriesAtRoot:root home:stageHome error:error];
+    if (ok) {
+        NSData *ready = [NSJSONSerialization dataWithJSONObject:@{@"release":release, @"setupVersion":@2} options:0 error:error];
+        ok = ready && [ready writeToFile:[candidate stringByAppendingPathComponent:@".kagura-runtime.json"] options:NSDataWritingAtomic error:error];
+    }
+    if (ok) ok = [fm createDirectoryAtPath:current.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:error];
+    BOOL movedOld = NO, movedNew = NO;
+    if (ok && hadRuntime) { ok = [fm moveItemAtPath:current toPath:backup error:error]; movedOld = ok; }
+    if (ok) { ok = [fm moveItemAtPath:candidate toPath:current error:error]; movedNew = ok; }
+    if (ok) {
+        NSData *selection = [NSJSONSerialization dataWithJSONObject:@{@"release":release} options:0 error:error];
+        ok = selection && [selection writeToFile:[root stringByAppendingPathComponent:@"active.json"] options:NSDataWritingAtomic error:error];
+    }
+    if (!ok) {
+        if (movedNew) [fm moveItemAtPath:current toPath:candidate error:nil];
+        if (movedOld && ![fm moveItemAtPath:backup toPath:current error:nil]) {
+            AppendSetupLog(log, @"setup: rollback failed; previous runtime retained in RuntimeStaging");
+            return StoreError(error, @"Setup rollback failed. Previous runtime is retained in RuntimeStaging; do not uninstall if you need its data.");
+        }
+    }
+    AppendSetupLog(log, ok ? @"setup: installation complete" : [NSString stringWithFormat:@"setup: failed: %@", error && *error ? (*error).localizedDescription : @"unknown error"]);
+    [fm removeItemAtPath:work error:nil];
+    return ok;
+}
++ (BOOL)importIdentity:(NSData *)p12 password:(NSString *)password error:(NSError **)error {
+    if (!p12.length || p12.length > 4 * 1024 * 1024) return StoreError(error, @"Invalid p12 file size.");
+    NSDictionary *identity = [KGCSigner identityInfoForP12:p12 pass:password error:nil];
+    if (!identity) return StoreError(error, @"Could not open p12. Check the file and password.");
+    NSArray *dates = Validity(identity[@"leafDER"]);
+    if (!dates || [dates[0] timeIntervalSinceNow] > 0 || [dates[1] timeIntervalSinceNow] <= 0)
+        return StoreError(error, @"Certificate is expired or not yet valid.");
+    NSString *team = identity[@"team"];
+    if (!team.length) return StoreError(error, @"An Apple development signing identity is required.");
+    NSData *profile = [NSData dataWithContentsOfFile:[HostBundle stringByAppendingPathComponent:@"embedded.mobileprovision"]];
+    NSString *text = [[NSString alloc] initWithData:profile encoding:NSISOLatin1StringEncoding];
+    NSRange begin = [text rangeOfString:@"<plist"], end = [text rangeOfString:@"</plist>"];
+    if (text && begin.location != NSNotFound && end.location != NSNotFound && end.location > begin.location) {
+        NSData *xml = [[text substringWithRange:NSMakeRange(begin.location, NSMaxRange(end) - begin.location)] dataUsingEncoding:NSISOLatin1StringEncoding];
+        NSDictionary *plist = [NSPropertyListSerialization propertyListWithData:xml options:0 format:nil error:nil];
+        NSString *hostTeam = [plist[@"TeamIdentifier"] firstObject];
+        if (hostTeam && ![hostTeam isEqual:team]) return StoreError(error, @"Certificate team does not match KAGURA's provisioning profile.");
+    }
+    SecIdentityRef ident = (__bridge SecIdentityRef)identity[@"identity"];
+    SecKeyRef key = NULL; SecIdentityCopyPrivateKey(ident, &key);
+    BOOL supported = key && SecKeyIsAlgorithmSupported(key, kSecKeyOperationTypeSign, kSecKeyAlgorithmRSASignatureDigestPKCS1v15SHA256);
+    if (key) CFRelease(key);
+    if (!supported) return StoreError(error, @"This signer requires an RSA private key.");
+    SecCertificateRef cert = SecCertificateCreateWithData(NULL, (__bridge CFDataRef)identity[@"leafDER"]);
+    NSString *name = CFBridgingRelease(SecCertificateCopySubjectSummary(cert)); CFRelease(cert);
+    NSDictionary *info = @{@"name":name ?: @"Signing identity", @"team":team, @"expires":dates[1], @"fingerprint":Digest(identity[@"leafDER"])};
+    NSData *encoded = [NSPropertyListSerialization dataWithPropertyList:@{@"p12":p12, @"password":password, @"info":info}
+        format:NSPropertyListBinaryFormat_v1_0 options:0 error:error];
+    if (!encoded) return NO;
+    NSDictionary *attrs = @{(__bridge id)kSecValueData:encoded, (__bridge id)kSecAttrAccessible:(__bridge id)kSecAttrAccessibleWhenUnlockedThisDeviceOnly};
+    OSStatus status = SecItemUpdate((__bridge CFDictionaryRef)KeyQuery(), (__bridge CFDictionaryRef)attrs);
+    if (status == errSecItemNotFound) {
+        NSMutableDictionary *add = [KeyQuery() mutableCopy]; [add addEntriesFromDictionary:attrs];
+        status = SecItemAdd((__bridge CFDictionaryRef)add, NULL);
+    }
+    return status == errSecSuccess || StoreError(error, @"Could not save signing identity to Keychain.");
+}
++ (BOOL)removeIdentity:(NSError **)error {
+    OSStatus status = SecItemDelete((__bridge CFDictionaryRef)KeyQuery());
+    return status == errSecSuccess || status == errSecItemNotFound || StoreError(error, @"Could not remove signing identity.");
+}
++ (BOOL)signGuestAt:(NSString *)path error:(NSError **)error {
+    NSDictionary *credentials = Credentials();
+    if (!credentials) return StoreError(error, @"Import a signing identity first.");
+    if ([credentials[@"info"][@"expires"] timeIntervalSinceNow] <= 0) return StoreError(error, @"Signing certificate has expired.");
+    return [KGCSigner signFileAt:path p12:credentials[@"p12"] pass:credentials[@"password"] dynamicRequirements:YES error:error] != nil;
+}
++ (BOOL)signMachOFilesAt:(NSString *)directory error:(NSError **)error {
+    if (![self hasImportedIdentity]) return StoreError(error, @"Import a signing identity first.");
+    NSDirectoryEnumerator *enumerator = [NSFileManager.defaultManager enumeratorAtURL:[NSURL fileURLWithPath:directory] includingPropertiesForKeys:@[NSURLIsRegularFileKey, NSURLIsSymbolicLinkKey] options:0 errorHandler:nil];
+    for (NSURL *url in enumerator) {
+        NSNumber *regular = nil, *link = nil;
+        [url getResourceValue:&regular forKey:NSURLIsRegularFileKey error:nil];
+        [url getResourceValue:&link forKey:NSURLIsSymbolicLinkKey error:nil];
+        if (!regular.boolValue || link.boolValue) continue;
+        NSFileHandle *file = [NSFileHandle fileHandleForReadingAtPath:url.path];
+        NSData *header = [file readDataOfLength:4]; [file closeFile];
+        uint32_t magic = 0; if (header.length == 4) memcpy(&magic, header.bytes, 4);
+        if (magic == MH_MAGIC_64 && ![self signGuestAt:url.path error:error]) return NO;
+    }
+    return YES;
+}
++ (BOOL)importFirmware:(NSURL *)url error:(NSError **)error {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *release = NSUUID.UUID.UUIDString;
+    NSURL *staging = [NSURL fileURLWithPath:[StoreRoot stringByAppendingPathComponent:[@"Staging/" stringByAppendingString:release]]];
+    BOOL ok = [KGFirmwareArchive extractZIP:url toDirectory:staging error:error];
+    if (ok) ok = [self validateFirmware:staging error:error];
+    if (ok) {
+        NSURL *releases = [NSURL fileURLWithPath:[StoreRoot stringByAppendingPathComponent:@"Firmware"]];
+        ok = [fm createDirectoryAtURL:releases withIntermediateDirectories:YES attributes:nil error:error];
+        NSURL *destination = [releases URLByAppendingPathComponent:release];
+        if (ok) ok = [fm moveItemAtURL:staging toURL:destination error:error];
+        if (ok) {
+            ok = [self installRuntimeForRelease:release root:StoreRoot home:HostHome
+                script:[HostBundle stringByAppendingPathComponent:@"Setup/setup.sh"] error:error];
+            if (!ok) [fm removeItemAtURL:destination error:nil];
+        }
+    }
+    [fm removeItemAtURL:staging error:nil];
+    return ok;
+}
++ (BOOL)validateFirmware:(NSURL *)directory error:(NSError **)error {
+    // iOS commonly exposes the same container through /var and /private/var.
+    // Enumerators may return the physical spelling even when their root URL did
+    // not. Normalize before computing relative paths, not by string length alone.
+    char *rootPath = realpath(directory.fileSystemRepresentation, NULL);
+    if (!rootPath) return StoreError(error, @"Firmware directory is unavailable.");
+    directory = [NSURL fileURLWithPath:@(rootPath) isDirectory:YES];
+    free(rootPath);
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSData *raw = ReadRegularFile([directory.path stringByAppendingPathComponent:@"manifest.json"], 16 * 1024 * 1024);
+    if (!raw || raw.length > 16 * 1024 * 1024) return StoreError(error, @"Missing or oversized manifest.json.");
+    id json = [NSJSONSerialization JSONObjectWithData:raw options:0 error:error];
+    if (![json isKindOfClass:NSDictionary.class]) return StoreError(error, @"Invalid manifest.json.");
+    NSDictionary *manifest = json;
+    if (![manifest[@"format"] isEqual:@"kagura-firmware"] || ![manifest[@"formatVersion"] isEqual:@1] ||
+        ![manifest[@"version"] isKindOfClass:NSString.class] || ![manifest[@"version"] length] ||
+        ![manifest[@"architecture"] isEqual:@"arm64"] ||
+        ![manifest[@"files"] isKindOfClass:NSDictionary.class]) return StoreError(error, @"Unsupported firmware manifest.");
+    NSOperatingSystemVersion os = NSProcessInfo.processInfo.operatingSystemVersion;
+    NSString *osVersion = [NSString stringWithFormat:@"%ld.%ld.%ld", (long)os.majorVersion, (long)os.minorVersion, (long)os.patchVersion];
+    NSDictionary *hostInfo = [NSDictionary dictionaryWithContentsOfFile:[HostBundle stringByAppendingPathComponent:@"Info.plist"]];
+    NSDictionary *versions = @{@"minimumKaguraVersion":hostInfo[@"CFBundleShortVersionString"] ?: @"1.0", @"minimumIOSVersion":osVersion};
+    for (NSString *key in versions) {
+        id minimum = manifest[key];
+        if (!minimum) continue;
+        if (![minimum isKindOfClass:NSString.class] ||
+            [minimum rangeOfString:@"^[0-9]+(\\.[0-9]+){0,2}$" options:NSRegularExpressionSearch].location == NSNotFound)
+            return StoreError(error, @"Invalid minimum version in manifest.");
+        if ([versions[key] compare:minimum options:NSNumericSearch] == NSOrderedAscending)
+            return StoreError(error, [NSString stringWithFormat:@"Firmware requires %@ %@.", [key isEqual:@"minimumIOSVersion"] ? @"iOS" : @"KAGURA", minimum]);
+    }
+    NSDictionary *files = manifest[@"files"], *links = manifest[@"links"] ?: @{};
+    if (![links isKindOfClass:NSDictionary.class]) return StoreError(error, @"Invalid firmware links.");
+    NSMutableSet *names = [NSMutableSet set];
+    for (NSString *path in files) {
+        id expected = files[path];
+        if (!SafePath(path) || [path isEqual:@"manifest.json"] || ![expected isKindOfClass:NSString.class] || [expected length] != 64)
+            return StoreError(error, @"Invalid manifest file path or hash.");
+        NSString *key = path.precomposedStringWithCanonicalMapping.lowercaseString;
+        if ([names containsObject:key]) return StoreError(error, @"Duplicate manifest path.");
+        [names addObject:key];
+        BOOL verified;
+        @autoreleasepool {
+            NSData *data = ReadRegularFile([directory.path stringByAppendingPathComponent:path], 256 * 1024 * 1024);
+            verified = data && [Digest(data) isEqual:expected];
+        }
+        if (!verified) return StoreError(error, @"Firmware SHA-256 verification failed.");
+    }
+    for (NSURL *url in [fm enumeratorAtURL:directory includingPropertiesForKeys:@[NSURLIsRegularFileKey] options:0 errorHandler:nil]) {
+        NSNumber *regular = nil; [url getResourceValue:&regular forKey:NSURLIsRegularFileKey error:nil];
+        if (!regular.boolValue) continue;
+        char *physical = realpath(url.fileSystemRepresentation, NULL);
+        if (!physical) return StoreError(error, @"Firmware file is unavailable.");
+        NSString *path = @(physical); free(physical);
+        NSString *prefix = [directory.path stringByAppendingString:@"/"];
+        if (![path hasPrefix:prefix]) return StoreError(error, @"Firmware file escapes its directory.");
+        NSString *rel = [path substringFromIndex:prefix.length];
+        if (![rel isEqual:@"manifest.json"] && !files[rel])
+            return StoreError(error, [NSString stringWithFormat:@"ZIP contains an undeclared file: %@", rel]);
+    }
+    for (NSString *path in links) {
+        id target = links[path];
+        if (!SafePath(path) || ![target isKindOfClass:NSString.class] || ![target length] || [target hasPrefix:@"/"] ||
+            [target containsString:@"\\"] || [target containsString:@":"] || [target rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound)
+            return StoreError(error, @"Unsafe firmware link.");
+        NSString *key = path.precomposedStringWithCanonicalMapping.lowercaseString;
+        if ([names containsObject:key]) return StoreError(error, @"Duplicate firmware link.");
+        [names addObject:key];
+        NSString *resolved = [[path.stringByDeletingLastPathComponent stringByAppendingPathComponent:target] stringByStandardizingPath];
+        NSString *component = path.pathComponents.firstObject;
+        if (![@[@"ProcursusBootstrap", @"SileoPayload", @"APTPayload"] containsObject:component] ||
+            ![resolved hasPrefix:[component stringByAppendingString:@"/"]]) return StoreError(error, @"Firmware link escapes its component.");
+    }
+    NSMutableSet *linkNames = [NSMutableSet set];
+    for (NSString *path in links) [linkNames addObject:path.precomposedStringWithCanonicalMapping.lowercaseString];
+    for (NSString *path in [[files allKeys] arrayByAddingObjectsFromArray:links.allKeys]) {
+        NSString *parent = path.stringByDeletingLastPathComponent;
+        while (parent.length) {
+            if ([linkNames containsObject:parent.precomposedStringWithCanonicalMapping.lowercaseString])
+                return StoreError(error, @"A firmware link cannot contain another entry.");
+            parent = parent.stringByDeletingLastPathComponent;
+        }
+    }
+    // All real files are written first. Never traverse a previously created link.
+    for (NSString *path in links) {
+        NSURL *dest = [directory URLByAppendingPathComponent:path];
+        if (![fm createDirectoryAtURL:dest.URLByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:error] ||
+            ![fm createSymbolicLinkAtPath:dest.path withDestinationPath:links[path] error:error]) return NO;
+    }
+    for (NSString *path in links) {
+        char *physical = realpath([directory.path stringByAppendingPathComponent:path].fileSystemRepresentation, NULL);
+        if (!physical) return StoreError(error, @"Firmware has a broken or cyclic link.");
+        NSString *resolved = @(physical); free(physical);
+        char *base = realpath([directory.path stringByAppendingPathComponent:path.pathComponents.firstObject].fileSystemRepresentation, NULL);
+        if (!base) return StoreError(error, @"Invalid firmware component.");
+        NSString *component = @(base); free(base);
+        if (![resolved hasPrefix:[component stringByAppendingString:@"/"]] || ![fm fileExistsAtPath:resolved])
+            return StoreError(error, @"Firmware has a broken or cyclic link.");
+    }
+    NSArray *required = @[@"ProcursusBootstrap/usr/bin/dpkg", @"SileoPayload/Info.plist", @"SileoPayload/Sileo", @"APTPayload/apt-get"];
+    for (NSString *path in required) if (![fm fileExistsAtPath:[directory.path stringByAppendingPathComponent:path]])
+        return StoreError(error, [NSString stringWithFormat:@"Required file missing: %@", path]);
+    NSDictionary *sileo = [NSDictionary dictionaryWithContentsOfFile:[directory.path stringByAppendingPathComponent:@"SileoPayload/Info.plist"]];
+    if (![sileo[@"CFBundleExecutable"] isEqual:@"Sileo"]) return StoreError(error, @"Invalid Sileo payload.");
+    return YES;
+}
+@end

@@ -15,6 +15,11 @@ upstream projects and, for the bootstrap, in its own `/usr/share/doc` tree.
 
 ## Shipped as payload
 
+Montserrat Alternates Light (300) and Regular (400) are bundled in
+`Resources/Fonts` under the SIL Open Font License 1.1. The full license and
+copyright notice are included in `Resources/Fonts/OFL.txt`.
+Source: https://github.com/google/fonts/tree/main/ofl/montserratalternates
+
 | Component | License | Source |
 | --- | --- | --- |
 | Sileo (`Resources/SileoPayload`) | GPL-3.0 | https://github.com/Sileo/Sileo |

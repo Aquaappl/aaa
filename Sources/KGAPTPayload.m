@@ -15,6 +15,7 @@
 #import "KGRuntime.h"
 #import "KGAPTMethods.h"
 #import "KGExecBridge.h"
+#import "KGEnvironmentStore.h"
 
 #import <Foundation/Foundation.h>
 #import <dlfcn.h>
@@ -63,9 +64,7 @@ static NSString *KGAptStageDir(void) {
 // binary's size plus modification time, because a rebuilt payload can keep the same byte count.
 static BOOL KGAptStage(void) {
     NSFileManager *fm = NSFileManager.defaultManager;
-    NSString *hostBundle = KGHostBundlePath();
-    NSString *src = [(hostBundle ?: NSBundle.mainBundle.bundlePath)
-                     stringByAppendingPathComponent:@"APTPayload"];
+    NSString *src = [KGEnvironmentStore componentPath:@"APTPayload"];
     NSString *srcBin = [src stringByAppendingPathComponent:@"apt-get"];
     NSDictionary *attrs = [fm attributesOfItemAtPath:srcBin error:nil];
     if (!attrs) {
@@ -77,7 +76,7 @@ static BOOL KGAptStage(void) {
     NSString *dstBin = [dst stringByAppendingPathComponent:@"apt-get"];
     NSString *stampPath = [[dst stringByDeletingLastPathComponent]
         stringByAppendingPathComponent:@".aptpayload.stamp"];
-    NSString *want = [NSString stringWithFormat:@"%llu-%.0f",
+    NSString *want = [NSString stringWithFormat:@"%@-%@-%llu-%.0f", src, [KGEnvironmentStore signingInfo][@"fingerprint"] ?: @"bundled",
                       [attrs[NSFileSize] unsignedLongLongValue],
                       [attrs[NSFileModificationDate] timeIntervalSince1970]];
     NSString *have = [NSString stringWithContentsOfFile:stampPath encoding:NSUTF8StringEncoding error:nil];
@@ -87,6 +86,11 @@ static BOOL KGAptStage(void) {
     NSError *e = nil;
     if (![fm copyItemAtPath:src toPath:dst error:&e]) {
         KGAPTPLog("[apt] staging failed: %s\n", (e.localizedDescription.UTF8String ?: "?"));
+        return NO;
+    }
+    if ([KGEnvironmentStore hasImportedIdentity] && ![KGEnvironmentStore signMachOFilesAt:dst error:&e]) {
+        KGAPTPLog("[apt] signing failed\n");
+        [fm removeItemAtPath:dst error:nil];
         return NO;
     }
     [want writeToFile:stampPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
@@ -146,23 +150,26 @@ static int KGAptConfigEntry(int argc, char **argv, char **envp) {
 // apt reads the dpkg CPU/tuple tables through std::ifstream, and libc++'s open() lives in the
 // dyld shared cache, so path mapping never sees them. Point those three tables at the real
 // bindfs location with a generated config file instead (apt.conf.d is read after APT_CONFIG).
-static void KGAptWriteDpkgTablesConf(void) {
+static BOOL KGAptWriteDpkgTablesConf(void) {
     NSString *home = g_sbhHostHome[0] ? [NSString stringWithUTF8String:g_sbhHostHome]
                                       : NSHomeDirectory();
     NSString *root = [[home stringByAppendingPathComponent:@"Documents"]
                       stringByAppendingPathComponent:@"bindfs/var/jb"];
     NSString *dir = [root stringByAppendingPathComponent:@"etc/apt/apt.conf.d"];
     NSFileManager *fm = NSFileManager.defaultManager;
-    if (![fm fileExistsAtPath:dir]) {
-        KGAPTPLog("[apt] no apt.conf.d at %s\n", dir.UTF8String);
-        return;
+    NSError *setupError = nil;
+    if (![fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:&setupError]) {
+        KGAPTPLog("[apt] cannot prepare apt.conf.d: %s\n", setupError.localizedDescription.UTF8String);
+        return NO;
     }
     // apt expects the archive and list scratch directories to exist (dpkg normally maintains
     // them) and asks statvfs() about the archives directory before any download.
     for (NSString *sub in @[@"var/cache/apt/archives/partial", @"var/lib/apt/lists/partial"]) {
         NSString *d = [root stringByAppendingPathComponent:sub];
-        if (![fm fileExistsAtPath:d])
-            [fm createDirectoryAtPath:d withIntermediateDirectories:YES attributes:nil error:nil];
+        if (![fm createDirectoryAtPath:d withIntermediateDirectories:YES attributes:nil error:&setupError]) {
+            KGAPTPLog("[apt] cannot prepare working directory: %s\n", setupError.localizedDescription.UTF8String);
+            return NO;
+        }
     }
 
     NSString *body = [NSString stringWithFormat:
@@ -183,10 +190,12 @@ static void KGAptWriteDpkgTablesConf(void) {
         @"Acquire::Languages \"none\";\n",
         root, root, root];
     NSString *path = [dir stringByAppendingPathComponent:@"00-sbhost.conf"];
-    if ([body writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil])
+    if ([body writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&setupError]) {
         KGAPTPLog("[apt] wrote %s\n", path.UTF8String);
-    else
-        KGAPTPLog("[apt] failed to write %s\n", path.UTF8String);
+        return YES;
+    }
+    KGAPTPLog("[apt] failed to write %s: %s\n", path.UTF8String, setupError.localizedDescription.UTF8String);
+    return NO;
 }
 
 // apt asks ischroot(1) whether it is running inside a chroot; there is no such binary here and
@@ -201,8 +210,8 @@ void KGAPTPayloadInstall(void) {
     static int installed = 0;
     if (installed) return;
     if (!KGAptStage()) return;
+    if (!KGAptWriteDpkgTablesConf()) return;
     installed = 1;
-    KGAptWriteDpkgTablesConf();
     KGAPTMethodsInstall();
 
     static const char *aptGetPaths[] = {
@@ -376,4 +385,3 @@ void KGAPTPayloadProbe(void) {
     long long bytes = (stat(outPath, &sb) == 0) ? (long long)sb.st_size : -1;
     KGAPTPLog("[apt] argv=[%s] status=%d bytes=%lld -> %s\n", argbuf, st, bytes, outPath);
 }
-

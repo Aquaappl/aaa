@@ -44,6 +44,8 @@ extern CFStringRef SecCopyErrorMessageString(OSStatus status, void *unused);
 extern char **environ;
 #import "GuestHost.h"
 #import "KGStatusBar.h"
+#import "KGBootloader.h"
+#import "KGEnvironmentStore.h"
 #import "KGLinuxRuntime.h"
 #import "KGExecBridge.h"
 #import "KGAPTPayload.h"
@@ -2984,8 +2986,7 @@ static void sbh_link_bundled_bootstrap(void) {
     if (!g_bindfs_n || !g_sbhHostAppBundle[0]) return;
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *dst = [NSString stringWithFormat:@"%s/var/jb", g_bindfs_root];
-    NSString *src = [[NSString stringWithUTF8String:g_sbhHostAppBundle]
-                     stringByAppendingPathComponent:@"ProcursusBootstrap"];
+    NSString *src = [KGEnvironmentStore componentPath:@"ProcursusBootstrap"];
     // /var/jb must be a REAL directory inside the bindfs: a symlink to the (per-install,
     // read-only) bundle breaks every write under /var/jb.
     NSDictionary *attr = [fm attributesOfItemAtPath:dst error:nil];
@@ -3001,7 +3002,7 @@ static void sbh_link_bundled_bootstrap(void) {
     // bundle UUID, so a mismatch (or a missing marker) triggers a full re-link.
     NSString *marker = [dst stringByAppendingPathComponent:@".sbh-bindfs-bundle.txt"];
     NSString *bundle = [NSString stringWithUTF8String:g_sbhHostAppBundle];
-    NSString *expect = [NSString stringWithFormat:@"%@ bindfs-v2", bundle];
+    NSString *expect = [NSString stringWithFormat:@"%@ %@ bindfs-v2", bundle, src];
     NSString *stored = [NSString stringWithContentsOfFile:marker encoding:NSUTF8StringEncoding error:nil];
     int nLinked = 0;
     if (![stored isEqualToString:expect]) {
@@ -4087,15 +4088,110 @@ static BOOL h_fm_symlink_url(id s, SEL c, NSURL* u, NSURL* dest, NSError** e) {
 // so the path has to be rewritten before the call. Sileo parses sources and apt Packages files
 // this way.
 static IMP o_data_url, o_data_url_opt, o_data_init_file, o_data_init_file_opt;
+static IMP o_data_init_url, o_data_init_url_opt;
+static IMP o_handle_read_path, o_handle_write_path, o_handle_update_path;
+static IMP o_handle_read_url, o_handle_write_url, o_handle_update_url;
+static IMP o_url_resolve_links;
+typedef id KGDataURLInitializer(id __attribute__((ns_consumed)), SEL, NSURL *) __attribute__((ns_returns_retained));
+typedef id KGDataURLInitializerOptions(id __attribute__((ns_consumed)), SEL, NSURL *, NSUInteger, NSError **) __attribute__((ns_returns_retained));
+static id h_data_init_url(id __attribute__((ns_consumed)) s, SEL c, NSURL *u) __attribute__((ns_returns_retained));
+static id h_data_init_url_opt(id __attribute__((ns_consumed)) s, SEL c, NSURL *u, NSUInteger options, NSError **error) __attribute__((ns_returns_retained));
+static void KGTraceFoundationRead(NSString *api, NSString *path, NSData *data) {
+    if (!KGRGetenv("KAGURA_FS_READ_DEBUG") || !path) return;
+    NSString *root = g_bindfs_root[0] ? @(g_bindfs_root) : nil;
+    if (![path hasPrefix:@"/var/jb/"] && !(root && [path hasPrefix:[root stringByAppendingString:@"/"]])) return;
+    CLOG("[fsread] %s path=%s bytes=%lld", api.UTF8String, path.UTF8String, data ? (long long)data.length : -1LL);
+}
+void KGTraceSwiftFileRead(const char *path, size_t bytes) {
+    if (KGRGetenv("KAGURA_FS_READ_DEBUG") && path && sbh_prefixof(path, "/var/jb"))
+        CLOG("[fsread] Swift.Data path=%s bytes=%zu", path, bytes);
+}
 static IMP o_str_init_file_enc, o_str_init_file_used, o_str_init_url_enc, o_str_init_url_used;
 static id h_data_url(id s, SEL c, NSURL* u) {
-    return ((id(*)(id,SEL,NSURL*))o_data_url)(s, c, sbh_map_url_r(u)); }
+    NSData *result = ((id(*)(id,SEL,NSURL*))o_data_url)(s, c, sbh_map_url_r(u));
+    KGTraceFoundationRead(@"dataWithContentsOfURL", u.path, result);
+    return result; }
 static id h_data_url_opt(id s, SEL c, NSURL* u, NSInteger o, NSError** e) {
-    return ((id(*)(id,SEL,NSURL*,NSInteger,NSError**))o_data_url_opt)(s, c, sbh_map_url_r(u), o, e); }
+    NSData *result = ((id(*)(id,SEL,NSURL*,NSInteger,NSError**))o_data_url_opt)(s, c, sbh_map_url_r(u), o, e);
+    KGTraceFoundationRead(@"dataWithContentsOfURL:options", u.path, result);
+    return result; }
 static id h_data_init_file(id s, SEL c, NSString* p) {
     return ((id(*)(id,SEL,NSString*))o_data_init_file)(s, c, sbh_map_path(p)); }
 static id h_data_init_file_opt(id s, SEL c, NSString* p, NSInteger o, NSError** e) {
     return ((id(*)(id,SEL,NSString*,NSInteger,NSError**))o_data_init_file_opt)(s, c, sbh_map_path(p), o, e); }
+static id h_data_init_url(id __attribute__((ns_consumed)) s, SEL c, NSURL *u) {
+    NSData *result = ((KGDataURLInitializer *)o_data_init_url)(s, c, sbh_map_url_r(u));
+    KGTraceFoundationRead(@"initWithContentsOfURL", u.path, result);
+    return result;
+}
+static id h_data_init_url_opt(id __attribute__((ns_consumed)) s, SEL c, NSURL *u, NSUInteger options, NSError **error) {
+    NSData *result = ((KGDataURLInitializerOptions *)o_data_init_url_opt)(s, c, sbh_map_url_r(u), options, error);
+    KGTraceFoundationRead(@"initWithContentsOfURL:options", u.path, result);
+    return result;
+}
+static id h_handle_read_path(id s, SEL c, NSString *path) {
+    return ((id(*)(id,SEL,NSString*))o_handle_read_path)(s, c, sbh_map_path(path));
+}
+static id h_handle_write_path(id s, SEL c, NSString *path) {
+    return ((id(*)(id,SEL,NSString*))o_handle_write_path)(s, c, sbh_map_path_w(path));
+}
+static id h_handle_update_path(id s, SEL c, NSString *path) {
+    return ((id(*)(id,SEL,NSString*))o_handle_update_path)(s, c, sbh_map_path_w(path));
+}
+static id h_handle_read_url(id s, SEL c, NSURL *url, NSError **error) {
+    return ((id(*)(id,SEL,NSURL*,NSError**))o_handle_read_url)(s, c, sbh_map_url_r(url), error);
+}
+static id h_handle_write_url(id s, SEL c, NSURL *url, NSError **error) {
+    return ((id(*)(id,SEL,NSURL*,NSError**))o_handle_write_url)(s, c, sbh_map_url_w(url), error);
+}
+static id h_handle_update_url(id s, SEL c, NSURL *url, NSError **error) {
+    return ((id(*)(id,SEL,NSURL*,NSError**))o_handle_update_url)(s, c, sbh_map_url_w(url), error);
+}
+static NSURL *h_url_resolve_links(NSURL *self, SEL selector) {
+    NSURL *mapped = sbh_map_url_r(self);
+    NSURL *result = ((id(*)(id,SEL))o_url_resolve_links)(mapped, selector);
+    // Only virtual inputs get virtual outputs. Host physical paths must remain
+    // physical, including setup/staging paths used by Foundation itself.
+    if (self.isFileURL && ![mapped.path isEqual:self.path] && g_bindfs_root[0]) {
+        NSString *root = @(g_bindfs_root);
+        NSArray *aliases = [root hasPrefix:@"/private/var/"] ? @[root, [root substringFromIndex:8]] :
+            ([root hasPrefix:@"/var/"] ? @[root, [@"/private" stringByAppendingString:root]] : @[root]);
+        for (NSString *prefix in aliases) if ([result.path hasPrefix:[prefix stringByAppendingString:@"/"]])
+            return [NSURL fileURLWithPath:[result.path substringFromIndex:prefix.length]];
+    }
+    return result;
+}
+// Swift Foundation can bypass all Objective-C NSData/NSString entry points.
+// Rebind matching *Swift ABI* entry points in non-system images only. Never
+// touch the host's own slots: its Swift shim calls the originals via those slots.
+typedef struct { const char *symbol; const char *replacementName; void *original; void *replacement; } KGSwiftIOEntry;
+static KGSwiftIOEntry g_swiftIO[] = {
+    {"$s10Foundation4DataV10contentsOf7optionsAcA3URLVh_So20NSDataReadingOptionsVtKcfC", "KGSwiftMappedDataRead", NULL, NULL},
+    {"$s10Foundation4DataV5write2to7optionsyAA3URLV_So20NSDataWritingOptionsVtKF", "KGSwiftMappedDataWrite", NULL, NULL},
+    {"$sSS10FoundationE10contentsOf8encodingSSAA3URLVh_SSAAE8EncodingVtKcfC", "KGSwiftMappedStringRead", NULL, NULL},
+    {"$sSS10FoundationE10contentsOfSSAA3URLVh_tKcfC", "KGSwiftMappedStringAutoRead", NULL, NULL},
+    {"$s10Foundation3URLV23resolvingSymlinksInPathACyF", "KGSwiftMappedResolveLinks", NULL, NULL},
+};
+static void KGSwiftIOAddedImage(const struct mach_header *header, intptr_t slide) {
+    if (header == _dyld_get_image_header(0) || (header->flags & MH_DYLIB_IN_CACHE)) return;
+    for (NSUInteger i = 0; i < sizeof(g_swiftIO) / sizeof(g_swiftIO[0]); i++) {
+        KGSwiftIOEntry *entry = &g_swiftIO[i];
+        if (entry->original && entry->replacement)
+            litehook_rebind_symbol((const mach_header_u *)header, entry->original, entry->replacement, NULL);
+    }
+}
+static void KGInstallSwiftIOHooks(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        for (NSUInteger i = 0; i < sizeof(g_swiftIO) / sizeof(g_swiftIO[0]); i++) {
+            KGSwiftIOEntry *entry = &g_swiftIO[i];
+            entry->original = dlsym(RTLD_DEFAULT, entry->symbol);
+            entry->replacement = dlsym(RTLD_DEFAULT, entry->replacementName);
+            CLOG("[swift-fs] %s available=%d", entry->replacementName, entry->original && entry->replacement);
+        }
+        _dyld_register_func_for_add_image(KGSwiftIOAddedImage);
+    });
+}
 static id h_str_init_file_enc(id s, SEL c, NSString* p, NSUInteger enc, NSError** e) {
     return ((id(*)(id,SEL,NSString*,NSUInteger,NSError**))o_str_init_file_enc)(s, c, sbh_map_path(p), enc, e); }
 static id h_str_init_file_used(id s, SEL c, NSString* p, NSUInteger* enc, NSError** e) {
@@ -4167,6 +4263,16 @@ static void sbh_bindfs_objc_init(void) {
     swizzleCls([NSData class],   "dataWithContentsOfURL:options:error:",       (IMP)h_data_url_opt, &o_data_url_opt);
     swizzle([NSData class],      "initWithContentsOfFile:",                    (IMP)h_data_init_file, &o_data_init_file);
     swizzle([NSData class],      "initWithContentsOfFile:options:error:",      (IMP)h_data_init_file_opt, &o_data_init_file_opt);
+    swizzle([NSData class],      "initWithContentsOfURL:",                    (IMP)h_data_init_url, &o_data_init_url);
+    swizzle([NSData class],      "initWithContentsOfURL:options:error:",      (IMP)h_data_init_url_opt, &o_data_init_url_opt);
+    swizzleCls([NSFileHandle class], "fileHandleForReadingAtPath:", (IMP)h_handle_read_path, &o_handle_read_path);
+    swizzleCls([NSFileHandle class], "fileHandleForWritingAtPath:", (IMP)h_handle_write_path, &o_handle_write_path);
+    swizzleCls([NSFileHandle class], "fileHandleForUpdatingAtPath:", (IMP)h_handle_update_path, &o_handle_update_path);
+    swizzleCls([NSFileHandle class], "fileHandleForReadingFromURL:error:", (IMP)h_handle_read_url, &o_handle_read_url);
+    swizzleCls([NSFileHandle class], "fileHandleForWritingToURL:error:", (IMP)h_handle_write_url, &o_handle_write_url);
+    swizzleCls([NSFileHandle class], "fileHandleForUpdatingURL:error:", (IMP)h_handle_update_url, &o_handle_update_url);
+    swizzle([NSURL class], "URLByResolvingSymlinksInPath", (IMP)h_url_resolve_links, &o_url_resolve_links);
+    KGInstallSwiftIOHooks();
     swizzle([NSString class],    "initWithContentsOfFile:encoding:error:",     (IMP)h_str_init_file_enc,  &o_str_init_file_enc);
     swizzle([NSString class],    "initWithContentsOfFile:usedEncoding:error:", (IMP)h_str_init_file_used, &o_str_init_file_used);
     swizzle([NSString class],    "initWithContentsOfURL:encoding:error:",      (IMP)h_str_init_url_enc,   &o_str_init_url_enc);
@@ -4985,7 +5091,7 @@ static void sbh_install_ls_workspace_shim(void) {
 }
 static NSURL* sbh_install_sileo_bindfs_bundle(void) {
     NSString* home=NSHomeDirectory();
-    NSURL* source=[[[NSBundle mainBundle] resourceURL] URLByAppendingPathComponent:@"SileoPayload" isDirectory:YES];
+    NSURL* source=[NSURL fileURLWithPath:[KGEnvironmentStore componentPath:@"SileoPayload"] isDirectory:YES];
     NSString* fakeRoot=[home stringByAppendingPathComponent:@"Documents/bindfs"];
     NSString* targetPath=[fakeRoot stringByAppendingPathComponent:@"Applications/Sileo.app"];
     NSString* iconState=[fakeRoot stringByAppendingPathComponent:@"var/mobile/Library/SpringBoard"];
@@ -5009,7 +5115,7 @@ static NSURL* sbh_install_sileo_bindfs_bundle(void) {
             if (mt>newest) newest=mt;
         }
     }
-    NSString* want=[NSString stringWithFormat:@"%llu-%llu-%llu", total, files, newest];
+    NSString* want=[NSString stringWithFormat:@"%@-%llu-%llu-%llu", source.path, total, files, newest];
     NSString* stampPath=[targetPath stringByAppendingPathComponent:@".Sileo.app.payload-stamp"];
     NSString* have=[NSString stringWithContentsOfFile:stampPath encoding:NSUTF8StringEncoding error:nil];
     bool staged=[fm fileExistsAtPath:[targetPath stringByAppendingPathComponent:@"Info.plist"]];
@@ -5037,6 +5143,8 @@ static NSURL* sbh_install_sileo_bindfs_bundle(void) {
 
 @interface KGShowSceneDelegate : UIResponder <UIWindowSceneDelegate>
 @property (nonatomic, strong) UIWindow* window;
+@property (nonatomic) BOOL homeStarted;
+- (void)startHomeInScene:(UIScene *)scene;
 @end
 // --- custom icon drag (move / folder) -------------------------------------
 static UIView* g_dv_lifted = nil;      // snapshot view that follows the finger
@@ -5379,6 +5487,48 @@ static void sbh_install_icon_tap_hook(void) {
 }
 - (void)scene:(UIScene*)scene willConnectToSession:(UISceneSession*)session options:(UISceneConnectionOptions*)opts {
     CLOG("[show] scene willConnect role=%s class=%s", session.role.UTF8String, class_getName([scene class]));
+    if (![scene isKindOfClass:UIWindowScene.class]) return;
+    UIWindow *window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
+    window.backgroundColor = UIColor.blackColor;
+    __weak typeof(self) weakSelf = self;
+    window.rootViewController = [[KGBootloaderController alloc] initWithContinue:^{
+        [weakSelf startHomeInScene:scene];
+    }];
+    self.window = window;
+    [window makeKeyAndVisible];
+    CLOG("[bootloader] startup gate visible");
+}
+- (void)startHomeInScene:(UIScene *)scene {
+    if (self.homeStarted) return;
+    self.homeStarted = YES;
+    CLOG("[bootloader] continuing normal startup");
+    // Setup has already prepared the runtime. Re-mirroring the raw bootstrap here
+    // would turn Library/dpkg back into a second, stale copy of the database.
+    NSError *repositoryError = nil;
+    if (![KGEnvironmentStore seedDefaultRepositories:&repositoryError])
+        CLOG("[repositories] default source setup failed: %s", repositoryError.localizedDescription.UTF8String ?: "unknown");
+    // Capture the real host bundle before guests can change NSBundle.mainBundle.
+    KGExecBridgeStart();
+    if (KGRGetenv("KAGURA_FS_PROBE")) {
+        NSString *framework = [KGHostBundlePath() stringByAppendingPathComponent:@"Frameworks/KGProbeTool.framework/KGProbeTool"];
+        void *probeHandle = dlopen(framework.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
+        Class probe = NSClassFromString(@"KGFilesystemProbe");
+        if (probeHandle && probe) {
+            KGBindfsRebindCNow();
+            NSString *virtual = [@"/var/jb/tmp/.kagura-fs-probe-" stringByAppendingString:NSUUID.UUID.UUIDString];
+            NSString *physical = [@(g_bindfs_root) stringByAppendingString:virtual];
+            NSDictionary *result = ((id(*)(id,SEL,id,id))objc_msgSend)(probe, NSSelectorFromString(@"runAtVirtualRoot:physicalRoot:"), virtual, physical);
+            NSDictionary *snapshot = ((id(*)(id,SEL,id))objc_msgSend)(probe, NSSelectorFromString(@"snapshotPaths:"), @[@"/var/jb/Library/dpkg/status", @"/var/jb/var/lib/dpkg/status"]);
+            NSData *json = [NSJSONSerialization dataWithJSONObject:@{@"fixture":result ?: @{}, @"snapshots":snapshot ?: @{}} options:NSJSONWritingSortedKeys error:nil];
+            NSString *reportPath = [[[KGEnvironmentStore setupLogPath] stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"fs-probe.json"];
+            [json writeToFile:reportPath atomically:YES];
+            CLOG("[fsprobe] report=%s", reportPath.UTF8String);
+            for (NSString *phase in result) CLOG("[fsprobe] %s = %s", phase.UTF8String, [result[phase] description].UTF8String);
+            CLOG("[fsprobe] snapshots=%s", [snapshot description].UTF8String);
+        } else CLOG("[fsprobe] Debug probe unavailable: %s", dlerror() ?: "missing class");
+    }
+    self.window.hidden = YES;
+    self.window.rootViewController = nil;
     UIWindow* w = nil;
     if ([scene isKindOfClass:[UIWindowScene class]]) {
         w = [[UIWindow alloc] initWithWindowScene:(UIWindowScene*)scene];
@@ -6682,7 +6832,7 @@ int main(int argc, char** argv, char** envp) {
     if (KGRGetenv("KAGURA_BINDFS")) {
         sbh_bindfs_init();
         sbh_bindfs_objc_init();
-        sbh_link_bundled_bootstrap();
+        if (!KGRGetenv("KAGURA_SHOW")) sbh_link_bundled_bootstrap();
     }
     // LiveContainer guest mode: run a guest app (e.g. Sileo) instead of the SpringBoard host UI.
     if (KGRGetenv("KAGURA_GUEST")) {
@@ -6798,14 +6948,15 @@ int main(int argc, char** argv, char** envp) {
         return 0;
     }
     if (KGRGetenv("KAGURA_FIXBUNDLE")) sbh_fix_bundle();
-    // Start the exec bridge EARLY: (1) [NSBundle mainBundle] is still the real KAGURA.app
+    // Start the exec bridge before guests: (1) [NSBundle mainBundle] is still the real KAGURA.app
     // here, so the KGTools dylib loads from the right Frameworks/ (in-process guests
     // distort the bundle state and the late bridge start picked a staging dir, leaving
     // the registry empty); (2) guest code that spawns (NewTerm's shell session inside its
     // scene-delegate callbacks) runs before the guest driver's late install — with the
     // bridge in place those spawns map to in-process tools instead of a sandbox-denied
-    // real posix_spawn (the "Operation not permitted" alert).
-    if (KGRGetenv("KAGURA_BINDFS") || KGRGetenv("KAGURA_SHOW")) {
+    // real posix_spawn (the "Operation not permitted" alert). The SHOW path starts it
+    // in startHomeInScene: instead, after the Bootloader gate has resolved.
+    if (KGRGetenv("KAGURA_BINDFS") && !KGRGetenv("KAGURA_SHOW")) {
         KGExecBridgeStart();
         CLOG("[bridge] early start done");
     }

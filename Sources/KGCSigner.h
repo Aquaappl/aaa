@@ -21,7 +21,9 @@ NS_ASSUME_NONNULL_BEGIN
 + (nullable NSDictionary *)signFileAt:(NSString *)path
                                   p12:(NSData *)p12
                                  pass:(NSString *)pass
-                                error:(NSError * _Nullable * _Nullable)err;
+                                 error:(NSError * _Nullable * _Nullable)err;
++ (nullable NSDictionary *)signFileAt:(NSString *)path p12:(NSData *)p12 pass:(NSString *)pass
+                   dynamicRequirements:(BOOL)dynamicRequirements error:(NSError * _Nullable * _Nullable)err;
 
 // pieces (for probing/pairs)
 + (nullable NSDictionary *)identityInfoForP12:(NSData *)p12 pass:(NSString *)pass error:(NSError * _Nullable * _Nullable)err;

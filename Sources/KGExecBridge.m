@@ -1744,7 +1744,7 @@ static int ebZshShellEntry(int argc, char **argv, char **envp) {
     EBLOG(@"zsh shell normalized argc=%d argv1=%s", argc,
           (argc > 1 && argv && argv[1]) ? argv[1] : "(none)");
     if (!g_zshShellTarget) return 127;
-    char *shellArgv[] = { (char *)"zsh", NULL };
+    char *shellArgv[] = { (char *)"-sh", NULL };
     clearerr(stdin); clearerr(stdout); clearerr(stderr);
     return ((EBToolMainFn)g_zshShellTarget)(1, shellArgv, envp);
 }
@@ -3038,6 +3038,7 @@ static void KGExecBridgeLoadBundledTools(void) {
     void *sh = dlsym(h, "sh_main");
     void *dash = dlsym(h, "dash_entry");
     void *minishFn = dlsym(h, "minish_main");
+    if (minishFn) KGExecBridgeRegister("/kagura/setup-sh", minishFn);
     // /bin/sh defaults to the in-process mini interpreter (fork-free multi-command scripts);
     // KAGURA_MINISH=0 falls back to dash (single-command scripts still work via its exec opt).
     void *shEntry = (minishFn && KGRGetenv("KAGURA_MINISH") == NULL) ? minishFn : (sh ?: (void *)minishFn);
@@ -3052,7 +3053,8 @@ static void KGExecBridgeLoadBundledTools(void) {
     // in-process shell entries as aliases.
     if (shEntry) {
         g_loginShellTarget = shEntry;
-        g_zshShellTarget = dash ?: shEntry;
+        // socketpair has no line discipline: use login's input-aware shell.
+        g_zshShellTarget = shEntry;
         KGExecBridgeRegister("/var/jb/usr/bin/login", (void *)ebLoginShellEntry);
         KGExecBridgeRegister("/var/jb/usr/bin/zsh", (void *)ebZshShellEntry);
         KGExecBridgeRegister("/var/jb/bin/zsh", (void *)ebZshShellEntry);

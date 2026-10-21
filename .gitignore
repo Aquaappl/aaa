@@ -15,4 +15,7 @@ Resources/ProcursusBootstrap/*
 
 # Packaged output
 dist/*.ipa
+dist/*.zip
+dist/*.partial
+dist/KAGURA-Firmware-*/
 dist/Payload/
