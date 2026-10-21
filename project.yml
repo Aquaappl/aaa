@@ -1,4 +1,14 @@
 name: KAGURA
+packages:
+  swift-nio:
+    url: https://github.com/apple/swift-nio.git
+    from: 2.65.0
+  swift-crypto:
+    url: https://github.com/apple/swift-crypto.git
+    from: 3.0.0
+  swift-nio-ssh:
+    url: https://github.com/apple/swift-nio-ssh.git
+    from: 0.9.0
 options:
   bundleIdPrefix: jp.amania
   createIntermediateGroups: true
@@ -48,6 +58,14 @@ targets:
       - target: KGTools
         embed: true
         codeSign: true
+      - package: swift-nio
+        product: NIOCore
+      - package: swift-nio
+        product: NIOPosix
+      - package: swift-crypto
+        product: Crypto
+      - package: swift-nio-ssh
+        product: NIOSSH
     scheme:
       configVariants: []
     postBuildScripts:
@@ -65,6 +83,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: jp.amania.kagura
         PRODUCT_NAME: KAGURA
         INFOPLIST_FILE: AppInfo.plist
+        SWIFT_OBJC_BRIDGING_HEADER: Sources/KAGURA-Bridging-Header.h
         OTHER_LDFLAGS: "-lz -Wl,-export_dynamic -Wl,-u,_MSHookFunction -Wl,-u,_MSHookMessageEx -Wl,-u,_MSFindSymbol -Wl,-u,_MSGetImageByName"
         TARGETED_DEVICE_FAMILY: "1"
         CODE_SIGN_ENTITLEMENTS: entitlements_device.plist

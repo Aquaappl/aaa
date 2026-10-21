@@ -3266,3 +3266,48 @@ int KGExecBridgeRunSync(const char *path, char *const argv[], char *const envp[]
     h_waitpid(pid, &st, 0);
     return WEXITSTATUS(st);
 }
+
+// File actions are process-wide (the in-process "child" is a thread), so captured runs
+// must be serialized and the host's stdio restored when the guest exits.
+static pthread_mutex_t g_capturedRunLock = PTHREAD_MUTEX_INITIALIZER;
+
+int KGExecBridgeRunCaptured(const char *path, char *const argv[], char *const envp[],
+                            int outFd, int errFd) {
+    KGExecBridgeStart();
+    if (outFd < 0 || errFd < 0) { errno = EBADF; return -1; }
+    pthread_mutex_lock(&g_capturedRunLock);
+    int savedOut = dup(1), savedErr = dup(2);
+    posix_spawn_file_actions_t fa;
+    KGExecBridgeFaInit(&fa);
+    KGExecBridgeFaAddOpen(&fa, 0, "/dev/null", O_RDONLY, 0);
+    KGExecBridgeFaAddDup2(&fa, outFd, 1);
+    KGExecBridgeFaAddDup2(&fa, errFd, 2);
+    KGExecBridgeFaAddClose(&fa, outFd);
+    KGExecBridgeFaAddClose(&fa, errFd);
+    pid_t pid = -1;
+    int r = KGExecBridgePosixSpawn(&pid, path, &fa, NULL, argv, envp);
+    KGExecBridgeFaDestroy(&fa);
+    int status = 0;
+    if (r == 0) KGExecBridgeWaitPid(pid, &status, 0);
+    if (savedOut >= 0) { dup2(savedOut, 1); close(savedOut); }
+    if (savedErr >= 0) { dup2(savedErr, 2); close(savedErr); }
+    pthread_mutex_unlock(&g_capturedRunLock);
+    if (r != 0) { errno = r; return -1; }
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    return -1;
+}
+
+int KGSSHRunShellCommand(const char *command, int outFd, int errFd) {
+    // Use the same fork-free shell the terminal guest uses. Running dash inside a
+    // process thread is unsafe: its job table assumes a real fork and libmalloc aborts
+    // when a job's memory is torn down.
+    char *argv[] = { (char *)"/var/jb/bin/sh", (char *)"-c", (char *)command, NULL };
+    char *envp[] = {
+        (char *)"PATH=/var/jb/usr/bin:/var/jb/usr/local/bin:/var/jb/bin:/var/jb/usr/sbin",
+        (char *)"HOME=/var/mobile",
+        (char *)"TERM=xterm-256color",
+        NULL
+    };
+    return KGExecBridgeRunCaptured("/var/jb/bin/sh", argv, envp, outFd, errFd);
+}

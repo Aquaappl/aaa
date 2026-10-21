@@ -544,6 +544,37 @@ void KGAPTPayloadProbe(void) {
         dup2(saved1, 1); dup2(saved2, 2); close(saved1); close(saved2);
         return;
     }
+    // Sileo's performOperations shape: apt-get with APT::Status-Fd=5 and
+    // APT::Keep-Fds::=6. Run it through the bridge with regular files on fds 5/6,
+    // which validates the status-channel plumbing without needing a guest spawn.
+    if (strncmp(argbuf, "queue|", 6) == 0) {
+        char *qargv[64] = { (char *)"apt-get" };
+        int qargc = 1;
+        for (char *tok = strtok(argbuf + 6, "|"); tok && qargc < 63; tok = strtok(NULL, "|"))
+            qargv[qargc++] = tok;
+        qargv[qargc] = NULL;
+        char statusPath[700], keepPath[700];
+        snprintf(statusPath, sizeof(statusPath), "%s/Documents/apt-queue-status.out",
+                 g_sbhHostHome[0] ? g_sbhHostHome : "/tmp");
+        snprintf(keepPath, sizeof(keepPath), "%s/Documents/apt-queue-keep.out",
+                 g_sbhHostHome[0] ? g_sbhHostHome : "/tmp");
+        int sfd = open(statusPath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        int kfd = open(keepPath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        int saved5 = dup(5), saved6 = dup(6);
+        if (sfd >= 0) { dup2(sfd, 5); close(sfd); }
+        if (kfd >= 0) { dup2(kfd, 6); close(kfd); }
+        int st = KGExecBridgeRunSync("/var/jb/usr/bin/apt-get", qargv, environ);
+        fflush(stdout);
+        fflush(stderr);
+        if (saved5 >= 0) { dup2(saved5, 5); close(saved5); } else close(5);
+        if (saved6 >= 0) { dup2(saved6, 6); close(saved6); } else close(6);
+        dup2(saved1, 1); dup2(saved2, 2); close(saved1); close(saved2);
+        struct stat ss, ks;
+        long long sbytes = (stat(statusPath, &ss) == 0) ? (long long)ss.st_size : -1;
+        long long kbytes = (stat(keepPath, &ks) == 0) ? (long long)ks.st_size : -1;
+        KGAPTPLog("[apt] queue status=%d statusfd=%lld keepfd=%lld", st, sbytes, kbytes);
+        return;
+    }
     KGAptLoadMain("apt-get");   // make sure the payload images exist before probing their slots
     KGAptDumpForkSlot("before");
     atexit(KGAptExitCanary);

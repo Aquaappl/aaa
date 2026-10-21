@@ -35,6 +35,15 @@ void KGExecBridgeRegister(const char *path, void *mainFn);
 // guest and by tests.
 int KGExecBridgeRunSync(const char *path, char *const argv[], char *const envp[]);
 
+// Run a registered program with stdin=/dev/null, stdout=outFd, stderr=errFd.
+// Serialized: file actions are process-wide, so only one captured command runs at a time.
+// The caller owns outFd/errFd and must close them.
+int KGExecBridgeRunCaptured(const char *path, char *const argv[], char *const envp[],
+                            int outFd, int errFd);
+
+// Convenience for the SSH server: run `dash -c command` with the kagura PATH/HOME.
+int KGSSHRunShellCommand(const char *command, int outFd, int errFd);
+
 // Register an isolated guest: each spawn gets a PRIVATE copy of the tool dylib (fresh
 // globals - the in-process replacement for fork()'s address-space isolation). symbol is
 // the C entry exported by KGTools ("<tool>_main").

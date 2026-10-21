@@ -35,8 +35,10 @@
 		3757DA9D57FDF36A90263CDA /* KGLinuxRuntime.m in Sources */ = {isa = PBXBuildFile; fileRef = EE8D9A70F6553CEC3818D4DE /* KGLinuxRuntime.m */; };
 		37F482B56BDC0C7DD2BAB997 /* md5.h in Headers */ = {isa = PBXBuildFile; fileRef = ADE484AD26DF1BC9337D3161 /* md5.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		39D5DDD3209BAB4B0631F821 /* main.m in Sources */ = {isa = PBXBuildFile; fileRef = 38BD7A1141574428A18BCF02 /* main.m */; };
+		3B13CAF7AA46192C9779E5C7 /* Crypto in Frameworks */ = {isa = PBXBuildFile; productRef = 9AF6C0A011FF9CE18DEDE0D9 /* Crypto */; };
 		3D180DDEC0514C469EA018E6 /* test.c in Sources */ = {isa = PBXBuildFile; fileRef = 87291373BDB0B9583BB3ACC4 /* test.c */; };
 		3D364279476FDBF5EFA6BD55 /* lc_stubs.m in Sources */ = {isa = PBXBuildFile; fileRef = 21B238117AEC758CABC74D97 /* lc_stubs.m */; };
+		3EA7764AE11EBD78C8621E9F /* NIOPosix in Frameworks */ = {isa = PBXBuildFile; productRef = A9230D451FFF162AF229B621 /* NIOPosix */; };
 		3FBCC1E6E5BE3BB301DB72C5 /* alias.h in Headers */ = {isa = PBXBuildFile; fileRef = 0BEE7E92DABCF6E6DBF3C315 /* alias.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		416A5FCC7D5F3AB317AED4DD /* LCBootstrap.m in Sources */ = {isa = PBXBuildFile; fileRef = D2F353263BA6B40857D96854 /* LCBootstrap.m */; };
 		443E92A7C8773C9879785716 /* KGSetupRunner.m in Sources */ = {isa = PBXBuildFile; fileRef = 56F1558EF120122E61CF1715 /* KGSetupRunner.m */; };
@@ -64,6 +66,7 @@
 		8084230D51D02139A293D623 /* token.h in Headers */ = {isa = PBXBuildFile; fileRef = 6B33E020D163CD2CF94E5991 /* token.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		82D326BF50F1AFF81D8E8E05 /* KGCSigner.m in Sources */ = {isa = PBXBuildFile; fileRef = DDA77402CD9CEBADF29CE9B8 /* KGCSigner.m */; };
 		84DB731A526FF974F6CBA629 /* eval.h in Headers */ = {isa = PBXBuildFile; fileRef = BCCA89C1C88066A9F6B386A3 /* eval.h */; settings = {ATTRIBUTES = (Public, ); }; };
+		8565B66496BEB2FEFC7396F9 /* NIOSSH in Frameworks */ = {isa = PBXBuildFile; productRef = 93C6BC50DE83C5A93D45DEDA /* NIOSSH */; };
 		856A8E17B3D27760C52E1AC0 /* P12 in Resources */ = {isa = PBXBuildFile; fileRef = 7272589BAB3F87040F956572 /* P12 */; };
 		86DD69FACDF0361D591E0F93 /* printf.c in Sources */ = {isa = PBXBuildFile; fileRef = C02BDA4C05E2492980AF3537 /* printf.c */; };
 		86FB37276824385A8FD85F4C /* system.c in Sources */ = {isa = PBXBuildFile; fileRef = 27D86BD852DB440B4BE5E3CE /* system.c */; };
@@ -102,10 +105,12 @@
 		CE33D7B0777B589FCF50C0F5 /* exec.h in Headers */ = {isa = PBXBuildFile; fileRef = 7C9394624B6563EA0E6A3B4E /* exec.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		CE80BA89F1A8E09718A6FFDB /* mystring.h in Headers */ = {isa = PBXBuildFile; fileRef = C746B086A257DD78E0F188B1 /* mystring.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		CF0644B32563D89E19FBFD5A /* LCMachOUtils.m in Sources */ = {isa = PBXBuildFile; fileRef = 898A08240230AE2C733E94CA /* LCMachOUtils.m */; };
+		CF19484A27D541B64D47BF10 /* NIOCore in Frameworks */ = {isa = PBXBuildFile; productRef = 6B96125D6FE0E4A40FA1EDE4 /* NIOCore */; };
 		D1F532A9C0C9846478A669D3 /* tools.c in Sources */ = {isa = PBXBuildFile; fileRef = 6D9F535103F4E9CE8988B094 /* tools.c */; };
 		D234AC2AAA2BD92627711B60 /* lc_stubs.m in Sources */ = {isa = PBXBuildFile; fileRef = 21B238117AEC758CABC74D97 /* lc_stubs.m */; };
 		D3A411409B45DB5ACC271521 /* memalloc.c in Sources */ = {isa = PBXBuildFile; fileRef = 25B0C2679014711505BDB4B0 /* memalloc.c */; };
 		D3A50764239F227C73655CC1 /* mystring.c in Sources */ = {isa = PBXBuildFile; fileRef = 159D5C0D0F1977687233104C /* mystring.c */; };
+		D712BA5CC4FFF2C9AA724F5A /* KGSSHServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4059E273BF10409419E57744 /* KGSSHServer.swift */; };
 		D7D10FA4CF53131FEF8234EA /* LCMachOUtils.m in Sources */ = {isa = PBXBuildFile; fileRef = 898A08240230AE2C733E94CA /* LCMachOUtils.m */; };
 		DA46DD66EC2DC429B4946B98 /* eval.c in Sources */ = {isa = PBXBuildFile; fileRef = 40842CEEDC5320E710C0B975 /* eval.c */; };
 		DD0F834905B233A5DF633E20 /* output.c in Sources */ = {isa = PBXBuildFile; fileRef = 3A233965BCD041D26234B9B8 /* output.c */; };
@@ -208,6 +213,7 @@
 		3A233965BCD041D26234B9B8 /* output.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = output.c; sourceTree = "<group>"; };
 		3B31A65FC4695EDA937DFAF6 /* input.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = input.c; sourceTree = "<group>"; };
 		3FD88441080492128E04C213 /* KGAPTPayload.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGAPTPayload.m; sourceTree = "<group>"; };
+		4059E273BF10409419E57744 /* KGSSHServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KGSSHServer.swift; sourceTree = "<group>"; };
 		40842CEEDC5320E710C0B975 /* eval.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = eval.c; sourceTree = "<group>"; };
 		43AB3F016C94C88F5EC082DE /* KGStatusBar.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGStatusBar.m; sourceTree = "<group>"; };
 		4545F38CEA9BF4A90A51E247 /* input.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = input.h; sourceTree = "<group>"; };
@@ -232,6 +238,7 @@
 		6D9F535103F4E9CE8988B094 /* tools.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = tools.c; sourceTree = "<group>"; };
 		6EFAC283E13DBD06DCE6DD43 /* KGBootloader.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGBootloader.m; sourceTree = "<group>"; };
 		7272589BAB3F87040F956572 /* P12 */ = {isa = PBXFileReference; lastKnownFileType = folder; name = P12; path = Resources/P12; sourceTree = SOURCE_ROOT; };
+		74675347A1D295533294008C /* KAGURA-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "KAGURA-Bridging-Header.h"; sourceTree = "<group>"; };
 		75FB8709CBD2624A56058F72 /* Fonts */ = {isa = PBXFileReference; lastKnownFileType = folder; name = Fonts; path = Resources/Fonts; sourceTree = SOURCE_ROOT; };
 		77232A39F0194699143A9869 /* nodes.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = nodes.c; sourceTree = "<group>"; };
 		77933000A0486A349459E821 /* mail.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = mail.h; sourceTree = "<group>"; };
@@ -323,6 +330,10 @@
 			files = (
 				E01F49128C6AF1C7D2495A3F /* KGProbeTool.framework in Frameworks */,
 				20AA0D4784BF10A0D7D5A75D /* KGTools.framework in Frameworks */,
+				CF19484A27D541B64D47BF10 /* NIOCore in Frameworks */,
+				3EA7764AE11EBD78C8621E9F /* NIOPosix in Frameworks */,
+				3B13CAF7AA46192C9779E5C7 /* Crypto in Frameworks */,
+				8565B66496BEB2FEFC7396F9 /* NIOSSH in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -543,6 +554,7 @@
 				085AB1E1E7CCB272512E60D5 /* fishhook.h */,
 				578C1AC0A4B1A2D252B07160 /* GuestHost.h */,
 				5564C4ABA5EF7307359217CF /* GuestHost.m */,
+				74675347A1D295533294008C /* KAGURA-Bridging-Header.h */,
 				9A436D2A5A9BF14C1D66FEE3 /* KGAPTMethods.h */,
 				2ECBA855E2D0C19F070CE5B9 /* KGAPTMethods.m */,
 				7FB7320CE38CDE5E8EDF82B9 /* KGAPTPayload.h */,
@@ -569,6 +581,7 @@
 				EE8D9A70F6553CEC3818D4DE /* KGLinuxRuntime.m */,
 				0B3F032B2AF6C700267B67FC /* KGSetupRunner.h */,
 				56F1558EF120122E61CF1715 /* KGSetupRunner.m */,
+				4059E273BF10409419E57744 /* KGSSHServer.swift */,
 				CB6834DD38F270E9C8C56EF5 /* KGStatusBar.h */,
 				43AB3F016C94C88F5EC082DE /* KGStatusBar.m */,
 				52E8E1FDE5D6E0275021DE6D /* KGSwiftFileIO.swift */,
@@ -693,6 +706,10 @@
 			);
 			name = KAGURA;
 			packageProductDependencies = (
+				6B96125D6FE0E4A40FA1EDE4 /* NIOCore */,
+				A9230D451FFF162AF229B621 /* NIOPosix */,
+				9AF6C0A011FF9CE18DEDE0D9 /* Crypto */,
+				93C6BC50DE83C5A93D45DEDA /* NIOSSH */,
 			);
 			productName = KAGURA;
 			productReference = A54481EC273847897F5CFC04 /* KAGURA.app */;
@@ -770,6 +787,11 @@
 			);
 			mainGroup = 8569DBE0554592E9FE9EF449;
 			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				4359A2BC7712CEC78CBAE4BF /* XCRemoteSwiftPackageReference "swift-crypto" */,
+				AFD33987B486AA7623543A54 /* XCRemoteSwiftPackageReference "swift-nio" */,
+				5A3118729FB0588C9FB917CA /* XCRemoteSwiftPackageReference "swift-nio-ssh" */,
+			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 1CEDD8F21ACE2B253CBF9928 /* Products */;
 			projectDirPath = "";
@@ -914,6 +936,7 @@
 				F415EDED86ED84E6B94A3F66 /* KGGuestDyldHooks.m in Sources */,
 				22D2DFA5AF751148E20ED611 /* KGIPAInstaller.m in Sources */,
 				3757DA9D57FDF36A90263CDA /* KGLinuxRuntime.m in Sources */,
+				D712BA5CC4FFF2C9AA724F5A /* KGSSHServer.swift in Sources */,
 				443E92A7C8773C9879785716 /* KGSetupRunner.m in Sources */,
 				0871E98983D5CB7C101D38CB /* KGStatusBar.m in Sources */,
 				9ACABD339FC261185851113F /* KGSwiftFileIO.swift in Sources */,
@@ -966,6 +989,7 @@
 				PRODUCT_BUNDLE_IDENTIFIER = jp.amania.kagura;
 				PRODUCT_NAME = KAGURA;
 				SDKROOT = iphoneos;
+				SWIFT_OBJC_BRIDGING_HEADER = "Sources/KAGURA-Bridging-Header.h";
 				TARGETED_DEVICE_FAMILY = 1;
 			};
 			name = Debug;
@@ -1063,6 +1087,7 @@
 				PRODUCT_BUNDLE_IDENTIFIER = jp.amania.kagura;
 				PRODUCT_NAME = KAGURA;
 				SDKROOT = iphoneos;
+				SWIFT_OBJC_BRIDGING_HEADER = "Sources/KAGURA-Bridging-Header.h";
 				TARGETED_DEVICE_FAMILY = 1;
 			};
 			name = Release;
@@ -1283,6 +1308,56 @@
 			defaultConfigurationName = Debug;
 		};
 /* End XCConfigurationList section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		4359A2BC7712CEC78CBAE4BF /* XCRemoteSwiftPackageReference "swift-crypto" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/apple/swift-crypto.git";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 3.0.0;
+			};
+		};
+		5A3118729FB0588C9FB917CA /* XCRemoteSwiftPackageReference "swift-nio-ssh" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/apple/swift-nio-ssh.git";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 0.9.0;
+			};
+		};
+		AFD33987B486AA7623543A54 /* XCRemoteSwiftPackageReference "swift-nio" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/apple/swift-nio.git";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 2.65.0;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		6B96125D6FE0E4A40FA1EDE4 /* NIOCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AFD33987B486AA7623543A54 /* XCRemoteSwiftPackageReference "swift-nio" */;
+			productName = NIOCore;
+		};
+		93C6BC50DE83C5A93D45DEDA /* NIOSSH */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 5A3118729FB0588C9FB917CA /* XCRemoteSwiftPackageReference "swift-nio-ssh" */;
+			productName = NIOSSH;
+		};
+		9AF6C0A011FF9CE18DEDE0D9 /* Crypto */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 4359A2BC7712CEC78CBAE4BF /* XCRemoteSwiftPackageReference "swift-crypto" */;
+			productName = Crypto;
+		};
+		A9230D451FFF162AF229B621 /* NIOPosix */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AFD33987B486AA7623543A54 /* XCRemoteSwiftPackageReference "swift-nio" */;
+			productName = NIOPosix;
+		};
+/* End XCSwiftPackageProductDependency section */
 	};
 	rootObject = D62CD7590034770725E368B2 /* Project object */;
 }

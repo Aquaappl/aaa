@@ -90,6 +90,21 @@ kagura://install?url=https%3A%2F%2Fexample.com%2FApp.ipa
 
 Only HTTPS URLs are accepted. The URL is downloaded, installed, and the result
 is shown as an alert; a cold launch may need a second for the UI to appear.
+
+### SSH
+
+Bootloader → `SSH` starts an OpenSSH-compatible server on port 2222, or sets it
+to start on the next launch. The screen shows the `ssh` command, user (`mobile`)
+and a generated password, with copy actions. Commands run through the in-process
+shell and see `/var/jb` as the initial directory. Keep KAGURA in the foreground:
+iOS suspends the listener when the app leaves the foreground. This is a real SSH
+server (SwiftNIO SSH), not a spawn of the bootstrap's `sshd`; the in-process
+bridge cannot host a forking daemon. Pipelines (`cmd | cmd`), SCP/SFTP and port
+forwarding are not implemented; use a single command or a script.
+
+```sh
+ssh -p 2222 mobile@<phone-ip>
+```
 Missing firmware or a missing/expired identity opens Bootloader automatically.
 Firmware 1.3+ includes the in-process gpgv payload and platform package setup
 (`firmware`, Sileo, substrate compatibility). Settings is not connected yet.

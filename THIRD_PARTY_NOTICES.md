@@ -11,6 +11,9 @@ upstream projects and, for the bootstrap, in its own `/usr/share/doc` tree.
 | LiveContainer (in-process guest runtime under `Sources/LC/`) | AGPL-3.0 | https://github.com/LiveContainer/LiveContainer |
 | fishhook (`Sources/fishhook.c`) | BSD-3-Clause | https://github.com/facebook/fishhook |
 | litehook (`Sources/litehook/`) | see upstream | https://github.com/Lakr233/litehook |
+| SwiftNIO (`swift-nio`) | Apache-2.0 | https://github.com/apple/swift-nio |
+| SwiftNIO SSH (`swift-nio-ssh`) | Apache-2.0 | https://github.com/apple/swift-nio-ssh |
+| Swift Crypto (`swift-crypto`) | Apache-2.0 | https://github.com/apple/swift-crypto |
 | `mach_excServer.c` | Apple sample code terms | Apple Developer documentation |
 
 ## Shipped as payload

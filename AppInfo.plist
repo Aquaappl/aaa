@@ -173,6 +173,8 @@
 	<string>jp.amania.kagura</string>
 	<key>CFBundleName</key>
 	<string>KAGURA</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>KAGURA accepts SSH connections from your local network for development.</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>

@@ -3,6 +3,7 @@
 #import "KGRuntime.h"
 #import "KGEnvironmentStore.h"
 #import "KGIPAInstaller.h"
+#import "KAGURA-Swift.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 static UIFont *KGBootFont(CGFloat size, BOOL light, UIFontTextStyle style) {
@@ -187,6 +188,7 @@ static UIFont *KGBootFont(CGFloat size, BOOL light, UIFontTextStyle style) {
     [self action:@"Firmware" in:stack handler:^{ [weakSelf showFirmware]; }];
     [self action:@"Signing" in:stack handler:^{ [weakSelf showSigning]; }];
     [self action:@"Install IPA" in:stack handler:^{ [weakSelf pickIPA]; }];
+    [self action:@"SSH" in:stack handler:^{ [weakSelf showSSH]; }];
     UILabel *settings = [[UILabel alloc] init];
     settings.text = @"Settings";
     settings.font = KGBootFont(22, NO, UIFontTextStyleTitle2);
@@ -207,6 +209,40 @@ static UIFont *KGBootFont(CGFloat size, BOOL light, UIFontTextStyle style) {
     label.adjustsFontForContentSizeCategory = YES;
     [stack addArrangedSubview:label];
 }
+- (void)showSSH {
+    UIStackView *stack = [self page:@"SSH" back:YES];
+    KGSSHServer *server = [KGSSHServer shared];
+    if (server.isRunning) {
+        [self detail:[NSString stringWithFormat:@"Listening on port 2222.\n\n%@\nUser: mobile\nPassword: %@\n\nKeep KAGURA in the foreground. The phone and computer must be on the same network.", [KGSSHServer connectionHint], server.password] in:stack];
+        __weak typeof(self) weakSelf = self;
+        [self action:@"Copy SSH Command" in:stack handler:^{
+            UIPasteboard.generalPasteboard.string = [KGSSHServer connectionHint];
+            [weakSelf showNotice:@"Copied" message:@"The SSH command is on the clipboard."];
+        }];
+        [self action:@"Copy Password" in:stack handler:^{
+            UIPasteboard.generalPasteboard.string = server.password;
+            [weakSelf showNotice:@"Copied" message:@"The password is on the clipboard."];
+        }];
+        [self action:@"Stop SSH" in:stack handler:^{
+            [server stop];
+            [NSUserDefaults.standardUserDefaults setBool:NO forKey:@"KAGURA_SSH_ENABLED"];
+            [weakSelf showSSH];
+        }];
+    } else {
+        [self detail:@"Start an OpenSSH-compatible server on port 2222. Commands run through the in-process shell; keep KAGURA in the foreground." in:stack];
+        __weak typeof(self) weakSelf = self;
+        [self action:@"Start SSH" in:stack handler:^{
+            BOOL ok = [server start];
+            [NSUserDefaults.standardUserDefaults setBool:ok forKey:@"KAGURA_SSH_ENABLED"];
+            if (!ok) [weakSelf showError:server.lastError ?: @"Could not start the SSH server."];
+            else [weakSelf showSSH];
+        }];
+    }
+    if (server.lastError.length && !server.isRunning)
+        [self detail:[NSString stringWithFormat:@"Last error: %@", server.lastError] in:stack];
+    UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, nil);
+}
+
 - (void)showFirmware {
     UIStackView *stack = [self page:@"Firmware" back:YES];
     NSDictionary *info = [KGEnvironmentStore firmwareInfo];

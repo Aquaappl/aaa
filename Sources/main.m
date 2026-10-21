@@ -47,6 +47,7 @@ extern char **environ;
 #import "KGBootloader.h"
 #import "KGEnvironmentStore.h"
 #import "KGIPAInstaller.h"
+#import "KAGURA-Swift.h"
 #import "KGLinuxRuntime.h"
 #import "KGExecBridge.h"
 #import "KGAPTPayload.h"
@@ -5579,6 +5580,13 @@ static void sbh_install_icon_tap_hook(void) {
 - (void)scene:(UIScene *)scene openURLContexts:(NSSet<UIOpenURLContext *> *)URLContexts {
     for (UIOpenURLContext *context in URLContexts) KGHandleIPAURL(context.URL);
 }
+- (void)sceneDidBecomeActive:(UIScene *)scene {
+    if (KGRGetenv("KAGURA_SSH") || [NSUserDefaults.standardUserDefaults boolForKey:@"KAGURA_SSH_ENABLED"])
+        [[KGSSHServer shared] start];
+}
+- (void)sceneDidEnterBackground:(UIScene *)scene {
+    [[KGSSHServer shared] stop];
+}
 - (void)startHomeInScene:(UIScene *)scene {
     if (self.homeStarted) return;
     self.homeStarted = YES;
@@ -5612,6 +5620,10 @@ static void sbh_install_icon_tap_hook(void) {
         CLOG("[repositories] default source setup failed: %s", repositoryError.localizedDescription.UTF8String ?: "unknown");
     // Capture the real host bundle before guests can change NSBundle.mainBundle.
     KGExecBridgeStart();
+    if (KGRGetenv("KAGURA_SSH") || [NSUserDefaults.standardUserDefaults boolForKey:@"KAGURA_SSH_ENABLED"]) {
+        BOOL sshOK = [[KGSSHServer shared] start];
+        CLOG("[ssh] start ok=%d hint=%s", sshOK, [[KGSSHServer connectionHint] UTF8String]);
+    }
     if (KGRGetenv("KAGURA_FS_PROBE")) {
         NSString *framework = [KGHostBundlePath() stringByAppendingPathComponent:@"Frameworks/KGProbeTool.framework/KGProbeTool"];
         void *probeHandle = dlopen(framework.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
