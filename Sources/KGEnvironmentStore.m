@@ -318,7 +318,7 @@ static NSArray<NSDate *> *Validity(NSData *der) {
             if ([line hasPrefix:@"Package: "]) { name = [line substringFromIndex:9]; break; }
         // These require kernel R/W or a real jailbreak; keeping their records makes
         // apt report an unsatisfiable libkrw0-plugin dependency forever.
-        if ([@[@"libkrw0", @"libkrw0-plugin", @"libdimentio0", @"shshd"] containsObject:name]) continue;
+        if ([@[@"libkrw0", @"libkrw0-plugin", @"libdimentio0", @"shshd", @"uikittools"] containsObject:name]) continue;
         [stanzas addObject:stanza];
     }
     NSOperatingSystemVersion os = NSProcessInfo.processInfo.operatingSystemVersion;
@@ -355,12 +355,25 @@ static NSArray<NSDate *> *Validity(NSData *der) {
     NSString *updated = [[stanzas componentsJoinedByString:@"\n\n"] stringByAppendingString:@"\n\n"];
     if (![updated writeToFile:statusPath atomically:YES encoding:NSUTF8StringEncoding error:error]) return nil;
     // The three removed packages were libraries; drop their unowned files too.
-    for (NSString *directory in @[@"usr/lib", @"usr/sbin", @"Library/dpkg/info", @"var/lib/dpkg/info"]) {
+    for (NSString *directory in @[@"usr/lib", @"usr/sbin", @"usr/bin", @"usr/libexec", @"Library/dpkg/info", @"var/lib/dpkg/info"]) {
         NSString *path = [prefix stringByAppendingPathComponent:directory];
         for (NSString *name in [fm contentsOfDirectoryAtPath:path error:nil])
-            if ([name hasPrefix:@"libkrw"] || [name hasPrefix:@"libdimentio"] || [name hasPrefix:@"shshd"])
+            if ([name hasPrefix:@"libkrw"] || [name hasPrefix:@"libdimentio"] || [name hasPrefix:@"shshd"] || [name hasPrefix:@"uikittools"] || [name isEqual:@"uicache"])
                 [fm removeItemAtPath:[path stringByAppendingPathComponent:name] error:nil];
     }
+    // Maintainer scripts are often run by dash, where a registered-only tool is
+    // not visible through execvp. Provide a real no-op update-alternatives and
+    // pre-create the one alternative these packages need (awk -> gawk).
+    NSString *bin = [prefix stringByAppendingPathComponent:@"usr/bin"];
+    if (![fm createDirectoryAtPath:bin withIntermediateDirectories:YES attributes:nil error:error]) return nil;
+    NSString *alt = [bin stringByAppendingPathComponent:@"update-alternatives"];
+    // The bootstrap ships a real Mach-O update-alternatives that cannot exec as
+    // a child here; replace it with a host-managed no-op. The only alternative
+    // these packages need is awk, created below.
+    if (![@"#!/bin/sh\nexit 0\n" writeToFile:alt atomically:YES encoding:NSUTF8StringEncoding error:error]) return nil;
+    [fm setAttributes:@{NSFilePosixPermissions:@0755} ofItemAtPath:alt error:nil];
+    NSString *awk = [bin stringByAppendingPathComponent:@"awk"];
+    if (![fm fileExistsAtPath:awk]) symlink("gawk", awk.fileSystemRepresentation);
     NSString *info = [prefix stringByAppendingPathComponent:@"var/lib/dpkg/info"];
     if (![fm createDirectoryAtPath:info withIntermediateDirectories:YES attributes:nil error:error]) return nil;
     [@"/Applications/Sileo.app\n" writeToFile:[info stringByAppendingPathComponent:@"org.coolstar.sileo.list"]
@@ -369,7 +382,7 @@ static NSArray<NSDate *> *Validity(NSData *der) {
         atomically:YES encoding:NSUTF8StringEncoding error:nil];
     [@"" writeToFile:[info stringByAppendingPathComponent:@"firmware.list"]
         atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    return [NSString stringWithFormat:@"packages: firmware=%@ sileo=%@ substrate=compat; unregistered libkrw0/libdimentio0/shshd", iosVersion, sileoVersion];
+    return [NSString stringWithFormat:@"packages: firmware=%@ sileo=%@ substrate=compat; unregistered libkrw0/libdimentio0/shshd/uikittools", iosVersion, sileoVersion];
 }
 
 + (BOOL)checkSetupPaths:(NSString *)prefix requireDirectories:(BOOL)require error:(NSError **)error {
@@ -446,7 +459,7 @@ static NSArray<NSDate *> *Validity(NSData *der) {
                                      withIntermediateDirectories:YES attributes:nil error:error];
         NSString *aptKeyPath = [aptKeyDirectory stringByAppendingPathComponent:@"apt-key"];
         if (ok) ok = [aptKey writeToFile:aptKeyPath atomically:YES encoding:NSUTF8StringEncoding error:error];
-        if (ok) ok = chmod(aptKeyPath.fileSystemRepresentation, 0755) == 0;
+        if (ok) ok = [NSFileManager.defaultManager setAttributes:@{NSFilePosixPermissions:@0755} ofItemAtPath:aptKeyPath error:error];
         if (!ok) ok = StoreError(error, @"Could not install the apt-key verification shim.");
         else AppendSetupLog(log, @"setup: apt-key verify uses in-process gpgv");
     }

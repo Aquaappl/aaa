@@ -14,6 +14,9 @@ static BOOL ZipError(NSError **error, NSString *message) {
 
 @implementation KGFirmwareArchive
 + (BOOL)extractZIP:(NSURL *)zip toDirectory:(NSURL *)directory error:(NSError **)error {
+    return [self extractZIP:zip toDirectory:directory allowSymlinks:NO error:error];
+}
++ (BOOL)extractZIP:(NSURL *)zip toDirectory:(NSURL *)directory allowSymlinks:(BOOL)allowSymlinks error:(NSError **)error {
     NSNumber *size;
     if (![zip getResourceValue:&size forKey:NSURLFileSizeKey error:error]) return NO;
     if (size.unsignedLongLongValue > 1024ULL * 1024 * 1024) return ZipError(error, @"ZIP exceeds 1 GB.");
@@ -40,6 +43,7 @@ static BOOL ZipError(NSError **error, NSString *message) {
 #endif
     if (![fm createDirectoryAtURL:directory withIntermediateDirectories:YES attributes:attributes error:error]) return NO;
     NSMutableSet *seen = [NSMutableSet set];
+    NSMutableDictionary<NSString *, NSString *> *links = [NSMutableDictionary dictionary];
     uint64_t total = 0;
     NSUInteger p = central;
     for (uint32_t i = 0; i < count; i++) {
@@ -65,8 +69,11 @@ static BOOL ZipError(NSError **error, NSString *message) {
             NSString *key = name.precomposedStringWithCanonicalMapping.lowercaseString;
             if ([seen containsObject:key]) return ZipError(error, @"Duplicate ZIP path.");
             [seen addObject:key];
-            if ((mode & S_IFMT) && (mode & S_IFMT) != (isDir ? S_IFDIR : S_IFREG))
+            BOOL isLink = (mode & S_IFMT) == S_IFLNK;
+            if (isLink && !allowSymlinks)
                 return ZipError(error, @"ZIP links and special files are not allowed. Declare links in manifest.json.");
+            if ((mode & S_IFMT) && (mode & S_IFMT) != (isDir ? S_IFDIR : (isLink ? S_IFLNK : S_IFREG)))
+                return ZipError(error, @"Unsupported ZIP entry type.");
             total += expanded;
             if (total > 2ULL * 1024 * 1024 * 1024) return ZipError(error, @"Expanded firmware exceeds 2 GB.");
             if ((uint64_t)local + 30 > central || U32(b + local) != 0x04034b50 ||
@@ -115,12 +122,30 @@ static BOOL ZipError(NSError **error, NSString *message) {
                 }
                 if (fclose(file)) ok = NO;
                 if (!ok || written != expanded || actualCRC != crc) return ZipError(error, @"ZIP data integrity check failed.");
-                if (chmod(dest.fileSystemRepresentation, (mode & 0777) ?: 0644)) return ZipError(error, @"Could not set firmware permissions.");
+                if (isLink) {
+                    NSData *targetData = [NSData dataWithContentsOfFile:dest.path];
+                    NSString *target = targetData ? [[NSString alloc] initWithData:targetData encoding:NSUTF8StringEncoding] : nil;
+                    unlink(dest.fileSystemRepresentation);
+                    if (!target.length || [target hasPrefix:@"/"] || [target containsString:@"\\"] ||
+                        [target containsString:@":"] || [target rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound)
+                        return ZipError(error, @"Unsafe ZIP symlink.");
+                    NSString *resolved = [[name.stringByDeletingLastPathComponent stringByAppendingPathComponent:target] stringByStandardizingPath];
+                    if ([resolved hasPrefix:@"../"] || [resolved isEqual:@".."] || [resolved hasPrefix:@"/"])
+                        return ZipError(error, @"ZIP symlink escapes its directory.");
+                    links[name] = target;
+                } else if (chmod(dest.fileSystemRepresentation, (mode & 0777) ?: 0644)) {
+                    return ZipError(error, @"Could not set firmware permissions.");
+                }
             }
             p += 46ULL + nameLen + extraLen + commentLen;
         }
     }
     if (p != end) return ZipError(error, @"Invalid ZIP directory size.");
+    for (NSString *name in links) {
+        NSURL *dest = [directory URLByAppendingPathComponent:name];
+        if (![fm createDirectoryAtURL:dest.URLByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:error]) return NO;
+        if (![fm createSymbolicLinkAtPath:dest.path withDestinationPath:links[name] error:error]) return NO;
+    }
     return YES;
 }
 @end

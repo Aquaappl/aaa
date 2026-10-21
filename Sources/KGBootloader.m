@@ -2,6 +2,7 @@
 #import "KGBootGate.h"
 #import "KGRuntime.h"
 #import "KGEnvironmentStore.h"
+#import "KGIPAInstaller.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 static UIFont *KGBootFont(CGFloat size, BOOL light, UIFontTextStyle style) {
@@ -17,6 +18,7 @@ static UIFont *KGBootFont(CGFloat size, BOOL light, UIFontTextStyle style) {
 @property (nonatomic) BOOL showingMenu;
 @property (nonatomic) BOOL continued;
 @property (nonatomic) BOOL pickingFirmware;
+@property (nonatomic) BOOL pickingIPA;
 @property (nonatomic) BOOL importing;
 @end
 
@@ -184,6 +186,7 @@ static UIFont *KGBootFont(CGFloat size, BOOL light, UIFontTextStyle style) {
     [self action:@"Continue" in:stack handler:^{ [weakSelf continueBoot]; }];
     [self action:@"Firmware" in:stack handler:^{ [weakSelf showFirmware]; }];
     [self action:@"Signing" in:stack handler:^{ [weakSelf showSigning]; }];
+    [self action:@"Install IPA" in:stack handler:^{ [weakSelf pickIPA]; }];
     UILabel *settings = [[UILabel alloc] init];
     settings.text = @"Settings";
     settings.font = KGBootFont(22, NO, UIFontTextStyleTitle2);
@@ -272,8 +275,19 @@ static UIFont *KGBootFont(CGFloat size, BOOL light, UIFontTextStyle style) {
     }];
     UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, nil);
 }
+- (void)pickIPA {
+    if (self.importing) return;
+    self.pickingIPA = YES;
+    self.pickingFirmware = NO;
+    UTType *type = [UTType typeWithFilenameExtension:@"ipa"] ?: UTTypeData;
+    UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[type] asCopy:NO];
+    picker.delegate = self;
+    picker.allowsMultipleSelection = NO;
+    [self presentViewController:picker animated:YES completion:nil];
+}
 - (void)pickFirmware:(BOOL)firmware {
     if (self.importing) return;
+    self.pickingIPA = NO;
     self.pickingFirmware = firmware;
     UTType *type = firmware ? UTTypeZIP : [UTType typeWithFilenameExtension:@"p12"];
     UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[type ?: UTTypeData] asCopy:NO];
@@ -283,6 +297,11 @@ static UIFont *KGBootFont(CGFloat size, BOOL light, UIFontTextStyle style) {
 }
 - (void)showError:(NSString *)message {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Error" message:message preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+- (void)showNotice:(NSString *)title message:(NSString *)message {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
     [self presentViewController:alert animated:YES completion:nil];
 }
@@ -297,6 +316,11 @@ static UIFont *KGBootFont(CGFloat size, BOOL light, UIFontTextStyle style) {
 - (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     NSURL *url = urls.firstObject;
     if (!url || self.importing) return;
+    if (self.pickingIPA) {
+        self.pickingIPA = NO;
+        [self importIPAURL:url];
+        return;
+    }
     BOOL firmware = self.pickingFirmware;
     if (firmware) {
         UIAlertController *confirm = [UIAlertController alertControllerWithTitle:@"Import firmware?" message:url.lastPathComponent preferredStyle:UIAlertControllerStyleAlert];
@@ -324,6 +348,32 @@ static UIFont *KGBootFont(CGFloat size, BOOL light, UIFontTextStyle style) {
         [self presentViewController:alert animated:YES completion:nil];
     }
 }
+- (void)importIPAURL:(NSURL *)url {
+    [self busy:@"Installing IPA"];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        BOOL scoped = [url startAccessingSecurityScopedResource];
+        NSURL *snapshot = [NSURL fileURLWithPath:[NSTemporaryDirectory()
+            stringByAppendingPathComponent:[NSUUID.UUID.UUIDString stringByAppendingString:@".ipa"]]];
+        NSFileCoordinator *coordinator = [[NSFileCoordinator alloc] initWithFilePresenter:nil];
+        NSError *error = nil;
+        __block NSError *copyError = nil;
+        __block BOOL copied = NO;
+        [coordinator coordinateReadingItemAtURL:url options:0 error:&error byAccessor:^(NSURL *readingURL) {
+            copied = [[NSFileManager defaultManager] copyItemAtURL:readingURL toURL:snapshot error:&copyError];
+        }];
+        if (scoped) [url stopAccessingSecurityScopedResource];
+        if (!copied && !error) error = copyError;
+        BOOL ok = copied && [KGIPAInstaller installIPAAtURL:snapshot error:&error];
+        [[NSFileManager defaultManager] removeItemAtURL:snapshot error:nil];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.importing = NO;
+            [self showMenu];
+            if (ok) [self showNotice:@"IPA Installed" message:@"Restart KAGURA to show the new app icon."];
+            else [self showError:error.localizedDescription ?: @"Could not install the IPA."];
+        });
+    });
+}
+
 - (void)importFirmwareURL:(NSURL *)url {
     [self busy:@"Installing Firmware"];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{

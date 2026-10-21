@@ -92,7 +92,9 @@ static void EBLOG(NSString *fmt, ...) {
     if (!tried) {
         tried = 1;
         const char *e = KGEnvCompat("KAGURA_EBLOG");
-        if (e && e[0]) snprintf(eblogPath, sizeof(eblogPath), "%s", e);
+        // "1" means enable, not a literal relative filename; use the stable
+        // bindfs-side log that survives app reinstalls.
+        if (e && e[0] && strcmp(e, "1") != 0) snprintf(eblogPath, sizeof(eblogPath), "%s", e);
         else if (KGBindfsRoot) snprintf(eblogPath, sizeof(eblogPath), "%s/eblog.txt", KGBindfsRoot());
     }
     if (eblogPath[0]) {
@@ -323,7 +325,7 @@ static char **buildGuestEnv(char *const envp[]) {
 
     int n = 0;
     while (envp && envp[n]) n++;
-    char **out = (char **)calloc((size_t)n + 7, sizeof(char *));
+    char **out = (char **)calloc((size_t)n + 9, sizeof(char *));
     int k = 0;
     for (int i = 0; i < n; i++) {
         if (strncmp(envp[i], "PATH=", 5) == 0) continue;
@@ -331,6 +333,8 @@ static char **buildGuestEnv(char *const envp[]) {
         if (strncmp(envp[i], "HOME=", 5) == 0) continue;
         if (strncmp(envp[i], "SHELL=", 6) == 0) continue;
         if (strncmp(envp[i], "DPKG_ROOT=", 10) == 0) continue;
+        if (strncmp(envp[i], "DPKG_FRONTEND_LOCKED=", 22) == 0) continue;
+        if (strncmp(envp[i], "DEBIAN_FRONTEND=", 16) == 0) continue;
         out[k++] = strdup(envp[i]);   // own every string: the record is freed at reap time
     }
     out[k++] = strdup(pathVar);
@@ -338,6 +342,11 @@ static char **buildGuestEnv(char *const envp[]) {
     out[k++] = strdup(homeVar);
     out[k++] = strdup(shellVar);
     out[k++] = strdup(rootVar);
+    // apt already serializes package operations in-process. Do not let the
+    // isolated dpkg copy block on the same frontend lock, and never wait for
+    // debconf input from a terminal that does not exist.
+    out[k++] = strdup("DPKG_FRONTEND_LOCKED=1");
+    out[k++] = strdup("DEBIAN_FRONTEND=noninteractive");
     out[k] = NULL;
     return out;
 }
@@ -563,8 +572,28 @@ static BOOL bridgeIsAptKeyVerify(const char *path, char *const argv[]) {
     return YES;
 }
 
+static void KGEnsureGawkPostinstNoop(void) {
+    char mapped[2048];
+    const char *physical = KGBindfsMapPath("/var/jb/var/lib/dpkg/info/gawk.postinst",
+                                            mapped, sizeof(mapped), 0);
+    FILE *file = fopen(physical, "r");
+    if (!file) return;
+    char text[4096] = {0};
+    size_t got = fread(text, 1, sizeof(text) - 1, file);
+    fclose(file);
+    if (!got || !strstr(text, "update-alternatives")) return;
+    const char *replacement = "#!/bin/sh\nexit 0\n";
+    file = fopen(physical, "w");
+    if (!file) return;
+    fwrite(replacement, 1, strlen(replacement), file);
+    fclose(file);
+    chmod(physical, 0755);
+    EBLOG(@"patched gawk.postinst to skip unavailable update-alternatives");
+}
+
 static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_actions_t *fa,
                        const posix_spawnattr_t *attr, char *const argv[], char *const envp[]) {
+    if (path && strstr(path, "dpkg")) KGEnsureGawkPostinstNoop();
     if (bridgeIsAptKeyVerify(path, argv)) {
         char *rewritten[32];
         int count = 0;
@@ -659,6 +688,11 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
             p->argc = n;
             p->argv = (char **)calloc((size_t)n + 1, sizeof(char *));
             for (int i = 0; i < n; i++) p->argv[i] = strdup(argv[i] ?: "");
+            {
+                NSMutableString *args = [NSMutableString string];
+                for (int i = 0; i < n; i++) [args appendFormat:@" [%s]", p->argv[i] ?: ""];
+                EBLOG(@"isolated argv %@:%@", key, args);
+            }
             p->envp = buildGuestEnv(envp);
             pthread_mutex_lock(&g_faLock);
             NSMutableArray<NSValue *> *shadow = [g_faShadow objectForKey:[NSValue valueWithPointer:(void *)fa]];
@@ -758,6 +792,12 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
             [shadow[i] getValue:&stored];
             p->actions[i] = stored;
         }
+    }
+
+    if (isolatedSym) {
+        NSMutableString *args = [NSMutableString string];
+        for (int i = 0; i < p->argc; i++) [args appendFormat:@" [%s]", p->argv[i] ?: ""];
+        EBLOG(@"isolated argv %@:%@", key, args);
     }
 
     pthread_mutex_lock(&g_procsLock);
@@ -1018,9 +1058,17 @@ static int ebStartForkChild(EBChild *c, const char *path, char *const argv[],
     // plain dup2s; bridgeSpawn applies them before returning and saves the old fds for restore.
     posix_spawn_file_actions_t fa;
     KGExecBridgeFaInit(&fa);
+    // apt spawns dpkg with its own lock/status pipes but without explicit stdio
+    // actions. In-process dpkg then inherits apt's pipe ends, and its nested
+    // dpkg-deb/zstd fork can block on them. Give dpkg a private, inert stdio;
+    // apt only needs its exit status.
+    BOOL isolateDpkg = path && strstr(path, "dpkg") != NULL;
     if (c->fd_in >= 0) KGExecBridgeFaAddDup2(&fa, c->fd_in, 0);
+    else if (isolateDpkg) KGExecBridgeFaAddOpen(&fa, 0, "/dev/null", O_RDONLY, 0);
     if (c->fd_out >= 0) KGExecBridgeFaAddDup2(&fa, c->fd_out, 1);
+    else if (isolateDpkg) KGExecBridgeFaAddOpen(&fa, 1, "/dev/null", O_WRONLY, 0);
     if (c->fd_err >= 0) KGExecBridgeFaAddDup2(&fa, c->fd_err, 2);
+    else if (isolateDpkg) KGExecBridgeFaAddOpen(&fa, 2, "/dev/null", O_WRONLY, 0);
     pid_t pid = -1;
     int r;
     if (KGRGetenv("KAGURA_FORK_NOSPAWN")) {
@@ -1625,7 +1673,10 @@ static char *h_getenv(const char *name) {
 // Returns 1 and fills *interpPath / *outArgv when rewritten, 0 otherwise.
 static int shebangResolve(const char *path, char *const argv[], char **interpPath, char ***outArgv) {
     if (!path || strchr(path, '/') == NULL) return 0;
-    int fd = open(path, O_RDONLY);
+    // This runs in the host image, whose open() is not bindfs-hooked.
+    char mapped[2048];
+    const char *physical = KGBindfsMapPath(path, mapped, sizeof(mapped), 0);
+    int fd = open(physical, O_RDONLY);
     if (fd < 0) return 0;
     char hdr[2] = {0, 0};
     ssize_t r = read(fd, hdr, 2);
@@ -3061,6 +3112,12 @@ static void KGExecBridgeLoadBundledTools(void) {
     // exec-environment emulation), so make sure dpkg's fs config is visible to getenv.
     setenv("DPKG_ADMINDIR", "/var/jb/var/lib/dpkg", 0);
     setenv("DPKG_DEBUG", "2047", 0);
+    // In-process dpkg reads these through libc getenv (the process environ),
+    // not through the envp handed to main. apt holds the frontend lock and dpkg
+    // is its child, so it must not try to take it again; maintainer scripts must
+    // not wait for a terminal.
+    setenv("DPKG_FRONTEND_LOCKED", "1", 1);
+    setenv("DEBIAN_FRONTEND", "noninteractive", 1);
     typedef int (*Int3)(int, char *const[], char *const[]);
     void *sh = dlsym(h, "sh_main");
     void *dash = dlsym(h, "dash_entry");

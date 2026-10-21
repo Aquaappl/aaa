@@ -78,6 +78,18 @@ releasing before one second resumes normal startup. Background time does not
 count. VoiceOver opens Bootloader directly so the entry is not time-limited.
 `Continue` starts the home screen; `Recovery` provides log export. `Firmware`
 imports a manifest-based ZIP and `Signing` imports a p12 identity into Keychain.
+`Install IPA` stages an `.ipa` from Files; it extracts `Payload/*.app`, signs the
+Mach-O files with the imported identity, and places it under
+`Documents/Applications`. Restart KAGURA to rebuild the home icon catalog.
+
+An IPA can also be installed with the URL scheme:
+
+```text
+kagura://install?url=https%3A%2F%2Fexample.com%2FApp.ipa
+```
+
+Only HTTPS URLs are accepted. The URL is downloaded, installed, and the result
+is shown as an alert; a cold launch may need a second for the UI to appear.
 Missing firmware or a missing/expired identity opens Bootloader automatically.
 Firmware 1.3+ includes the in-process gpgv payload and platform package setup
 (`firmware`, Sileo, substrate compatibility). Settings is not connected yet.

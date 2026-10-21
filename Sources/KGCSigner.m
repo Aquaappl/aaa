@@ -943,6 +943,41 @@ static void der_indef(DERBuf *d, uint8_t tag, const void *body, size_t len) {
     return blob;
 }
 
++ (NSData *)addSignatureSlotToFile:(NSData *)file coff:(uint32_t *)coffOut error:(NSError **)err {
+    if (file.length < sizeof(struct mach_header_64)) return nil;
+    struct mach_header_64 mh; memcpy(&mh, file.bytes, sizeof(mh));
+    if (mh.magic != MH_MAGIC_64 || mh.sizeofcmds > file.length - sizeof(mh)) return nil;
+    uint64_t headerEnd = sizeof(mh) + mh.sizeofcmds;
+    uint64_t ceiling = file.length;
+    { const uint8_t *ptr = (const uint8_t *)file.bytes + sizeof(mh);
+      for (uint32_t i = 0; i < mh.ncmds; i++) {
+          const struct load_command *lc = (const struct load_command *)ptr;
+          if (lc->cmdsize < sizeof(*lc) || (uint64_t)(ptr - (const uint8_t *)file.bytes) + lc->cmdsize > headerEnd) return nil;
+          if (lc->cmd == LC_SEGMENT_64) {
+              const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+              if (seg->fileoff == 0) {
+                  const struct section_64 *sec = (const struct section_64 *)(seg + 1);
+                  for (uint32_t s = 0; s < seg->nsects; s++)
+                      if (sec[s].offset && sec[s].offset < ceiling) ceiling = sec[s].offset;
+              }
+          }
+          ptr += lc->cmdsize;
+      } }
+    if (headerEnd + sizeof(struct linkedit_data_command) > ceiling)
+        return nil;
+    uint64_t sigOff = (file.length + 15) & ~15ULL;
+    NSMutableData *body = [file mutableCopy];
+    if (body.length < sigOff) [body increaseLengthBy:(NSUInteger)(sigOff - body.length)];
+    struct linkedit_data_command command = { .cmd = LC_CODE_SIGNATURE, .cmdsize = sizeof(command),
+                                             .dataoff = (uint32_t)sigOff, .datasize = 0 };
+    memcpy((uint8_t *)body.mutableBytes + headerEnd, &command, sizeof(command));
+    mh.ncmds++;
+    mh.sizeofcmds += sizeof(command);
+    memcpy(body.mutableBytes, &mh, sizeof(mh));
+    *coffOut = (uint32_t)sigOff;
+    return body;
+}
+
 + (NSDictionary *)signFileAt:(NSString *)path p12:(NSData *)p12 pass:(NSString *)pass error:(NSError **)err {
     return [self signFileAt:path p12:p12 pass:pass dynamicRequirements:NO error:err];
 }
@@ -1001,8 +1036,21 @@ static void der_indef(DERBuf *d, uint8_t tag, const void *body, size_t len) {
           if (led->cmd == LC_CODE_SIGNATURE) { coff = led->dataoff; csize = led->datasize; }
           ptr += led->cmdsize;
       } }
-    if (!coff || coff > file.length) {
-        if (err) *err = [NSError errorWithDomain:@"KGCSigner" code:4 userInfo:@{NSLocalizedDescriptionKey: @"no LC_CODE_SIGNATURE"}];
+    if (!coff) {
+        uint32_t newCoff = 0;
+        NSData *withSlot = [self addSignatureSlotToFile:file coff:&newCoff error:&e];
+        if (!withSlot) {
+            if (err) *err = e ?: [NSError errorWithDomain:@"KGCSigner" code:4
+                userInfo:@{NSLocalizedDescriptionKey: @"no room for an LC_CODE_SIGNATURE"}];
+            return nil;
+        }
+        file = withSlot;
+        coff = newCoff;
+        csize = 0;
+        memcpy(&mh, file.bytes, sizeof(mh));
+    }
+    if (coff > file.length) {
+        if (err) *err = [NSError errorWithDomain:@"KGCSigner" code:4 userInfo:@{NSLocalizedDescriptionKey: @"invalid LC_CODE_SIGNATURE"}];
         return nil;
     }
 
@@ -1060,22 +1108,28 @@ static void der_indef(DERBuf *d, uint8_t tag, const void *body, size_t len) {
                             chainDERs:chain keyRef:privKey error:&e2];
     if (!cms1) { if (err) *err = e2; CFRelease(privKey); return nil; }
     uint32_t blobLen = (uint32_t)(12 + 3 * 8 + cd1.length + req.length + 8 + cms1.length);
-    if (blobLen > csize) {
-        if (err) *err = [NSError errorWithDomain:@"KGCSigner" code:5 userInfo:
-                         @{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"blob %u > reserved %u", blobLen, csize]}];
-        CFRelease(privKey);
-        return nil;
-    }
-    // final body: codesign keeps the reserved region (trailing zeros) — do NOT truncate.
-    // Only fix the LC_CODE_SIGNATURE datasize + __LINKEDIT if it now under-covers.
+    // Arbitrary IPAs reserve a small signature slot (often 1440 bytes) while a
+    // certificate chain needs more. Grow the file at EOF and update the
+    // LC_CODE_SIGNATURE size / __LINKEDIT extent; the hashed code prefix and its
+    // length are unchanged.
     NSMutableData *body = [file mutableCopy];
     { uint8_t *ptr = (uint8_t*)body.mutableBytes + sizeof(mh);
       for (uint32_t i = 0; i < mh.ncmds; i++) {
-          struct linkedit_data_command *led = (struct linkedit_data_command*)ptr;
-          if (led->cmd == LC_CODE_SIGNATURE) led->datasize = blobLen;
-          ptr += led->cmdsize;
+          struct load_command *lc = (struct load_command *)ptr;
+          if (lc->cmd == LC_CODE_SIGNATURE) ((struct linkedit_data_command *)lc)->datasize = blobLen;
+          if (lc->cmd == LC_SEGMENT_64) {
+              struct segment_command_64 *seg = (struct segment_command_64 *)lc;
+              if (!strncmp(seg->segname, "__LINKEDIT", 16)) {
+                  uint64_t end = coff + blobLen;
+                  if (end > body.length) [body increaseLengthBy:(NSUInteger)(end - body.length)];
+                  seg->filesize = end - seg->fileoff;
+                  uint64_t page = (uint64_t)sysconf(_SC_PAGESIZE);
+                  seg->vmsize = (seg->filesize + page - 1) & ~(page - 1);
+              }
+          }
+          ptr += lc->cmdsize;
       } }
-    (void)0;
+    if (body.length < coff + blobLen) [body increaseLengthBy:(NSUInteger)(coff + blobLen - body.length)];
 
     // PASS 2: page hashes over the FINAL body bytes (the LC edits above live in page 0!)
     NSData *codePrefix2 = [body subdataWithRange:NSMakeRange(0, coff)];

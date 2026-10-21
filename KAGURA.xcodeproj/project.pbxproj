@@ -28,6 +28,7 @@
 		1DB5C5171A19161FDF5F01C1 /* shell.h in Headers */ = {isa = PBXBuildFile; fileRef = 550D3E470162BDA33CBB2F58 /* shell.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		1E3B1B648DB94CA948269FB7 /* system.h in Headers */ = {isa = PBXBuildFile; fileRef = 681BB3B23EFBD6C0045C7DC7 /* system.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		20AA0D4784BF10A0D7D5A75D /* KGTools.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = D4AC0C05157600C48479D370 /* KGTools.framework */; };
+		22D2DFA5AF751148E20ED611 /* KGIPAInstaller.m in Sources */ = {isa = PBXBuildFile; fileRef = CED1EAD233368FF8E7E7DB02 /* KGIPAInstaller.m */; };
 		2470CE97D60F6C4DB04F7915 /* parser.h in Headers */ = {isa = PBXBuildFile; fileRef = 56AAC72C4DB2535592C61EE3 /* parser.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		266CF1BD0501DB141F5680D9 /* miscbltin.h in Headers */ = {isa = PBXBuildFile; fileRef = 578BC398705C26B4BFDBE9F6 /* miscbltin.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		30BBC8E6DEBC1659FFDD5AD0 /* LCSharedUtils.m in Sources */ = {isa = PBXBuildFile; fileRef = 0457F4C34B1F7FE0D06A5FB5 /* LCSharedUtils.m */; };
@@ -224,6 +225,7 @@
 		578C1AC0A4B1A2D252B07160 /* GuestHost.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = GuestHost.h; sourceTree = "<group>"; };
 		5851DAB5B01B503AD40B2A8B /* jobs.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = jobs.c; sourceTree = "<group>"; };
 		5FD81AFC05C6C4B71059BB3D /* mail.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = mail.c; sourceTree = "<group>"; };
+		6187FC23955E832B1257B28E /* KGIPAInstaller.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGIPAInstaller.h; sourceTree = "<group>"; };
 		681BB3B23EFBD6C0045C7DC7 /* system.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = system.h; sourceTree = "<group>"; };
 		6B33E020D163CD2CF94E5991 /* token.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = token.h; sourceTree = "<group>"; };
 		6D67BF45E165EBB956C6F521 /* KGEnvironmentStore.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGEnvironmentStore.m; sourceTree = "<group>"; };
@@ -283,6 +285,7 @@
 		C9A9B86AA82A55CB7344D737 /* test-interactive.py */ = {isa = PBXFileReference; lastKnownFileType = text.script.python; path = "test-interactive.py"; sourceTree = "<group>"; };
 		CB6834DD38F270E9C8C56EF5 /* KGStatusBar.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGStatusBar.h; sourceTree = "<group>"; };
 		CBC34E1D2490BF38CF780B6C /* memalloc.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = memalloc.h; sourceTree = "<group>"; };
+		CED1EAD233368FF8E7E7DB02 /* KGIPAInstaller.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGIPAInstaller.m; sourceTree = "<group>"; };
 		CF9A9DB4EEC71D1BF81384BA /* builtins.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = builtins.h; sourceTree = "<group>"; };
 		D1EC1889480787BE030AEFD0 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		D2F353263BA6B40857D96854 /* LCBootstrap.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = LCBootstrap.m; sourceTree = "<group>"; };
@@ -560,6 +563,8 @@
 				C21CEDD196D561840E6F954F /* KGFirmwareArchive.h */,
 				92E9244EED0A48B157FCAE53 /* KGFirmwareArchive.m */,
 				EC613180C65705DE17A50841 /* KGGpgvVerify.c */,
+				6187FC23955E832B1257B28E /* KGIPAInstaller.h */,
+				CED1EAD233368FF8E7E7DB02 /* KGIPAInstaller.m */,
 				79D6B024B2A5E37851D8414B /* KGLinuxRuntime.h */,
 				EE8D9A70F6553CEC3818D4DE /* KGLinuxRuntime.m */,
 				0B3F032B2AF6C700267B67FC /* KGSetupRunner.h */,
@@ -907,6 +912,7 @@
 				0C6AA88DEDB0FA2A97C41B99 /* KGFirmwareArchive.m in Sources */,
 				57A68A5FFDAF719DF93F2B69 /* KGGpgvVerify.c in Sources */,
 				F415EDED86ED84E6B94A3F66 /* KGGuestDyldHooks.m in Sources */,
+				22D2DFA5AF751148E20ED611 /* KGIPAInstaller.m in Sources */,
 				3757DA9D57FDF36A90263CDA /* KGLinuxRuntime.m in Sources */,
 				443E92A7C8773C9879785716 /* KGSetupRunner.m in Sources */,
 				0871E98983D5CB7C101D38CB /* KGStatusBar.m in Sources */,

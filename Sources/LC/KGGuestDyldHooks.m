@@ -28,6 +28,7 @@
 #import <objc/runtime.h>
 #import <os/log.h>
 #include <dlfcn.h>
+#include <stdlib.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <mach/mach.h>
@@ -83,7 +84,8 @@ void KGGuestLogf(const char *format, ...) {
     // A virtual child temporarily redirects process-wide stdio to its PTY. Keep host/guest
     // diagnostics in unified log and kagura.log, not in the terminal's byte stream.
     int (*ptyActive)(void) = (int (*)(void))dlsym(RTLD_DEFAULT, "KGExecBridgePTYActive");
-    if (!ptyActive || ptyActive() == 0)
+    // Host/guest diagnostics must not enter a guest's install log or shell output.
+    if (getenv("KAGURA_LOG_STDERR") && (!ptyActive || ptyActive() == 0))
         write(STDERR_FILENO, line, (size_t)len);
     // Also surface via the unified log with public visibility so the diagnostics are readable from
     // idevicesyslog (NSLog would redact the dynamic string as <private>).

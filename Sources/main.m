@@ -46,6 +46,7 @@ extern char **environ;
 #import "KGStatusBar.h"
 #import "KGBootloader.h"
 #import "KGEnvironmentStore.h"
+#import "KGIPAInstaller.h"
 #import "KGLinuxRuntime.h"
 #import "KGExecBridge.h"
 #import "KGAPTPayload.h"
@@ -5142,6 +5143,81 @@ static NSURL* sbh_install_sileo_bindfs_bundle(void) {
 }
 
 
+static UIViewController *KGPresentingController(void) {
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class]) continue;
+        for (UIWindow *window in ((UIWindowScene *)scene).windows)
+            if (window.rootViewController && !window.hidden) return window.rootViewController;
+    }
+    for (UIWindow *window in UIApplication.sharedApplication.windows)
+        if (window.rootViewController && !window.hidden) return window.rootViewController;
+    return UIApplication.sharedApplication.keyWindow.rootViewController;
+}
+
+static void KGIPAAlert(NSString *title, NSString *message) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        __block void (^attempt)(int);
+        attempt = ^(int remaining) {
+            UIViewController *presenter = KGPresentingController();
+            if (presenter && presenter.view.window) {
+                UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message
+                                                                         preferredStyle:UIAlertControllerStyleAlert];
+                [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+                [presenter presentViewController:alert animated:YES completion:nil];
+            } else if (remaining > 0) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{ attempt(remaining - 1); });
+            }
+        };
+        attempt(6);
+    });
+}
+
+static BOOL KGHandleIPAURL(NSURL *url) {
+    CLOG("[ipa] URL %s", url.absoluteString.UTF8String ?: "-");
+    if (![url.scheme.lowercaseString isEqual:@"kagura"]) return NO;
+    NSURLComponents *components = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+    NSString *remote = nil;
+    for (NSURLQueryItem *item in components.queryItems)
+        if ([item.name isEqual:@"url"]) remote = item.value;
+    if (!remote.length && components.path.length > 1)
+        remote = [components.path substringFromIndex:1].stringByRemovingPercentEncoding;
+    if (![remote.lowercaseString hasPrefix:@"https://"]) {
+        KGIPAAlert(@"Install IPA", @"Only an https IPA URL is accepted.");
+        return YES;
+    }
+    NSURL *ipaURL = [NSURL URLWithString:remote];
+    if (!ipaURL) { KGIPAAlert(@"Install IPA", @"The IPA URL is invalid."); return YES; }
+    KGIPAAlert(@"Install IPA", @"Downloading…");
+    NSURLSessionDownloadTask *task = [NSURLSession.sharedSession downloadTaskWithURL:ipaURL
+        completionHandler:^(NSURL *location, NSURLResponse *response, NSError *downloadError) {
+            if (downloadError) { KGIPAAlert(@"Install IPA", downloadError.localizedDescription); return; }
+            if ([response isKindOfClass:NSHTTPURLResponse.class] &&
+                ((NSHTTPURLResponse *)response).statusCode / 100 != 2) {
+                KGIPAAlert(@"Install IPA", [NSString stringWithFormat:@"HTTP %ld", (long)((NSHTTPURLResponse *)response).statusCode]);
+                return;
+            }
+            if (response.expectedContentLength > 1024LL * 1024 * 1024) {
+                KGIPAAlert(@"Install IPA", @"The IPA exceeds 1 GB."); return;
+            }
+            NSString *copy = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                [@"kagura-download-" stringByAppendingString:NSUUID.UUID.UUIDString]];
+            NSError *copyError = nil;
+            if (![[NSFileManager defaultManager] copyItemAtURL:location toURL:[NSURL fileURLWithPath:copy] error:&copyError]) {
+                KGIPAAlert(@"Install IPA", copyError.localizedDescription); return;
+            }
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                NSError *error = nil;
+                BOOL ok = [KGIPAInstaller installIPAAtURL:[NSURL fileURLWithPath:copy] error:&error];
+                [[NSFileManager defaultManager] removeItemAtPath:copy error:nil];
+                KGIPAAlert(ok ? @"IPA Installed" : @"Install Failed",
+                           ok ? @"Restart KAGURA to show the new app icon." : (error.localizedDescription ?: @"Unknown error"));
+            });
+        }];
+    [task resume];
+    return YES;
+}
+
 @interface KGShowSceneDelegate : UIResponder <UIWindowSceneDelegate>
 @property (nonatomic, strong) UIWindow* window;
 @property (nonatomic) BOOL homeStarted;
@@ -5498,6 +5574,10 @@ static void sbh_install_icon_tap_hook(void) {
     self.window = window;
     [window makeKeyAndVisible];
     CLOG("[bootloader] startup gate visible");
+    for (UIOpenURLContext *context in opts.URLContexts) KGHandleIPAURL(context.URL);
+}
+- (void)scene:(UIScene *)scene openURLContexts:(NSSet<UIOpenURLContext *> *)URLContexts {
+    for (UIOpenURLContext *context in URLContexts) KGHandleIPAURL(context.URL);
 }
 - (void)startHomeInScene:(UIScene *)scene {
     if (self.homeStarted) return;
@@ -5514,6 +5594,16 @@ static void sbh_install_icon_tap_hook(void) {
         NSError *setupError = nil;
         BOOL setupOK = [KGEnvironmentStore runSetup:&setupError];
         CLOG("[setup] boot-time run ok=%d error=%s", setupOK, setupError.localizedDescription.UTF8String ?: "-");
+    }
+    const char *ipaProbe = KGRGetenv("KAGURA_IPA_PROBE");
+    if (ipaProbe && ipaProbe[0]) {
+        NSString *ipaFile = @(ipaProbe);
+        if (![ipaFile isAbsolutePath]) ipaFile = [NSHomeDirectory() stringByAppendingPathComponent:ipaFile];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSError *ipaError = nil;
+            BOOL ipaOK = [KGIPAInstaller installIPAAtURL:[NSURL fileURLWithPath:ipaFile] error:&ipaError];
+            CLOG("[ipa] probe install ok=%d error=%s", ipaOK, ipaError.localizedDescription.UTF8String ?: "-");
+        });
     }
     // Setup has already prepared the runtime. Re-mirroring the raw bootstrap here
     // would turn Library/dpkg back into a second, stale copy of the database.
@@ -6377,6 +6467,9 @@ static void sbh_install_icon_tap_hook(void) {
 @end
 @implementation KGShowDelegate
 - (BOOL)application:(UIApplication*)app willFinishLaunchingWithOptions:(NSDictionary*)o { CLOG("[show] willFinishLaunching"); return YES; }
+- (BOOL)application:(UIApplication*)app openURL:(NSURL*)url options:(NSDictionary<UIApplicationOpenURLOptionsKey,id>*)options {
+    return KGHandleIPAURL(url);
+}
 - (BOOL)application:(UIApplication*)app didFinishLaunchingWithOptions:(NSDictionary*)o {
     CLOG("[show] didFinishLaunching class=%@", NSStringFromClass([app class]));
     self.win = [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 402, 874)];
@@ -6384,6 +6477,8 @@ static void sbh_install_icon_tap_hook(void) {
     self.win.rootViewController = root;
     [self.win makeKeyAndVisible];
     CLOG("[show] window shown %p bounds=%.0fx%.0f", self.win, self.win.bounds.size.width, self.win.bounds.size.height);
+    NSURL *launchURL = o[UIApplicationLaunchOptionsURLKey];
+    if (launchURL) KGHandleIPAURL(launchURL);
     return YES;
 }
 // Forward lifecycle events to an in-process guest delegate (Phase 3). No-op until a guest is up.

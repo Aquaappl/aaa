@@ -235,9 +235,110 @@ static int KGAptIsChrootMain(int argc, char **argv, char **envp) {
     return 1;
 }
 
+// Minimal dpkg update-alternatives used by maintainer scripts (gawk's postinst).
+// It creates/updates the requested alternative symlink; registration metadata is
+// not needed for the in-process environment.
+static int KGAptUpdateAlternativesMain(int argc, char **argv, char **envp) {
+    (void)envp;
+    extern const char *KGBindfsMapPath(const char *, char *, size_t, int);
+    if (argc >= 6 && !strcmp(argv[1], "--install")) {
+        const char *link = argv[2], *path = argv[4];
+        char linkMap[2048], pathMap[2048];
+        const char *l = KGBindfsMapPath(link, linkMap, sizeof(linkMap), 1);
+        const char *p = KGBindfsMapPath(path, pathMap, sizeof(pathMap), 0);
+        unlink(l);
+        NSString *linkDir = [@(l) stringByDeletingLastPathComponent];
+        [NSFileManager.defaultManager createDirectoryAtPath:linkDir withIntermediateDirectories:YES attributes:nil error:nil];
+        const char *base = strrchr(p, '/');
+        int rc = symlink(base ? base + 1 : p, l);
+        KGAPTPLog("[apt] update-alternatives install %s -> %s rc=%d\n", l, p, rc);
+        return rc == 0 ? 0 : 1;
+    }
+    KGAPTPLog("[apt] update-alternatives passthrough argc=%d\n", argc);
+    return 0;
+}
+
+// dpkg-deb shells out to `zstd -d` for zstd-compressed .deb members. There is no
+// zstd executable in the sandbox, so provide the same stdin/stdout contract from
+// the real libzstd already shipped in the apt payload.
+typedef struct { const void *src; size_t size; size_t pos; } KGZIn;
+typedef struct { void *dst; size_t size; size_t pos; } KGZOut;
+static int KGAptZstdMain(int argc, char **argv, char **envp) {
+    (void)envp;
+    int decompress = 1, toStdout = 0;
+    const char *inputPath = NULL;
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (!strcmp(a, "-d") || !strcmp(a, "--decompress")) decompress = 1;
+        else if (!strcmp(a, "-z") || !strcmp(a, "--compress")) decompress = 0;
+        else if (!strcmp(a, "-c") || !strcmp(a, "--stdout")) toStdout = 1;
+        else if (!strcmp(a, "-q") || !strcmp(a, "--quiet") || !strcmp(a, "-f") || !strcmp(a, "--force")) continue;
+        else if (!strcmp(a, "--version") || !strcmp(a, "-V")) { dprintf(1, "zstd 1.5.5 (KAGURA in-process)\n"); return 0; }
+        else if (a[0] != '-') inputPath = a;
+    }
+    if (!decompress) { dprintf(2, "zstd: only decompression is supported\n"); return 1; }
+    NSString *lib = [KGAptStageDir() stringByAppendingPathComponent:@"zstdsbh.1.dylib"];
+    void *handle = dlopen(lib.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
+    if (!handle) { dprintf(2, "zstd: cannot load libzstd: %s\n", dlerror()); return 1; }
+    typedef void *(*Create)(void);
+    typedef size_t (*Free)(void *);
+    typedef size_t (*Init)(void *);
+    typedef size_t (*Decompress)(void *, KGZOut *, KGZIn *);
+    typedef unsigned (*IsError)(size_t);
+    typedef const char *(*ErrorName)(size_t);
+    Create create = (Create)dlsym(handle, "ZSTD_createDStream");
+    Free freeD = (Free)dlsym(handle, "ZSTD_freeDStream");
+    Init init = (Init)dlsym(handle, "ZSTD_initDStream");
+    Decompress decompressStream = (Decompress)dlsym(handle, "ZSTD_decompressStream");
+    IsError isError = (IsError)dlsym(handle, "ZSTD_isError");
+    ErrorName errorName = (ErrorName)dlsym(handle, "ZSTD_getErrorName");
+    if (!create || !freeD || !init || !decompressStream || !isError || !errorName) {
+        dlclose(handle); dprintf(2, "zstd: libzstd symbols missing\n"); return 1;
+    }
+    int inFd = 0, outFd = 1;
+    if (inputPath && strcmp(inputPath, "-") != 0) {
+        char mapped[2048];
+        extern const char *KGBindfsMapPath(const char *, char *, size_t, int);
+        inFd = open(KGBindfsMapPath(inputPath, mapped, sizeof(mapped), 0), O_RDONLY);
+        if (inFd < 0) { dprintf(2, "zstd: cannot open %s\n", inputPath); dlclose(handle); return 1; }
+    }
+    (void)toStdout;
+    void *stream = create();
+    if (!stream || isError(init(stream))) { if (stream) freeD(stream); if (inFd > 0) close(inFd); dlclose(handle); return 1; }
+    unsigned char inBuf[65536], outBuf[65536];
+    int result = 0;
+    for (;;) {
+        ssize_t n = read(inFd, inBuf, sizeof(inBuf));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        KGZIn in = { inBuf, (size_t)n, 0 };
+        while (in.pos < in.size) {
+            KGZOut out = { outBuf, sizeof(outBuf), 0 };
+            size_t remaining = decompressStream(stream, &out, &in);
+            if (isError(remaining)) { dprintf(2, "zstd: %s\n", errorName(remaining)); result = 1; goto done; }
+            size_t offset = 0;
+            while (offset < out.pos) {
+                ssize_t w = write(outFd, outBuf + offset, out.pos - offset);
+                if (w < 0 && errno == EINTR) continue;
+                if (w <= 0) { result = 1; goto done; }
+                offset += (size_t)w;
+            }
+        }
+    }
+done:
+    freeD(stream);
+    if (inFd > 0) close(inFd);
+    dlclose(handle);
+    return result;
+}
+
 void KGAPTPayloadInstall(void) {
     static int installed = 0;
     if (installed) return;
+    // Registration is a no-op before the bridge initializes; the diagnostic
+    // probe path called this before the early bridge start and then could not
+    // find apt-get in the registry.
+    KGExecBridgeStart();
     if (!KGAptStage()) return;
     if (!KGAptWriteDpkgTablesConf()) return;
     installed = 1;
@@ -265,6 +366,17 @@ void KGAPTPayloadInstall(void) {
     };
     for (size_t i = 0; i < sizeof(ischrootPaths) / sizeof(ischrootPaths[0]); i++)
         KGExecBridgeRegister(ischrootPaths[i], (void *)KGAptIsChrootMain);
+    static const char *zstdPaths[] = {
+        "/var/jb/usr/bin/zstd", "/var/jb/bin/zstd", "/usr/bin/zstd", "/bin/zstd",
+    };
+    for (size_t i = 0; i < sizeof(zstdPaths) / sizeof(zstdPaths[0]); i++)
+        KGExecBridgeRegister(zstdPaths[i], (void *)KGAptZstdMain);
+    static const char *altPaths[] = {
+        "/var/jb/usr/bin/update-alternatives", "/var/jb/usr/sbin/update-alternatives",
+        "/usr/bin/update-alternatives", "/usr/sbin/update-alternatives",
+    };
+    for (size_t i = 0; i < sizeof(altPaths) / sizeof(altPaths[0]); i++)
+        KGExecBridgeRegister(altPaths[i], (void *)KGAptUpdateAlternativesMain);
     static const char *gpgvPaths[] = {
         "/var/jb/usr/bin/gpgv", "/usr/bin/gpgv", "/bin/gpgv",
     };
@@ -388,11 +500,13 @@ void KGAPTPayloadProbe(void) {
     const char *cmd = KGRGetenv("KAGURA_APT_PROBE");
     char argbuf[1024];
     snprintf(argbuf, sizeof(argbuf), "%s", (cmd && strcmp(cmd, "1") != 0) ? cmd : "--version");
+    char parsebuf[1024];
+    snprintf(parsebuf, sizeof(parsebuf), "%s", argbuf);
     char *argv[64] = { (char *)"apt-get" };
     int argc = 1;
     // Accept either spaces or '|' so a command with spaces can be passed through
     // environments (devicectl env values are easier to quote this way).
-    for (char *tok = strtok(argbuf, " \t|"); tok && argc < 63; tok = strtok(NULL, " \t|"))
+    for (char *tok = strtok(parsebuf, " \t|"); tok && argc < 63; tok = strtok(NULL, " \t|"))
         argv[argc++] = tok;
     argv[argc] = NULL;
 
@@ -407,6 +521,18 @@ void KGAPTPayloadProbe(void) {
         struct stat mb;
         long long mbytes = (stat(outPath, &mb) == 0) ? (long long)mb.st_size : -1;
         KGAPTPLog("[apt] methodtest bytes=%lld\n", mbytes);
+        return;
+    }
+    if (strncmp(argbuf, "dpkg|", 5) == 0) {
+        char *dargv[64] = { (char *)"dpkg" };
+        int dargc = 1;
+        char *rest = argbuf + 5;
+        for (char *tok = strtok(rest, "|"); tok && dargc < 63; tok = strtok(NULL, "|"))
+            dargv[dargc++] = tok;
+        dargv[dargc] = NULL;
+        int dst = KGExecBridgeRunSync("/var/jb/usr/bin/dpkg", dargv, environ);
+        KGAPTPLog("[apt] dpkg probe status=%d", dst);
+        dup2(saved1, 1); dup2(saved2, 2); close(saved1); close(saved2);
         return;
     }
     if (strncmp(argbuf, "rm|", 3) == 0) {
