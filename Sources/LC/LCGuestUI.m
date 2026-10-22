@@ -63,9 +63,10 @@ static UIWindow *g_overlayWindow = nil;
 static UIWindow *g_homeWindow = nil;      // host home window, restored by the overlay
 static UIWindowScene *g_hostScene = nil;
 static BOOL g_guestVisible = NO;
+static BOOL g_guestStarting = NO;
 static IMP g_originalAppDelegateGetter;
 static id KGGuestAppDelegateGetter(UIApplication *app, SEL selector) {
-    if (g_guestDelegate && (g_guestVisible || g_guestExitArmed)) return g_guestDelegate;
+    if (g_guestDelegate && (g_guestStarting || g_guestVisible || g_guestExitArmed)) return g_guestDelegate;
     return g_originalAppDelegateGetter
         ? ((id (*)(id, SEL))g_originalAppDelegateGetter)(app, selector) : nil;
 }
@@ -979,6 +980,7 @@ static void KGAnimateGuestIn(UIWindowScene *scene, UIView *iconView) {
         GUI_LOG("anim: open done frame=%.0f,%.0f,%.0f,%.0f", g.frame.origin.x, g.frame.origin.y, g.frame.size.width, g.frame.size.height);
     }];
     g_guestVisible = YES;
+    g_guestStarting = NO;
     g_guestBackgrounded = NO;
 }
 
@@ -1113,6 +1115,7 @@ static void KGInstallGuestSafetyHooks(void) {
 // ---------------------------------------------------------------------------------------------
 int KGGuestUIDriverStart(NSBundle *appBundle, NSString *appName) {
     @autoreleasepool {
+        g_guestStarting = YES;
         g_guestExecutablePath = appBundle.executablePath;
         if (!KGRGetenv("KAGURA_UI_BASELINE")) {
             g_suppressGuestTransitions = KGShouldSuppressGuestTransitions(appBundle);
@@ -1177,6 +1180,11 @@ int KGGuestUIDriverStart(NSBundle *appBundle, NSString *appName) {
             GUI_LOG("driver: delegate alloc/init failed");
             return -2;
         }
+        // Make the guest's delegate visible to the guest before its storyboard/view
+        // controllers load. Some apps (AltStore) read UIApplication.delegate.window while
+        // the storyboard is being instantiated, before didFinishLaunching runs.
+        g_guestDelegate = delegate;
+        KGInstallGuestDelegateGetter();
 
         // Window: from the guest's main storyboard when it has one (Sileo's delegate asserts that
         // the storyboard already produced a UITabBarController).
@@ -1347,7 +1355,11 @@ int KGGuestUIDriverStart(NSBundle *appBundle, NSString *appName) {
             }
             // Some apps (including YouTube) construct their scene configuration in
             // the application delegate instead of declaring it in Info.plist.
-            if (!g_guestSceneDelegate && scene &&
+            // Only synthesize a scene when the guest did not already produce a window/root
+            // (YouTube). Apps with a storyboard (AltStore) own their window; asking the host
+            // UIApplication for a scene configuration there returned KGShowSceneDelegate and
+            // replaced the guest window with the Bootloader.
+            if (!g_guestSceneDelegate && scene && !window.rootViewController &&
                 [delegate respondsToSelector:@selector(application:configurationForConnectingSceneSession:options:)]) {
                 UISceneConnectionOptions *options = ((id (*)(id, SEL))objc_msgSend)(
                     [UISceneConnectionOptions alloc], sel_registerName("init"));
