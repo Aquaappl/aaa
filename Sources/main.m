@@ -6491,6 +6491,34 @@ static void sbh_install_icon_tap_hook(void) {
             CLOG("[show] apex guest autolaunch ok=%d err=%s", ok, error.UTF8String ?: "(nil)");
         });
     }
+    const char* tapBundle = KGRGetenv("KAGURA_TAP_BUNDLE");
+    if (tapBundle && tapBundle[0]) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            UIView* rootView = root.view;
+            NSMutableArray* stack = [NSMutableArray arrayWithObject:rootView];
+            while (stack.count) {
+                UIView* v = stack.lastObject; [stack removeLastObject];
+                if ([v isKindOfClass:NSClassFromString(@"SBIconView")]) {
+                    NSString* bundle = sbh_icon_bundle_id(sbh_icv_icon(v));
+                    if ([bundle isEqualToString:@(tapBundle)]) {
+                        CLOG("[tap-bundle] found %s at %p", tapBundle, v);
+                        sbh_set_guest_target_for_bundle(bundle);
+                        if (sbh_guest_backend_is_apex()) {
+                            NSString* error = nil;
+                            BOOL ok = [[KGGuestHost shared] launchOrResumeInWindowScene:v.window.windowScene error:&error];
+                            CLOG("[tap-bundle] apex ok=%d err=%s", ok, error.UTF8String ?: "(nil)");
+                        } else {
+                            extern void KGGuestInProcLaunchOrResume(UIWindowScene*, UIWindow*, UIView*);
+                            KGGuestInProcLaunchOrResume(v.window.windowScene, v.window, v);
+                        }
+                        return;
+                    }
+                }
+                [stack addObjectsFromArray:v.subviews];
+            }
+            CLOG("[tap-bundle] bundle %s not found", tapBundle);
+        });
+    }
 }
 @end
 

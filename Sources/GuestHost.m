@@ -261,7 +261,15 @@ extern void dump_threads_pc(void);
         self.requestIdentifier = identifier;
         self.guestPid = [extension pidForRequestIdentifier:identifier];
         KGHostLogf(@"guest spawned pid=%d", self.guestPid);
-        dispatch_async(dispatch_get_main_queue(), ^{
+        // The extension copies the guest into its own container before loading it.
+        // Attaching _UISceneHostingController before that finishes makes the host block
+        // in FrontBoard and get watchdog-killed for large IPAs. Wait for the process to
+        // settle, then attach the remote scene.
+        double delay = 2.0;
+        const char *delayEnv = KGRGetenv("KAGURA_APEX_SCENE_DELAY");
+        if (delayEnv) delay = atof(delayEnv);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
             [self setUpAppPresenter];
         });
     }];
