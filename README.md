@@ -91,6 +91,25 @@ kagura://install?url=https%3A%2F%2Fexample.com%2FApp.ipa
 Only HTTPS URLs are accepted. The URL is downloaded, installed, and the result
 is shown as an alert; a cold launch may need a second for the UI to appear.
 
+The installer normalises Mach-O apps (dylib conversion, arm64 fat thinning,
+`@loader_path` rpaths) and signs all Mach-O files. Post-launch compatibility is
+app-specific:
+
+| App | Install | Launch | Notes |
+| --- | --- | --- | --- |
+| YouTube (uYouPlus) | OK | OK | AsyncDisplayKit transaction container supplied |
+| Delta 1.6 | OK | OK | Scene/storyboard app |
+| AltStore 2.3 | OK | partial | reaches `LaunchViewController`; its `Application Support/Apps` creation fails |
+
+Use the reproducer to add rows instead of testing by hand:
+
+```sh
+Tools/tests/ipa-compat.sh /path/to/App.ipa
+```
+
+It installs, launches, saves `kagura.log`, `eblog.txt` and a screenshot under
+`build/minish-tests/compat/<App>-<time>/`.
+
 ### SSH
 
 Bootloader → `SSH` starts an OpenSSH-compatible server on port 2222, or sets it
