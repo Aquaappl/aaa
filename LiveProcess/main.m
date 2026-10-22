@@ -53,31 +53,36 @@ static char **_envp, **_apple = NULL;
 // runtime can load it from $LC_HOME_PATH/Documents/Applications. Returns the destination path.
 static NSString *KGInstallGuestPayload(NSString *appName) {
     NSFileManager *fm = NSFileManager.defaultManager;
-    const char *homeEnv = getenv("LC_HOME_PATH");
-    if (!homeEnv) homeEnv = getenv("HOME");
-    NSString *home = [NSString stringWithUTF8String:homeEnv ?: "/tmp"];
+    // Source: the host's data container (reached through security-scoped bookmarks).
+    const char *hostHomeEnv = getenv("LC_HOME_PATH");
+    NSString *hostHome = [NSString stringWithUTF8String:hostHomeEnv ?: "/tmp"];
+    NSString *sourcePath = [[hostHome stringByAppendingPathComponent:@"Documents/Applications"]
+        stringByAppendingPathComponent:appName];
+    // Destination: this extension's own container. An app binary mapped from the host
+    // container is rejected by the extension sandbox ("sandbox blocked mmap"); a local
+    // copy is executable after signing.
+    NSString *home = [NSString stringWithUTF8String:getenv("HOME") ?: "/tmp"];
     NSString *appsDir = [home stringByAppendingPathComponent:@"Documents/Applications"];
     NSString *appPath = [appsDir stringByAppendingPathComponent:appName];
     [fm createDirectoryAtPath:appsDir withIntermediateDirectories:YES attributes:nil error:nil];
 
-    // The extension lives at Host.app/PlugIns/LiveProcess.appex; a legacy Sileo payload
-    // may be at Host.app/SileoPayload. IPA guests are already in the host data container
-    // and are reached through the security-scoped bookmarks passed by the host.
     NSURL *appexURL = NSBundle.mainBundle.bundleURL;
     NSURL *hostURL = appexURL.URLByDeletingLastPathComponent.URLByDeletingLastPathComponent;
     NSString *payloadPath = [hostURL URLByAppendingPathComponent:@"SileoPayload"].path;
 
-    if (![fm fileExistsAtPath:payloadPath]) {
-        KGGuestLogf("payload: no bundled payload; using guest app at %@", appPath);
+    NSString *source = nil;
+    if ([fm fileExistsAtPath:sourcePath]) source = sourcePath;
+    else if ([fm fileExistsAtPath:payloadPath]) source = payloadPath;
+    if (!source) {
+        KGGuestLogf("payload: no guest app at %@ or %@", sourcePath, payloadPath);
         return appPath;
     }
-    // Always re-copy so a rebuilt payload can never leave a stale guest binary behind.
     [fm removeItemAtPath:appPath error:nil];
     NSError *error = nil;
-    if (![fm copyItemAtPath:payloadPath toPath:appPath error:&error]) {
-        KGGuestLogf("payload: copy failed %@", error.localizedDescription);
+    if (![fm copyItemAtPath:source toPath:appPath error:&error]) {
+        KGGuestLogf("payload: copy failed %@ -> %@: %@", source, appPath, error.localizedDescription);
     } else {
-        KGGuestLogf("payload: copied %@ -> %@", payloadPath, appPath);
+        KGGuestLogf("payload: copied %@ -> %@", source, appPath);
     }
     return appPath;
 }
@@ -207,6 +212,9 @@ int LiveProcessMain(int argc, char *argv[]) {
     NSString *appName = appInfo[@"selected"];
     if (appName.length) {
         NSString *appPath = KGInstallGuestPayload(appName);
+        // From this point the guest runtime must see the extension's local copy and data
+        // container; the host container was only the source for the copy.
+        setenv("LC_HOME_PATH", getenv("HOME") ?: "/tmp", 1);
         // Tell the guest loader which SDK the guest binary was built with. The process main
         // executable is the extension (built with the iOS 27 SDK), so without this UIKit would
         // refuse the guest's legacy (non-UIScene) lifecycle. See KGGuestDyldHooks.m.

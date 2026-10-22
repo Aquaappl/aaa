@@ -30,4 +30,8 @@ NS_ASSUME_NONNULL_BEGIN
 
 @end
 
+/// Launch the app named by KAGURA_GUEST_TARGET in the current scene, or switch to it.
+BOOL KGGuestHostLaunchCurrentTarget(UIWindowScene *windowScene, NSString *_Nullable *_Nullable errorMessage);
+void KGGuestHostReturnHome(void);
+
 NS_ASSUME_NONNULL_END

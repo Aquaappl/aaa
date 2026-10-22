@@ -5462,6 +5462,12 @@ static void sbh_install_icon_tap_hook(void) {
     CLOG("[guest] icon-tap bundle=%s", bundleId.UTF8String ?: "(nil)");
     sbh_set_guest_target_for_bundle(bundleId);
     if (!sbh_bundle_is_sileo(bundleId) && ![bundleId hasPrefix:@"ws.hbang"] && !g_sbh_guest_catalog[bundleId]) return;
+    if (sbh_guest_backend_is_apex()) {
+        NSString* error = nil;
+        BOOL ok = [[KGGuestHost shared] launchOrResumeInWindowScene:icv.window.windowScene error:&error];
+        CLOG("[guest] apex icon launch ok=%d err=%s", ok, error.UTF8String ?: "(nil)");
+        return;
+    }
     extern void KGGuestInProcLaunchOrResume(UIWindowScene* scene, UIWindow* homeWindow, UIView* iconView);
     KGGuestInProcLaunchOrResume(icv.window.windowScene, icv.window, icv);
 }

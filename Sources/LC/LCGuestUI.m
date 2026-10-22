@@ -28,6 +28,7 @@
 #import "fishhook.h"
 #import "../KGExecBridge.h"
 #import "../KGAPTPayload.h"
+#import "../GuestHost.h"
 #include <spawn.h>
 #include <sys/stat.h>
 #include <dlfcn.h>
@@ -97,6 +98,9 @@ void KGGuestUISetLaunchTarget(const char *appName, const char *containerUUID, co
     if (appName && appName[0]) g_targetAppName = [NSString stringWithUTF8String:appName];
     if (containerUUID && containerUUID[0]) g_targetContainer = [NSString stringWithUTF8String:containerUUID];
     if (displayName && displayName[0]) g_guestDisplayName = [NSString stringWithUTF8String:displayName];
+    // The appex backend consumes KAGURA_GUEST_TARGET; keep both backends in sync.
+    NSString *spec = [NSString stringWithFormat:@"%@:%@:%@", g_targetAppName, g_targetContainer, g_guestDisplayName];
+    setenv("KAGURA_GUEST_TARGET", spec.UTF8String, 1);
     GUI_LOG("launch target: app=%s container=%s name=%s", g_targetAppName.UTF8String,
             g_targetContainer.UTF8String, g_guestDisplayName.UTF8String);
 }
@@ -3153,9 +3157,17 @@ void KGGuestInProcLaunchOrResume(UIWindowScene *scene, UIWindow *homeWindow, UIV
     NSDictionary *app = self.apps[indexPath.row];
     KGGuestUISetLaunchTarget([app[@"app"] UTF8String], [app[@"container"] UTF8String], [app[@"name"] UTF8String]);
     KGHideAppSwitcher();
+    const char *backend = getenv("KAGURA_GUEST_BACKEND");
+    BOOL apex = backend && !strcmp(backend, "apex");
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        KGGuestInProcLaunchOrResume(g_hostScene, g_homeWindow, nil);
+        if (apex) {
+            NSString *error = nil;
+            BOOL ok = KGGuestHostLaunchCurrentTarget(g_hostScene, &error);
+            GUI_LOG("switcher: apex launch ok=%d error=%s", ok, error.UTF8String ?: "-");
+        } else {
+            KGGuestInProcLaunchOrResume(g_hostScene, g_homeWindow, nil);
+        }
     });
 }
 - (UISwipeActionsConfiguration *)tableView:(UITableView *)tv trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {

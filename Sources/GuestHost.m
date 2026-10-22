@@ -168,9 +168,24 @@ extern void dump_threads_pc(void);
 }
 
 - (BOOL)launchOrResumeInWindowScene:(UIWindowScene *)windowScene error:(NSString **)errorMessage {
+    const char *target = KGRGetenv("KAGURA_GUEST_TARGET");
+    NSString *targetString = target ? @(target) : @"Sileo.app:SileoData:Sileo";
+    NSArray *targetParts = [targetString componentsSeparatedByString:@":"];
+    NSString *wantedApp = targetParts.count > 0 ? targetParts[0] : @"Sileo.app";
+    NSString *wantedContainer = targetParts.count > 1 ? targetParts[1] : @"SileoData";
     if (self.guestRunning && self.guestWindow) {
-        [self showGuestWindow];
-        return YES;
+        if ([self.selectedApp isEqualToString:wantedApp] &&
+            [self.selectedContainer isEqualToString:wantedContainer]) {
+            [self showGuestWindow];
+            return YES;
+        }
+        // Appex gives each guest its own process, so switching is a clean terminate +
+        // new extension request rather than reusing the old process/address space.
+        KGHostLogf(@"apex switching %@ -> %@", self.selectedApp, wantedApp);
+        [self terminateGuest];
+        [self tearDownGuestWindow];
+        self.selectedApp = wantedApp;
+        self.selectedContainer = wantedContainer;
     }
     if (self.launching) {
         return YES;
@@ -194,11 +209,6 @@ extern void dump_threads_pc(void);
 
     [self createGuestWindowInWindowScene:windowScene];
 
-    const char *target = KGRGetenv("KAGURA_GUEST_TARGET");
-    NSString *targetString = target ? @(target) : @"Sileo.app:SileoData:Sileo";
-    NSArray *parts = [targetString componentsSeparatedByString:@":"];
-    self.selectedApp = parts.count > 0 ? parts[0] : @"Sileo.app";
-    self.selectedContainer = parts.count > 1 ? parts[1] : @"SileoData";
     KGHostLogf(@"apex target app=%@ container=%@", self.selectedApp, self.selectedContainer);
 
     NSMutableArray *bookmarks = [NSMutableArray array];
@@ -472,3 +482,11 @@ extern void dump_threads_pc(void);
 }
 
 @end
+
+BOOL KGGuestHostLaunchCurrentTarget(UIWindowScene *windowScene, NSString **errorMessage) {
+    return [[KGGuestHost shared] launchOrResumeInWindowScene:windowScene error:errorMessage];
+}
+
+void KGGuestHostReturnHome(void) {
+    [[KGGuestHost shared] returnHome];
+}
