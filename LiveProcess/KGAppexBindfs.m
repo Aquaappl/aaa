@@ -141,8 +141,7 @@ static const char *ab_map(const char *path, char *buf, size_t n, int force) {
     return path;
 }
 
-static void ab_prepare_apt_views(void) {
-    if (!g_root[0]) return;
+static void ab_prepare_apt_views(void) {    if (!g_root[0]) return;
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *jb = [@(g_root) stringByAppendingPathComponent:@"var/jb"];
     if (![fm fileExistsAtPath:jb]) return;

@@ -314,6 +314,12 @@ static char **buildGuestEnv(char *const envp[]) {
      * children all see the same database no matter which real container path
      * backs it at runtime. */
     snprintf(adminVar, sizeof(adminVar), "DPKG_ADMINDIR=%s", "/var/jb/var/lib/dpkg");
+    if (root && root[0]) {
+        // The isolated dpkg/query epoch images do not always get their libc GOT
+        // rebinds applied. Give dpkg the physical bindfs path so status/lock/tables
+        // resolve without relying on the hook layer.
+        snprintf(adminVar, sizeof(adminVar), "DPKG_ADMINDIR=%s/var/jb/var/lib/dpkg", root);
+    }
     snprintf(homeVar,  sizeof(homeVar),  "HOME=/var/mobile");
     snprintf(shellVar, sizeof(shellVar), "SHELL=%s/bin/sh", prefix);
     // Extraction root must be an ABSOLUTE "/" (the deb carries rootless var/jb/...
@@ -668,6 +674,51 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
             [args appendFormat:@" [%s]", argv[i] ?: ""];
         EBLOG(@"spawn argv %s:%@", path, args);
     }
+    // Dpkg's status-fd is a pipe inherited from apt. In-process the fd table is
+    // shared, but apt's reader runs in another guest slot and can deadlock with
+    // dpkg's first status write. The install result is already delivered by dpkg's
+    // exit status, so drop the status-fd arguments for the dpkg main run.
+    if (path && argv && strstr(path, "dpkg")) {
+        const char *base = strrchr(path, '/');
+        base = base ? base + 1 : path;
+        if (!strcmp(base, "dpkg") || !strcmp(base, "dpkg-query")) {
+            BOOL hasAdmin = NO;
+            for (int i = 1; argv[i]; i++)
+                if (!strncmp(argv[i], "--admindir", 10)) { hasAdmin = YES; break; }
+            if (!hasAdmin) {
+                char mapBuf[2048];
+                const char *admin = KGBindfsMapPath("/var/jb/var/lib/dpkg", mapBuf,
+                                                     sizeof(mapBuf), 1);
+                char *rewritten[32];
+                int n = 0;
+                while (argv[n] && n < 30) { rewritten[n] = argv[n]; n++; }
+                char adminArg[2048];
+                snprintf(adminArg, sizeof(adminArg), "--admindir=%s", admin);
+                rewritten[n++] = adminArg;
+                rewritten[n] = NULL;
+                EBLOG(@"dpkg admindir rewrite %s -> %s", argv[0] ?: "-", adminArg);
+                return bridgeSpawn(pid, path, fa, attr, rewritten, envp);
+            }
+        }
+        BOOL hasStatusFd = NO;
+        for (int i = 1; argv[i]; i++)
+            if (!strncmp(argv[i], "--status-fd", 11)) { hasStatusFd = YES; break; }
+        if (hasStatusFd) {
+            char *rewritten[32];
+            int n = 0;
+            rewritten[n++] = argv[0];
+            for (int i = 1; argv[i] && n < 31; i++) {
+                if (!strncmp(argv[i], "--status-fd", 11)) {
+                    if (!strchr(argv[i], '=') && argv[i + 1]) i++;
+                    continue;
+                }
+                rewritten[n++] = argv[i];
+            }
+            rewritten[n] = NULL;
+            EBLOG(@"stripped dpkg --status-fd for in-process install");
+            return bridgeSpawn(pid, path, fa, attr, rewritten, envp);
+        }
+    }
     // Sileo asks apt for fd 5 progress and passes fd 6 through to dpkg. Apt's
     // PackageManagerProgressFd writes a status line before it forks dpkg; under the
     // in-process fd model that write can wedge before any dpkg status exists, and the
@@ -718,6 +769,22 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
         aptArgv[ap] = NULL;
         if (ap != 0) argv = aptArgv;
 
+        // apt-get is a dlopen'd singleton in this process. Sileo first runs a
+        // simulation (-sqf) to build its install plan, then a real install. The
+        // simulation flag/global survives into the second invocation, so apt
+        // reports "1 reinstalled" without ever spawning dpkg. Explicitly disable
+        // simulation for non-simulating commands.
+        BOOL sim = NO, simOption = NO;
+        for (int i = 1; argv[i]; i++) {
+            if (!strcmp(argv[i], "--simulate")) sim = YES;
+            else if (argv[i][0] == '-' && argv[i][1] == 's') sim = YES;
+            else if (!strcmp(argv[i], "-oAPT::Get::Simulate=false")) simOption = YES;
+        }
+        if (!sim && !simOption && ap < 30) {
+            aptArgv[ap++] = (char *)"-oAPT::Get::Simulate=false";
+            aptArgv[ap] = NULL;
+        }
+
         BOOL strip = NO;
         for (int i = 1; argv[i]; i++) {
             if (!strncmp(argv[i], "-oAPT::Status-Fd=", 17) ||
@@ -743,6 +810,11 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
     // sequential runs and corrupt them (observed: 'X1...' fsys nodes + status
     // "multiple non-coinstallable instances" on the 2nd dpkg -i in one process).
     NSString *isolatedSym = g_isolated ? [g_isolated objectForKey:key] : nil;
+    // dpkg-query is read-only and Sileo uses its output for the installed list.
+    // Run it from the main KGTools image, whose bindfs GOT rebinds are installed;
+    // the fresh epoch copy otherwise reads the unmapped /var/jb status path and
+    // reports zero installed packages.
+    if ([key containsString:@"dpkg-query"]) isolatedSym = nil;
     EBProc *p = NULL;   // filled by either spawn path below
     NSValue *fn = isolatedSym ? nil : [g_registered objectForKey:key];
     // Fallback: registered under the bindfs-absolute path.
@@ -801,6 +873,13 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
             // this its exit()/fork()/posix_spawn would reach libc directly, and a guest's
             // exit() would take the whole app down instead of unwinding just the guest.
             KGExecBridgeRebindGuestImage(mainFn);
+            // The epoch copy is a fresh image and has no bindfs GOT rebinds yet. Without
+            // this, dpkg-query reads the literal /var/jb/var/lib/dpkg/status and reports
+            // zero installed packages; dpkg itself can also stall before unpacking.
+            {
+                extern void KGBindfsRebindCNow(void);
+                KGBindfsRebindCNow();
+            }
             // the real posix_spawn returns before the child starts; the fresh copy's file must
             // stay until the guest exits, so keep it referenced and do not preload it away
             EBLOG(@"isolated guest %@ copy=%p (globals fresh)", key, copy);

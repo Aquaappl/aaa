@@ -214,6 +214,31 @@ static void KGProbeAptInstallOnly(void) {
     KGGuestLogf("apt-install-probe: status=%d bytes=%lu output=%s", status,
                 (unsigned long)data.length,
                 text.length > 4000 ? [[text substringToIndex:4000] UTF8String] : text.UTF8String);
+
+    NSString *realPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"apex-apt-real-probe.out"];
+    int realFd = open(realPath.fileSystemRepresentation, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    if (realFd >= 0) {
+        char *realArgv[] = {
+            (char *)"apt-get",
+            (char *)"install",
+            (char *)"--reinstall",
+            (char *)"--allow-unauthenticated",
+            (char *)"--allow-downgrades",
+            (char *)"--no-download",
+            (char *)"--allow-remove-essential",
+            (char *)"-oDir::State::lists=/var/lib/apt/sileolists/",
+            (char *)"-y",
+            (char *)"neofetch=7.1.0+20220216.ccd5d9f",
+            NULL
+        };
+        int realStatus = KGExecBridgeRunCaptured("/var/jb/usr/bin/apt-get", realArgv, envp, realFd, realFd);
+        close(realFd);
+        NSData *realData = [NSData dataWithContentsOfFile:realPath];
+        NSString *realText = [[NSString alloc] initWithData:realData encoding:NSUTF8StringEncoding] ?: @"";
+        KGGuestLogf("apt-real-probe: status=%d bytes=%lu output=%s", realStatus,
+                    (unsigned long)realData.length,
+                    realText.length > 4000 ? [[realText substringToIndex:4000] UTF8String] : realText.UTF8String);
+    }
 }
 
 static void KGProbeAppexExec(void) {
@@ -252,8 +277,7 @@ static void KGProbeAppexExec(void) {
         NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"apex-dpkg-query.out"];
         int probeFd = open(path.fileSystemRepresentation, O_CREAT | O_TRUNC | O_WRONLY, 0644);
         if (probeFd >= 0) {
-            char *queryArgv[] = { (char *)"/var/jb/usr/bin/dpkg-query", (char *)"-W",
-                                  (char *)"-f=${Package} ${Status}\n", (char *)"neofetch", NULL };
+            char *queryArgv[] = { (char *)"/var/jb/usr/bin/dpkg-query", (char *)"-W", NULL };
             int queryStatus = KGExecBridgeRunCaptured("/var/jb/usr/bin/dpkg-query", queryArgv, envp, probeFd, probeFd);
             close(probeFd);
             NSData *queryData = [NSData dataWithContentsOfFile:path];
