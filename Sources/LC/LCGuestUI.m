@@ -91,6 +91,8 @@ static NSString *g_guestDisplayName = @"Sileo";
 // Default mirrors the original Sileo-only behaviour; the host sets this per icon tap.
 static NSString *g_targetAppName = @"Sileo.app";
 static NSString *g_targetContainer = @"SileoData";
+static NSString *g_loadedAppName = nil;
+static NSString *g_loadedContainer = nil;
 void KGGuestUISetLaunchTarget(const char *appName, const char *containerUUID, const char *displayName) {
     if (appName && appName[0]) g_targetAppName = [NSString stringWithUTF8String:appName];
     if (containerUUID && containerUUID[0]) g_targetContainer = [NSString stringWithUTF8String:containerUUID];
@@ -3056,14 +3058,59 @@ static void KGHideLaunchPlaceholder(void) {
     GUI_LOG("placeholder: hidden");
 }
 
-// A sheet with a list of the running apps (the user asked for a list, not cards).
+void KGGuestInProcLaunchOrResume(UIWindowScene *scene, UIWindow *homeWindow, UIView *iconView);
+
+// A sheet with a list of installed apps (the user asked for a list, not cards).
 @interface KGAppListViewController : UIViewController <UITableViewDataSource, UITableViewDelegate>
+@property (nonatomic, strong) NSArray<NSDictionary *> *apps;
 @end
 
 @implementation KGAppListViewController
+- (NSArray<NSDictionary *> *)loadApps {
+    NSMutableArray *result = [NSMutableArray array];
+    NSMutableSet *seen = [NSMutableSet set];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    extern char g_sbhHostHome[1024];
+    NSString *home = g_sbhHostHome[0] ? [NSString stringWithUTF8String:g_sbhHostHome] : NSHomeDirectory();
+    NSArray *dirs = @[
+        [home stringByAppendingPathComponent:@"Documents/Applications"],
+        [home stringByAppendingPathComponent:@"Documents/bindfs/var/jb/Applications"],
+        [home stringByAppendingPathComponent:@"Documents/bindfs/Applications"],
+    ];
+    for (NSString *dir in dirs) {
+        for (NSString *entry in [fm contentsOfDirectoryAtPath:dir error:nil]) {
+            if (![entry.pathExtension.lowercaseString isEqualToString:@"app"]) continue;
+            NSString *path = [dir stringByAppendingPathComponent:entry];
+            NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:
+                [path stringByAppendingPathComponent:@"Info.plist"]];
+            NSString *bundleID = info[@"CFBundleIdentifier"];
+            if (![bundleID isKindOfClass:NSString.class] || !bundleID.length || [seen containsObject:bundleID]) continue;
+            [seen addObject:bundleID];
+            NSString *display = info[@"CFBundleDisplayName"] ?: info[@"CFBundleName"] ?: entry.stringByDeletingPathExtension;
+            NSString *container = [NSString stringWithFormat:@"%@Data", entry.stringByDeletingPathExtension];
+            NSDictionary *lc = [NSDictionary dictionaryWithContentsOfFile:
+                [path stringByAppendingPathComponent:@"LCAppInfo.plist"]];
+            if ([lc[@"LCDataUUID"] isKindOfClass:NSString.class] && [lc[@"LCDataUUID"] length])
+                container = lc[@"LCDataUUID"];
+            if ([bundleID hasSuffix:@"SileoStore"]) container = @"SileoData";
+            [result addObject:@{@"app": entry, @"bundle": bundleID, @"name": display, @"container": container}];
+        }
+    }
+    [result sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [a[@"name"] caseInsensitiveCompare:b[@"name"]];
+    }];
+    if (!result.count && g_loadedAppName) {
+        [result addObject:@{@"app": g_loadedAppName, @"bundle": @"current", @"name": g_guestDisplayName,
+                            @"container": g_loadedContainer ?: @"SileoData"}];
+    }
+    GUI_LOG("switcher: discovered %lu apps", (unsigned long)result.count);
+    return result;
+}
+
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"実行中のアプリ";
+    self.title = @"Apps";
+    self.apps = [self loadApps];
     self.view.backgroundColor = [UIColor systemBackgroundColor];
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
                                                                                            target:self action:@selector(done)];
@@ -3077,22 +3124,24 @@ static void KGHideLaunchPlaceholder(void) {
 - (void)done { [self dismissViewControllerAnimated:YES completion:nil]; }
 
 - (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)section {
-    return g_guestWindow ? 1 : 0;
+    return self.apps.count;
 }
 - (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    static NSString *ident = @"guest";
+    static NSString *ident = @"app";
     UITableViewCell *cell = [tv dequeueReusableCellWithIdentifier:ident];
     if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:ident];
-    cell.imageView.image = g_guestIconImage;
-    if (!cell.imageView.image) {
-        cell.imageView.image = [UIImage systemImageNamed:@"app.fill"];
-    }
+    NSDictionary *app = self.apps[indexPath.row];
+    cell.imageView.image = [UIImage systemImageNamed:@"app.fill"];
     cell.imageView.layer.cornerRadius = 12.0;
     cell.imageView.layer.cornerCurve = kCACornerCurveContinuous;
     cell.imageView.clipsToBounds = YES;
-    cell.textLabel.text = g_guestDisplayName;
-    cell.detailTextLabel.text = g_guestBackgrounded ? @"バックグラウンド" : @"実行中";
-    cell.detailTextLabel.textColor = g_guestBackgrounded ? [UIColor secondaryLabelColor] : [UIColor systemGreenColor];
+    cell.textLabel.text = app[@"name"];
+    BOOL current = [app[@"app"] isEqualToString:g_loadedAppName];
+    cell.detailTextLabel.text = current
+        ? (g_guestBackgrounded ? @"バックグラウンド" : @"実行中") : app[@"bundle"];
+    cell.detailTextLabel.textColor = current
+        ? (g_guestBackgrounded ? [UIColor secondaryLabelColor] : [UIColor systemGreenColor])
+        : [UIColor secondaryLabelColor];
     cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     return cell;
 }
@@ -3101,7 +3150,13 @@ static void KGHideLaunchPlaceholder(void) {
 }
 - (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tv deselectRowAtIndexPath:indexPath animated:YES];
-    [KGAppSwitcherTarget selectCard:nil];
+    NSDictionary *app = self.apps[indexPath.row];
+    KGGuestUISetLaunchTarget([app[@"app"] UTF8String], [app[@"container"] UTF8String], [app[@"name"] UTF8String]);
+    KGHideAppSwitcher();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        KGGuestInProcLaunchOrResume(g_hostScene, g_homeWindow, nil);
+    });
 }
 - (UISwipeActionsConfiguration *)tableView:(UITableView *)tv trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
     UIContextualAction *close = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleDestructive
@@ -3230,10 +3285,26 @@ static void KGInstallSpawnHook(void) {
 // ---------------------------------------------------------------------------------------------
 void KGGuestInProcLaunchOrResume(UIWindowScene *scene, UIWindow *homeWindow, UIView *iconView) {
     KGGuestUISetHomeWindow(homeWindow);
-    if (KGGuestUIIsRunning()) {
+    BOOL sameTarget = g_loadedAppName && [g_loadedAppName isEqualToString:g_targetAppName] &&
+                      [g_loadedContainer isEqualToString:g_targetContainer];
+    if (KGGuestUIIsRunning() && sameTarget) {
         GUI_LOG("tap: resuming in-process guest (icon=%s)", iconView ? class_getName([iconView class]) : "-");
+        g_guestBackgrounded = NO;
         KGAnimateGuestIn(scene, iconView);
         return;
+    }
+    if (KGGuestUIIsRunning()) {
+        // Only one guest can own the process-wide UIApplication/NSBundle at a time.
+        // Hide the old guest and load the newly selected app on top of it. The old image
+        // remains loaded but its window is detached and its delegate is replaced.
+        GUI_LOG("tap: switching guest %s -> %s", g_loadedAppName.UTF8String ?: "-", g_targetAppName.UTF8String);
+        g_guestWindow.hidden = YES;
+        g_guestWindow = nil;
+        g_guestSceneDelegate = nil;
+        g_guestDelegate = nil;
+        g_guestVisible = NO;
+        g_guestBackgrounded = YES;
+        KGHideAppSwitcher();
     }
     extern int KGRunGuestAppUI(const char *appName, const char *containerUUID, int argc, char *argv[]);
     GUI_LOG("tap: loading guest in-process (icon=%s)", iconView ? class_getName([iconView class]) : "-");
@@ -3249,7 +3320,25 @@ void KGGuestInProcLaunchOrResume(UIWindowScene *scene, UIWindow *homeWindow, UIV
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.16 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         int rc = KGRunGuestAppUI(g_targetAppName.UTF8String, g_targetContainer.UTF8String, 1, NULL);
         GUI_LOG("tap: KGRunGuestAppUI returned %d (running=%d)", rc, KGGuestUIIsRunning());
-        if (!KGGuestUIIsRunning()) {
+        if (KGGuestUIIsRunning()) {
+            g_loadedAppName = g_targetAppName;
+            g_loadedContainer = g_targetContainer;
+            static BOOL switchScheduled = NO;
+            const char *switchTarget = KGRGetenv("KAGURA_GUEST_SWITCH");
+            if (switchTarget && switchTarget[0] && !switchScheduled) {
+                switchScheduled = YES;
+                NSString *spec = @(switchTarget);
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    NSArray *parts = [spec componentsSeparatedByString:@":"];
+                    if (parts.count >= 1)
+                        KGGuestUISetLaunchTarget([parts[0] UTF8String],
+                            parts.count > 1 ? [parts[1] UTF8String] : NULL,
+                            parts.count > 2 ? [parts[2] UTF8String] : NULL);
+                    KGGuestInProcLaunchOrResume(g_hostScene, g_homeWindow, nil);
+                });
+            }
+        } else {
             KGHideLaunchPlaceholder();
             if (iconView) [UIView animateWithDuration:0.2 animations:^{ iconView.transform = CGAffineTransformIdentity; }];
         }
