@@ -205,8 +205,9 @@ static void KGBuildGuestUIInAppex(void) {
                 if ([scene isKindOfClass:UIWindowScene.class]) { window.windowScene = (UIWindowScene *)scene; break; }
         }
         [window makeKeyAndVisible];
-        KGGuestLogf("ui-driver: delegate=%s window=%p root=%s scene=%s",
-                    class_getName(delegateClass), window,
+        KGGuestLogf("ui-driver: delegate=%s screen=%s window=%p root=%s scene=%s",
+                    class_getName(delegateClass), NSStringFromCGRect(UIScreen.mainScreen.bounds).UTF8String,
+                    window,
                     window.rootViewController ? class_getName(window.rootViewController.class) : "nil",
                     window.windowScene ? class_getName(window.windowScene.class) : "nil");
     } @catch (NSException *exception) {

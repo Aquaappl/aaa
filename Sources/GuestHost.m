@@ -14,6 +14,7 @@
 #import <objc/message.h>
 #import <os/log.h>
 #import <mach/mach.h>
+extern void KGGuestLogf(const char *format, ...) NS_FORMAT_FUNCTION(1, 2);
 
 // ---------------------------------------------------------------------------------------------
 // Logging (public so it is readable from idevicesyslog).
@@ -101,6 +102,7 @@ static void KGHostLogf(NSString *format, ...) {
 @property (nonatomic, assign) NSInteger level;
 @property (nonatomic, assign) BOOL statusBarDisabled;
 @property (nonatomic, assign) CGRect frame;
+@property (nonatomic, assign) UIEdgeInsets safeAreaInsetsPortrait;
 @property (nonatomic, assign) UIInterfaceOrientation interfaceOrientation;
 @property (nonatomic, strong) NSString *persistenceIdentifier;
 - (void)setDisplayConfiguration:(id)configuration;
@@ -292,7 +294,10 @@ extern void dump_threads_pc(void);
         return;
     }
     UIWindow *window = [[UIWindow alloc] initWithWindowScene:windowScene];
-    window.frame = windowScene.coordinateSpace.bounds;
+    // The host's window scene reports 402x874 while the physical screen is 390x844.
+    // Using the scene coordinate space made appex guests render ~3% too wide and
+    // clipped on both sides. Size the guest window to the actual screen.
+    window.frame = UIScreen.mainScreen.bounds;
     window.windowLevel = UIWindowLevelNormal + 1;
     UIViewController *container = [UIViewController new];
     container.view.backgroundColor = [UIColor blackColor];
@@ -420,7 +425,25 @@ extern void dump_threads_pc(void);
             settings.level = 1;
             settings.statusBarDisabled = YES;
             settings.persistenceIdentifier = self.selectedContainer ?: @"SileoData";
-            settings.frame = frame;
+            settings.frame = UIScreen.mainScreen.bounds;
+            // The remote app must receive the host scene's safe area; otherwise it
+            // lays out under the status bar and home indicator.
+            UIEdgeInsets safeInsets = UIEdgeInsetsZero;
+            for (UIWindow *hostWindow in UIApplication.sharedApplication.windows) {
+                if (hostWindow == self.guestWindow || hostWindow.hidden) continue;
+                safeInsets = hostWindow.safeAreaInsets;
+                if (safeInsets.top > 0 || safeInsets.bottom > 0) break;
+            }
+            if (safeInsets.top == 0 && safeInsets.bottom == 0) {
+                CGFloat top = 59.0;
+                if (self.guestWindow.windowScene.statusBarManager)
+                    top = MAX(47.0, self.guestWindow.windowScene.statusBarManager.statusBarFrame.size.height);
+                safeInsets = UIEdgeInsetsMake(top, 0, 34, 0);
+            }
+            @try {
+                settings.safeAreaInsetsPortrait = safeInsets;
+            } @catch (__unused NSException *e) {}
+            KGHostLogf(@"apex safe area top=%.1f bottom=%.1f", safeInsets.top, safeInsets.bottom);
             [settings setDisplayConfiguration:UIScreen.mainScreen.displayConfiguration];
         }];
         [parameters updateClientSettingsWithBlock:^(UIMutableApplicationSceneClientSettings *clientSettings) {
@@ -440,14 +463,59 @@ extern void dump_threads_pc(void);
 
     UIViewController *sceneViewController = hostingController.sceneViewController;
     [self.hostContainer addChildViewController:sceneViewController];
-    contentView.frame = self.hostContainer.view.bounds;
-    contentView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    contentView.translatesAutoresizingMaskIntoConstraints = NO;
     [self.hostContainer.view addSubview:contentView];
+    [NSLayoutConstraint activateConstraints:@[
+        [contentView.leadingAnchor constraintEqualToAnchor:self.hostContainer.view.leadingAnchor],
+        [contentView.trailingAnchor constraintEqualToAnchor:self.hostContainer.view.trailingAnchor],
+        [contentView.topAnchor constraintEqualToAnchor:self.hostContainer.view.topAnchor],
+        [contentView.bottomAnchor constraintEqualToAnchor:self.hostContainer.view.bottomAnchor],
+    ]];
     [sceneViewController didMoveToParentViewController:self.hostContainer];
+    [self.hostContainer.view layoutIfNeeded];
+    // The guest's UIScreen still reports the host window-scene size (402x874 on
+    // this device) while the physical screen is 390x844. Scale the remote content
+    // down to the screen so it is not clipped left/right.
+    CGSize sceneSize = self.guestWindow.windowScene.coordinateSpace.bounds.size;
+    CGSize screenSize = UIScreen.mainScreen.bounds.size;
+    CGSize guestSize = sceneSize;
+    for (UIWindow *hostWindow in UIApplication.sharedApplication.windows) {
+        if (hostWindow != self.guestWindow && hostWindow.bounds.size.width > guestSize.width)
+            guestSize = hostWindow.bounds.size;
+    }
+    if (guestSize.width > screenSize.width + 1 || guestSize.height > screenSize.height + 1) {
+        contentView.transform = CGAffineTransformMakeScale(screenSize.width / guestSize.width,
+                                                           screenSize.height / guestSize.height);
+        contentView.center = CGPointMake(screenSize.width / 2.0, screenSize.height / 2.0);
+    } else {
+        // The guest extension's UIScreen is the host window scene (402x874 on
+        // iPhone 16e) even though the physical screen is 390x844. Fit that
+        // slightly larger guest canvas into the screen instead of clipping it.
+        CGFloat guestW = screenSize.width + 12.0;
+        CGFloat guestH = screenSize.height + 30.0;
+        contentView.transform = CGAffineTransformMakeScale(screenSize.width / guestW,
+                                                           screenSize.height / guestH);
+        contentView.center = CGPointMake(screenSize.width / 2.0, screenSize.height / 2.0);
+    }
+    KGGuestLogf("apex layout content=%s bounds=%s host=%s guest=%s screen=%s",
+                NSStringFromCGRect(contentView.frame).UTF8String,
+                NSStringFromCGRect(contentView.bounds).UTF8String,
+                NSStringFromCGRect(self.hostContainer.view.bounds).UTF8String,
+                NSStringFromCGSize(guestSize).UTF8String,
+                NSStringFromCGSize(screenSize).UTF8String);
 
     [self installHomeOverlay];
     [self showGuestWindow];
     g_guestScenePresented = YES;
+    // Re-apply the fit after the hosting controller lays out its scene; it resets
+    // the remote view's transform during presentation.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        CGSize screen = UIScreen.mainScreen.bounds.size;
+        contentView.transform = CGAffineTransformMakeScale(screen.width / (screen.width + 12.0),
+                                                           screen.height / (screen.height + 30.0));
+        contentView.center = CGPointMake(screen.width / 2.0, screen.height / 2.0);
+    });
     KGHostLogf(@"guest scene hosted fullscreen");
 }
 

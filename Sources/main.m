@@ -5674,6 +5674,7 @@ static void sbh_install_icon_tap_hook(void) {
         CLOG("[show] wallpaper gradient applied");
     }
     w.rootViewController = root;
+    w.frame = UIScreen.mainScreen.bounds;
     self.window = w;
     [w makeKeyAndVisible];
     CLOG("[show] host scene window visible before SpringBoard model/layout");
