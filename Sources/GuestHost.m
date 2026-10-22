@@ -72,7 +72,10 @@ static void KGHostLogf(NSString *format, ...) {
 
 @interface _UISceneHostingControllerAdvancedConfiguration : NSObject
 @property (retain, nonatomic) UIApplicationSceneSpecification *sceneSpecification;
+@property (retain, nonatomic) NSOrderedSet *additionalExtensions;
 - (instancetype)initWithProcessIdentity:(RBSProcessIdentity *)identity;
+@end
+@interface _UISceneHostingEventDeferringExtension : NSObject
 @end
 
 @interface _UISceneEventDeferringHostComponent : NSObject
@@ -136,6 +139,8 @@ static void KGHostLogf(NSString *format, ...) {
 @property (nonatomic, strong) NSUUID *requestIdentifier;
 @property (nonatomic, assign) int guestPid;
 @property (nonatomic, assign) BOOL launching;
+@property (nonatomic, copy) NSString *selectedApp;
+@property (nonatomic, copy) NSString *selectedContainer;
 @end
 
 // Set once the hosted scene is on screen; the watchdog below only dumps threads when it is not.
@@ -189,11 +194,20 @@ extern void dump_threads_pc(void);
 
     [self createGuestWindowInWindowScene:windowScene];
 
+    const char *target = KGRGetenv("KAGURA_GUEST_TARGET");
+    NSString *targetString = target ? @(target) : @"Sileo.app:SileoData:Sileo";
+    NSArray *parts = [targetString componentsSeparatedByString:@":"];
+    self.selectedApp = parts.count > 0 ? parts[0] : @"Sileo.app";
+    self.selectedContainer = parts.count > 1 ? parts[1] : @"SileoData";
+    KGHostLogf(@"apex target app=%@ container=%@", self.selectedApp, self.selectedContainer);
+
     NSExtensionItem *item = [NSExtensionItem new];
     item.userInfo = @{
-        @"selected": @"Sileo.app",
-        @"selectedContainer": @"SileoData",
+        @"selected": self.selectedApp,
+        @"selectedContainer": self.selectedContainer,
         @"hostUrlScheme": @"sbhost",
+        @"lcHomePath": NSHomeDirectory(),
+        @"bookmarks": @[],
     };
 
     __weak typeof(self) weakSelf = self;
@@ -247,11 +261,10 @@ extern void dump_threads_pc(void);
 }
 
 - (void)setUpAppPresenter {
-    // The RBS/FrontBoard calls below synchronously round-trip to system services. Run them off the
-    // main thread so a main-queue round trip cannot deadlock; hop back for the UI work.
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        [self setUpAppPresenterOffMain];
-    });
+    // LiveContainer performs this on the main thread: _UISceneHostingController's
+    // FrontBoard/BoardServices setup is orchestrated by the main run loop. Dispatching it
+    // off-main was the source of the 12-second hang in the earlier KAGURA port.
+    [self setUpAppPresenterOffMain];
     // Watchdog: if the scene never makes it on screen, dump every thread once so the hang site is
     // visible in kagura.log (the hosting call blocks inside BoardServices/FrontBoard).
     static int s_armed = 0;
@@ -317,6 +330,12 @@ extern void dump_threads_pc(void);
             [[NSClassFromString(@"_UISceneHostingControllerAdvancedConfiguration") alloc] initWithProcessIdentity:identity];
         KGHostLogf(@"created advanced configuration");
         configuration.sceneSpecification = specification;
+        if (@available(iOS 27.0, *)) {
+            // iOS 27 handles event deferring internally.
+        } else if (NSClassFromString(@"_UISceneHostingEventDeferringExtension")) {
+            configuration.additionalExtensions = [NSOrderedSet orderedSetWithArray:
+                @[NSClassFromString(@"_UISceneHostingEventDeferringExtension")]];
+        }
         KGHostLogf(@"built advanced configuration");
         KGHostLogf(@"advanced init: entering initWithAdvancedConfiguration");
         hostingController = [[NSClassFromString(@"_UISceneHostingController") alloc] initWithAdvancedConfiguration:configuration];
@@ -352,7 +371,7 @@ extern void dump_threads_pc(void);
             settings.foreground = YES;
             settings.level = 1;
             settings.statusBarDisabled = YES;
-            settings.persistenceIdentifier = @"SileoData";
+            settings.persistenceIdentifier = self.selectedContainer ?: @"SileoData";
             settings.frame = frame;
             [settings setDisplayConfiguration:UIScreen.mainScreen.displayConfiguration];
         }];
