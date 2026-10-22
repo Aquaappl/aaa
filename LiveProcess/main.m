@@ -211,6 +211,21 @@ static void KGProbeAppexExec(void) {
         KGGuestLogf("apt-probe: status=%d bytes=%lu output=%s", aptStatus,
                     (unsigned long)aptData.length,
                     aptText.length > 200 ? [[aptText substringToIndex:200] UTF8String] : aptText.UTF8String);
+
+        NSString *simPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"apex-apt-sim.out"];
+        int simFd = open(simPath.fileSystemRepresentation, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+        if (simFd >= 0) {
+            char *simArgv[] = { (char *)"/var/jb/usr/bin/apt-get", (char *)"-s",
+                                (char *)"install", (char *)"--no-download",
+                                (char *)"com.yves.nextup3", NULL };
+            int simStatus = KGExecBridgeRunCaptured("/var/jb/usr/bin/apt-get", simArgv, envp, simFd, simFd);
+            close(simFd);
+            NSData *simData = [NSData dataWithContentsOfFile:simPath];
+            NSString *simText = [[NSString alloc] initWithData:simData encoding:NSUTF8StringEncoding] ?: @"";
+            KGGuestLogf("apt-sim: status=%d bytes=%lu output=%s", simStatus,
+                        (unsigned long)simData.length,
+                        simText.length > 500 ? [[simText substringToIndex:500] UTF8String] : simText.UTF8String);
+        }
     }
 }
 

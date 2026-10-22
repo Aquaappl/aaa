@@ -118,7 +118,66 @@ static const char *ab_map(const char *path, char *buf, size_t n, int force) {
         if (force || ab_exists(buf)) return buf;
         return path;
     }
+
+    // Sileo may run its apt/dpkg layer in the rootful layout even though the host
+    // exposes /var/jb: its install operations then move indexes to /var/lib/apt and
+    // read /etc/apt. Bridge those roots into the same bootstrap tree.
+    {
+        const char *p = path;
+        if (ab_prefix(p, "/private/var/")) p += 8;
+        else if (ab_prefix(p, "/private/etc/")) p += 8;
+        static const char *kRootful[] = {
+            "/usr/bin", "/usr/sbin", "/usr/libexec", "/usr/share",
+            "/bin", "/sbin", "/etc", "/Library",
+            "/var/lib", "/var/cache", "/var/log", "/var/db", NULL
+        };
+        for (int i = 0; kRootful[i]; i++) {
+            if (!ab_prefix(p, kRootful[i])) continue;
+            snprintf(buf, n, "%s/var/jb%s", g_root, p);
+            if (force || ab_exists(buf)) return buf;
+            return path;
+        }
+    }
     return path;
+}
+
+static void ab_prepare_apt_views(void) {
+    if (!g_root[0]) return;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *jb = [@(g_root) stringByAppendingPathComponent:@"var/jb"];
+    if (![fm fileExistsAtPath:jb]) return;
+
+    // Sileo mixes rootless (/var/jb/...) and rootful (/var/lib/apt) spellings.
+    // With a physical APT_CONFIG root of <bindfs>/var/jb, an absolute option such
+    // as /var/jb/etc/apt/preferences.d becomes <bindfs>/var/jb/var/jb/...; make
+    // that spelling resolve to the same tree.
+    NSString *doubleJb = [jb stringByAppendingPathComponent:@"var/jb"];
+    if (![fm fileExistsAtPath:doubleJb]) {
+        if (symlink(jb.fileSystemRepresentation, doubleJb.fileSystemRepresentation) == 0)
+            ABLog(@"apt: linked %@ -> %@", doubleJb, jb);
+    }
+
+    // Sileo's install path uses Dir::State::lists=/var/lib/apt/sileolists, which
+    // bindfs maps into the bootstrap. Keep that view populated from the main apt
+    // lists; a previous failed update can leave a 6 KB stub there.
+    NSString *lists = [jb stringByAppendingPathComponent:@"var/lib/apt/lists"];
+    NSString *sileo = [jb stringByAppendingPathComponent:@"var/lib/apt/sileolists"];
+    [fm createDirectoryAtPath:sileo withIntermediateDirectories:YES attributes:nil error:nil];
+    NSArray *names = [fm contentsOfDirectoryAtPath:lists error:nil];
+    int copied = 0;
+    for (NSString *name in names) {
+        if ([name isEqualToString:@"partial"]) continue;
+        NSString *src = [lists stringByAppendingPathComponent:name];
+        NSString *dst = [sileo stringByAppendingPathComponent:name];
+        NSDictionary *sa = [fm attributesOfItemAtPath:src error:nil];
+        NSDictionary *da = [fm attributesOfItemAtPath:dst error:nil];
+        if (!sa || ![sa[NSFileType] isEqual:NSFileTypeRegular]) continue;
+        if (da && [da[NSFileType] isEqual:NSFileTypeRegular] &&
+            [da[NSFileSize] isEqual:sa[NSFileSize]]) continue;
+        [fm removeItemAtPath:dst error:nil];
+        if ([fm copyItemAtPath:src toPath:dst error:nil]) copied++;
+    }
+    if (copied) ABLog(@"apt: refreshed %d sileolists entries", copied);
 }
 
 const char *KGAppexBindfsMapPath(const char *path, char *buf, size_t n, int forceCreate) {
@@ -752,6 +811,7 @@ void KGAppexBindfsStart(NSString *root, NSString *home, NSString *dataUUID) {
 
     ab_install_libc_hooks();
     ab_install_objc_hooks();
+    ab_prepare_apt_views();
 
     ABLog(@"ready root=%@ home=%@ data=%@", @(g_root), @(g_home), @(g_data_root));
     char probe[PATH_MAX];
@@ -769,5 +829,10 @@ void KGAppexBindfsStart(NSString *root, NSString *home, NSString *dataUUID) {
         NSString *first = [@"/var/jb/var/lib/apt/lists" stringByAppendingPathComponent:lists.firstObject];
         NSData *data = [NSData dataWithContentsOfFile:first];
         ABLog(@"probe %@ -> %lu bytes", first, (unsigned long)data.length);
+    }
+    {
+        char rootful[PATH_MAX];
+        const char *mappedRootful = ab_map("/var/lib/apt/lists", rootful, sizeof(rootful), 1);
+        ABLog(@"probe rootful /var/lib/apt/lists -> %@", @(mappedRootful));
     }
 }
