@@ -163,27 +163,27 @@ static void ab_prepare_apt_views(void) {
             ABLog(@"apt: linked %@ -> %@", doubleJb, jb);
     }
 
-    // Sileo's install path uses Dir::State::lists=/var/lib/apt/sileolists, which
-    // bindfs maps into the bootstrap. Keep that view populated from the main apt
-    // lists; a previous failed update can leave a 6 KB stub there.
+    // Sileo's install path uses Dir::State::lists=/var/lib/apt/sileolists. If that
+    // is a separate directory, an apt update can replace the full indexes with a
+    // 4 KB stub and the repository list loses its Release names. Make sileolists
+    // an alias of the real apt lists instead.
     NSString *lists = [jb stringByAppendingPathComponent:@"var/lib/apt/lists"];
     NSString *sileo = [jb stringByAppendingPathComponent:@"var/lib/apt/sileolists"];
-    [fm createDirectoryAtPath:sileo withIntermediateDirectories:YES attributes:nil error:nil];
-    NSArray *names = [fm contentsOfDirectoryAtPath:lists error:nil];
-    int copied = 0;
-    for (NSString *name in names) {
-        if ([name isEqualToString:@"partial"]) continue;
-        NSString *src = [lists stringByAppendingPathComponent:name];
-        NSString *dst = [sileo stringByAppendingPathComponent:name];
-        NSDictionary *sa = [fm attributesOfItemAtPath:src error:nil];
-        NSDictionary *da = [fm attributesOfItemAtPath:dst error:nil];
-        if (!sa || ![sa[NSFileType] isEqual:NSFileTypeRegular]) continue;
-        if (da && [da[NSFileType] isEqual:NSFileTypeRegular] &&
-            [da[NSFileSize] isEqual:sa[NSFileSize]]) continue;
-        [fm removeItemAtPath:dst error:nil];
-        if ([fm copyItemAtPath:src toPath:dst error:nil]) copied++;
+    [fm createDirectoryAtPath:lists withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *oldLink = [fm destinationOfSymbolicLinkAtPath:sileo error:nil];
+    if ((oldLink && ![oldLink isEqualToString:lists]) ||
+        (!oldLink && [fm fileExistsAtPath:sileo])) {
+        [fm removeItemAtPath:sileo error:nil];
+        oldLink = nil;
     }
-    if (copied) ABLog(@"apt: refreshed %d sileolists entries", copied);
+    if (!oldLink) {
+        if (symlink(lists.fileSystemRepresentation, sileo.fileSystemRepresentation) == 0)
+            ABLog(@"apt: linked %@ -> %@", sileo, lists);
+    }
+    NSError *viewError = nil;
+    NSArray *view = [fm contentsOfDirectoryAtPath:sileo error:&viewError];
+    ABLog(@"apt: sileolists view=%lu err=%@", (unsigned long)view.count,
+          viewError.localizedDescription ?: @"-");
 }
 
 const char *KGAppexBindfsMapPath(const char *path, char *buf, size_t n, int forceCreate) {
