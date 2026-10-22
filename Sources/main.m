@@ -5301,17 +5301,13 @@ static BOOL sbh_bundle_is_sileo(NSString* bundleId) {
 // KAGURA_GUEST_APEX=1 remains a legacy alias for apex.
 static BOOL sbh_guest_backend_is_apex(void) {
     const char* backend = KGRGetenv("KAGURA_GUEST_BACKEND");
-    if (backend && !strcmp(backend, "apex")) return YES;
-    if (backend && !strcmp(backend, "auto")) {
-        static int logged = 0;
-        if (!logged) {
-            logged = 1;
-            CLOG("[backend] auto -> inproc (apex blocked: _UISceneHostingController init waits on FrontBoard)");
-        }
-        return NO;
-    }
     if (backend && !strcmp(backend, "inproc")) return NO;
-    return KGRGetenv("KAGURA_GUEST_APEX") != NULL;
+    if (backend && !strcmp(backend, "legacy-inproc")) return NO;
+    // Apex is now the default: one LiveProcess.appex per guest. It is the only backend
+    // that gives each app its own UIApplication/NSBundle/globals, so app switching does
+    // not inherit the previous app's runtime. KAGURA_GUEST_BACKEND=inproc remains as a
+    // diagnostic fallback for apps the appex sandbox cannot host.
+    return YES;
 }
 // In-process guest launch target selection: extend beyond Sileo to any dpkg-installed
 // guest we know how to drive (NewTerm 3's scene-based Swift UI lives in the bindfs).
@@ -6485,6 +6481,15 @@ static void sbh_install_icon_tap_hook(void) {
             sbh_set_guest_target_from_env();
             KGGuestInProcLaunchOrResume((UIWindowScene*)scene, w, nil);
             CLOG("[show] inproc guest autolaunch done");
+        });
+    }
+    if (KGRGetenv("KAGURA_GUEST_AUTOLAUNCH") && sbh_guest_backend_is_apex()) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            CLOG("[show] apex guest autolaunch (window=%p)", w);
+            sbh_set_guest_target_from_env();
+            NSString* error = nil;
+            BOOL ok = [[KGGuestHost shared] launchOrResumeInWindowScene:(UIWindowScene*)scene error:&error];
+            CLOG("[show] apex guest autolaunch ok=%d err=%s", ok, error.UTF8String ?: "(nil)");
         });
     }
 }
