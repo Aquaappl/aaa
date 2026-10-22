@@ -435,6 +435,17 @@ static EBSavedFd *applyActions(EBProc *p, int *nSavedOut, int *changedCwd, char 
             continue;
         }
         int target = a->fd;
+        // Sileo guards its dispatch-source fds (notably fd 5) with EXC_GUARD.
+        // apt/dpkg spawns inherit status/progress descriptors there, and even a
+        // dup() of the destination aborts the whole appex. We already strip apt's
+        // status-fd options, so ignore high-numbered fd actions for these tools.
+        if (p->path && (strstr(p->path, "apt") || strstr(p->path, "dpkg"))) {
+            if (target == 5 || target == 6) {
+                EBLOG(@"skip guarded fd action type=%d target=%d src=%d for %s",
+                      a->type, target, a->newfd, p->path);
+                continue;
+            }
+        }
         if (p->privateStdio && target >= 0 && target <= 2) {
             // Keep the pipes private: duplicate the child's fd instead of publishing it as
             // the process-wide 0/1/2 (nothing is saved, so nothing is restored).

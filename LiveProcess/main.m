@@ -182,6 +182,40 @@ static void KGProbeAppexExecIsolated(void) {
                 text.length > 300 ? [[text substringToIndex:300] UTF8String] : text.UTF8String);
 }
 
+static void KGProbeAptInstallOnly(void) {
+    NSString *outPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"apex-apt-install-probe.out"];
+    int fd = open(outPath.fileSystemRepresentation, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    if (fd < 0) return;
+    char *argv[] = {
+        (char *)"apt-get",
+        (char *)"-sqf",
+        (char *)"--allow-remove-essential",
+        (char *)"--allow-change-held-packages",
+        (char *)"--allow-downgrades",
+        (char *)"-oquiet::NoUpdate=true",
+        (char *)"-oApt::Get::HideAutoRemove=true",
+        (char *)"-oquiet::NoProgress=true",
+        (char *)"-oquiet::NoStatistic=true",
+        (char *)"-oDir::State::lists=/var/lib/apt/sileolists/",
+        (char *)"-oAcquire::AllowUnsizedPackages=true",
+        (char *)"-oAPT::Get::Show-User-Simulation-Note=False",
+        (char *)"-oAPT::Format::for-sileo=true",
+        (char *)"-oAPT::Format::JSON=true",
+        (char *)"install",
+        (char *)"--reinstall",
+        (char *)"com.yves.nextup3=1.0",
+        NULL
+    };
+    char *envp[] = { (char *)"PATH=/var/jb/usr/bin:/var/jb/bin:/usr/bin:/bin", NULL };
+    int status = KGExecBridgeRunCaptured("/var/jb/usr/bin/apt-get", argv, envp, fd, fd);
+    close(fd);
+    NSData *data = [NSData dataWithContentsOfFile:outPath];
+    NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: @"";
+    KGGuestLogf("apt-install-probe: status=%d bytes=%lu output=%s", status,
+                (unsigned long)data.length,
+                text.length > 4000 ? [[text substringToIndex:4000] UTF8String] : text.UTF8String);
+}
+
 static void KGProbeAppexExec(void) {
     NSString *outPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"apex-exec-probe.out"];
     int fd = open(outPath.fileSystemRepresentation, O_CREAT | O_TRUNC | O_WRONLY, 0644);
@@ -212,6 +246,20 @@ static void KGProbeAppexExec(void) {
         NSString *probeText = [[NSString alloc] initWithData:probeData encoding:NSUTF8StringEncoding] ?: @"";
         KGGuestLogf("dpkg-probe %s: status=%d output=%s", argument.UTF8String, probeStatus,
                     probeText.UTF8String);
+    }
+
+    {
+        NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"apex-dpkg-query.out"];
+        int probeFd = open(path.fileSystemRepresentation, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+        if (probeFd >= 0) {
+            char *queryArgv[] = { (char *)"/var/jb/usr/bin/dpkg-query", (char *)"-W",
+                                  (char *)"-f=${Package} ${Status}\n", (char *)"neofetch", NULL };
+            int queryStatus = KGExecBridgeRunCaptured("/var/jb/usr/bin/dpkg-query", queryArgv, envp, probeFd, probeFd);
+            close(probeFd);
+            NSData *queryData = [NSData dataWithContentsOfFile:path];
+            NSString *queryText = [[NSString alloc] initWithData:queryData encoding:NSUTF8StringEncoding] ?: @"";
+            KGGuestLogf("dpkg-query probe: status=%d output=%s", queryStatus, queryText.UTF8String);
+        }
     }
 
     NSString *aptOutPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"apex-apt-probe.out"];
@@ -423,6 +471,7 @@ int LiveProcessMain(int argc, char *argv[]) {
         KGAPTPayloadInstall();
         KGGuestLogf("liveprocess: exec bridge/apt payload ready");
         if ([appInfo[@"execProbe"] boolValue]) {
+            KGProbeAptInstallOnly();
             KGProbeAppexExec();
             KGProbeAppexExecIsolated();
         }

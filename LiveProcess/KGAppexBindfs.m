@@ -184,6 +184,20 @@ static void ab_prepare_apt_views(void) {
     NSArray *view = [fm contentsOfDirectoryAtPath:sileo error:&viewError];
     ABLog(@"apt: sileolists view=%lu err=%@", (unsigned long)view.count,
           viewError.localizedDescription ?: @"-");
+
+    // KAGURA used to add kagura-havoc.sources even when Sileo already has
+    // sileo.sources for the same URI. apt reports duplicate Packages targets and
+    // Sileo cannot associate the package index with a named repository.
+    NSString *sourcesDir = [jb stringByAppendingPathComponent:@"etc/apt/sources.list.d"];
+    NSString *sileoSource = [sourcesDir stringByAppendingPathComponent:@"sileo.sources"];
+    NSString *kaguraHavoc = [sourcesDir stringByAppendingPathComponent:@"kagura-havoc.sources"];
+    if ([fm fileExistsAtPath:sileoSource] && [fm fileExistsAtPath:kaguraHavoc]) {
+        NSString *a = [NSString stringWithContentsOfFile:kaguraHavoc encoding:NSUTF8StringEncoding error:nil];
+        if ([a containsString:@"havoc.app"]) {
+            [fm removeItemAtPath:kaguraHavoc error:nil];
+            ABLog(@"apt: removed duplicate kagura-havoc.sources");
+        }
+    }
 }
 
 const char *KGAppexBindfsMapPath(const char *path, char *buf, size_t n, int forceCreate) {
@@ -584,6 +598,9 @@ static IMP o_fm_contents_url, o_fm_enumerator_url, o_fm_create_dir_url, o_fm_rem
 static IMP o_fm_move_url, o_fm_copy_url, o_fm_symlink_url;
 static IMP o_data_file, o_data_file_opt, o_dict_file, o_arr_file;
 static IMP o_data_url, o_data_url_opt;
+static IMP o_data_init_file, o_data_init_file_opt, o_data_init_url, o_data_init_url_opt;
+static IMP o_str_init_file_enc, o_str_init_file_used, o_str_init_url_enc, o_str_init_url_used;
+static IMP o_str_class_file_enc, o_str_class_file_used, o_str_class_url_enc, o_str_class_url_used;
 static IMP o_data_w1, o_data_w2, o_data_w3, o_data_w4;
 static IMP o_str_w1, o_str_w2, o_dict_w, o_arr_w;
 
@@ -720,6 +737,52 @@ static id h_data_url_opt(id self, SEL _cmd, NSURL *url, NSInteger options, NSErr
     return ((id (*)(id, SEL, NSURL *, NSInteger, NSError **))o_data_url_opt)
         (self, _cmd, ab_map_url_read(url), options, error);
 }
+static id h_data_init_file(id self, SEL _cmd, NSString *path) {
+    return ((id (*)(id, SEL, NSString *))o_data_init_file)(self, _cmd, ab_map_string(path));
+}
+static id h_data_init_file_opt(id self, SEL _cmd, NSString *path, NSInteger options, NSError **error) {
+    return ((id (*)(id, SEL, NSString *, NSInteger, NSError **))o_data_init_file_opt)
+        (self, _cmd, ab_map_string(path), options, error);
+}
+static id h_data_init_url(id self, SEL _cmd, NSURL *url) {
+    return ((id (*)(id, SEL, NSURL *))o_data_init_url)(self, _cmd, ab_map_url_read(url));
+}
+static id h_data_init_url_opt(id self, SEL _cmd, NSURL *url, NSInteger options, NSError **error) {
+    return ((id (*)(id, SEL, NSURL *, NSInteger, NSError **))o_data_init_url_opt)
+        (self, _cmd, ab_map_url_read(url), options, error);
+}
+static id h_str_init_file_enc(id self, SEL _cmd, NSString *path, NSUInteger encoding, NSError **error) {
+    return ((id (*)(id, SEL, NSString *, NSUInteger, NSError **))o_str_init_file_enc)
+        (self, _cmd, ab_map_string(path), encoding, error);
+}
+static id h_str_init_file_used(id self, SEL _cmd, NSString *path, NSUInteger *encoding, NSError **error) {
+    return ((id (*)(id, SEL, NSString *, NSUInteger *, NSError **))o_str_init_file_used)
+        (self, _cmd, ab_map_string(path), encoding, error);
+}
+static id h_str_init_url_enc(id self, SEL _cmd, NSURL *url, NSUInteger encoding, NSError **error) {
+    return ((id (*)(id, SEL, NSURL *, NSUInteger, NSError **))o_str_init_url_enc)
+        (self, _cmd, ab_map_url_read(url), encoding, error);
+}
+static id h_str_init_url_used(id self, SEL _cmd, NSURL *url, NSUInteger *encoding, NSError **error) {
+    return ((id (*)(id, SEL, NSURL *, NSUInteger *, NSError **))o_str_init_url_used)
+        (self, _cmd, ab_map_url_read(url), encoding, error);
+}
+static id h_str_class_file_enc(id self, SEL _cmd, NSString *path, NSUInteger encoding, NSError **error) {
+    return ((id (*)(id, SEL, NSString *, NSUInteger, NSError **))o_str_class_file_enc)
+        (self, _cmd, ab_map_string(path), encoding, error);
+}
+static id h_str_class_file_used(id self, SEL _cmd, NSString *path, NSUInteger *encoding, NSError **error) {
+    return ((id (*)(id, SEL, NSString *, NSUInteger *, NSError **))o_str_class_file_used)
+        (self, _cmd, ab_map_string(path), encoding, error);
+}
+static id h_str_class_url_enc(id self, SEL _cmd, NSURL *url, NSUInteger encoding, NSError **error) {
+    return ((id (*)(id, SEL, NSURL *, NSUInteger, NSError **))o_str_class_url_enc)
+        (self, _cmd, ab_map_url_read(url), encoding, error);
+}
+static id h_str_class_url_used(id self, SEL _cmd, NSURL *url, NSUInteger *encoding, NSError **error) {
+    return ((id (*)(id, SEL, NSURL *, NSUInteger *, NSError **))o_str_class_url_used)
+        (self, _cmd, ab_map_url_read(url), encoding, error);
+}
 static BOOL h_data_w1(id self, SEL _cmd, NSString *path, BOOL atomically) {
     return ((BOOL (*)(id, SEL, NSString *, BOOL))o_data_w1)(self, _cmd, ab_map_string_write(path), atomically);
 }
@@ -784,6 +847,22 @@ static void ab_install_objc_hooks(void) {
     ab_swizzle_class(NSArray.class, "arrayWithContentsOfFile:", (IMP)h_arr_file, &o_arr_file);
     ab_swizzle_class(NSData.class, "dataWithContentsOfURL:", (IMP)h_data_url, &o_data_url);
     ab_swizzle_class(NSData.class, "dataWithContentsOfURL:options:error:", (IMP)h_data_url_opt, &o_data_url_opt);
+
+    // Swift `Data(contentsOf:)` and `String(contentsOfFile:)` use Foundation's
+    // initializers, not the class convenience methods above. Sileo reads its sources,
+    // Release files, and dpkg status through these.
+    ab_swizzle_any(NSData.class, "initWithContentsOfFile:", (IMP)h_data_init_file, &o_data_init_file);
+    ab_swizzle_any(NSData.class, "initWithContentsOfFile:options:error:", (IMP)h_data_init_file_opt, &o_data_init_file_opt);
+    ab_swizzle_any(NSData.class, "initWithContentsOfURL:", (IMP)h_data_init_url, &o_data_init_url);
+    ab_swizzle_any(NSData.class, "initWithContentsOfURL:options:error:", (IMP)h_data_init_url_opt, &o_data_init_url_opt);
+    ab_swizzle_any(NSString.class, "initWithContentsOfFile:encoding:error:", (IMP)h_str_init_file_enc, &o_str_init_file_enc);
+    ab_swizzle_any(NSString.class, "initWithContentsOfFile:usedEncoding:error:", (IMP)h_str_init_file_used, &o_str_init_file_used);
+    ab_swizzle_any(NSString.class, "initWithContentsOfURL:encoding:error:", (IMP)h_str_init_url_enc, &o_str_init_url_enc);
+    ab_swizzle_any(NSString.class, "initWithContentsOfURL:usedEncoding:error:", (IMP)h_str_init_url_used, &o_str_init_url_used);
+    ab_swizzle_class(NSString.class, "stringWithContentsOfFile:encoding:error:", (IMP)h_str_class_file_enc, &o_str_class_file_enc);
+    ab_swizzle_class(NSString.class, "stringWithContentsOfFile:usedEncoding:error:", (IMP)h_str_class_file_used, &o_str_class_file_used);
+    ab_swizzle_class(NSString.class, "stringWithContentsOfURL:encoding:error:", (IMP)h_str_class_url_enc, &o_str_class_url_enc);
+    ab_swizzle_class(NSString.class, "stringWithContentsOfURL:usedEncoding:error:", (IMP)h_str_class_url_used, &o_str_class_url_used);
 
     ab_swizzle_any(NSData.class, "writeToFile:atomically:", (IMP)h_data_w1, &o_data_w1);
     ab_swizzle_any(NSData.class, "writeToFile:options:error:", (IMP)h_data_w2, &o_data_w2);
