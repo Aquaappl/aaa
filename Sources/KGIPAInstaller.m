@@ -27,6 +27,19 @@ static BOOL IPARewriteExecutableRPaths(NSString *path, NSError **error) {
     const uint8_t *end = (const uint8_t *)data.mutableBytes + sizeof(*header) + header->sizeofcmds;
     uint8_t *cursor = (uint8_t *)data.mutableBytes + sizeof(*header);
     BOOL found = NO;
+    BOOL hasLoaderFrameworks = NO;
+    for (uint32_t i = 0; i < header->ncmds; i++) {
+        struct load_command *command = (struct load_command *)cursor;
+        if (command->cmdsize < sizeof(*command) || cursor + command->cmdsize > end)
+            break;
+        if (command->cmd == LC_RPATH) {
+            struct rpath_command *rpath = (struct rpath_command *)command;
+            char *value = (char *)command + rpath->path.offset;
+            if (!strcmp(value, "@loader_path/Frameworks")) hasLoaderFrameworks = YES;
+        }
+        cursor += command->cmdsize;
+    }
+    cursor = (uint8_t *)data.mutableBytes + sizeof(*header);
     for (uint32_t i = 0; i < header->ncmds; i++) {
         struct load_command *command = (struct load_command *)cursor;
         if (command->cmdsize < sizeof(*command) || cursor + command->cmdsize > end)
@@ -37,8 +50,11 @@ static BOOL IPARewriteExecutableRPaths(NSString *path, NSError **error) {
             if (!strcmp(value, "@executable_path/Frameworks")) {
                 // dlopen()ing the IPA executable makes @executable_path point at KAGURA,
                 // not at the guest app. Resolve the app's framework directory relative
-                // to the loaded image instead.
-                const char *replacement = "@loader_path/Frameworks";
+                // to the loaded image instead. AltStore already has the canonical
+                // @loader_path/Frameworks rpath; dyld rejects duplicate LC_RPATHs, so
+                // use an equivalent non-duplicate spelling in that case.
+                const char *replacement = hasLoaderFrameworks
+                    ? "@loader_path/./Frameworks" : "@loader_path/Frameworks";
                 memset(value, 0, command->cmdsize - rpath->path.offset);
                 strlcpy(value, replacement, command->cmdsize - rpath->path.offset);
                 found = YES;
