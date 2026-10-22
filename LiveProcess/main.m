@@ -79,7 +79,11 @@ static NSString *KGInstallGuestPayload(NSString *appName) {
     NSString *payloadPath = [hostURL URLByAppendingPathComponent:@"SileoPayload"].path;
 
     NSString *source = nil;
-    if ([fm fileExistsAtPath:sourcePath]) source = sourcePath;
+    if ([appName hasPrefix:@"Sileo"] && [fm fileExistsAtPath:payloadPath]) {
+        // Keep Sileo's own built payload (with the corrected sandbox dpkg path)
+        // authoritative over a stale copy in the host bindfs.
+        source = payloadPath;
+    } else if ([fm fileExistsAtPath:sourcePath]) source = sourcePath;
     else if ([fm fileExistsAtPath:bindfsSourcePath]) source = bindfsSourcePath;
     else if ([fm fileExistsAtPath:payloadPath]) source = payloadPath;
     if (!source) {
