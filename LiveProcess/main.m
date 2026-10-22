@@ -152,6 +152,68 @@ static void KGInstallWindowProbe(void) {
     }
 }
 
+static NSString *gAppexGuestPath;
+
+// Minimal appex-side UI driver for guests whose main() returns without handing a
+// persistent run loop to UIKit (YouTube). Build the guest's delegate/window in this
+// extension and promote it as the scene the host will display.
+static void KGBuildGuestUIInAppex(void) {
+    @try {
+        NSBundle *bundle = gAppexGuestPath ? [NSBundle bundleWithPath:gAppexGuestPath] : NSBundle.mainBundle;
+        NSDictionary *info = bundle.infoDictionary;
+        Class delegateClass = NSClassFromString(@"YTAppDelegate");
+        if (!delegateClass) {
+            unsigned int count = 0;
+            Class *classes = objc_copyClassList(&count);
+            for (unsigned int i = 0; i < count && !delegateClass; i++) {
+                Class c = classes[i];
+                if (!class_conformsToProtocol(c, @protocol(UIApplicationDelegate))) continue;
+                const char *image = class_getImageName(c);
+                if (gAppexGuestPath && (!image || !strstr(image, gAppexGuestPath.UTF8String))) continue;
+                if ([c isSubclassOfClass:UIResponder.class]) delegateClass = c;
+            }
+            free(classes);
+        }
+        if (!delegateClass) {
+            KGGuestLogf("ui-driver: no UIApplicationDelegate class");
+            return;
+        }
+        id delegate = [[delegateClass alloc] init];
+        NSString *storyboardName = info[@"UIMainStoryboardFile"];
+        UIWindow *window = nil;
+        if (storyboardName.length) {
+            UIStoryboard *storyboard = [UIStoryboard storyboardWithName:storyboardName bundle:bundle];
+            UIViewController *root = [storyboard instantiateInitialViewController];
+            window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+            window.rootViewController = root;
+        }
+        if (!window) window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+        id app = [NSClassFromString(@"UIApplication") performSelector:@selector(sharedApplication)];
+        for (UIScene *scene in [app performSelector:@selector(connectedScenes)]) {
+            if ([scene isKindOfClass:UIWindowScene.class]) { window.windowScene = (UIWindowScene *)scene; break; }
+        }
+        @try { [delegate setValue:window forKey:@"window"]; } @catch (__unused NSException *e) {}
+        if ([delegate respondsToSelector:@selector(application:willFinishLaunchingWithOptions:)])
+            [delegate application:app willFinishLaunchingWithOptions:@{}];
+        if ([delegate respondsToSelector:@selector(application:didFinishLaunchingWithOptions:)])
+            [delegate application:app didFinishLaunchingWithOptions:@{}];
+        id candidate = nil;
+        if ([delegate respondsToSelector:@selector(window)]) candidate = [delegate performSelector:@selector(window)];
+        if ([candidate isKindOfClass:UIWindow.class] && candidate != window) window = candidate;
+        if (!window.windowScene) {
+            for (UIScene *scene in [app performSelector:@selector(connectedScenes)])
+                if ([scene isKindOfClass:UIWindowScene.class]) { window.windowScene = (UIWindowScene *)scene; break; }
+        }
+        [window makeKeyAndVisible];
+        KGGuestLogf("ui-driver: delegate=%s window=%p root=%s scene=%s",
+                    class_getName(delegateClass), window,
+                    window.rootViewController ? class_getName(window.rootViewController.class) : "nil",
+                    window.windowScene ? class_getName(window.windowScene.class) : "nil");
+    } @catch (NSException *exception) {
+        KGGuestLogf("ui-driver: exception %s", exception.reason.UTF8String);
+    }
+}
+
 int LiveProcessMain(int argc, char *argv[]) {
     KGRedirectStderrToOSLog();
     KGInstallWindowProbe();
@@ -215,6 +277,7 @@ int LiveProcessMain(int argc, char *argv[]) {
     NSString *appName = appInfo[@"selected"];
     if (appName.length) {
         NSString *appPath = KGInstallGuestPayload(appName);
+        gAppexGuestPath = appPath;
         // From this point the guest runtime must see the extension's local copy and data
         // container; the host container was only the source for the copy.
         setenv("LC_HOME_PATH", getenv("HOME") ?: "/tmp", 1);
@@ -269,9 +332,10 @@ int LiveProcessMain(int argc, char *argv[]) {
 
     int guestResult = LiveContainerMain(argc, argv);
     KGGuestLogf("liveprocess: LiveContainerMain returned %d", guestResult);
-    // Some guests return from main after constructing their window but before
-    // handing the run loop to UIKit. Keep the appex alive and promote the guest's
-    // window so the host's remote scene has real content (no fallback).
+    // Some guests return from main without keeping a run loop (YouTube). Build
+    // their delegate/window here; this is still the same appex process, not an
+    // in-process fallback.
+    KGBuildGuestUIInAppex();
     id app = [NSClassFromString(@"UIApplication") performSelector:@selector(sharedApplication)];
     NSArray *windows = [app performSelector:@selector(windows)];
     KGGuestLogf("liveprocess: post-main windows=%lu", (unsigned long)windows.count);

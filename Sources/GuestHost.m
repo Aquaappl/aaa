@@ -175,6 +175,10 @@ extern void dump_threads_pc(void);
     NSArray *targetParts = [targetString componentsSeparatedByString:@":"];
     NSString *wantedApp = targetParts.count > 0 ? targetParts[0] : @"Sileo.app";
     NSString *wantedContainer = targetParts.count > 1 ? targetParts[1] : @"SileoData";
+    // Fresh launches must publish the parsed target too; otherwise the extension
+    // receives an empty `selected` value and exits before loading the guest.
+    self.selectedApp = wantedApp;
+    self.selectedContainer = wantedContainer;
     if (self.guestRunning && self.guestWindow) {
         if ([self.selectedApp isEqualToString:wantedApp] &&
             [self.selectedContainer isEqualToString:wantedContainer]) {
@@ -271,7 +275,7 @@ extern void dump_threads_pc(void);
         // Attaching _UISceneHostingController before that finishes makes the host block
         // in FrontBoard and get watchdog-killed for large IPAs. Wait for the process to
         // settle, then attach the remote scene.
-        double delay = 2.0;
+        double delay = 5.0;
         const char *delayEnv = KGRGetenv("KAGURA_APEX_SCENE_DELAY");
         if (delayEnv) delay = atof(delayEnv);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),

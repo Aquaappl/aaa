@@ -99,6 +99,7 @@
 		B899E615B182931A9CB4E94D /* input.h in Headers */ = {isa = PBXBuildFile; fileRef = 4545F38CEA9BF4A90A51E247 /* input.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		BBA94CA86DF5F376F20CDC12 /* show.h in Headers */ = {isa = PBXBuildFile; fileRef = F5737E8D3A8D7EADB78C1D8C /* show.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		BD80B95A43CE329ABE0CC963 /* LinuxBinaries in Resources */ = {isa = PBXBuildFile; fileRef = F95D105A720C675D6163CF78 /* LinuxBinaries */; };
+		BE9CD09ECE225CA5D11AC1C9 /* KGAsyncDisplayKitFallback.m in Sources */ = {isa = PBXBuildFile; fileRef = D51620B827EB803571FE1E6C /* KGAsyncDisplayKitFallback.m */; };
 		C28B6030B5EF9054219B3398 /* alias.c in Sources */ = {isa = PBXBuildFile; fileRef = 9B8149A500D10824ACC0B4DF /* alias.c */; };
 		C671F01CBD9443E3AB4DD68F /* init.c in Sources */ = {isa = PBXBuildFile; fileRef = F13998CBAC74825CDAF8D684 /* init.c */; };
 		C7B92C7E8626BEED849F3DDD /* entry.c in Sources */ = {isa = PBXBuildFile; fileRef = 14EE23BC292DB39322303B0C /* entry.c */; };
@@ -862,6 +863,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				BE9CD09ECE225CA5D11AC1C9 /* KGAsyncDisplayKitFallback.m in Sources */,
 				AEBCE681C16393D212F77AAD /* KGGuestDyldHooks.m in Sources */,
 				416A5FCC7D5F3AB317AED4DD /* LCBootstrap.m in Sources */,
 				D7D10FA4CF53131FEF8234EA /* LCMachOUtils.m in Sources */,

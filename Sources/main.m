@@ -5301,12 +5301,11 @@ static BOOL sbh_bundle_is_sileo(NSString* bundleId) {
 // KAGURA_GUEST_APEX=1 remains a legacy alias for apex.
 static BOOL sbh_guest_backend_is_apex(void) {
     const char* backend = KGRGetenv("KAGURA_GUEST_BACKEND");
-    if (backend && !strcmp(backend, "apex")) return YES;
-    if (backend && !strcmp(backend, "auto")) return YES;
-    // Apex is experimental until guest apps whose main returns immediately are
-    // adapted to the extension's UIApplicationMain lifecycle. Stay on the stable
-    // in-process path by default.
-    return NO;
+    if (backend && !strcmp(backend, "inproc")) return NO;
+    if (backend && !strcmp(backend, "legacy-inproc")) return NO;
+    // Apex is the default: each app runs in its own LiveProcess.appex process.
+    // The extension-side UI driver covers guests whose main returns immediately.
+    return YES;
 }
 // In-process guest launch target selection: extend beyond Sileo to any dpkg-installed
 // guest we know how to drive (NewTerm 3's scene-based Swift UI lives in the bindfs).
