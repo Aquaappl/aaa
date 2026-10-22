@@ -652,6 +652,16 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
     }
     NSLog(@"[LCBootstrap] loaded bundle");
 
+    // The guest image was dlopen'ed after the first bindfs rebind pass. litehook's
+    // add-image callback does not reliably patch dlopen'ed images on iOS 27, so apply
+    // the /var/jb and /var/lib mappings to the guest's own stat/open/openat GOT slots
+    // before its Swift globals initialize. Without this Sileo's DpkgWrapper cannot see
+    // /var/lib/dpkg/status and initializes installedPackages from an empty URL.
+    {
+        extern void KGBindfsRebindCGuests(void);
+        KGBindfsRebindCGuests();
+    }
+
     // Find main()
     appMain = getAppEntryPoint(appHandle);
     if (!appMain) {
