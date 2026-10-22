@@ -669,10 +669,10 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
         // /var/jb paths inside -o options to the physical bootstrap path before apt
         // sees them; otherwise -oDir::State::lists=/var/jb/... asks the kernel for a
         // path that only exists through our hooks.
-        char aptStore[128][2048];
-        char *aptArgv[128];
+        char aptStore[32][1024];
+        char *aptArgv[32];
         int ap = 0;
-        for (int i = 0; argv[i] && ap < 127; i++) {
+        for (int i = 0; argv[i] && ap < 31; i++) {
             const char *a = argv[i];
             const char *hit = strstr(a, "/var/jb/");
             if (!hit && !strncmp(a, "-o", 2)) {
