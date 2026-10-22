@@ -200,6 +200,20 @@ static void KGProbeAppexExec(void) {
                 (unsigned long)data.length,
                 text.length > 300 ? [[text substringToIndex:300] UTF8String] : text.UTF8String);
 
+    for (NSString *argument in @[@"--print-architecture", @"--print-foreign-architectures"]) {
+        NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                          [NSString stringWithFormat:@"apex-dpkg%@.out", argument]];
+        int probeFd = open(path.fileSystemRepresentation, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+        if (probeFd < 0) continue;
+        char *probeArgv[] = { (char *)"/var/jb/usr/bin/dpkg", (char *)argument.UTF8String, NULL };
+        int probeStatus = KGExecBridgeRunCaptured("/var/jb/usr/bin/dpkg", probeArgv, envp, probeFd, probeFd);
+        close(probeFd);
+        NSData *probeData = [NSData dataWithContentsOfFile:path];
+        NSString *probeText = [[NSString alloc] initWithData:probeData encoding:NSUTF8StringEncoding] ?: @"";
+        KGGuestLogf("dpkg-probe %s: status=%d output=%s", argument.UTF8String, probeStatus,
+                    probeText.UTF8String);
+    }
+
     NSString *aptOutPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"apex-apt-probe.out"];
     int aptFd = open(aptOutPath.fileSystemRepresentation, O_CREAT | O_TRUNC | O_WRONLY, 0644);
     if (aptFd >= 0) {

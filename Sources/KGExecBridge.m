@@ -593,6 +593,29 @@ static BOOL bridgeIsAptKeyVerify(const char *path, char *const argv[]) {
     return YES;
 }
 
+// The shipped dpkg is built with --host=darwin-arm, so `dpkg --print-architecture`
+// reports darwin-arm. Sileo then rejects every rootless iphoneos-arm64 package as an
+// architecture mismatch. Answer the two architecture queries from the guest ABI
+// instead of executing the darwin build.
+static BOOL bridgeIsDpkgArchQuery(const char *path, char *const argv[]) {
+    if (!path || !argv || !argv[1]) return NO;
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    if (strcmp(base, "dpkg") != 0) return NO;
+    return strcmp(argv[1], "--print-architecture") == 0 ||
+           strcmp(argv[1], "--print-foreign-architectures") == 0;
+}
+
+static int ebDpkgArchMain(int argc, char **argv, char **envp) {
+    (void)envp;
+    const char *out = "iphoneos-arm64\n";
+    if (argc > 1 && strcmp(argv[1], "--print-foreign-architectures") == 0)
+        out = "";
+    ssize_t ignored = write(1, out, strlen(out));
+    (void)ignored;
+    return 0;
+}
+
 static void KGEnsureGawkPostinstNoop(void) {
     char mapped[2048];
     const char *physical = KGBindfsMapPath("/var/jb/var/lib/dpkg/info/gawk.postinst",
@@ -623,6 +646,10 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
         rewritten[count] = NULL;
         EBLOG(@"apt-key verify routed to in-process verifier (%d args)", count - 1);
         return bridgeSpawn(pid, "/var/jb/usr/bin/kagura-gpgv-verify", fa, attr, rewritten, envp);
+    }
+    if (bridgeIsDpkgArchQuery(path, argv)) {
+        EBLOG(@"dpkg architecture query %s -> iphoneos-arm64", argv[1]);
+        return bridgeSpawn(pid, "/kagura/dpkg-arch", fa, attr, argv, envp);
     }
     // Sileo asks apt for fd 5 progress and passes fd 6 through to dpkg. Apt's
     // PackageManagerProgressFd writes a status line before it forks dpkg; under the
@@ -3330,6 +3357,7 @@ static int ebToolMain(int argc, char **argv, char **envp) {
 }
 
 static void KGExecBridgeRegisterBuiltinTools(void) {
+    KGExecBridgeRegister("/kagura/dpkg-arch", (void *)ebDpkgArchMain);
     const char *names[] = {
         "mkdir", "rmdir", "rm", "chmod", "chown", "chgrp", "ln", "cp", "mv",
         "touch", "install", "cat", "ls", "readlink", "true", "false", "sleep",
