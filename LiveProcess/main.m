@@ -232,6 +232,7 @@ static void KGProbeAptInstallOnly(void) {
     NSString *outPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"apex-apt-install-probe.out"];
     int fd = open(outPath.fileSystemRepresentation, O_CREAT | O_TRUNC | O_WRONLY, 0644);
     if (fd < 0) return;
+    char *envp[] = { (char *)"PATH=/var/jb/usr/bin:/var/jb/bin:/usr/bin:/bin", NULL };
     char *argv[] = {
         (char *)"apt-get",
         (char *)"-sqf",
@@ -252,14 +253,13 @@ static void KGProbeAptInstallOnly(void) {
         (char *)"com.yves.nextup3=1.0",
         NULL
     };
-    char *envp[] = { (char *)"PATH=/var/jb/usr/bin:/var/jb/bin:/usr/bin:/bin", NULL };
     int status = KGExecBridgeRunCaptured("/var/jb/usr/bin/apt-get", argv, envp, fd, fd);
-    close(fd);
     NSData *data = [NSData dataWithContentsOfFile:outPath];
     NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: @"";
     KGGuestLogf("apt-install-probe: status=%d bytes=%lu output=%s", status,
                 (unsigned long)data.length,
                 text.length > 4000 ? [[text substringToIndex:4000] UTF8String] : text.UTF8String);
+    close(fd);
 
     NSString *realPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"apex-apt-real-probe.out"];
     int realFd = open(realPath.fileSystemRepresentation, O_CREAT | O_TRUNC | O_WRONLY, 0644);
