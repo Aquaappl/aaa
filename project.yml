@@ -105,8 +105,26 @@ targets:
           - "dyld_bypass_validation.m"
           - "LCGuestUI.m"
       - path: Sources/KGAsyncDisplayKitFallback.m
-      - path: Sources/KGAppexBindfs.m
+      # In-process tool execution for Sileo inside the appex. iOS denies real
+      # posix_spawn, so dpkg/apt run as dylibs in this process just as they do
+      # in the host (see KGExecBridge.m).
+      - path: Sources/KGExecBridge.m
+      - path: Sources/KGAPTPayload.m
+      - path: Sources/KGAPTMethods.m
+      - path: Sources/KGGpgvVerify.c
       - path: Sources/litehook/src
+      - path: Resources/APTPayload
+        type: folder
+        buildPhase: resources
+      - path: Resources/BashPayload
+        type: folder
+        buildPhase: resources
+      - path: Resources/libBusyBox.dylib
+        buildPhase: resources
+    dependencies:
+      - target: KGTools
+        embed: true
+        codeSign: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: jp.amania.kagura.LiveProcess
@@ -116,6 +134,7 @@ targets:
         SKIP_INSTALL: YES
         ENABLE_DEBUG_DYLIB: NO
         LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks"
+        OTHER_LDFLAGS: "$(inherited) -Wl,-export_dynamic"
   KGProbeTool:
     type: framework
     platform: iOS

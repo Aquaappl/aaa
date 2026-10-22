@@ -248,6 +248,8 @@ extern void dump_threads_pc(void);
     userInfo[@"hostUrlScheme"] = @"sbhost";
     if (home) userInfo[@"lcHomePath"] = home;
     if (home) userInfo[@"bindfsRoot"] = [home stringByAppendingPathComponent:@"Documents/bindfs"];
+    userInfo[@"noExecBridge"] = @(KGRGetenv("KAGURA_APEX_NO_EXEC") != NULL);
+    userInfo[@"execProbe"] = @(KGRGetenv("KAGURA_APEX_EXEC_PROBE") != NULL);
     userInfo[@"bookmarks"] = bookmarks ?: @[];
     item.userInfo = userInfo;
     KGHostLogf(@"apex userInfo keys=%@ selected=%@ container=%@ home=%@",
@@ -437,7 +439,7 @@ extern void dump_threads_pc(void);
                 if (safeInsets.top > 0 || safeInsets.bottom > 0) break;
             }
             if (safeInsets.top == 0 && safeInsets.bottom == 0) {
-                CGFloat top = 59.0;
+                CGFloat top = 47.0;
                 if (self.guestWindow.windowScene.statusBarManager)
                     top = MAX(47.0, self.guestWindow.windowScene.statusBarManager.statusBarFrame.size.height);
                 safeInsets = UIEdgeInsetsMake(top, 0, 34, 0);

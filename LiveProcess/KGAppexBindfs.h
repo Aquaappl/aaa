@@ -19,5 +19,6 @@ void KGAppexBindfsStart(NSString *root, NSString *home, NSString *dataUUID);
 // Diagnostics / explicit mapping for the extension-side exec path.
 const char *KGAppexBindfsMapPath(const char *path, char *buf, size_t n, int forceCreate);
 const char *KGAppexBindfsRoot(void);
+void KGAppexBindfsRebind(void);
 
 NS_ASSUME_NONNULL_END

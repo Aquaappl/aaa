@@ -326,8 +326,9 @@ static char **buildGuestEnv(char *const envp[]) {
 
     int n = 0;
     while (envp && envp[n]) n++;
-    char **out = (char **)calloc((size_t)n + 9, sizeof(char *));
+    char **out = (char **)calloc((size_t)n + 10, sizeof(char *));
     int k = 0;
+    BOOL hasAptConfig = NO;
     for (int i = 0; i < n; i++) {
         if (strncmp(envp[i], "PATH=", 5) == 0) continue;
         if (strncmp(envp[i], "DPKG_ADMINDIR=", 14) == 0) continue;
@@ -336,6 +337,7 @@ static char **buildGuestEnv(char *const envp[]) {
         if (strncmp(envp[i], "DPKG_ROOT=", 10) == 0) continue;
         if (strncmp(envp[i], "DPKG_FRONTEND_LOCKED=", 22) == 0) continue;
         if (strncmp(envp[i], "DEBIAN_FRONTEND=", 16) == 0) continue;
+        if (strncmp(envp[i], "APT_CONFIG=", 11) == 0) hasAptConfig = YES;
         out[k++] = strdup(envp[i]);   // own every string: the record is freed at reap time
     }
     out[k++] = strdup(pathVar);
@@ -343,6 +345,14 @@ static char **buildGuestEnv(char *const envp[]) {
     out[k++] = strdup(homeVar);
     out[k++] = strdup(shellVar);
     out[k++] = strdup(rootVar);
+    if (!hasAptConfig) {
+        const char *aptConfig = getenv("APT_CONFIG");
+        if (aptConfig && *aptConfig) {
+            char aptVar[2048];
+            snprintf(aptVar, sizeof(aptVar), "APT_CONFIG=%s", aptConfig);
+            out[k++] = strdup(aptVar);
+        }
+    }
     // apt already serializes package operations in-process. Do not let the
     // isolated dpkg copy block on the same frontend lock, and never wait for
     // debconf input from a terminal that does not exist.

@@ -17,7 +17,26 @@ for i in $(seq 1 $N); do
 done
 echo "epochs placed ($N)"
 
+# The LiveProcess appex runs the same isolated-guest engine for Sileo/dpkg. Its
+# Frameworks directory is separate from the host's, so provide the epoch copies
+# there as well and re-seal the appex before signing the enclosing app.
+APPEX="$APP/PlugIns/LiveProcess.appex"
+if [ -d "$APPEX" ]; then
+    mkdir -p "$APPEX/Frameworks"
+    ASRC="$APPEX/Frameworks/KGTools.framework/KGTools"
+    if [ -f "$ASRC" ]; then
+        for i in $(seq 1 $N); do
+            cp -f "$ASRC" "$APPEX/Frameworks/KGToolsEpoch$i.dylib"
+            codesign -f -s "$IDENT" "$APPEX/Frameworks/KGToolsEpoch$i.dylib" >/dev/null 2>&1
+        done
+        AENT=$(mktemp -t sbh-appex-ent)
+        codesign -d --entitlements :"$AENT" "$APPEX/LiveProcess" 2>/dev/null || true
+        codesign --force --sign "$IDENT" --entitlements "$AENT" "$APPEX" >/dev/null 2>&1
+        echo "appex epochs placed ($N)"
+    fi
+fi
+
 ENT=$(mktemp -t sbh-ent)
 codesign -d --entitlements :"$ENT" "$APP/KAGURA" 2>/dev/null
 codesign --force --sign "$IDENT" --entitlements "$ENT" "$APP" 2>/dev/null
-codesign --verify --strict "$APP" && echo "codesign OK"
+codesign --verify --strict --deep "$APP" >/dev/null 2>&1 && echo "codesign OK"

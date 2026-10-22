@@ -19,11 +19,16 @@
 #import <objc/runtime.h>
 #import <mach-o/dyld.h>
 #import <os/log.h>
+#import <errno.h>
+#import <fcntl.h>
+#import <unistd.h>
 
 #import "../Sources/LC/utils.h"
 #import "../Sources/LC/Tweaks.h"
 #import "../Sources/LC/FoundationPrivate.h"
-#import "../Sources/KGAppexBindfs.h"
+#import "KGAppexBindfs.h"
+#import "../Sources/KGAPTPayload.h"
+#import "../Sources/KGExecBridge.h"
 
 @interface LiveProcessHandler : NSObject<NSExtensionRequestHandling>
 @end
@@ -155,23 +160,57 @@ static void KGInstallWindowProbe(void) {
 
 static NSString *gAppexGuestPath;
 
-static void KGLogGuestGeometry(const char *tag) {
-    id app = [NSClassFromString(@"UIApplication") performSelector:@selector(sharedApplication)];
-    NSArray *windows = [app performSelector:@selector(windows)];
-    KGGuestLogf("geometry[%s]: screen=%s windows=%lu", tag,
-                NSStringFromCGRect(UIScreen.mainScreen.bounds).UTF8String,
-                (unsigned long)windows.count);
-    for (UIWindow *window in windows) {
-        KGGuestLogf("geometry[%s]: win=%s frame=%s bounds=%s safe=%s scene=%s",
-                    tag, NSStringFromClass(window.class).UTF8String,
-                    NSStringFromCGRect(window.frame).UTF8String,
-                    NSStringFromCGRect(window.bounds).UTF8String,
-                    NSStringFromUIEdgeInsets(window.safeAreaInsets).UTF8String,
-                    window.windowScene ? NSStringFromClass(window.windowScene.class).UTF8String : "nil");
-        if (window.windowScene)
-            KGGuestLogf("geometry[%s]: scene coord=%s statusBar=%s", tag,
-                        NSStringFromCGRect(window.windowScene.coordinateSpace.bounds).UTF8String,
-                        NSStringFromCGRect(window.windowScene.statusBarManager.statusBarFrame).UTF8String);
+static void KGProbeAppexExecIsolated(void) {
+    NSString *outPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"apex-exec-isolated.out"];
+    posix_spawn_file_actions_t fa;
+    KGExecBridgeFaInit(&fa);
+    KGExecBridgeFaAddOpen(&fa, 1, outPath.fileSystemRepresentation,
+                          O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    KGExecBridgeFaAddOpen(&fa, 2, outPath.fileSystemRepresentation,
+                          O_CREAT | O_APPEND | O_WRONLY, 0644);
+    char *argv[] = { (char *)"/var/jb/usr/bin/dpkg-deb", (char *)"--version", NULL };
+    char *envp[] = { (char *)"PATH=/var/jb/usr/bin:/var/jb/bin:/usr/bin:/bin", NULL };
+    pid_t pid = -1;
+    int rc = KGExecBridgePosixSpawn(&pid, "/var/jb/usr/bin/dpkg-deb", &fa, NULL, argv, envp);
+    KGExecBridgeFaDestroy(&fa);
+    int status = 0;
+    if (rc == 0 && pid > 0) KGExecBridgeWaitPid(pid, &status, 0);
+    NSData *data = [NSData dataWithContentsOfFile:outPath];
+    NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: @"";
+    KGGuestLogf("exec-probe isolated: rc=%d pid=%d status=%d bytes=%lu output=%s",
+                rc, pid, status, (unsigned long)data.length,
+                text.length > 300 ? [[text substringToIndex:300] UTF8String] : text.UTF8String);
+}
+
+static void KGProbeAppexExec(void) {
+    NSString *outPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"apex-exec-probe.out"];
+    int fd = open(outPath.fileSystemRepresentation, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    if (fd < 0) {
+        KGGuestLogf("exec-probe: open failed errno=%d", errno);
+        return;
+    }
+    char *argv[] = { (char *)"/var/jb/usr/bin/dpkg", (char *)"--version", NULL };
+    char *envp[] = { (char *)"PATH=/var/jb/usr/bin:/var/jb/bin:/usr/bin:/bin",
+                     (char *)"HOME=/var/jb/var/mobile", NULL };
+    int status = KGExecBridgeRunCaptured("/var/jb/usr/bin/dpkg", argv, envp, fd, fd);
+    close(fd);
+    NSData *data = [NSData dataWithContentsOfFile:outPath];
+    NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: @"";
+    KGGuestLogf("exec-probe: status=%d bytes=%lu output=%s", status,
+                (unsigned long)data.length,
+                text.length > 300 ? [[text substringToIndex:300] UTF8String] : text.UTF8String);
+
+    NSString *aptOutPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"apex-apt-probe.out"];
+    int aptFd = open(aptOutPath.fileSystemRepresentation, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    if (aptFd >= 0) {
+        char *aptArgv[] = { (char *)"/var/jb/usr/bin/apt-get", (char *)"--version", NULL };
+        int aptStatus = KGExecBridgeRunCaptured("/var/jb/usr/bin/apt-get", aptArgv, envp, aptFd, aptFd);
+        close(aptFd);
+        NSData *aptData = [NSData dataWithContentsOfFile:aptOutPath];
+        NSString *aptText = [[NSString alloc] initWithData:aptData encoding:NSUTF8StringEncoding] ?: @"";
+        KGGuestLogf("apt-probe: status=%d bytes=%lu output=%s", aptStatus,
+                    (unsigned long)aptData.length,
+                    aptText.length > 200 ? [[aptText substringToIndex:200] UTF8String] : aptText.UTF8String);
     }
 }
 
@@ -261,22 +300,6 @@ int LiveProcessMain(int argc, char *argv[]) {
     }
 
     KGGuestLogf("liveprocess: appInfo=%@", appInfo);
-    {
-        UIScreen *screen = UIScreen.mainScreen;
-        KGGuestLogf("liveprocess: screen bounds=%s native=%s scale=%.2f",
-                    NSStringFromCGRect(screen.bounds).UTF8String,
-                    NSStringFromCGRect(screen.nativeBounds).UTF8String,
-                    screen.nativeScale);
-        id app = [NSClassFromString(@"UIApplication") performSelector:@selector(sharedApplication)];
-        for (UIScene *scene in [app performSelector:@selector(connectedScenes)]) {
-            if (![scene isKindOfClass:UIWindowScene.class]) continue;
-            UIWindowScene *windowScene = (UIWindowScene *)scene;
-            KGGuestLogf("liveprocess: windowScene=%s coord=%s statusBar=%s",
-                        NSStringFromClass(scene.class).UTF8String,
-                        NSStringFromCGRect(windowScene.coordinateSpace.bounds).UTF8String,
-                        NSStringFromCGRect(windowScene.statusBarManager.statusBarFrame).UTF8String);
-        }
-    }
     // The host and this extension have different sandboxes. Resolve the host's
     // security-scoped bookmarks before touching LC_HOME_PATH/Documents.
     static NSMutableArray<NSURL *> *accessedURLs;
@@ -296,7 +319,8 @@ int LiveProcessMain(int argc, char *argv[]) {
             continue;
         }
         BOOL accessed = [url startAccessingSecurityScopedResource];
-        KGGuestLogf("bookmark: %@ accessed=%d stale=%d", url.path, accessed, stale);
+        KGGuestLogf("bookmark: path=%s last=%s accessed=%d stale=%d",
+                    url.path.UTF8String, url.lastPathComponent.UTF8String, accessed, stale);
         if ([url.lastPathComponent isEqualToString:@"bindfs"]) resolvedBindfsRoot = url.path;
         if (accessed) [accessedURLs addObject:url];
     }
@@ -348,16 +372,25 @@ int LiveProcessMain(int argc, char *argv[]) {
     // The host's /var/jb and /Applications live in its Documents/bindfs subtree. Install
     // the same namespace here before the guest starts; Sileo otherwise sees no apt lists,
     // no dpkg status, and reports every package as unavailable.
-    NSString *bindfsRoot = resolvedBindfsRoot ?: appInfo[@"bindfsRoot"];
+    // Bookmark resolution for the bindfs directory comes back as this extension's own
+    // PluginKit container on iOS 27 (the host Documents bookmark still grants access to
+    // the real path). Prefer the explicit host path from userInfo.
+    NSString *bindfsRoot = appInfo[@"bindfsRoot"] ?: resolvedBindfsRoot;
+    KGGuestLogf("bindfs: resolved=%s fallback=%s chosen=%s",
+                resolvedBindfsRoot.UTF8String ?: "(nil)",
+                [appInfo[@"bindfsRoot"] UTF8String] ?: "(nil)",
+                bindfsRoot.UTF8String ?: "(nil)");
     KGAppexBindfsStart(bindfsRoot,
                        @(getenv("HOME") ?: "/tmp"),
                        appInfo[@"selectedContainer"] ?: @"SileoData");
 
-    for (NSNumber *delay in @[@2, @6, @12]) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            KGLogGuestGeometry(delay.stringValue.UTF8String);
-        });
+    if (!getenv("KAGURA_APEX_NO_EXEC") && ![appInfo[@"noExecBridge"] boolValue]) {
+        KGAPTPayloadInstall();
+        KGGuestLogf("liveprocess: exec bridge/apt payload ready");
+        if ([appInfo[@"execProbe"] boolValue]) {
+            KGProbeAppexExec();
+            KGProbeAppexExecIsolated();
+        }
     }
 
     // Diagnostic: the guest app's bundle swap happens inside LiveContainerMain -> invokeAppMain.

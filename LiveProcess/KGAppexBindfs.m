@@ -28,7 +28,7 @@
 #import <sys/statvfs.h>
 #import <unistd.h>
 
-#include "litehook/src/litehook.h"
+#include "../Sources/litehook/src/litehook.h"
 
 extern void KGGuestLogf(const char *format, ...) NS_FORMAT_FUNCTION(1, 2);
 
@@ -36,6 +36,8 @@ static char g_root[PATH_MAX];
 static char g_home[PATH_MAX];
 static char g_data_root[PATH_MAX];
 static int  g_ready = 0;
+
+static void ab_install_libc_hooks(void);
 
 static void ABLog(NSString *format, ...) {
     va_list args;
@@ -67,6 +69,11 @@ static int ab_exists(const char *path) {
 // data path. Collapse both forms into <home>/Documents/Data/Application/<uuid>.
 static const char *ab_data_map(const char *path, char *buf, size_t n) {
     if (!g_data_root[0] || !path) return NULL;
+    // Never remap paths that already point into the host bindfs tree: apt's physical
+    // APT_CONFIG uses these, and treating them as simulated data paths would send the
+    // read into the extension container (where the tree does not exist).
+    if (strstr(path, "/Documents/bindfs/") || strstr(path, "/Documents/aptpayload/"))
+        return NULL;
     const char *p = path;
     if (ab_prefix(p, "/var/jb")) p += 7;          // "/var/jb/var/mobile..."
     if (ab_prefix(p, "/private")) p += 8;         // "/private/var/mobile..."
@@ -97,7 +104,13 @@ static const char *ab_map(const char *path, char *buf, size_t n, int force) {
 
     if (ab_prefix(path, "/var/jb")) {
         snprintf(buf, n, "%s%s", g_root, path);   // <root>/var/jb/...
-        if (force || ab_exists(buf)) return buf;
+        if (force || ab_exists(buf)) {
+            if (strstr(path, "/var/lib/apt") || strstr(path, "/var/lib/dpkg")) {
+                static int nlog = 0;
+                if (nlog++ < 80) ABLog(@"map %@ -> %@", @(path), @(buf));
+            }
+            return buf;
+        }
         return path;
     }
     if (ab_prefix(path, "/Applications")) {
@@ -114,6 +127,14 @@ const char *KGAppexBindfsMapPath(const char *path, char *buf, size_t n, int forc
 
 const char *KGAppexBindfsRoot(void) {
     return g_root;
+}
+
+// Re-apply the libc rebinds to every image currently loaded. KGExecBridge and the apt
+// payload dlopen after startup; without this their GOT slots for open/stat/fopen still
+// point at libsystem and /var/jb paths bypass the namespace.
+void KGAppexBindfsRebind(void) {
+    if (!g_ready) return;
+    ab_install_libc_hooks();
 }
 
 // ---- libc hooks -----------------------------------------------------------------------------
@@ -739,4 +760,14 @@ void KGAppexBindfsStart(NSString *root, NSString *home, NSString *dataUUID) {
     int rc = g_real_stat ? g_real_stat(mapped, &st) : -1;
     ABLog(@"probe /var/jb/var/lib/dpkg/status -> %@ rc=%d size=%lld",
           @(mapped), rc, rc == 0 ? (long long)st.st_size : -1LL);
+    NSError *listError = nil;
+    NSArray *lists = [NSFileManager.defaultManager contentsOfDirectoryAtPath:@"/var/jb/var/lib/apt/lists"
+                                                                       error:&listError];
+    ABLog(@"probe /var/jb/var/lib/apt/lists -> %lu entries (err=%@)",
+          (unsigned long)lists.count, listError.localizedDescription ?: @"-");
+    if (lists.count) {
+        NSString *first = [@"/var/jb/var/lib/apt/lists" stringByAppendingPathComponent:lists.firstObject];
+        NSData *data = [NSData dataWithContentsOfFile:first];
+        ABLog(@"probe %@ -> %lu bytes", first, (unsigned long)data.length);
+    }
 }
