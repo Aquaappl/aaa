@@ -22,6 +22,7 @@
 		1671461AD90A7BD1F0B142A7 /* cd.h in Headers */ = {isa = PBXBuildFile; fileRef = 8C9CCD9D0AAFC82851F3D046 /* cd.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		1772C1A60CA097F81EE15ACC /* utils.m in Sources */ = {isa = PBXBuildFile; fileRef = 03091EB27DE47268F8BB2F8B /* utils.m */; };
 		1860B3986AC300326EB1946B /* builtins.h in Headers */ = {isa = PBXBuildFile; fileRef = CF9A9DB4EEC71D1BF81384BA /* builtins.h */; settings = {ATTRIBUTES = (Public, ); }; };
+		1882037BD01E48487A0E48D6 /* KGAsyncDisplayKitFallback.m in Sources */ = {isa = PBXBuildFile; fileRef = D51620B827EB803571FE1E6C /* KGAsyncDisplayKitFallback.m */; };
 		1917263A96F5E6217AF76215 /* signames.c in Sources */ = {isa = PBXBuildFile; fileRef = A1C446A6C003BBDEC7B0218A /* signames.c */; };
 		1943CE11D31B916700B52FC7 /* syntax.c in Sources */ = {isa = PBXBuildFile; fileRef = 8955CB5BC10D49B998F0EE26 /* syntax.c */; };
 		1BC5EFF5DC38575A70E621BB /* mail.h in Headers */ = {isa = PBXBuildFile; fileRef = 77933000A0486A349459E821 /* mail.h */; settings = {ATTRIBUTES = (Public, ); }; };
@@ -300,6 +301,7 @@
 		D2F353263BA6B40857D96854 /* LCBootstrap.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = LCBootstrap.m; sourceTree = "<group>"; };
 		D37FA284C89348D6F7CD2D7A /* jobs.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = jobs.h; sourceTree = "<group>"; };
 		D4AC0C05157600C48479D370 /* KGTools.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = KGTools.framework; sourceTree = BUILT_PRODUCTS_DIR; };
+		D51620B827EB803571FE1E6C /* KGAsyncDisplayKitFallback.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGAsyncDisplayKitFallback.m; sourceTree = "<group>"; };
 		D6EBB72AFE21CB4C7926B1DA /* LCMachOUtils.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = LCMachOUtils.h; sourceTree = "<group>"; };
 		D84EBDFFC7B60E2262D676B0 /* main.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = main.m; sourceTree = "<group>"; };
 		D99D9DD482E9D259DB1313BA /* KGCSigner.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGCSigner.h; sourceTree = "<group>"; };
@@ -562,6 +564,7 @@
 				2ECBA855E2D0C19F070CE5B9 /* KGAPTMethods.m */,
 				7FB7320CE38CDE5E8EDF82B9 /* KGAPTPayload.h */,
 				3FD88441080492128E04C213 /* KGAPTPayload.m */,
+				D51620B827EB803571FE1E6C /* KGAsyncDisplayKitFallback.m */,
 				FB4293736241FF973995BA08 /* KGBootGate.h */,
 				5228CF15969EBF914C973B4B /* KGBootloader.h */,
 				6EFAC283E13DBD06DCE6DD43 /* KGBootloader.m */,
@@ -929,6 +932,7 @@
 				F23F6E67C3210C5F1DB1BBAA /* GuestHost.m in Sources */,
 				E7E4BA6144CB32A0B21CE122 /* KGAPTMethods.m in Sources */,
 				F514E4009802214AACA4DCB2 /* KGAPTPayload.m in Sources */,
+				1882037BD01E48487A0E48D6 /* KGAsyncDisplayKitFallback.m in Sources */,
 				72267372E0AE46B1FB483BF8 /* KGBootloader.m in Sources */,
 				82D326BF50F1AFF81D8E8E05 /* KGCSigner.m in Sources */,
 				B6344C7E11C98AAE3FAED505 /* KGDpkgDatabase.m in Sources */,

@@ -290,10 +290,8 @@ private final class KGSSHSessionHandler: ChannelDuplexHandler {
         var pid: pid_t = -1
         let result = KGExecBridgeSpawnBashShell(&inFd, &outFd, &errFd, &pid)
         guard result == 0, pid > 0 else {
-            // Keep SSH usable on a build without BashPayload: fall back to the
-            // line-oriented in-process shell.
-            send("KAGURA SSH (fallback shell)\r\nType 'exit' to disconnect.\r\n\r\n", context: context)
-            prompt(context: context)
+            sendError("Unable to start bash (error \(result)). Check BashPayload and kagura logs.\r\n", context: context)
+            context.close(promise: nil)
             return
         }
         shellPid = pid

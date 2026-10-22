@@ -3618,7 +3618,9 @@ int KGExecBridgeSpawnShell(const char *path, char *const argv[], char *const env
 }
 
 int KGExecBridgeSpawnBashShell(int *inFd, int *outFd, int *errFd, pid_t *pid) {
-    const char *shell = g_bashMain ? "/var/jb/bin/bash" : "/var/jb/bin/sh";
+    KGExecBridgeStart();
+    if (!g_bashMain) { errno = ENOEXEC; return ENOEXEC; }
+    const char *shell = "/var/jb/bin/bash";
     char *argv[] = { (char *)"bash", (char *)"--noprofile", (char *)"--norc", NULL };
     char *envp[] = {
         (char *)"PATH=/var/jb/usr/bin:/var/jb/usr/local/bin:/var/jb/bin:/var/jb/usr/sbin",
@@ -3641,9 +3643,9 @@ void KGExecBridgeShellClose(pid_t pid) {
 }
 
 int KGSSHRunShellCommand(const char *command, int outFd, int errFd) {
-    // Use the real, unmodified Procursus bash when its payload is available.
-    // The fallback keeps SSH usable if a firmware build omitted BashPayload.
-    const char *shell = g_bashMain ? "/var/jb/bin/bash" : "/var/jb/bin/sh";
+    KGExecBridgeStart();
+    if (!g_bashMain) { errno = ENOEXEC; return -1; }
+    const char *shell = "/var/jb/bin/bash";
     char *argv[] = { (char *)shell, (char *)"-c", (char *)command, NULL };
     char *envp[] = {
         (char *)"PATH=/var/jb/usr/bin:/var/jb/usr/local/bin:/var/jb/bin:/var/jb/usr/sbin",

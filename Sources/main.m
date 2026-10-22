@@ -5585,11 +5585,16 @@ static void sbh_install_icon_tap_hook(void) {
 - (void)scene:(UIScene *)scene openURLContexts:(NSSet<UIOpenURLContext *> *)URLContexts {
     for (UIOpenURLContext *context in URLContexts) KGHandleIPAURL(context.URL);
 }
+- (void)sceneWillResignActive:(UIScene *)scene {
+    CLOG("[show] scene will resign active");
+}
 - (void)sceneDidBecomeActive:(UIScene *)scene {
+    CLOG("[show] scene did become active");
     if (KGRGetenv("KAGURA_SSH") || [NSUserDefaults.standardUserDefaults boolForKey:@"KAGURA_SSH_ENABLED"])
         [[KGSSHServer shared] start];
 }
 - (void)sceneDidEnterBackground:(UIScene *)scene {
+    CLOG("[show] scene did enter background");
     [[KGSSHServer shared] stop];
 }
 - (void)startHomeInScene:(UIScene *)scene {

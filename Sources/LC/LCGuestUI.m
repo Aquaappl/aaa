@@ -63,6 +63,20 @@ static UIWindow *g_overlayWindow = nil;
 static UIWindow *g_homeWindow = nil;      // host home window, restored by the overlay
 static UIWindowScene *g_hostScene = nil;
 static BOOL g_guestVisible = NO;
+static IMP g_originalAppDelegateGetter;
+static id KGGuestAppDelegateGetter(UIApplication *app, SEL selector) {
+    if (g_guestDelegate && (g_guestVisible || g_guestExitArmed)) return g_guestDelegate;
+    return g_originalAppDelegateGetter
+        ? ((id (*)(id, SEL))g_originalAppDelegateGetter)(app, selector) : nil;
+}
+
+static void KGInstallGuestDelegateGetter(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Method method = class_getInstanceMethod(UIApplication.class, @selector(delegate));
+        if (method) g_originalAppDelegateGetter = method_setImplementation(method, (IMP)KGGuestAppDelegateGetter);
+    });
+}
 static __weak UIView *g_launchIconView = nil;   // icon the guest was opened from (for the zoom)
 static UIWindow *g_launchWindow = nil;          // opaque "launching" placeholder
 static UIImageView *g_launchIconImageView = nil;
@@ -1293,6 +1307,7 @@ int KGGuestUIDriverStart(NSBundle *appBundle, NSString *appName) {
 
         KGInstallPopupTapFix(window);
         g_guestDelegate = delegate;
+        KGInstallGuestDelegateGetter();
         if (!KGRGetenv("KAGURA_UI_BASELINE")) {
             KGInstallGuestAppDelegateTabHooks(delegateClass);
             KGInstallGuestAppDelegateSettingsHook(delegateClass);
@@ -1314,6 +1329,51 @@ int KGGuestUIDriverStart(NSBundle *appBundle, NSString *appName) {
             if ([delegate respondsToSelector:@selector(application:didFinishLaunchingWithOptions:)]) {
                 [delegate application:app didFinishLaunchingWithOptions:@{}];
                 GUI_LOG("driver: didFinishLaunchingWithOptions ok");
+                // A read-only `window` property may be populated by the guest during
+                // launch. The placeholder cannot be assigned to such a delegate.
+                if (!g_guestSceneDelegate && [delegate respondsToSelector:@selector(window)]) {
+                    id candidate = ((id (*)(id, SEL))objc_msgSend)(delegate, @selector(window));
+                    if ([candidate isKindOfClass:UIWindow.class] && candidate != window) {
+                        window.hidden = YES;
+                        window = candidate;
+                        if (!window.windowScene) window.windowScene = scene;
+                        window.windowLevel = UIWindowLevelNormal + 100;
+                        g_guestWindow = window;
+                        KGInstallPopupTapFix(window);
+                        GUI_LOG("driver: adopted launch-created window=%p root=%s", window,
+                            window.rootViewController ? class_getName([window.rootViewController class]) : "(nil)");
+                    }
+                }
+            }
+            // Some apps (including YouTube) construct their scene configuration in
+            // the application delegate instead of declaring it in Info.plist.
+            if (!g_guestSceneDelegate && scene &&
+                [delegate respondsToSelector:@selector(application:configurationForConnectingSceneSession:options:)]) {
+                UISceneConnectionOptions *options = ((id (*)(id, SEL))objc_msgSend)(
+                    [UISceneConnectionOptions alloc], sel_registerName("init"));
+                UISceneConfiguration *configuration = [delegate application:app
+                    configurationForConnectingSceneSession:scene.session options:options];
+                Class sceneDelegateClass = configuration.delegateClass;
+                GUI_LOG("driver: dynamic scene configuration=%s delegate=%s",
+                        configuration.name.UTF8String ?: "-",
+                        sceneDelegateClass ? class_getName(sceneDelegateClass) : "(nil)");
+                id sceneDelegate = sceneDelegateClass ? [[sceneDelegateClass alloc] init] : nil;
+                if ([sceneDelegate respondsToSelector:@selector(scene:willConnectToSession:options:)]) {
+                    g_guestSceneDelegate = sceneDelegate;
+                    [sceneDelegate scene:scene willConnectToSession:scene.session options:options];
+                    id candidate = nil;
+                    if ([sceneDelegate respondsToSelector:@selector(window)])
+                        candidate = ((id (*)(id, SEL))objc_msgSend)(sceneDelegate, @selector(window));
+                    if ([candidate isKindOfClass:UIWindow.class]) {
+                        window = candidate;
+                        if (!window.windowScene) window.windowScene = scene;
+                        window.windowLevel = UIWindowLevelNormal + 100;
+                        g_guestWindow = window;
+                        KGInstallPopupTapFix(window);
+                    }
+                    if ([sceneDelegate respondsToSelector:@selector(sceneWillEnterForeground:)])
+                        [sceneDelegate sceneWillEnterForeground:scene];
+                }
             }
             if ([delegate respondsToSelector:@selector(applicationDidFinishLaunching:)]) {
                 [delegate applicationDidFinishLaunching:app];
