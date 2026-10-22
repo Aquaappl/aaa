@@ -152,7 +152,13 @@ static void ab_prepare_apt_views(void) {
     // as /var/jb/etc/apt/preferences.d becomes <bindfs>/var/jb/var/jb/...; make
     // that spelling resolve to the same tree.
     NSString *doubleJb = [jb stringByAppendingPathComponent:@"var/jb"];
-    if (![fm fileExistsAtPath:doubleJb]) {
+    NSString *oldTarget = [fm destinationOfSymbolicLinkAtPath:doubleJb error:nil];
+    if ((oldTarget && ![oldTarget isEqualToString:jb]) ||
+        (!oldTarget && [fm fileExistsAtPath:doubleJb])) {
+        [fm removeItemAtPath:doubleJb error:nil];
+        oldTarget = nil;
+    }
+    if (!oldTarget) {
         if (symlink(jb.fileSystemRepresentation, doubleJb.fileSystemRepresentation) == 0)
             ABLog(@"apt: linked %@ -> %@", doubleJb, jb);
     }

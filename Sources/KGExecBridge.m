@@ -651,6 +651,12 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
         EBLOG(@"dpkg architecture query %s -> iphoneos-arm64", argv[1]);
         return bridgeSpawn(pid, "/kagura/dpkg-arch", fa, attr, argv, envp);
     }
+    if (path && (strstr(path, "apt-get") || strstr(path, "dpkg"))) {
+        NSMutableString *args = [NSMutableString string];
+        for (int i = 0; argv && argv[i] && i < 64; i++)
+            [args appendFormat:@" [%s]", argv[i] ?: ""];
+        EBLOG(@"spawn argv %s:%@", path, args);
+    }
     // Sileo asks apt for fd 5 progress and passes fd 6 through to dpkg. Apt's
     // PackageManagerProgressFd writes a status line before it forks dpkg; under the
     // in-process fd model that write can wedge before any dpkg status exists, and the
@@ -659,6 +665,41 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
     // stdout progress. This is the in-process equivalent of a terminal session.
     if (path && argv && (strstr(path, "apt-get") || strcmp(path, "/var/jb/usr/bin/apt") == 0 ||
                          strcmp(path, "/usr/bin/apt") == 0)) {
+        // apt's libc++ file calls bypass the bindfs GOT rebinds. Rewrite absolute
+        // /var/jb paths inside -o options to the physical bootstrap path before apt
+        // sees them; otherwise -oDir::State::lists=/var/jb/... asks the kernel for a
+        // path that only exists through our hooks.
+        char aptStore[128][2048];
+        char *aptArgv[128];
+        int ap = 0;
+        for (int i = 0; argv[i] && ap < 127; i++) {
+            const char *a = argv[i];
+            const char *hit = strstr(a, "/var/jb/");
+            if (!hit && !strncmp(a, "-o", 2)) {
+                static const char *kAptFilePrefixes[] = {
+                    "/var/lib/", "/var/cache/", "/var/log/", "/var/db/",
+                    "/etc/", "/Library/", "/usr/bin/", "/bin/", NULL
+                };
+                for (int k = 0; kAptFilePrefixes[k] && !hit; k++)
+                    hit = strstr(a, kAptFilePrefixes[k]);
+            }
+            if (hit && !strstr(a, "Dir::Bin::")) {
+                char mapped[2048];
+                const char *physical = KGBindfsMapPath(hit, mapped, sizeof(mapped), 1);
+                size_t prefix = (size_t)(hit - a);
+                if (prefix > sizeof(aptStore[ap]) - 2) prefix = sizeof(aptStore[ap]) - 2;
+                memcpy(aptStore[ap], a, prefix);
+                snprintf(aptStore[ap] + prefix, sizeof(aptStore[ap]) - prefix, "%s", physical);
+                aptArgv[ap] = aptStore[ap];
+                EBLOG(@"apt path rewrite [%s] -> [%s]", a, aptArgv[ap]);
+            } else {
+                aptArgv[ap] = argv[i];
+            }
+            ap++;
+        }
+        aptArgv[ap] = NULL;
+        if (ap != 0) argv = aptArgv;
+
         BOOL strip = NO;
         for (int i = 1; argv[i]; i++) {
             if (!strncmp(argv[i], "-oAPT::Status-Fd=", 17) ||
@@ -1553,6 +1594,27 @@ static ssize_t h_read(int fd, void *buf, size_t nbyte) {
 static ssize_t h_write(int fd, const void *buf, size_t nbyte) {
     int wfd = ebChildFd(fd);
     ssize_t r = o_write ? o_write(wfd, buf, nbyte) : write(wfd, buf, nbyte);
+    // Diagnostic capture for Sileo's apt/dpkg hierarchy: their stdout/stderr go into
+    // pipes consumed by Sileo, so without a copy the actual "unable to find" reason is
+    // invisible. Keep a bounded side log in the extension tmp directory.
+    {
+        EBProc *p = tlsProc();
+        if (p && p->path && (strstr(p->path, "apt") || strstr(p->path, "dpkg"))) {
+            static int teeFd = -1;
+            static size_t teeTotal = 0;
+            if (teeTotal < 200000) {
+                if (teeFd < 0) {
+                    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"apex-apt-run.log"];
+                    teeFd = open(path.fileSystemRepresentation, O_WRONLY | O_CREAT | O_APPEND, 0644);
+                }
+                if (teeFd >= 0) {
+                    if (o_write) o_write(teeFd, buf, nbyte);
+                    else write(teeFd, buf, nbyte);
+                    teeTotal += nbyte;
+                }
+            }
+        }
+    }
     if (ebIoTrace()) EBLOG(@"io write(%d, %zu) -> %zd errno=%d", fd, nbyte, r, errno);
     return r;
 }

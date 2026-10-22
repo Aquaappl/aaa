@@ -229,9 +229,15 @@ static void KGProbeAppexExec(void) {
         NSString *simPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"apex-apt-sim.out"];
         int simFd = open(simPath.fileSystemRepresentation, O_CREAT | O_TRUNC | O_WRONLY, 0644);
         if (simFd >= 0) {
-            char *simArgv[] = { (char *)"/var/jb/usr/bin/apt-get", (char *)"-s",
-                                (char *)"install", (char *)"--no-download",
-                                (char *)"com.yves.nextup3", NULL };
+            char *simArgv[] = { (char *)"/var/jb/usr/bin/apt-get", (char *)"-s", (char *)"-q",
+                                (char *)"-f", (char *)"--allow-remove-essential",
+                                (char *)"--allow-change-held-packages",
+                                (char *)"--allow-downgrades",
+                                (char *)"-oDir::State::lists=/var/lib/apt/sileolists/",
+                                (char *)"-oAPT::Format::for-sileo=true",
+                                (char *)"-oAPT::Format::JSON=true",
+                                (char *)"install", (char *)"--reinstall",
+                                (char *)"com.yves.nextup3=1.0", NULL };
             int simStatus = KGExecBridgeRunCaptured("/var/jb/usr/bin/apt-get", simArgv, envp, simFd, simFd);
             close(simFd);
             NSData *simData = [NSData dataWithContentsOfFile:simPath];
