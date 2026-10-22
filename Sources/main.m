@@ -5571,6 +5571,23 @@ static void sbh_install_icon_tap_hook(void) {
 - (void)scene:(UIScene*)scene willConnectToSession:(UISceneSession*)session options:(UISceneConnectionOptions*)opts {
     CLOG("[show] scene willConnect role=%s class=%s", session.role.UTF8String, class_getName([scene class]));
     if (![scene isKindOfClass:UIWindowScene.class]) return;
+    // The Sileo sandbox dpkg view needs <prefix>/Library/dpkg. KGDpkgDatabase also
+    // requires it to be the symlink to var/lib/dpkg; if an older build replaced it
+    // with a directory, startup reports "Firmware setup required" every launch.
+    {
+        NSString *bindfs = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/bindfs"];
+        NSString *libDpkg = [bindfs stringByAppendingPathComponent:@"var/jb/Library/dpkg"];
+        NSString *want = @"../var/lib/dpkg";
+        NSFileManager *fm = NSFileManager.defaultManager;
+        NSString *current = [fm destinationOfSymbolicLinkAtPath:libDpkg error:nil];
+        if (![current isEqualToString:want]) {
+            [fm removeItemAtPath:libDpkg error:nil];
+            [fm createDirectoryAtPath:[libDpkg stringByDeletingLastPathComponent]
+                withIntermediateDirectories:YES attributes:nil error:nil];
+            if (symlink(want.fileSystemRepresentation, libDpkg.fileSystemRepresentation) == 0)
+                CLOG("[fs] restored Library/dpkg symlink");
+        }
+    }
     UIWindow *window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
     window.backgroundColor = UIColor.blackColor;
     __weak typeof(self) weakSelf = self;

@@ -190,24 +190,20 @@ static void KGSyncDpkgIntoSileoBundle(NSString *appPath, NSString *bindfsRoot) {
     }
     [fm createDirectoryAtPath:[appPath stringByAppendingPathComponent:@"updates"]
         withIntermediateDirectories:YES attributes:nil error:nil];
-    // Sileo's CommandPath.dpkgDir uses <prefix>/Library/dpkg. In the bootstrap that
-    // is normally a symlink; make sure the guest-facing directory itself contains
-    // the status/info view as well, so either layout resolves.
+    // Sileo's CommandPath.dpkgDir uses <prefix>/Library/dpkg, which the bootstrap
+    // exposes as a symlink to var/lib/dpkg. Keep that symlink intact: KGDpkgDatabase
+    // requires it to report a unified database, otherwise startup reports
+    // "Firmware setup required" after every launch.
     NSString *libDpkg = [bindfsRoot stringByAppendingPathComponent:@"var/jb/Library/dpkg"];
-    NSDictionary *libAttrs = [fm attributesOfItemAtPath:libDpkg error:nil];
-    if (libAttrs && [libAttrs[NSFileType] isEqual:NSFileTypeSymbolicLink]) {
+    NSString *wantLink = @"../var/lib/dpkg";
+    NSString *existingLink = [fm destinationOfSymbolicLinkAtPath:libDpkg error:nil];
+    if (![existingLink isEqualToString:wantLink]) {
         [fm removeItemAtPath:libDpkg error:nil];
-        libAttrs = nil;
+        [fm createDirectoryAtPath:[libDpkg stringByDeletingLastPathComponent]
+            withIntermediateDirectories:YES attributes:nil error:nil];
+        if (symlink(wantLink.fileSystemRepresentation, libDpkg.fileSystemRepresentation) == 0)
+            KGGuestLogf("dpkg view: restored Library/dpkg -> var/lib/dpkg");
     }
-    [fm createDirectoryAtPath:libDpkg withIntermediateDirectories:YES attributes:nil error:nil];
-    [fm removeItemAtPath:[libDpkg stringByAppendingPathComponent:@"status"] error:nil];
-    [fm copyItemAtPath:status toPath:[libDpkg stringByAppendingPathComponent:@"status"] error:nil];
-    NSString *libInfo = [libDpkg stringByAppendingPathComponent:@"info"];
-    [fm removeItemAtPath:libInfo error:nil];
-    if ([fm fileExistsAtPath:info]) [fm copyItemAtPath:info toPath:libInfo error:nil];
-    [fm createDirectoryAtPath:[libDpkg stringByAppendingPathComponent:@"updates"]
-        withIntermediateDirectories:YES attributes:nil error:nil];
-    KGGuestLogf("dpkg view: synced Library/dpkg in bindfs");
 }
 
 static void KGProbeAppexExecIsolated(void) {
