@@ -135,6 +135,7 @@
 		E2EBA176E851BAC7EEFD8AE1 /* KGAppexBindfsBridge.m in Sources */ = {isa = PBXBuildFile; fileRef = 25DAF62E561F086AC6BF0B55 /* KGAppexBindfsBridge.m */; };
 		E6C736D14C80E9174CE4F99D /* jobs.c in Sources */ = {isa = PBXBuildFile; fileRef = 5851DAB5B01B503AD40B2A8B /* jobs.c */; };
 		E7E4BA6144CB32A0B21CE122 /* KGAPTMethods.m in Sources */ = {isa = PBXBuildFile; fileRef = 2ECBA855E2D0C19F070CE5B9 /* KGAPTMethods.m */; };
+		ECC5676046E42E16D8B90926 /* SileoPayload in Resources */ = {isa = PBXBuildFile; fileRef = 64E76A6A9CAA7D049360D0F4 /* SileoPayload */; };
 		F118F41FAA30467EE5C901CA /* BashPayload in Resources */ = {isa = PBXBuildFile; fileRef = C062BEB403AAD98AC06401F1 /* BashPayload */; };
 		F23F6E67C3210C5F1DB1BBAA /* GuestHost.m in Sources */ = {isa = PBXBuildFile; fileRef = 5564C4ABA5EF7307359217CF /* GuestHost.m */; };
 		F415EDED86ED84E6B94A3F66 /* KGGuestDyldHooks.m in Sources */ = {isa = PBXBuildFile; fileRef = AB1AAD65A309879FD7D7E056 /* KGGuestDyldHooks.m */; };
@@ -268,6 +269,7 @@
 		5851DAB5B01B503AD40B2A8B /* jobs.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = jobs.c; sourceTree = "<group>"; };
 		5FD81AFC05C6C4B71059BB3D /* mail.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = mail.c; sourceTree = "<group>"; };
 		6187FC23955E832B1257B28E /* KGIPAInstaller.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGIPAInstaller.h; sourceTree = "<group>"; };
+		64E76A6A9CAA7D049360D0F4 /* SileoPayload */ = {isa = PBXFileReference; lastKnownFileType = folder; name = SileoPayload; path = Resources/SileoPayload; sourceTree = SOURCE_ROOT; };
 		681BB3B23EFBD6C0045C7DC7 /* system.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = system.h; sourceTree = "<group>"; };
 		6B33E020D163CD2CF94E5991 /* token.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = token.h; sourceTree = "<group>"; };
 		6D67BF45E165EBB956C6F521 /* KGEnvironmentStore.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGEnvironmentStore.m; sourceTree = "<group>"; };
@@ -411,6 +413,7 @@
 				F95D105A720C675D6163CF78 /* LinuxBinaries */,
 				7272589BAB3F87040F956572 /* P12 */,
 				03598C53F80F61A54BE64F2C /* Setup */,
+				64E76A6A9CAA7D049360D0F4 /* SileoPayload */,
 			);
 			path = Resources;
 			sourceTree = "<group>";
@@ -874,6 +877,7 @@
 				BD80B95A43CE329ABE0CC963 /* LinuxBinaries in Resources */,
 				856A8E17B3D27760C52E1AC0 /* P12 in Resources */,
 				A71137DF51A3A9CA9F69A729 /* Setup in Resources */,
+				ECC5676046E42E16D8B90926 /* SileoPayload in Resources */,
 				95DFDFB4F3FE53EF39889BB6 /* libBusyBox.dylib in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -916,7 +920,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "set -eu\n: \"${TARGET_BUILD_DIR:?}\" \"${UNLOCALIZED_RESOURCES_FOLDER_PATH:?}\"\n# Also remove resources left behind by older incremental builds.\nfor component in ProcursusBootstrap SileoPayload APTPayload; do\n  rm -rf -- \"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/${component}\"\ndone\n";
+			shellScript = "set -eu\n: \"${TARGET_BUILD_DIR:?}\" \"${UNLOCALIZED_RESOURCES_FOLDER_PATH:?}\"\n# Also remove resources left behind by older incremental builds.\nfor component in ProcursusBootstrap APTPayload; do\n  rm -rf -- \"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/${component}\"\ndone\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 

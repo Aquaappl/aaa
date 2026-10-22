@@ -190,7 +190,24 @@ static void KGSyncDpkgIntoSileoBundle(NSString *appPath, NSString *bindfsRoot) {
     }
     [fm createDirectoryAtPath:[appPath stringByAppendingPathComponent:@"updates"]
         withIntermediateDirectories:YES attributes:nil error:nil];
-    KGGuestLogf("dpkg view: synced status/info into %s", appPath.UTF8String);
+    // Sileo's CommandPath.dpkgDir uses <prefix>/Library/dpkg. In the bootstrap that
+    // is normally a symlink; make sure the guest-facing directory itself contains
+    // the status/info view as well, so either layout resolves.
+    NSString *libDpkg = [bindfsRoot stringByAppendingPathComponent:@"var/jb/Library/dpkg"];
+    NSDictionary *libAttrs = [fm attributesOfItemAtPath:libDpkg error:nil];
+    if (libAttrs && [libAttrs[NSFileType] isEqual:NSFileTypeSymbolicLink]) {
+        [fm removeItemAtPath:libDpkg error:nil];
+        libAttrs = nil;
+    }
+    [fm createDirectoryAtPath:libDpkg withIntermediateDirectories:YES attributes:nil error:nil];
+    [fm removeItemAtPath:[libDpkg stringByAppendingPathComponent:@"status"] error:nil];
+    [fm copyItemAtPath:status toPath:[libDpkg stringByAppendingPathComponent:@"status"] error:nil];
+    NSString *libInfo = [libDpkg stringByAppendingPathComponent:@"info"];
+    [fm removeItemAtPath:libInfo error:nil];
+    if ([fm fileExistsAtPath:info]) [fm copyItemAtPath:info toPath:libInfo error:nil];
+    [fm createDirectoryAtPath:[libDpkg stringByAppendingPathComponent:@"updates"]
+        withIntermediateDirectories:YES attributes:nil error:nil];
+    KGGuestLogf("dpkg view: synced Library/dpkg in bindfs");
 }
 
 static void KGProbeAppexExecIsolated(void) {

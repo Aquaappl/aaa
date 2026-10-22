@@ -98,7 +98,7 @@ static const char *ab_data_map(const char *path, char *buf, size_t n) {
 
 static const char *ab_map(const char *path, char *buf, size_t n, int force) {
     if (!g_ready || !path || !path[0]) return path;
-    BOOL statusPath = strstr(path, "dpkg/status") != NULL;
+    BOOL statusPath = strstr(path, "status") != NULL;
     if (statusPath) ABLog(@"c status read %@", @(path));
 
     const char *data = ab_data_map(path, buf, n);
@@ -660,7 +660,9 @@ static NSString *ab_map_string(NSString *path) {
     const char *c = path.UTF8String;
     char buf[PATH_MAX];
     const char *mapped = ab_map(c, buf, sizeof(buf), 0);
-    if (strstr(c, "dpkg/status")) ABLog(@"foundation status read %@ -> %@", path, @(mapped));
+    if (strstr(c, "dpkg/status") || strstr(c, "/status") || strstr(c, "Sileo.app")) {
+        ABLog(@"foundation path read %@ -> %@", path, @(mapped));
+    }
     return mapped == c ? path : @(mapped);
 }
 

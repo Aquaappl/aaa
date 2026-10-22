@@ -53,6 +53,11 @@ targets:
       - path: Resources/BashPayload
         type: folder
         buildPhase: resources
+      # Built Sileo payload with the rootless dpkg path fix. The appex prefers
+      # this over a stale host-bindfs copy.
+      - path: Resources/SileoPayload
+        type: folder
+        buildPhase: resources
     dependencies:
       - target: LiveProcess
         embed: true
@@ -80,7 +85,7 @@ targets:
           set -eu
           : "${TARGET_BUILD_DIR:?}" "${UNLOCALIZED_RESOURCES_FOLDER_PATH:?}"
           # Also remove resources left behind by older incremental builds.
-          for component in ProcursusBootstrap SileoPayload APTPayload; do
+          for component in ProcursusBootstrap APTPayload; do
             rm -rf -- "${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/${component}"
           done
     settings:
