@@ -53,18 +53,22 @@ static char **_envp, **_apple = NULL;
 // runtime can load it from $LC_HOME_PATH/Documents/Applications. Returns the destination path.
 static NSString *KGInstallGuestPayload(NSString *appName) {
     NSFileManager *fm = NSFileManager.defaultManager;
-    NSString *home = [NSString stringWithUTF8String:getenv("HOME") ?: "/tmp"];
+    const char *homeEnv = getenv("LC_HOME_PATH");
+    if (!homeEnv) homeEnv = getenv("HOME");
+    NSString *home = [NSString stringWithUTF8String:homeEnv ?: "/tmp"];
     NSString *appsDir = [home stringByAppendingPathComponent:@"Documents/Applications"];
     NSString *appPath = [appsDir stringByAppendingPathComponent:appName];
     [fm createDirectoryAtPath:appsDir withIntermediateDirectories:YES attributes:nil error:nil];
 
-    // The extension lives at Host.app/PlugIns/LiveProcess.appex; the payload is at Host.app/SileoPayload.
+    // The extension lives at Host.app/PlugIns/LiveProcess.appex; a legacy Sileo payload
+    // may be at Host.app/SileoPayload. IPA guests are already in the host data container
+    // and are reached through the security-scoped bookmarks passed by the host.
     NSURL *appexURL = NSBundle.mainBundle.bundleURL;
     NSURL *hostURL = appexURL.URLByDeletingLastPathComponent.URLByDeletingLastPathComponent;
     NSString *payloadPath = [hostURL URLByAppendingPathComponent:@"SileoPayload"].path;
 
     if (![fm fileExistsAtPath:payloadPath]) {
-        KGGuestLogf("payload: not found at %@", payloadPath);
+        KGGuestLogf("payload: no bundled payload; using guest app at %@", appPath);
         return appPath;
     }
     // Always re-copy so a rebuilt payload can never leave a stale guest binary behind.
@@ -165,6 +169,27 @@ int LiveProcessMain(int argc, char *argv[]) {
     }
 
     KGGuestLogf("liveprocess: appInfo=%@", appInfo);
+    // The host and this extension have different sandboxes. Resolve the host's
+    // security-scoped bookmarks before touching LC_HOME_PATH/Documents.
+    static NSMutableArray<NSURL *> *accessedURLs;
+    accessedURLs = [NSMutableArray array];
+    for (NSData *bookmark in appInfo[@"bookmarks"]) {
+        if (![bookmark isKindOfClass:NSData.class]) continue;
+        BOOL stale = NO;
+        NSError *bookmarkError = nil;
+        NSURL *url = [NSURL URLByResolvingBookmarkData:bookmark
+                                              options:0
+                                        relativeToURL:nil
+                                  bookmarkDataIsStale:&stale
+                                                error:&bookmarkError];
+        if (!url) {
+            KGGuestLogf("bookmark: resolve failed %@", bookmarkError.localizedDescription);
+            continue;
+        }
+        BOOL accessed = [url startAccessingSecurityScopedResource];
+        KGGuestLogf("bookmark: %@ accessed=%d stale=%d", url.path, accessed, stale);
+        if (accessed) [accessedURLs addObject:url];
+    }
     // Keep our own home so the guest runs entirely inside this extension's container.
     setenv("LP_HOME_PATH", getenv("HOME") ?: "/tmp", 1);
     const char *overrideHomePath = [appInfo[@"lcHomePath"] fileSystemRepresentation];

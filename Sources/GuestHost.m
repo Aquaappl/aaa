@@ -201,13 +201,30 @@ extern void dump_threads_pc(void);
     self.selectedContainer = parts.count > 1 ? parts[1] : @"SileoData";
     KGHostLogf(@"apex target app=%@ container=%@", self.selectedApp, self.selectedContainer);
 
+    NSMutableArray *bookmarks = [NSMutableArray array];
+    NSString *home = NSHomeDirectory();
+    NSArray *bookmarkURLs = @[
+        [NSURL fileURLWithPath:[home stringByAppendingPathComponent:@"Documents"]],
+        [NSURL fileURLWithPath:[home stringByAppendingPathComponent:
+            [NSString stringWithFormat:@"Documents/Applications/%@", self.selectedApp]]],
+        [NSURL fileURLWithPath:[home stringByAppendingPathComponent:
+            [NSString stringWithFormat:@"Documents/Data/Application/%@", self.selectedContainer]]],
+        [NSURL fileURLWithPath:[home stringByAppendingPathComponent:@"Documents/Tweaks"]],
+    ];
+    for (NSURL *url in bookmarkURLs) {
+        NSData *data = [url bookmarkDataWithOptions:(1 << 11) // NSURLBookmarkCreationWithSecurityScope
+                      includingResourceValuesForKeys:nil relativeToURL:nil error:nil];
+        if (data) [bookmarks addObject:data];
+    }
+    KGHostLogf(@"apex bookmarks=%lu home=%@", (unsigned long)bookmarks.count, home);
+
     NSExtensionItem *item = [NSExtensionItem new];
     item.userInfo = @{
         @"selected": self.selectedApp,
         @"selectedContainer": self.selectedContainer,
         @"hostUrlScheme": @"sbhost",
-        @"lcHomePath": NSHomeDirectory(),
-        @"bookmarks": @[],
+        @"lcHomePath": home,
+        @"bookmarks": bookmarks,
     };
 
     __weak typeof(self) weakSelf = self;
