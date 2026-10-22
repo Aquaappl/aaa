@@ -268,14 +268,23 @@ int LiveProcessMain(int argc, char *argv[]) {
     }
 
     int guestResult = LiveContainerMain(argc, argv);
-    KGGuestLogf("liveprocess: LiveContainerMain returned %d (guest did not keep running)", guestResult);
-    // Do not keep an empty scene alive. Tell the host this appex failed so it can
-    // fall back to the in-process driver for this app.
-    NSExtensionContext *context = LiveProcessHandler.extensionContext;
-    NSError *error = [NSError errorWithDomain:@"KAGURA.LiveProcess" code:2
-        userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:
-            @"Guest main returned without a persistent UI (%d)", guestResult]}];
-    [context cancelRequestWithError:error];
+    KGGuestLogf("liveprocess: LiveContainerMain returned %d", guestResult);
+    // Some guests return from main after constructing their window but before
+    // handing the run loop to UIKit. Keep the appex alive and promote the guest's
+    // window so the host's remote scene has real content (no fallback).
+    id app = [NSClassFromString(@"UIApplication") performSelector:@selector(sharedApplication)];
+    NSArray *windows = [app performSelector:@selector(windows)];
+    KGGuestLogf("liveprocess: post-main windows=%lu", (unsigned long)windows.count);
+    for (UIWindow *window in windows) {
+        KGGuestLogf("liveprocess: window=%s root=%s hidden=%d",
+                    NSStringFromClass(window.class).UTF8String,
+                    window.rootViewController ? NSStringFromClass(window.rootViewController.class).UTF8String : "nil",
+                    window.hidden);
+        if (!window.hidden && window.rootViewController) {
+            [window makeKeyAndVisible];
+            break;
+        }
+    }
     CFRunLoopRun();
     return guestResult;
 }
