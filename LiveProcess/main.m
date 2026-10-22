@@ -160,6 +160,35 @@ static void KGInstallWindowProbe(void) {
 
 static NSString *gAppexGuestPath;
 
+// Sileo is built for the sandbox, so CommandPath.dpkgDir is Bundle.main.bundleURL.
+// Its installed-package reader therefore looks for <Sileo.app>/status and
+// <Sileo.app>/info/*.list. Materialize those views from the host's dpkg database.
+static void KGSyncDpkgIntoSileoBundle(NSString *appPath, NSString *bindfsRoot) {
+    KGGuestLogf("dpkg view: app=%s bindfs=%s", appPath.UTF8String ?: "(nil)",
+                bindfsRoot.UTF8String ?: "(nil)");
+    if (appPath.length == 0 || bindfsRoot.length == 0) return;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *dpkg = [bindfsRoot stringByAppendingPathComponent:@"var/jb/var/lib/dpkg"];
+    NSString *status = [dpkg stringByAppendingPathComponent:@"status"];
+    KGGuestLogf("dpkg view: status=%s exists=%d", status.UTF8String,
+                [fm fileExistsAtPath:status]);
+    if (![fm fileExistsAtPath:status]) return;
+    [fm removeItemAtPath:[appPath stringByAppendingPathComponent:@"status"] error:nil];
+    [fm copyItemAtPath:status toPath:[appPath stringByAppendingPathComponent:@"status"] error:nil];
+    NSString *statusOld = [dpkg stringByAppendingPathComponent:@"status-old"];
+    if ([fm fileExistsAtPath:statusOld])
+        [fm copyItemAtPath:statusOld toPath:[appPath stringByAppendingPathComponent:@"status-old"] error:nil];
+    NSString *info = [dpkg stringByAppendingPathComponent:@"info"];
+    NSString *infoDest = [appPath stringByAppendingPathComponent:@"info"];
+    if ([fm fileExistsAtPath:info]) {
+        [fm removeItemAtPath:infoDest error:nil];
+        [fm copyItemAtPath:info toPath:infoDest error:nil];
+    }
+    [fm createDirectoryAtPath:[appPath stringByAppendingPathComponent:@"updates"]
+        withIntermediateDirectories:YES attributes:nil error:nil];
+    KGGuestLogf("dpkg view: synced status/info into %s", appPath.UTF8String);
+}
+
 static void KGProbeAppexExecIsolated(void) {
     NSString *outPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"apex-exec-isolated.out"];
     posix_spawn_file_actions_t fa;
@@ -487,6 +516,7 @@ int LiveProcessMain(int argc, char *argv[]) {
                 resolvedBindfsRoot.UTF8String ?: "(nil)",
                 [appInfo[@"bindfsRoot"] UTF8String] ?: "(nil)",
                 bindfsRoot.UTF8String ?: "(nil)");
+    KGSyncDpkgIntoSileoBundle(gAppexGuestPath, bindfsRoot);
     KGAppexBindfsStart(bindfsRoot,
                        @(getenv("HOME") ?: "/tmp"),
                        appInfo[@"selectedContainer"] ?: @"SileoData");
