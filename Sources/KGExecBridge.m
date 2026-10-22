@@ -754,7 +754,8 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
             }
             if (hit && !strstr(a, "Dir::Bin::")) {
                 char mapped[2048];
-                const char *physical = KGBindfsMapPath(hit, mapped, sizeof(mapped), 1);
+                int mapForce = strstr(a, "Dir::State::lists") ? 0 : 1;
+                const char *physical = KGBindfsMapPath(hit, mapped, sizeof(mapped), mapForce);
                 size_t prefix = (size_t)(hit - a);
                 if (prefix > sizeof(aptStore[ap]) - 2) prefix = sizeof(aptStore[ap]) - 2;
                 memcpy(aptStore[ap], a, prefix);

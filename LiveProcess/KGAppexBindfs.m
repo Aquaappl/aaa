@@ -104,6 +104,21 @@ static const char *ab_map(const char *path, char *buf, size_t n, int force) {
     const char *data = ab_data_map(path, buf, n);
     if (data && (force || ab_exists(data))) return data;
 
+    // Sileo rewrites sileolists aggressively and can leave it empty while it
+    // rebuilds the package tab. Reads of that directory always come from the
+    // complete apt lists; writes keep their own directory.
+    if (!force) {
+        const char *rest = NULL;
+        if (ab_prefix(path, "/var/jb/var/lib/apt/sileolists"))
+            rest = path + strlen("/var/jb/var/lib/apt/sileolists");
+        else if (ab_prefix(path, "/var/lib/apt/sileolists"))
+            rest = path + strlen("/var/lib/apt/sileolists");
+        if (rest) {
+            snprintf(buf, n, "%s/var/jb/var/lib/apt/lists%s", g_root, rest);
+            if (ab_exists(buf)) return buf;
+        }
+    }
+
     if (ab_prefix(path, "/var/jb")) {
         snprintf(buf, n, "%s%s", g_root, path);   // <root>/var/jb/...
         if (force || ab_exists(buf)) {
@@ -143,25 +158,29 @@ static const char *ab_map(const char *path, char *buf, size_t n, int force) {
     return path;
 }
 
-static void ab_restore_sileo_db(void) {
-    if (!g_data_root[0]) return;
+static void ab_reset_sileo_data_once(void) {
+    if (!g_data_root[0] || !g_home[0]) return;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *marker = [@(g_home) stringByAppendingPathComponent:@".kagura-sileo-data-reset-v1"];
+    if ([fm fileExistsAtPath:marker]) return;
+    [fm removeItemAtPath:@(g_data_root) error:nil];
+    [fm createDirectoryAtPath:[@(g_data_root) stringByAppendingPathComponent:@"Library/Preferences"]
+        withIntermediateDirectories:YES attributes:nil error:nil];
+    [fm createDirectoryAtPath:[@(g_data_root) stringByAppendingPathComponent:@"Documents"]
+        withIntermediateDirectories:YES attributes:nil error:nil];
+    [@"" writeToFile:marker atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    ABLog(@"reset Sileo data container once (fresh index)");
+}
+
+static void ab_rebuild_sileo_db_once(void) {    if (!g_data_root[0]) return;
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *data = @(g_data_root);
+    NSString *marker = [data stringByAppendingPathComponent:@".kagura-sileo-rebuild-v3"];
+    if ([fm fileExistsAtPath:marker]) return;
     NSString *main = [data stringByAppendingPathComponent:@"Library/Sileo/Database/sileo.sqlite3"];
-    NSString *cache = [data stringByAppendingPathComponent:@"Library/Caches/Sileo/Database/sileo.sqlite3"];
-    NSDictionary *mainAttrs = [fm attributesOfItemAtPath:main error:nil];
-    NSDictionary *cacheAttrs = [fm attributesOfItemAtPath:cache error:nil];
-    if ((!mainAttrs || [mainAttrs[NSFileSize] unsignedLongLongValue] == 0) &&
-        cacheAttrs && [cacheAttrs[NSFileSize] unsignedLongLongValue] > 0) {
-        [fm removeItemAtPath:main error:nil];
-        [fm createDirectoryAtPath:[main stringByDeletingLastPathComponent]
-            withIntermediateDirectories:YES attributes:nil error:nil];
-        NSError *error = nil;
-        if ([fm copyItemAtPath:cache toPath:main error:&error])
-            ABLog(@"restored Sileo package DB from cache");
-        else
-            ABLog(@"could not restore Sileo DB: %@", error.localizedDescription ?: @"-");
-    }
+    [fm removeItemAtPath:main error:nil];
+    [@"" writeToFile:marker atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    ABLog(@"removed Sileo main DB once for schema rebuild");
 }
 
 static void ab_prepare_apt_views(void) {    if (!g_root[0]) return;
@@ -185,26 +204,35 @@ static void ab_prepare_apt_views(void) {    if (!g_root[0]) return;
             ABLog(@"apt: linked %@ -> %@", doubleJb, jb);
     }
 
-    // Sileo's install path uses Dir::State::lists=/var/lib/apt/sileolists. If that
-    // is a separate directory, an apt update can replace the full indexes with a
-    // 4 KB stub and the repository list loses its Release names. Make sileolists
-    // an alias of the real apt lists instead.
+    // Sileo writes its own repository indexes into Dir::State::lists=/var/lib/apt/
+    // sileolists. That must be a REAL directory it can rewrite; a symlink to the
+    // apt lists prevents a successful source refresh (red repository badge and an
+    // empty package tab). Seed it from the full apt lists so the first render has
+    // Release/Packages metadata, then let Sileo replace the files.
     NSString *lists = [jb stringByAppendingPathComponent:@"var/lib/apt/lists"];
     NSString *sileo = [jb stringByAppendingPathComponent:@"var/lib/apt/sileolists"];
     [fm createDirectoryAtPath:lists withIntermediateDirectories:YES attributes:nil error:nil];
     NSString *oldLink = [fm destinationOfSymbolicLinkAtPath:sileo error:nil];
-    if ((oldLink && ![oldLink isEqualToString:lists]) ||
-        (!oldLink && [fm fileExistsAtPath:sileo])) {
+    if (oldLink) {
         [fm removeItemAtPath:sileo error:nil];
         oldLink = nil;
     }
-    if (!oldLink) {
-        if (symlink(lists.fileSystemRepresentation, sileo.fileSystemRepresentation) == 0)
-            ABLog(@"apt: linked %@ -> %@", sileo, lists);
+    [fm createDirectoryAtPath:sileo withIntermediateDirectories:YES attributes:nil error:nil];
+    for (NSString *name in [fm contentsOfDirectoryAtPath:lists error:nil]) {
+        if ([name isEqualToString:@"partial"]) continue;
+        NSString *src = [lists stringByAppendingPathComponent:name];
+        NSString *dst = [sileo stringByAppendingPathComponent:name];
+        NSDictionary *srcAttrs = [fm attributesOfItemAtPath:src error:nil];
+        NSDictionary *dstAttrs = [fm attributesOfItemAtPath:dst error:nil];
+        if (!srcAttrs || ![srcAttrs[NSFileType] isEqual:NSFileTypeRegular]) continue;
+        if (dstAttrs && [dstAttrs[NSFileType] isEqual:NSFileTypeRegular] &&
+            [dstAttrs[NSFileSize] isEqual:srcAttrs[NSFileSize]]) continue;
+        [fm removeItemAtPath:dst error:nil];
+        [fm copyItemAtPath:src toPath:dst error:nil];
     }
     NSError *viewError = nil;
     NSArray *view = [fm contentsOfDirectoryAtPath:sileo error:&viewError];
-    ABLog(@"apt: sileolists view=%lu err=%@", (unsigned long)view.count,
+    ABLog(@"apt: sileolists dir view=%lu err=%@", (unsigned long)view.count,
           viewError.localizedDescription ?: @"-");
 
     // KAGURA used to add kagura-havoc.sources even when Sileo already has
@@ -623,6 +651,7 @@ static IMP o_data_url, o_data_url_opt;
 static IMP o_data_init_file, o_data_init_file_opt, o_data_init_url, o_data_init_url_opt;
 static IMP o_str_init_file_enc, o_str_init_file_used, o_str_init_url_enc, o_str_init_url_used;
 static IMP o_str_class_file_enc, o_str_class_file_used, o_str_class_url_enc, o_str_class_url_used;
+static IMP o_fh_read_path, o_fh_write_path, o_fh_update_path, o_fh_read_url, o_fh_write_url, o_fh_update_url;
 static IMP o_data_w1, o_data_w2, o_data_w3, o_data_w4;
 static IMP o_str_w1, o_str_w2, o_dict_w, o_arr_w;
 
@@ -806,6 +835,27 @@ static id h_str_class_url_used(id self, SEL _cmd, NSURL *url, NSUInteger *encodi
     return ((id (*)(id, SEL, NSURL *, NSUInteger *, NSError **))o_str_class_url_used)
         (self, _cmd, ab_map_url_read(url), encoding, error);
 }
+static id h_fh_read_path(id self, SEL _cmd, NSString *path) {
+    return ((id (*)(id, SEL, NSString *))o_fh_read_path)(self, _cmd, ab_map_string(path));
+}
+static id h_fh_write_path(id self, SEL _cmd, NSString *path) {
+    return ((id (*)(id, SEL, NSString *))o_fh_write_path)(self, _cmd, ab_map_string_write(path));
+}
+static id h_fh_update_path(id self, SEL _cmd, NSString *path) {
+    return ((id (*)(id, SEL, NSString *))o_fh_update_path)(self, _cmd, ab_map_string_write(path));
+}
+static id h_fh_read_url(id self, SEL _cmd, NSURL *url, NSError **error) {
+    return ((id (*)(id, SEL, NSURL *, NSError **))o_fh_read_url)
+        (self, _cmd, ab_map_url_read(url), error);
+}
+static id h_fh_write_url(id self, SEL _cmd, NSURL *url, NSError **error) {
+    return ((id (*)(id, SEL, NSURL *, NSError **))o_fh_write_url)
+        (self, _cmd, ab_map_url_write(url), error);
+}
+static id h_fh_update_url(id self, SEL _cmd, NSURL *url, NSError **error) {
+    return ((id (*)(id, SEL, NSURL *, NSError **))o_fh_update_url)
+        (self, _cmd, ab_map_url_write(url), error);
+}
 static BOOL h_data_w1(id self, SEL _cmd, NSString *path, BOOL atomically) {
     return ((BOOL (*)(id, SEL, NSString *, BOOL))o_data_w1)(self, _cmd, ab_map_string_write(path), atomically);
 }
@@ -886,6 +936,12 @@ static void ab_install_objc_hooks(void) {
     ab_swizzle_class(NSString.class, "stringWithContentsOfFile:usedEncoding:error:", (IMP)h_str_class_file_used, &o_str_class_file_used);
     ab_swizzle_class(NSString.class, "stringWithContentsOfURL:encoding:error:", (IMP)h_str_class_url_enc, &o_str_class_url_enc);
     ab_swizzle_class(NSString.class, "stringWithContentsOfURL:usedEncoding:error:", (IMP)h_str_class_url_used, &o_str_class_url_used);
+    ab_swizzle_class(NSFileHandle.class, "fileHandleForReadingAtPath:", (IMP)h_fh_read_path, &o_fh_read_path);
+    ab_swizzle_class(NSFileHandle.class, "fileHandleForWritingAtPath:", (IMP)h_fh_write_path, &o_fh_write_path);
+    ab_swizzle_class(NSFileHandle.class, "fileHandleForUpdatingAtPath:", (IMP)h_fh_update_path, &o_fh_update_path);
+    ab_swizzle_class(NSFileHandle.class, "fileHandleForReadingFromURL:error:", (IMP)h_fh_read_url, &o_fh_read_url);
+    ab_swizzle_class(NSFileHandle.class, "fileHandleForWritingToURL:error:", (IMP)h_fh_write_url, &o_fh_write_url);
+    ab_swizzle_class(NSFileHandle.class, "fileHandleForUpdatingURL:error:", (IMP)h_fh_update_url, &o_fh_update_url);
 
     ab_swizzle_any(NSData.class, "writeToFile:atomically:", (IMP)h_data_w1, &o_data_w1);
     ab_swizzle_any(NSData.class, "writeToFile:options:error:", (IMP)h_data_w2, &o_data_w2);
@@ -919,7 +975,6 @@ void KGAppexBindfsStart(NSString *root, NSString *home, NSString *dataUUID) {
 
     ab_install_libc_hooks();
     ab_install_objc_hooks();
-    ab_restore_sileo_db();
     ab_prepare_apt_views();
 
     ABLog(@"ready root=%@ home=%@ data=%@", @(g_root), @(g_home), @(g_data_root));
