@@ -9,6 +9,7 @@
 //
 #import "GuestHost.h"
 #import "KGRuntime.h"
+#import <dlfcn.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <os/log.h>
@@ -141,6 +142,7 @@ static void KGHostLogf(NSString *format, ...) {
 @property (nonatomic, assign) BOOL launching;
 @property (nonatomic, copy) NSString *selectedApp;
 @property (nonatomic, copy) NSString *selectedContainer;
+@property (nonatomic, strong) UIWindowScene *pendingScene;
 @end
 
 // Set once the hosted scene is on screen; the watchdog below only dumps threads when it is not.
@@ -194,6 +196,8 @@ extern void dump_threads_pc(void);
         if (errorMessage) *errorMessage = @"No window scene to host the guest in";
         return NO;
     }
+    self.pendingScene = windowScene;
+    g_guestScenePresented = NO;
     self.launching = YES;
 
     NSError *error = nil;
@@ -231,13 +235,15 @@ extern void dump_threads_pc(void);
     KGHostLogf(@"apex bookmarks=%lu home=%@", (unsigned long)bookmarks.count, home);
 
     NSExtensionItem *item = [NSExtensionItem new];
-    item.userInfo = @{
-        @"selected": self.selectedApp,
-        @"selectedContainer": self.selectedContainer,
-        @"hostUrlScheme": @"sbhost",
-        @"lcHomePath": home,
-        @"bookmarks": bookmarks,
-    };
+    NSMutableDictionary *userInfo = [NSMutableDictionary dictionary];
+    if (self.selectedApp) userInfo[@"selected"] = self.selectedApp;
+    if (self.selectedContainer) userInfo[@"selectedContainer"] = self.selectedContainer;
+    userInfo[@"hostUrlScheme"] = @"sbhost";
+    if (home) userInfo[@"lcHomePath"] = home;
+    userInfo[@"bookmarks"] = bookmarks ?: @[];
+    item.userInfo = userInfo;
+    KGHostLogf(@"apex userInfo keys=%@ selected=%@ container=%@ home=%@",
+               userInfo.allKeys, self.selectedApp, self.selectedContainer, home);
 
     __weak typeof(self) weakSelf = self;
     [extension setRequestCancellationBlock:^(NSUUID *uuid, NSError *error) {
@@ -271,6 +277,19 @@ extern void dump_threads_pc(void);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             [self setUpAppPresenter];
+        });
+        // If the extension dies or never presents (large IPA, unsupported payload),
+        // fall back to the in-process driver instead of leaving the host on a blank
+        // screen or letting the watchdog kill KAGURA.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (g_guestScenePresented) return;
+            KGHostLogf(@"apex scene timeout -> in-process fallback");
+            UIWindowScene *scene = self.pendingScene;
+            [self terminateGuest];
+            void (*fallback)(UIWindowScene *, UIWindow *, UIView *) =
+                (void (*)(UIWindowScene *, UIWindow *, UIView *))dlsym(RTLD_DEFAULT, "KGGuestInProcLaunchOrResume");
+            if (fallback && scene) fallback(scene, nil, nil);
         });
     }];
     return YES;
