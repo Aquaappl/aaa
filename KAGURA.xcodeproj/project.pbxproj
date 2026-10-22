@@ -12,6 +12,7 @@
 		034E29D308238429601441EB /* LCGuestUI.m in Sources */ = {isa = PBXBuildFile; fileRef = 4B846976DFDF08DB394BB2CD /* LCGuestUI.m */; };
 		05AEFACD2A79F36C659AA7E4 /* options.c in Sources */ = {isa = PBXBuildFile; fileRef = 7A7467228D179F84B05BDC18 /* options.c */; };
 		0871E98983D5CB7C101D38CB /* KGStatusBar.m in Sources */ = {isa = PBXBuildFile; fileRef = 43AB3F016C94C88F5EC082DE /* KGStatusBar.m */; };
+		08FC016F2CFB47F58B562CD9 /* KGAppexBindfs.m in Sources */ = {isa = PBXBuildFile; fileRef = 9B4FA83833F36A71620350BA /* KGAppexBindfs.m */; };
 		0C6AA88DEDB0FA2A97C41B99 /* KGFirmwareArchive.m in Sources */ = {isa = PBXBuildFile; fileRef = 92E9244EED0A48B157FCAE53 /* KGFirmwareArchive.m */; };
 		0E355BC1ADC924FCE3E50561 /* expand.c in Sources */ = {isa = PBXBuildFile; fileRef = 2A613F2B4A75F5687DF9800C /* expand.c */; };
 		0EBD596A8FA82904E6E74C2D /* show.c in Sources */ = {isa = PBXBuildFile; fileRef = 811BF879B91C7E75045189BF /* show.c */; };
@@ -82,6 +83,7 @@
 		99756F649B85A0FB133263EE /* minish.c in Sources */ = {isa = PBXBuildFile; fileRef = F84DB42869718E037693FF35 /* minish.c */; };
 		9ACABD339FC261185851113F /* KGSwiftFileIO.swift in Sources */ = {isa = PBXBuildFile; fileRef = 52E8E1FDE5D6E0275021DE6D /* KGSwiftFileIO.swift */; };
 		9AF93F3638B0E726C0789549 /* memalloc.h in Headers */ = {isa = PBXBuildFile; fileRef = CBC34E1D2490BF38CF780B6C /* memalloc.h */; settings = {ATTRIBUTES = (Public, ); }; };
+		9C96A28102423DE2BE21F646 /* KGAppexBindfs.m in Sources */ = {isa = PBXBuildFile; fileRef = 9B4FA83833F36A71620350BA /* KGAppexBindfs.m */; };
 		9D9B6B62A3ABC14468D123C5 /* redir.h in Headers */ = {isa = PBXBuildFile; fileRef = 1F00D778CD4360225BE7F06C /* redir.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		A00A77D2A0CE1B1E73DC1390 /* ProbeTool.c in Sources */ = {isa = PBXBuildFile; fileRef = F5B41F9BCEA8B0C5F090BC89 /* ProbeTool.c */; };
 		A129E60456EDC68348E3CC56 /* test-interactive.py in Resources */ = {isa = PBXBuildFile; fileRef = C9A9B86AA82A55CB7344D737 /* test-interactive.py */; };
@@ -270,6 +272,7 @@
 		96928FA3F43DC0BBDEB42EB0 /* litehook.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = litehook.h; sourceTree = "<group>"; };
 		982C0345780479631B3DDD8F /* error.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = error.h; sourceTree = "<group>"; };
 		9A436D2A5A9BF14C1D66FEE3 /* KGAPTMethods.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGAPTMethods.h; sourceTree = "<group>"; };
+		9B4FA83833F36A71620350BA /* KGAppexBindfs.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGAppexBindfs.m; sourceTree = "<group>"; };
 		9B8149A500D10824ACC0B4DF /* alias.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = alias.c; sourceTree = "<group>"; };
 		9CA9881776E516AC81072663 /* dyld_bypass_validation.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = dyld_bypass_validation.h; sourceTree = "<group>"; };
 		9E96F74EDDF1B11EE44139F3 /* fixup-chains.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "fixup-chains.h"; sourceTree = "<group>"; };
@@ -310,6 +313,7 @@
 		DFACBA034E911B5FA3FCCDFA /* miscbltin.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = miscbltin.c; sourceTree = "<group>"; };
 		E3340D15CD73E37014F05BA6 /* dyld_cache_format.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = dyld_cache_format.h; sourceTree = "<group>"; };
 		E62E8A3ECD23FA27B710B48D /* var.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = var.h; sourceTree = "<group>"; };
+		E73C20CBB9254769203427BF /* KGAppexBindfs.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGAppexBindfs.h; sourceTree = "<group>"; };
 		E79793B6BFF0CAFED4DF6335 /* builtins.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = builtins.c; sourceTree = "<group>"; };
 		EC613180C65705DE17A50841 /* KGGpgvVerify.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = KGGpgvVerify.c; sourceTree = "<group>"; };
 		EE8D9A70F6553CEC3818D4DE /* KGLinuxRuntime.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGLinuxRuntime.m; sourceTree = "<group>"; };
@@ -561,6 +565,8 @@
 				578C1AC0A4B1A2D252B07160 /* GuestHost.h */,
 				5564C4ABA5EF7307359217CF /* GuestHost.m */,
 				74675347A1D295533294008C /* KAGURA-Bridging-Header.h */,
+				E73C20CBB9254769203427BF /* KGAppexBindfs.h */,
+				9B4FA83833F36A71620350BA /* KGAppexBindfs.m */,
 				9A436D2A5A9BF14C1D66FEE3 /* KGAPTMethods.h */,
 				2ECBA855E2D0C19F070CE5B9 /* KGAPTMethods.m */,
 				7FB7320CE38CDE5E8EDF82B9 /* KGAPTPayload.h */,
@@ -863,6 +869,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				9C96A28102423DE2BE21F646 /* KGAppexBindfs.m in Sources */,
 				BE9CD09ECE225CA5D11AC1C9 /* KGAsyncDisplayKitFallback.m in Sources */,
 				AEBCE681C16393D212F77AAD /* KGGuestDyldHooks.m in Sources */,
 				416A5FCC7D5F3AB317AED4DD /* LCBootstrap.m in Sources */,
@@ -934,6 +941,7 @@
 				F23F6E67C3210C5F1DB1BBAA /* GuestHost.m in Sources */,
 				E7E4BA6144CB32A0B21CE122 /* KGAPTMethods.m in Sources */,
 				F514E4009802214AACA4DCB2 /* KGAPTPayload.m in Sources */,
+				08FC016F2CFB47F58B562CD9 /* KGAppexBindfs.m in Sources */,
 				1882037BD01E48487A0E48D6 /* KGAsyncDisplayKitFallback.m in Sources */,
 				72267372E0AE46B1FB483BF8 /* KGBootloader.m in Sources */,
 				82D326BF50F1AFF81D8E8E05 /* KGCSigner.m in Sources */,

@@ -231,6 +231,7 @@ extern void dump_threads_pc(void);
             [NSString stringWithFormat:@"Documents/bindfs/var/jb/Applications/%@", self.selectedApp]]],
         [NSURL fileURLWithPath:[home stringByAppendingPathComponent:
             [NSString stringWithFormat:@"Documents/Data/Application/%@", self.selectedContainer]]],
+        [NSURL fileURLWithPath:[home stringByAppendingPathComponent:@"Documents/bindfs"]],
         [NSURL fileURLWithPath:[home stringByAppendingPathComponent:@"Documents/Tweaks"]],
     ];
     for (NSURL *url in bookmarkURLs) {
@@ -246,6 +247,7 @@ extern void dump_threads_pc(void);
     if (self.selectedContainer) userInfo[@"selectedContainer"] = self.selectedContainer;
     userInfo[@"hostUrlScheme"] = @"sbhost";
     if (home) userInfo[@"lcHomePath"] = home;
+    if (home) userInfo[@"bindfsRoot"] = [home stringByAppendingPathComponent:@"Documents/bindfs"];
     userInfo[@"bookmarks"] = bookmarks ?: @[];
     item.userInfo = userInfo;
     KGHostLogf(@"apex userInfo keys=%@ selected=%@ container=%@ home=%@",
@@ -473,49 +475,15 @@ extern void dump_threads_pc(void);
     ]];
     [sceneViewController didMoveToParentViewController:self.hostContainer];
     [self.hostContainer.view layoutIfNeeded];
-    // The guest's UIScreen still reports the host window-scene size (402x874 on
-    // this device) while the physical screen is 390x844. Scale the remote content
-    // down to the screen so it is not clipped left/right.
-    CGSize sceneSize = self.guestWindow.windowScene.coordinateSpace.bounds.size;
-    CGSize screenSize = UIScreen.mainScreen.bounds.size;
-    CGSize guestSize = sceneSize;
-    for (UIWindow *hostWindow in UIApplication.sharedApplication.windows) {
-        if (hostWindow != self.guestWindow && hostWindow.bounds.size.width > guestSize.width)
-            guestSize = hostWindow.bounds.size;
-    }
-    if (guestSize.width > screenSize.width + 1 || guestSize.height > screenSize.height + 1) {
-        contentView.transform = CGAffineTransformMakeScale(screenSize.width / guestSize.width,
-                                                           screenSize.height / guestSize.height);
-        contentView.center = CGPointMake(screenSize.width / 2.0, screenSize.height / 2.0);
-    } else {
-        // The guest extension's UIScreen is the host window scene (402x874 on
-        // iPhone 16e) even though the physical screen is 390x844. Fit that
-        // slightly larger guest canvas into the screen instead of clipping it.
-        CGFloat guestW = screenSize.width + 12.0;
-        CGFloat guestH = screenSize.height + 30.0;
-        contentView.transform = CGAffineTransformMakeScale(screenSize.width / guestW,
-                                                           screenSize.height / guestH);
-        contentView.center = CGPointMake(screenSize.width / 2.0, screenSize.height / 2.0);
-    }
-    KGGuestLogf("apex layout content=%s bounds=%s host=%s guest=%s screen=%s",
+    KGGuestLogf("apex layout content=%s bounds=%s host=%s screen=%s",
                 NSStringFromCGRect(contentView.frame).UTF8String,
                 NSStringFromCGRect(contentView.bounds).UTF8String,
                 NSStringFromCGRect(self.hostContainer.view.bounds).UTF8String,
-                NSStringFromCGSize(guestSize).UTF8String,
-                NSStringFromCGSize(screenSize).UTF8String);
+                NSStringFromCGRect(UIScreen.mainScreen.bounds).UTF8String);
 
     [self installHomeOverlay];
     [self showGuestWindow];
     g_guestScenePresented = YES;
-    // Re-apply the fit after the hosting controller lays out its scene; it resets
-    // the remote view's transform during presentation.
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        CGSize screen = UIScreen.mainScreen.bounds.size;
-        contentView.transform = CGAffineTransformMakeScale(screen.width / (screen.width + 12.0),
-                                                           screen.height / (screen.height + 30.0));
-        contentView.center = CGPointMake(screen.width / 2.0, screen.height / 2.0);
-    });
     KGHostLogf(@"guest scene hosted fullscreen");
 }
 

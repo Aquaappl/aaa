@@ -105,6 +105,7 @@ targets:
           - "dyld_bypass_validation.m"
           - "LCGuestUI.m"
       - path: Sources/KGAsyncDisplayKitFallback.m
+      - path: Sources/KGAppexBindfs.m
       - path: Sources/litehook/src
     settings:
       base:

@@ -23,6 +23,7 @@
 #import "../Sources/LC/utils.h"
 #import "../Sources/LC/Tweaks.h"
 #import "../Sources/LC/FoundationPrivate.h"
+#import "../Sources/KGAppexBindfs.h"
 
 @interface LiveProcessHandler : NSObject<NSExtensionRequestHandling>
 @end
@@ -154,6 +155,26 @@ static void KGInstallWindowProbe(void) {
 
 static NSString *gAppexGuestPath;
 
+static void KGLogGuestGeometry(const char *tag) {
+    id app = [NSClassFromString(@"UIApplication") performSelector:@selector(sharedApplication)];
+    NSArray *windows = [app performSelector:@selector(windows)];
+    KGGuestLogf("geometry[%s]: screen=%s windows=%lu", tag,
+                NSStringFromCGRect(UIScreen.mainScreen.bounds).UTF8String,
+                (unsigned long)windows.count);
+    for (UIWindow *window in windows) {
+        KGGuestLogf("geometry[%s]: win=%s frame=%s bounds=%s safe=%s scene=%s",
+                    tag, NSStringFromClass(window.class).UTF8String,
+                    NSStringFromCGRect(window.frame).UTF8String,
+                    NSStringFromCGRect(window.bounds).UTF8String,
+                    NSStringFromUIEdgeInsets(window.safeAreaInsets).UTF8String,
+                    window.windowScene ? NSStringFromClass(window.windowScene.class).UTF8String : "nil");
+        if (window.windowScene)
+            KGGuestLogf("geometry[%s]: scene coord=%s statusBar=%s", tag,
+                        NSStringFromCGRect(window.windowScene.coordinateSpace.bounds).UTF8String,
+                        NSStringFromCGRect(window.windowScene.statusBarManager.statusBarFrame).UTF8String);
+    }
+}
+
 // Minimal appex-side UI driver for guests whose main() returns without handing a
 // persistent run loop to UIKit (YouTube). Build the guest's delegate/window in this
 // extension and promote it as the scene the host will display.
@@ -240,10 +261,27 @@ int LiveProcessMain(int argc, char *argv[]) {
     }
 
     KGGuestLogf("liveprocess: appInfo=%@", appInfo);
+    {
+        UIScreen *screen = UIScreen.mainScreen;
+        KGGuestLogf("liveprocess: screen bounds=%s native=%s scale=%.2f",
+                    NSStringFromCGRect(screen.bounds).UTF8String,
+                    NSStringFromCGRect(screen.nativeBounds).UTF8String,
+                    screen.nativeScale);
+        id app = [NSClassFromString(@"UIApplication") performSelector:@selector(sharedApplication)];
+        for (UIScene *scene in [app performSelector:@selector(connectedScenes)]) {
+            if (![scene isKindOfClass:UIWindowScene.class]) continue;
+            UIWindowScene *windowScene = (UIWindowScene *)scene;
+            KGGuestLogf("liveprocess: windowScene=%s coord=%s statusBar=%s",
+                        NSStringFromClass(scene.class).UTF8String,
+                        NSStringFromCGRect(windowScene.coordinateSpace.bounds).UTF8String,
+                        NSStringFromCGRect(windowScene.statusBarManager.statusBarFrame).UTF8String);
+        }
+    }
     // The host and this extension have different sandboxes. Resolve the host's
     // security-scoped bookmarks before touching LC_HOME_PATH/Documents.
     static NSMutableArray<NSURL *> *accessedURLs;
     accessedURLs = [NSMutableArray array];
+    NSString *resolvedBindfsRoot = nil;
     for (NSData *bookmark in appInfo[@"bookmarks"]) {
         if (![bookmark isKindOfClass:NSData.class]) continue;
         BOOL stale = NO;
@@ -259,6 +297,7 @@ int LiveProcessMain(int argc, char *argv[]) {
         }
         BOOL accessed = [url startAccessingSecurityScopedResource];
         KGGuestLogf("bookmark: %@ accessed=%d stale=%d", url.path, accessed, stale);
+        if ([url.lastPathComponent isEqualToString:@"bindfs"]) resolvedBindfsRoot = url.path;
         if (accessed) [accessedURLs addObject:url];
     }
     // Keep our own home so the guest runs entirely inside this extension's container.
@@ -304,6 +343,21 @@ int LiveProcessMain(int argc, char *argv[]) {
             stringByAppendingPathComponent:appInfo[@"selectedContainer"] ?: @"SileoData"];
         [NSFileManager.defaultManager createDirectoryAtPath:[container stringByAppendingPathComponent:@"Library/Preferences"] withIntermediateDirectories:YES attributes:nil error:nil];
         [NSFileManager.defaultManager createDirectoryAtPath:[container stringByAppendingPathComponent:@"Documents"] withIntermediateDirectories:YES attributes:nil error:nil];
+    }
+
+    // The host's /var/jb and /Applications live in its Documents/bindfs subtree. Install
+    // the same namespace here before the guest starts; Sileo otherwise sees no apt lists,
+    // no dpkg status, and reports every package as unavailable.
+    NSString *bindfsRoot = resolvedBindfsRoot ?: appInfo[@"bindfsRoot"];
+    KGAppexBindfsStart(bindfsRoot,
+                       @(getenv("HOME") ?: "/tmp"),
+                       appInfo[@"selectedContainer"] ?: @"SileoData");
+
+    for (NSNumber *delay in @[@2, @6, @12]) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            KGLogGuestGeometry(delay.stringValue.UTF8String);
+        });
     }
 
     // Diagnostic: the guest app's bundle swap happens inside LiveContainerMain -> invokeAppMain.
