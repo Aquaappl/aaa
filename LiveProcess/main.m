@@ -58,6 +58,8 @@ static NSString *KGInstallGuestPayload(NSString *appName) {
     NSString *hostHome = [NSString stringWithUTF8String:hostHomeEnv ?: "/tmp"];
     NSString *sourcePath = [[hostHome stringByAppendingPathComponent:@"Documents/Applications"]
         stringByAppendingPathComponent:appName];
+    NSString *bindfsSourcePath = [[hostHome stringByAppendingPathComponent:
+        @"Documents/bindfs/var/jb/Applications"] stringByAppendingPathComponent:appName];
     // Destination: this extension's own container. An app binary mapped from the host
     // container is rejected by the extension sandbox ("sandbox blocked mmap"); a local
     // copy is executable after signing.
@@ -72,9 +74,10 @@ static NSString *KGInstallGuestPayload(NSString *appName) {
 
     NSString *source = nil;
     if ([fm fileExistsAtPath:sourcePath]) source = sourcePath;
+    else if ([fm fileExistsAtPath:bindfsSourcePath]) source = bindfsSourcePath;
     else if ([fm fileExistsAtPath:payloadPath]) source = payloadPath;
     if (!source) {
-        KGGuestLogf("payload: no guest app at %@ or %@", sourcePath, payloadPath);
+        KGGuestLogf("payload: no guest app at %@, %@ or %@", sourcePath, bindfsSourcePath, payloadPath);
         return appPath;
     }
     [fm removeItemAtPath:appPath error:nil];

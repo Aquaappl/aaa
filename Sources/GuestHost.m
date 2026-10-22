@@ -218,6 +218,8 @@ extern void dump_threads_pc(void);
         [NSURL fileURLWithPath:[home stringByAppendingPathComponent:
             [NSString stringWithFormat:@"Documents/Applications/%@", self.selectedApp]]],
         [NSURL fileURLWithPath:[home stringByAppendingPathComponent:
+            [NSString stringWithFormat:@"Documents/bindfs/var/jb/Applications/%@", self.selectedApp]]],
+        [NSURL fileURLWithPath:[home stringByAppendingPathComponent:
             [NSString stringWithFormat:@"Documents/Data/Application/%@", self.selectedContainer]]],
         [NSURL fileURLWithPath:[home stringByAppendingPathComponent:@"Documents/Tweaks"]],
     ];
