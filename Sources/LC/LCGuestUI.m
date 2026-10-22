@@ -901,6 +901,25 @@ BOOL KGGuestUIIsRunning(void) {
     return g_guestWindow != nil;
 }
 
+static void KGShowSwitchRestartAlert(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIViewController *presenter = nil;
+        for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+            if (![scene isKindOfClass:UIWindowScene.class]) continue;
+            for (UIWindow *window in ((UIWindowScene *)scene).windows)
+                if (window.rootViewController && !window.hidden) { presenter = window.rootViewController; break; }
+            if (presenter) break;
+        }
+        if (!presenter) presenter = UIApplication.sharedApplication.keyWindow.rootViewController;
+        if (!presenter) return;
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Restart required"
+            message:@"Another guest is already loaded in this process. Restart KAGURA to switch apps safely."
+            preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+        [presenter presentViewController:alert animated:YES completion:nil];
+    });
+}
+
 // ---------------------------------------------------------------------------------------------
 // Stock-like open/close animation
 //
@@ -3158,7 +3177,7 @@ void KGGuestInProcLaunchOrResume(UIWindowScene *scene, UIWindow *homeWindow, UIV
     KGGuestUISetLaunchTarget([app[@"app"] UTF8String], [app[@"container"] UTF8String], [app[@"name"] UTF8String]);
     KGHideAppSwitcher();
     const char *backend = getenv("KAGURA_GUEST_BACKEND");
-    BOOL apex = !backend || (strcmp(backend, "inproc") != 0 && strcmp(backend, "legacy-inproc") != 0);
+    BOOL apex = backend && (!strcmp(backend, "apex") || !strcmp(backend, "auto"));
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         if (apex) {
@@ -3307,16 +3326,12 @@ void KGGuestInProcLaunchOrResume(UIWindowScene *scene, UIWindow *homeWindow, UIV
     }
     if (KGGuestUIIsRunning()) {
         // Only one guest can own the process-wide UIApplication/NSBundle at a time.
-        // Hide the old guest and load the newly selected app on top of it. The old image
-        // remains loaded but its window is detached and its delegate is replaced.
-        GUI_LOG("tap: switching guest %s -> %s", g_loadedAppName.UTF8String ?: "-", g_targetAppName.UTF8String);
-        g_guestWindow.hidden = YES;
-        g_guestWindow = nil;
-        g_guestSceneDelegate = nil;
-        g_guestDelegate = nil;
-        g_guestVisible = NO;
-        g_guestBackgrounded = YES;
-        KGHideAppSwitcher();
+        // Loading a second app in this process leaves the first app's classes/globals
+        // behind and can crash. Refuse the switch until the next launch.
+        GUI_LOG("tap: refusing in-process switch %s -> %s (restart required)",
+                g_loadedAppName.UTF8String ?: "-", g_targetAppName.UTF8String);
+        KGShowSwitchRestartAlert();
+        return;
     }
     extern int KGRunGuestAppUI(const char *appName, const char *containerUUID, int argc, char *argv[]);
     GUI_LOG("tap: loading guest in-process (icon=%s)", iconView ? class_getName([iconView class]) : "-");

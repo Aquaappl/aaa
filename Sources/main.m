@@ -5301,13 +5301,12 @@ static BOOL sbh_bundle_is_sileo(NSString* bundleId) {
 // KAGURA_GUEST_APEX=1 remains a legacy alias for apex.
 static BOOL sbh_guest_backend_is_apex(void) {
     const char* backend = KGRGetenv("KAGURA_GUEST_BACKEND");
-    if (backend && !strcmp(backend, "inproc")) return NO;
-    if (backend && !strcmp(backend, "legacy-inproc")) return NO;
-    // Apex is now the default: one LiveProcess.appex per guest. It is the only backend
-    // that gives each app its own UIApplication/NSBundle/globals, so app switching does
-    // not inherit the previous app's runtime. KAGURA_GUEST_BACKEND=inproc remains as a
-    // diagnostic fallback for apps the appex sandbox cannot host.
-    return YES;
+    if (backend && !strcmp(backend, "apex")) return YES;
+    if (backend && !strcmp(backend, "auto")) return YES;
+    // Apex is still opt-in while apps that cannot be copied/loaded by the appex
+    // (large IPAs, Sileo payloads) are being validated. Keeping inproc as the default
+    // prevents those extension failures from taking the host down.
+    return NO;
 }
 // In-process guest launch target selection: extend beyond Sileo to any dpkg-installed
 // guest we know how to drive (NewTerm 3's scene-based Swift UI lives in the bindfs).
