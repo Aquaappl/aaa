@@ -98,6 +98,8 @@ static const char *ab_data_map(const char *path, char *buf, size_t n) {
 
 static const char *ab_map(const char *path, char *buf, size_t n, int force) {
     if (!g_ready || !path || !path[0]) return path;
+    BOOL statusPath = strstr(path, "dpkg/status") != NULL;
+    if (statusPath) ABLog(@"c status read %@", @(path));
 
     const char *data = ab_data_map(path, buf, n);
     if (data && (force || ab_exists(data))) return data;
@@ -139,6 +141,27 @@ static const char *ab_map(const char *path, char *buf, size_t n, int force) {
         }
     }
     return path;
+}
+
+static void ab_restore_sileo_db(void) {
+    if (!g_data_root[0]) return;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *data = @(g_data_root);
+    NSString *main = [data stringByAppendingPathComponent:@"Library/Sileo/Database/sileo.sqlite3"];
+    NSString *cache = [data stringByAppendingPathComponent:@"Library/Caches/Sileo/Database/sileo.sqlite3"];
+    NSDictionary *mainAttrs = [fm attributesOfItemAtPath:main error:nil];
+    NSDictionary *cacheAttrs = [fm attributesOfItemAtPath:cache error:nil];
+    if ((!mainAttrs || [mainAttrs[NSFileSize] unsignedLongLongValue] == 0) &&
+        cacheAttrs && [cacheAttrs[NSFileSize] unsignedLongLongValue] > 0) {
+        [fm removeItemAtPath:main error:nil];
+        [fm createDirectoryAtPath:[main stringByDeletingLastPathComponent]
+            withIntermediateDirectories:YES attributes:nil error:nil];
+        NSError *error = nil;
+        if ([fm copyItemAtPath:cache toPath:main error:&error])
+            ABLog(@"restored Sileo package DB from cache");
+        else
+            ABLog(@"could not restore Sileo DB: %@", error.localizedDescription ?: @"-");
+    }
 }
 
 static void ab_prepare_apt_views(void) {    if (!g_root[0]) return;
@@ -608,6 +631,7 @@ static NSString *ab_map_string(NSString *path) {
     const char *c = path.UTF8String;
     char buf[PATH_MAX];
     const char *mapped = ab_map(c, buf, sizeof(buf), 0);
+    if (strstr(c, "dpkg/status")) ABLog(@"foundation status read %@ -> %@", path, @(mapped));
     return mapped == c ? path : @(mapped);
 }
 
@@ -895,6 +919,7 @@ void KGAppexBindfsStart(NSString *root, NSString *home, NSString *dataUUID) {
 
     ab_install_libc_hooks();
     ab_install_objc_hooks();
+    ab_restore_sileo_db();
     ab_prepare_apt_views();
 
     ABLog(@"ready root=%@ home=%@ data=%@", @(g_root), @(g_home), @(g_data_root));
