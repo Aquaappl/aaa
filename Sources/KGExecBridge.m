@@ -685,6 +685,13 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
         int ap = 0;
         for (int i = 0; argv[i] && ap < 31; i++) {
             const char *a = argv[i];
+            // The status-fd stripping branch calls bridgeSpawn recursively with the
+            // already-rewritten argv. Never translate a physical bindfs path again:
+            // doing so produced .../Documents/bindfs/var/mobile/.../Documents/bindfs/...
+            if (strstr(a, "/Documents/bindfs/")) {
+                aptArgv[ap++] = argv[i];
+                continue;
+            }
             const char *hit = strstr(a, "/var/jb/");
             if (!hit && !strncmp(a, "-o", 2)) {
                 static const char *kAptFilePrefixes[] = {
@@ -714,7 +721,7 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
         BOOL strip = NO;
         for (int i = 1; argv[i]; i++) {
             if (!strncmp(argv[i], "-oAPT::Status-Fd=", 17) ||
-                !strncmp(argv[i], "-oAPT::Keep-Fds=", 16)) { strip = YES; break; }
+                !strncmp(argv[i], "-oAPT::Keep-Fds", 15)) { strip = YES; break; }
         }
         if (strip) {
             char *rewritten[128];
@@ -722,7 +729,7 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
             rewritten[n++] = argv[0];
             for (int i = 1; argv[i] && n < 127; i++) {
                 if (!strncmp(argv[i], "-oAPT::Status-Fd=", 17) ||
-                    !strncmp(argv[i], "-oAPT::Keep-Fds=", 16)) continue;
+                    !strncmp(argv[i], "-oAPT::Keep-Fds", 15)) continue;
                 rewritten[n++] = argv[i];
             }
             rewritten[n] = NULL;
