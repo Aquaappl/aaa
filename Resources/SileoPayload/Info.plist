@@ -14,7 +14,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleDisplayName</key>
-	<string></string>
+	<string>Sileo</string>
 	<key>CFBundleDocumentTypes</key>
 	<array>
 		<dict>
@@ -609,7 +609,7 @@
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
 	<key>MinimumOSVersion</key>
-	<string>16.0</string>
+	<string>17.0</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsArbitraryLoads</key>
@@ -632,7 +632,7 @@
 			<key>UIApplicationShortcutItemTitle</key>
 			<string>Upgrade All</string>
 			<key>UIApplicationShortcutItemType</key>
-			<string>com.amywhile.sileo.UpgradeAll</string>
+			<string>org.coolstar.SileoStore.UpgradeAll</string>
 		</dict>
 		<dict>
 			<key>UIApplicationShortcutItemIconFile</key>
@@ -640,7 +640,7 @@
 			<key>UIApplicationShortcutItemTitle</key>
 			<string>Refresh</string>
 			<key>UIApplicationShortcutItemType</key>
-			<string>com.amywhile.sileo.Refresh</string>
+			<string>org.coolstar.SileoStore.Refresh</string>
 		</dict>
 		<dict>
 			<key>UIApplicationShortcutItemIconType</key>
@@ -648,7 +648,7 @@
 			<key>UIApplicationShortcutItemTitle</key>
 			<string>Add Source</string>
 			<key>UIApplicationShortcutItemType</key>
-			<string>com.amywhile.sileo.AddSource</string>
+			<string>org.coolstar.SileoStore.AddSource</string>
 		</dict>
 		<dict>
 			<key>UIApplicationShortcutItemIconFile</key>
@@ -656,7 +656,7 @@
 			<key>UIApplicationShortcutItemTitle</key>
 			<string>Packages</string>
 			<key>UIApplicationShortcutItemType</key>
-			<string>com.amywhile.sileo.Packages</string>
+			<string>org.coolstar.SileoStore.Packages</string>
 		</dict>
 	</array>
 	<key>UIBackgroundModes</key>

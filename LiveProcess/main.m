@@ -164,9 +164,9 @@ static void KGInstallWindowProbe(void) {
 
 static NSString *gAppexGuestPath;
 
-// Sileo is built for the sandbox, so CommandPath.dpkgDir is Bundle.main.bundleURL.
-// Its installed-package reader therefore looks for <Sileo.app>/status and
-// <Sileo.app>/info/*.list. Materialize those views from the host's dpkg database.
+// The guest's Foundation reads bypass the C-level bindfs hooks. The appex exports the
+// real bindfs dpkg directory through KAGURA_DPKG_DIR, and also materializes a fallback
+// snapshot in the guest bundle. Keep both views synced from the host's dpkg database.
 static void KGSyncDpkgIntoSileoBundle(NSString *appPath, NSString *bindfsRoot) {
     KGGuestLogf("dpkg view: app=%s bindfs=%s", appPath.UTF8String ?: "(nil)",
                 bindfsRoot.UTF8String ?: "(nil)");
@@ -533,6 +533,13 @@ int LiveProcessMain(int argc, char *argv[]) {
                 resolvedBindfsRoot.UTF8String ?: "(nil)",
                 [appInfo[@"bindfsRoot"] UTF8String] ?: "(nil)",
                 bindfsRoot.UTF8String ?: "(nil)");
+    // Foundation reads in the guest bypass the C bindfs hooks. Point Sileo at the real
+    // bindfs dpkg directory so its installed list stays live after apt/dpkg operations.
+    NSString *physicalDpkg = [bindfsRoot stringByAppendingPathComponent:@"var/jb/var/lib/dpkg"];
+    if (physicalDpkg.length) {
+        setenv("KAGURA_DPKG_DIR", physicalDpkg.fileSystemRepresentation, 1);
+        KGGuestLogf("dpkg env=%s", physicalDpkg.UTF8String);
+    }
     KGSyncDpkgIntoSileoBundle(gAppexGuestPath, bindfsRoot);
     KGAppexBindfsStart(bindfsRoot,
                        @(getenv("HOME") ?: "/tmp"),

@@ -546,6 +546,7 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
     
     BOOL hookDlopen = !isSideStore && !isSharedBundle && LCSharedUtils.certificatePassword && isLiveProcess;
     DyldHooksInit([guestAppInfo[@"hideLiveContainer"] boolValue], hookDlopen, [guestAppInfo[@"spoofSDKVersion"] unsignedIntValue]);
+    KGGuestLogf("lc: dyld hooks returned");
     
     if([guestContainerInfo[@"spoofIdentifierForVendor"] boolValue]) {
         NSString* idForVendorStr = guestContainerInfo[@"spoofedIdentifierForVendor"];
@@ -598,14 +599,17 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
     
     BOOL is27up = false;
     if(@available(iOS 27, *)) { is27up = true; }
+    KGGuestLogf("lc: dlopen begin path=%s segMismatch=%d is27=%d", appExecPath, [guestAppInfo[@"segCountMismatch"] boolValue], is27up);
     if(is27up && [guestAppInfo[@"segCountMismatch"] boolValue]) {
         bypass_seg_count_check(dlopenBlock);
     } else {
         dlopenBlock();
     }
+    KGGuestLogf("lc: dlopen returned handle=%p", appHandle);
 
     appExecutableHandle = appHandle;
     const char *dlerr = dlerror();
+    KGGuestLogf("lc: dlopen error=%s", dlerr ? dlerr : "(none)");
     
     if (!appHandle || (uint64_t)appHandle > 0xf00000000000) {
         if (dlerr) {
@@ -651,6 +655,7 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
         return appError;
     }
     NSLog(@"[LCBootstrap] loaded bundle");
+    KGGuestLogf("lc: bundle load returned");
 
     // The guest image was dlopen'ed after the first bindfs rebind pass. litehook's
     // add-image callback does not reliably patch dlopen'ed images on iOS 27, so apply
@@ -661,9 +666,11 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
         extern void KGBindfsRebindCGuests(void);
         KGBindfsRebindCGuests();
     }
+    KGGuestLogf("lc: guest rebind done");
 
     // Find main()
     appMain = getAppEntryPoint(appHandle);
+    KGGuestLogf("lc: entry=%p", appMain);
     if (!appMain) {
         appError = @"Could not find the main entry point";
         NSLog(@"[LCBootstrap] %@", appError);
