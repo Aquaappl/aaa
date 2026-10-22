@@ -3177,7 +3177,7 @@ void KGGuestInProcLaunchOrResume(UIWindowScene *scene, UIWindow *homeWindow, UIV
     KGGuestUISetLaunchTarget([app[@"app"] UTF8String], [app[@"container"] UTF8String], [app[@"name"] UTF8String]);
     KGHideAppSwitcher();
     const char *backend = getenv("KAGURA_GUEST_BACKEND");
-    BOOL apex = !backend || (strcmp(backend, "inproc") != 0 && strcmp(backend, "legacy-inproc") != 0);
+    BOOL apex = backend && (!strcmp(backend, "apex") || !strcmp(backend, "auto"));
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         if (apex) {

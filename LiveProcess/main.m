@@ -267,12 +267,24 @@ int LiveProcessMain(int argc, char *argv[]) {
         });
     }
 
-    return LiveContainerMain(argc, argv);
+    int guestResult = LiveContainerMain(argc, argv);
+    KGGuestLogf("liveprocess: LiveContainerMain returned %d (guest did not keep running)", guestResult);
+    // Do not keep an empty scene alive. Tell the host this appex failed so it can
+    // fall back to the in-process driver for this app.
+    NSExtensionContext *context = LiveProcessHandler.extensionContext;
+    NSError *error = [NSError errorWithDomain:@"KAGURA.LiveProcess" code:2
+        userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:
+            @"Guest main returned without a persistent UI (%d)", guestResult]}];
+    [context cancelRequestWithError:error];
+    CFRunLoopRun();
+    return guestResult;
 }
 
 // this is our fake UIApplicationMain called from _xpc_objc_uimain (xpc_main)
 __attribute__((visibility("default")))
 int UIApplicationMain(int argc, char * argv[], NSString * principalClassName, NSString * delegateClassName) {
+    KGGuestLogf("UIApplicationMain entry argc=%d principal=%s delegate=%s",
+                argc, principalClassName.UTF8String ?: "-", delegateClassName.UTF8String ?: "-");
     return LiveProcessMain(argc, argv);
 }
 

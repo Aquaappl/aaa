@@ -278,19 +278,7 @@ extern void dump_threads_pc(void);
                        dispatch_get_main_queue(), ^{
             [self setUpAppPresenter];
         });
-        // If the extension dies or never presents (large IPA, unsupported payload),
-        // fall back to the in-process driver instead of leaving the host on a blank
-        // screen or letting the watchdog kill KAGURA.
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            if (g_guestScenePresented) return;
-            KGHostLogf(@"apex scene timeout -> in-process fallback");
-            UIWindowScene *scene = self.pendingScene;
-            [self terminateGuest];
-            void (*fallback)(UIWindowScene *, UIWindow *, UIView *) =
-                (void (*)(UIWindowScene *, UIWindow *, UIView *))dlsym(RTLD_DEFAULT, "KGGuestInProcLaunchOrResume");
-            if (fallback && scene) fallback(scene, nil, nil);
-        });
+
     }];
     return YES;
 }
