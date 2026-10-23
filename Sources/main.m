@@ -4527,6 +4527,14 @@ static BOOL sbh_save_home_state(void) {
 static NSArray *g_sbh_local_apps;
 static NSDictionary<NSString *, NSDictionary *> *g_sbh_guest_catalog;
 static UIView *g_sbh_catalog_buttons = nil;
+static id g_sbh_native_library = nil;
+static id g_sbh_native_library_provider = nil;
+static id g_sbh_native_library_source = nil;
+static id g_sbh_native_library_delegate = nil;
+static id g_sbh_icon_repository = nil;
+static UIView *g_sbh_root_folder_view = nil;
+static BOOL g_sbh_library_page_presented = NO;
+static id g_sbh_floating_dock = nil;
 static NSString* sbh_icon_bundle_id(id icon);
 static void sbh_build_local_apps(void);
 void KGSBHSetCatalogVisible(int visible);
@@ -5007,6 +5015,15 @@ static void sbh_seed_dock_if_empty(id rootFolder) {
         }
         if (chosen.count >= 4) break;
     }
+    if (!chosen.count && g_sbh_icon_repository) {
+        NSArray *repoIcons = nil;
+        @try { repoIcons = ((id(*)(id,SEL))objc_msgSend)(g_sbh_icon_repository, sel_registerName("icons")); } @catch (NSException *e) {}
+        for (id icon in repoIcons) {
+            if (chosen.count >= 4) break;
+            if (!sbh_icon_bundle_id(icon).length) continue;
+            [chosen addObject:icon];
+        }
+    }
     if (!chosen.count) return;
     for (id list in lists) {
         NSArray *icons = nil; @try { icons = ((id(*)(id,SEL))objc_msgSend)(list, sel_registerName("icons")); } @catch (NSException *e) {}
@@ -5390,6 +5407,17 @@ static BOOL KGHandleIPAURL(NSURL *url) {
 - (UIWindow *)windowForIconDragPreviewsForIconManager:(id)manager { return self.view.window; }
 - (CGFloat)iconManager:(id)manager additionalDragLiftScaleForIconView:(id)iconView { return 1.0; }
 - (void)iconManager:(id)manager willUseRootFolderControllerConfiguration:(id)configuration {}
+- (NSArray<UIViewController *> *)libraryViewControllersForIconManager:(id)manager {
+    if (g_sbh_native_library && [g_sbh_native_library isKindOfClass:UIViewController.class])
+        return @[(UIViewController *)g_sbh_native_library];
+    return @[];
+}
+- (BOOL)isLibraryPresentationModal { return NO; }
+- (BOOL)hasBackgroundBlur { return YES; }
+- (void)libraryViewControllerRequestsDismissal:(id)library {
+    if (g_sbh_rfc && [g_sbh_rfc respondsToSelector:sel_registerName("dismissLibraryAnimated:completion:")])
+        ((void(*)(id,SEL,BOOL,id))objc_msgSend)(g_sbh_rfc, sel_registerName("dismissLibraryAnimated:completion:"), YES, nil);
+}
 @end
 // --- custom icon drag (move / folder) -------------------------------------
 static UIView* g_dv_lifted = nil;      // snapshot view that follows the finger
@@ -5539,6 +5567,216 @@ static void sbh_update_page_control_visibility(UIView *view, BOOL hide) {
     CLOG("[sbhome] page-control sweep hidden=%d hide=%d", hidden, (int)hide);
 }
 
+static void sbh_set_object(id object, const char *selectorName, id value) {
+    if (!object) return;
+    SEL selector = sel_registerName(selectorName);
+    if ([object respondsToSelector:selector]) {
+        @try { ((void(*)(id,SEL,id))objc_msgSend)(object, selector, value); }
+        @catch (NSException *e) { CLOG("[library] %s threw %s", selectorName, e.reason.UTF8String); }
+    }
+}
+static void sbh_set_bool(id object, const char *selectorName, BOOL value) {
+    if (!object) return;
+    SEL selector = sel_registerName(selectorName);
+    if ([object respondsToSelector:selector]) {
+        @try { ((void(*)(id,SEL,BOOL))objc_msgSend)(object, selector, value); }
+        @catch (NSException *e) { CLOG("[library] %s threw %s", selectorName, e.reason.UTF8String); }
+    }
+}
+
+@interface KGLibraryBehaviorDelegate : NSObject
+@end
+@implementation KGLibraryBehaviorDelegate
+- (void)libraryViewControllerRequestsDismissal:(id)library {
+    CLOG("[library] dismissal requested");
+    if (g_sbh_rfc && [g_sbh_rfc respondsToSelector:sel_registerName("dismissLibraryAnimated:completion:")])
+        ((void(*)(id,SEL,BOOL,id))objc_msgSend)(g_sbh_rfc, sel_registerName("dismissLibraryAnimated:completion:"), YES, nil);
+    else if ([library isKindOfClass:UIViewController.class])
+        [(UIViewController *)library dismissViewControllerAnimated:YES completion:nil];
+}
+- (void)libraryViewControllerDidDismiss:(id)library {
+    CLOG("[library] did dismiss");
+}
+@end
+
+static id sbh_create_native_library(id model, id iconManager, id layoutProvider, id imageCache) {
+    Class sourceClass = NSClassFromString(@"SBHLibraryCategoryMapProviderDefaultSource");
+    Class providerClass = NSClassFromString(@"SBHLibraryCategoryMapProvider");
+    Class libraryClass = NSClassFromString(@"SBHLibraryViewController");
+    if (!sourceClass || !providerClass || !libraryClass || !model) {
+        CLOG("[library] classes unavailable source=%p provider=%p library=%p model=%p",
+             sourceClass, providerClass, libraryClass, model);
+        return nil;
+    }
+    id source = nil;
+    @try { source = ((id(*)(id,SEL,id))objc_msgSend)([sourceClass alloc], sel_registerName("initWithIconModel:"), model); }
+    @catch (NSException *e) { CLOG("[library] source init threw %s", e.reason.UTF8String); }
+    if (!source) { CLOG("[library] source init returned nil"); return nil; }
+    id provider = nil;
+    @try { provider = ((id(*)(id,SEL,id))objc_msgSend)([providerClass alloc], sel_registerName("initWithSource:"), source); }
+    @catch (NSException *e) { CLOG("[library] provider init threw %s", e.reason.UTF8String); }
+    if (!provider) { CLOG("[library] provider init returned nil"); return nil; }
+    id library = nil;
+    @try { library = ((id(*)(id,SEL,id))objc_msgSend)([libraryClass alloc], sel_registerName("initWithCategoryMapProvider:"), provider); }
+    @catch (NSException *e) { CLOG("[library] library init threw %s", e.reason.UTF8String); }
+    if (!library) { CLOG("[library] library init returned nil"); return nil; }
+    sbh_set_object(library, "setListLayoutProvider:", layoutProvider);
+    sbh_set_object(library, "setIconViewProvider:", iconManager);
+    sbh_set_object(library, "setIconModel:", model);
+    sbh_set_object(library, "setIconImageCache:", imageCache);
+    id initialMap = sbh_home_object(provider, "libraryCategoryMap");
+    // The default category source needs real LaunchServices category metadata.
+    // App-local bundles do not have that metadata, so seed a native mutable
+    // category map with the local app identifiers. This is still the native
+    // SBHLibrary data model, not a replacement view.
+    Class mapClass = NSClassFromString(@"SBHLibraryMutableCategoryMap");
+    Class identifierClass = NSClassFromString(@"SBHLibraryCategoryIdentifier");
+    if (mapClass && identifierClass) {
+        id categoryIdentifier = nil;
+        SEL makeCategory = sel_registerName("categoryWithLocalizedDisplayName:categoryID:categoryIndex:");
+        if ([identifierClass respondsToSelector:makeCategory]) {
+            @try { categoryIdentifier = ((id(*)(id,SEL,id,NSUInteger,NSInteger))objc_msgSend)(
+                identifierClass, makeCategory, @"KAGURA Apps", (NSUInteger)1, (NSInteger)0); }
+            @catch (NSException *e) { CLOG("[library] category identifier threw %s", e.reason.UTF8String); }
+        }
+        if (categoryIdentifier) {
+            id map = nil;
+            @try { map = ((id(*)(id,SEL))objc_msgSend)([mapClass alloc], sel_registerName("init")); }
+            @catch (NSException *e) { CLOG("[library] mutable map init threw %s", e.reason.UTF8String); }
+            if (map) {
+                SEL addCategory = sel_registerName("addCategoryIdentifier:");
+                SEL setLocalized = sel_registerName("setLocalizedCategoryName:forCategoryIdentifier:");
+                SEL addApp = sel_registerName("addApplicationIdentifier:forCategoryIdentifier:");
+                @try {
+                    ((void(*)(id,SEL,id))objc_msgSend)(map, addCategory, categoryIdentifier);
+                    ((void(*)(id,SEL,id,id))objc_msgSend)(map, setLocalized, @"KAGURA Apps", categoryIdentifier);
+                    for (NSString *bundleID in g_sbh_guest_catalog.allKeys)
+                        ((void(*)(id,SEL,id,id))objc_msgSend)(map, addApp, bundleID, categoryIdentifier);
+                    id sorted = nil;
+                    if ([map respondsToSelector:sel_registerName("sortedApplicationIdentifiersForCategoryIdentifier:")])
+                        sorted = ((id(*)(id,SEL,id))objc_msgSend)(map, sel_registerName("sortedApplicationIdentifiersForCategoryIdentifier:"), categoryIdentifier);
+                    CLOG("[library] seeded native category map apps=%lu sorted=%s", (unsigned long)g_sbh_guest_catalog.count,
+                         [[sorted description] UTF8String] ?: "-");
+                } @catch (NSException *e) { CLOG("[library] category map fill threw %s", e.reason.UTF8String); }
+                sbh_set_object(library, "setLibraryCategoryMap:", map);
+                if ([provider respondsToSelector:sel_registerName("overrideCategoryMapForTesting:")]) {
+                    @try { ((void(*)(id,SEL,id))objc_msgSend)(provider, sel_registerName("overrideCategoryMapForTesting:"), map); }
+                    @catch (NSException *e) { CLOG("[library] override category map threw %s", e.reason.UTF8String); }
+                }
+                initialMap = map;
+            }
+        }
+    }
+    if (initialMap) {
+        sbh_set_object(library, "setLibraryCategoryMap:", initialMap);
+        id cats = sbh_home_object(initialMap, "categoryIdentifiers");
+        CLOG("[library] initial categoryMap=%p categories=%s", initialMap, [[cats description] UTF8String] ?: "-");
+    }
+    sbh_set_bool(library, "setAllowsBadging:", YES);
+    KGLibraryBehaviorDelegate *delegate = [KGLibraryBehaviorDelegate new];
+    sbh_set_object(library, "setBehaviorDelegate:", delegate);
+    sbh_set_object(library, "setIconViewDelegate:", iconManager);
+    @try { if ([provider respondsToSelector:sel_registerName("addObserver:")])
+        ((void(*)(id,SEL,id))objc_msgSend)(provider, sel_registerName("addObserver:"), library); }
+    @catch (NSException *e) { CLOG("[library] provider observer threw %s", e.reason.UTF8String); }
+    // Native category generation is asynchronous. Request a refresh immediately;
+    // the library observes the provider and reloads when the map arrives.
+    SEL refresh = sel_registerName("requestLibraryCategoryMapRefreshWithOptions:reason:");
+    if ([provider respondsToSelector:refresh]) {
+        @try {
+            ((void(*)(id,SEL,NSUInteger,id))objc_msgSend)(provider, refresh, (NSUInteger)0, @"KAGURA App Library");
+            CLOG("[library] category refresh requested");
+        } @catch (NSException *e) { CLOG("[library] category refresh threw %s", e.reason.UTF8String); }
+    }
+    g_sbh_native_library = library;
+    g_sbh_native_library_provider = provider;
+    g_sbh_native_library_source = source;
+    g_sbh_native_library_delegate = delegate;
+    CLOG("[library] created source=%p provider=%p library=%p", source, provider, library);
+    return library;
+}
+
+static void sbh_refresh_native_library(id model) {
+    id library = g_sbh_native_library;
+    if (!library || !model) return;
+    id map = sbh_home_object(g_sbh_native_library_provider, "libraryCategoryMap");
+    id pod = sbh_home_object(library, "podFolderViewController");
+    id dataSource = sbh_home_object(pod, "dataSource");
+    id icons = nil;
+    if (g_sbh_icon_repository) @try { icons = ((id(*)(id,SEL))objc_msgSend)(g_sbh_icon_repository, sel_registerName("icons")); } @catch (NSException *e) {}
+    if (![icons count]) @try { icons = ((id(*)(id,SEL))objc_msgSend)(model, sel_registerName("icons")); } @catch (NSException *e) {}
+    CLOG("[library] refresh model=%p icons=%lu map=%p pod=%p dataSource=%p",
+         model, (unsigned long)[icons count], map, pod, dataSource);
+    if (icons && [model respondsToSelector:sel_registerName("addIcons:options:")]) {
+        @try {
+            ((void(*)(id,SEL,id,NSUInteger))objc_msgSend)(model, sel_registerName("addIcons:options:"), icons, (NSUInteger)0);
+            CLOG("[library] added repository icons to model");
+        } @catch (NSException *e) { CLOG("[library] model addIcons threw %s", e.reason.UTF8String); }
+    }
+    UIView *libView = [library isKindOfClass:UIViewController.class] ? ((UIViewController *)library).view : nil;
+    int iconViewCount = 0;
+    NSMutableArray *viewStack = libView ? [NSMutableArray arrayWithObject:libView] : [NSMutableArray array];
+    while (viewStack.count) {
+        UIView *v = viewStack.lastObject; [viewStack removeLastObject];
+        if ([v isKindOfClass:NSClassFromString(@"SBIconView")]) iconViewCount++;
+        [viewStack addObjectsFromArray:v.subviews];
+    }
+    id dsCats = sbh_home_object(dataSource, "categoryIdentifiers");
+    CLOG("[library] libraryView=%p iconViews=%d dataSourceCats=%lu provider=%s", libView, iconViewCount,
+         (unsigned long)[dsCats count], [[[library valueForKey:@"iconViewProvider"] description] UTF8String] ?: "-");
+    for (id icon in (icons ?: @[])) {
+        NSString *leaf = sbh_home_object(icon, "leafIdentifier");
+        NSString *appID = sbh_home_object(icon, "applicationBundleIdentifier");
+        CLOG("[library] model icon %s class=%s leaf=%s app=%s", [[icon description] UTF8String] ?: "-",
+             class_getName([icon class]), leaf.UTF8String ?: "-", appID.UTF8String ?: "-");
+        break;
+    }
+    if ([dsCats count]) {
+        id firstCat = dsCats[0];
+        id sorted = sbh_home_object(map, "sortedApplicationIdentifiersForCategoryIdentifier:");
+        if ([map respondsToSelector:sel_registerName("sortedApplicationIdentifiersForCategoryIdentifier:")])
+            sorted = ((id(*)(id,SEL,id))objc_msgSend)(map, sel_registerName("sortedApplicationIdentifiersForCategoryIdentifier:"), firstCat);
+        CLOG("[library] first category=%s sorted=%s", [[firstCat description] UTF8String] ?: "-",
+             [[sorted description] UTF8String] ?: "-");
+    }
+    if (dataSource && map && [dataSource respondsToSelector:sel_registerName("reloadDataSourceUsingIcons:categoryMap:")]) {
+        @try {
+            id iconSet = [icons isKindOfClass:NSSet.class] ? icons : [NSSet setWithArray:icons ?: @[]];
+            ((void(*)(id,SEL,id,id))objc_msgSend)(dataSource, sel_registerName("reloadDataSourceUsingIcons:categoryMap:"),
+                iconSet, map);
+            CLOG("[library] dataSource reloaded with icons");
+            if (pod && [pod respondsToSelector:sel_registerName("_reloadAppIcons")])
+                @try { ((void(*)(id,SEL))objc_msgSend)(pod, sel_registerName("_reloadAppIcons")); } @catch (NSException *e) {}
+        } @catch (NSException *e) { CLOG("[library] dataSource reload threw %s", e.reason.UTF8String); }
+    }
+    if (pod && map && [pod respondsToSelector:sel_registerName("setLibraryCategoryMap:")])
+        @try { ((void(*)(id,SEL,id))objc_msgSend)(pod, sel_registerName("setLibraryCategoryMap:"), map); } @catch (NSException *e) {}
+    if ([library respondsToSelector:sel_registerName("layoutIconListsWithAnimationType:forceRelayout:")])
+        @try { ((void(*)(id,SEL,NSInteger,BOOL))objc_msgSend)(library, sel_registerName("layoutIconListsWithAnimationType:forceRelayout:"), (NSInteger)0, YES); }
+        @catch (NSException *e) { CLOG("[library] layout threw %s", e.reason.UTF8String); }
+}
+
+static BOOL sbh_present_native_library(UIViewController *presenter) {
+    id library = g_sbh_native_library;
+    if (!library) { CLOG("[library] no native library"); return NO; }
+    if (g_sbh_rfc && [g_sbh_rfc respondsToSelector:sel_registerName("presentLibraryAnimated:completion:")]) {
+        @try {
+            ((void(*)(id,SEL,BOOL,id))objc_msgSend)(g_sbh_rfc, sel_registerName("presentLibraryAnimated:completion:"), YES, nil);
+            CLOG("[library] presentLibraryAnimated requested");
+            return YES;
+        } @catch (NSException *e) { CLOG("[library] present threw %s", e.reason.UTF8String); }
+    }
+    if ([library isKindOfClass:UIViewController.class] && presenter) {
+        @try {
+            [(UIViewController *)library setModalPresentationStyle:UIModalPresentationFullScreen];
+            [presenter presentViewController:(UIViewController *)library animated:YES completion:nil];
+            CLOG("[library] modal presentation requested");
+            return YES;
+        } @catch (NSException *e) { CLOG("[library] modal present threw %s", e.reason.UTF8String); }
+    }
+    return NO;
+}
+
 static void sbh_install_catalog_buttons(UIView *host, UIViewController *presenter, UIWindowScene *scene) {
     if (!host || !presenter) return;
     UIStackView *stack = [[UIStackView alloc] init];
@@ -5568,15 +5806,25 @@ static void sbh_install_catalog_buttons(UIView *host, UIViewController *presente
         button.layer.cornerCurve = kCACornerCurveContinuous;
         button.clipsToBounds = YES;
         button.accessibilityLabel = i == 0 ? @"KAGURAのアプリを検索" : i == 1 ? @"KAGURA App Library" : @"KAGURA App Switcher";
-        button.accessibilityHint = i == 0 ? @"インストール済みのローカルアプリを検索します" : i == 1 ? @"インストール済みのローカルアプリを一覧します" : @"実行中と最近のアプリを切り替えます";
+        button.accessibilityHint = i == 0 ? @"インストール済みのローカルアプリを検索します" : i == 1 ? @"最後のページのApp Libraryを開きます" : @"実行中と最近のアプリを切り替えます";
         __weak typeof(presenter) weakPresenter = presenter;
         [button addAction:[UIAction actionWithHandler:^(__kindof UIAction *action) {
             CLOG("[catalog] button %lu action", (unsigned long)i);
             if (i == 2) {
                 extern void KGGuestUIShowAppSwitcherForTest(void);
                 KGGuestUIShowAppSwitcherForTest();
+            } else if (i == 1) {
+                BOOL onTrailing = NO;
+                if (g_sbh_root_folder_view && [g_sbh_root_folder_view respondsToSelector:sel_registerName("isOnTrailingCustomPage")])
+                    onTrailing = ((BOOL(*)(id,SEL))objc_msgSend)(g_sbh_root_folder_view, sel_registerName("isOnTrailingCustomPage"));
+                if (onTrailing && g_sbh_floating_dock && [g_sbh_floating_dock respondsToSelector:sel_registerName("dismissLibraryForIconManager:windowScene:animated:")])
+                    ((void(*)(id,SEL,id,id,BOOL))objc_msgSend)(g_sbh_floating_dock, sel_registerName("dismissLibraryForIconManager:windowScene:animated:"), g_sbh_icon_manager, scene, YES);
+                else if (g_sbh_icon_manager && [g_sbh_icon_manager respondsToSelector:sel_registerName("presentTrailingCustomViewWithCompletion:")])
+                    ((void(*)(id,SEL,id))objc_msgSend)(g_sbh_icon_manager, sel_registerName("presentTrailingCustomViewWithCompletion:"), nil);
+                else
+                    sbh_present_native_library(weakPresenter);
             } else {
-                sbh_present_catalog(weakPresenter, i == 1, scene);
+                sbh_present_catalog(weakPresenter, NO, scene);
             }
         }] forControlEvents:UIControlEventTouchUpInside];
         [stack addArrangedSubview:button];
@@ -5855,6 +6103,50 @@ static void sbh_install_icon_tap_hook(void) {
         }
     }
     return NO;
+}
+
+- (void)sbhMonitorTrailingLibraryPage {
+    if (!g_sbh_native_library || !g_sbh_root_folder_view || !g_sbh_icon_manager) return;
+    BOOL onTrailing = NO;
+    if ([g_sbh_root_folder_view respondsToSelector:sel_registerName("isOnTrailingCustomPage")])
+        onTrailing = ((BOOL(*)(id,SEL))objc_msgSend)(g_sbh_root_folder_view, sel_registerName("isOnTrailingCustomPage"));
+    if (!onTrailing) { g_sbh_library_page_presented = NO; return; }
+    if (g_sbh_library_page_presented) return;
+    g_sbh_library_page_presented = YES;
+    if ([g_sbh_icon_manager respondsToSelector:sel_registerName("presentTrailingCustomViewWithCompletion:")]) {
+        @try { ((void(*)(id,SEL,id))objc_msgSend)(g_sbh_icon_manager, sel_registerName("presentTrailingCustomViewWithCompletion:"), nil); }
+        @catch (NSException *e) { CLOG("[library] trailing monitor threw %s", e.reason.UTF8String); }
+    }
+}
+
+- (void)sbhLibraryPan:(UIPanGestureRecognizer *)gesture {
+    if (gesture.state != UIGestureRecognizerStateEnded) return;
+    CGPoint translation = [gesture translationInView:gesture.view];
+    if (translation.x < -40.0) {
+        [self sbhLibrarySwipe:nil];
+    } else if (translation.x > 40.0) {
+        BOOL onTrailing = NO;
+        if (g_sbh_root_folder_view && [g_sbh_root_folder_view respondsToSelector:sel_registerName("isOnTrailingCustomPage")])
+            onTrailing = ((BOOL(*)(id,SEL))objc_msgSend)(g_sbh_root_folder_view, sel_registerName("isOnTrailingCustomPage"));
+        if (onTrailing && g_sbh_floating_dock && [g_sbh_floating_dock respondsToSelector:sel_registerName("dismissLibraryForIconManager:windowScene:animated:")])
+            ((void(*)(id,SEL,id,id,BOOL))objc_msgSend)(g_sbh_floating_dock, sel_registerName("dismissLibraryForIconManager:windowScene:animated:"),
+                g_sbh_icon_manager, g_sbh_homeView.window.windowScene, YES);
+    }
+}
+
+- (void)sbhLibrarySwipe:(UISwipeGestureRecognizer *)gesture {
+    if (!g_sbh_native_library || !g_sbh_icon_manager) return;
+    id rootLists = nil;
+    @try { rootLists = ((id(*)(id,SEL))objc_msgSend)(g_sbh_model, sel_registerName("rootFolder")); } @catch (NSException *e) {}
+    id lists = nil; @try { lists = ((id(*)(id,SEL))objc_msgSend)(rootLists, sel_registerName("lists")); } @catch (NSException *e) {}
+    NSInteger current = 0;
+    if (g_sbh_root_folder_view && [g_sbh_root_folder_view respondsToSelector:sel_registerName("currentPageIndex")])
+        current = ((NSInteger(*)(id,SEL))objc_msgSend)(g_sbh_root_folder_view, sel_registerName("currentPageIndex"));
+    if (lists && current < (NSInteger)[lists count] - 1) return;
+    if ([g_sbh_icon_manager respondsToSelector:sel_registerName("presentTrailingCustomViewWithCompletion:")]) {
+        @try { ((void(*)(id,SEL,id))objc_msgSend)(g_sbh_icon_manager, sel_registerName("presentTrailingCustomViewWithCompletion:"), nil); }
+        @catch (NSException *e) { CLOG("[library] swipe present threw %s", e.reason.UTF8String); }
+    }
 }
 
 - (BOOL)sbhHandleCatalogTapAtPoint:(CGPoint)pt inView:(UIView *)hv {
@@ -6393,6 +6685,7 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
          }
          Class storeC = NSClassFromString(@"SBIconModelPropertyListFileStore");
          Class modelC = NSClassFromString(@"SBIconModel");
+         if (KGRGetenv("KAGURA_SBH_MODEL")) modelC = NSClassFromString(@"SBHIconModel");
          if (!modelC || ![modelC instancesRespondToSelector:sel_registerName("initWithStore:iconRepository:")]) modelC = NSClassFromString(@"SBHIconModel");
          if (modelC && KGRGetenv("KAGURA_SBHOME")) modelC = sbh_home_model_class(modelC);
          CLOG("[sbhome] modelC=%s", modelC?class_getName(modelC):"-");
@@ -6426,6 +6719,7 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
               @catch (NSException* e) { CLOG("[sbhome] icon repository init threw: %s", e.reason.UTF8String); }
            }
            CLOG("[sbhome] iconRepository=%p (%s)", iconRepository, iconRepository ? class_getName([iconRepository class]) : "-");
+           g_sbh_icon_repository = iconRepository;
            if (iconRepository) {
                id repositoryIcons = nil;
                @try { repositoryIcons = ((id(*)(id,SEL))objc_msgSend)(iconRepository, sel_registerName("icons")); } @catch (NSException* e) { CLOG("[sbhome] repository icons query threw: %s", e.reason.UTF8String); }
@@ -6748,6 +7042,9 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
                 @try { layoutProv = ((id(*)(id,SEL))objc_msgSend)([pc alloc], sel_registerName("init")); } @catch (NSException* e) {}
             }
             CLOG("[sbhome] layoutProv=%p (%s)", layoutProv, layoutProv?class_getName([layoutProv class]):"-");
+            if (!KGRGetenv("KAGURA_DISABLE_NATIVE_LIBRARY") && mdl && nativeIconManager && !g_sbh_native_library) {
+                sbh_create_native_library(mdl, nativeIconManager, layoutProv, g_sbh_icon_image_cache);
+            }
             Class cfgC = NSClassFromString(@"SBRootFolderControllerConfiguration");
             if (rfcC && rf && cfgC) {
                 @try {
@@ -6764,8 +7061,17 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
                         ((void(*)(id,SEL,id))objc_msgSend)(cfg, sel_registerName("setFolderDelegate:"), nativeIconManager);
                     if (nativeIconManager && [cfg respondsToSelector:sel_registerName("setDelegate:")])
                         ((void(*)(id,SEL,id))objc_msgSend)(cfg, sel_registerName("setDelegate:"), nativeIconManager);
+                    if (g_sbh_native_library) {
+                        sbh_set_object(cfg, "setTrailingCustomViewController:", g_sbh_native_library);
+                        sbh_set_object(cfg, "setTrailingCustomViewControllers:", @[g_sbh_native_library]);
+                        CLOG("[library] set as trailing custom view controller in config");
+                    }
                     rfc = ((id(*)(id,SEL,id))objc_msgSend)([rfcC alloc], sel_registerName("initWithConfiguration:"), cfg);
                     CLOG("[sbhome] rfc initWithConfiguration -> %p (%s)", rfc, rfc?class_getName([rfc class]):"-");
+                    if (rfc) {
+                        id tvc = sbh_home_object(rfc, "trailingCustomViewControllers");
+                        CLOG("[library] rfc trailing after init=%s", [[tvc description] UTF8String] ?: "-");
+                    }
                 } @catch (NSException* e) { CLOG("[sbhome] initWithConfiguration threw %s", e.reason.UTF8String); }
             }
         }
@@ -6809,6 +7115,24 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
                 }
             } }
         CLOG("[sbhome] rfc=%p", rfc);
+        if (!KGRGetenv("KAGURA_DISABLE_NATIVE_LIBRARY") && mdl && nativeIconManager && rfc && !g_sbh_native_library) {
+            id library = sbh_create_native_library(mdl, nativeIconManager, layoutProv, g_sbh_icon_image_cache);
+            if (library) {
+                sbh_set_object(rfc, "setOverlayLibraryViewController:", library);
+                sbh_set_object(nativeIconManager, "setOverlayLibraryViewController:", library);
+                if ([rfc respondsToSelector:sel_registerName("configureForPresentingLibraryViewController:")])
+                    ((void(*)(id,SEL,id))objc_msgSend)(rfc, sel_registerName("configureForPresentingLibraryViewController:"), library);
+                id dock = sbh_home_object(nativeIconManager, "floatingDockViewController");
+                g_sbh_floating_dock = dock;
+                if (dock && [dock respondsToSelector:sel_registerName("configureForPresentingLibraryViewController:")])
+                    ((void(*)(id,SEL,id))objc_msgSend)(dock, sel_registerName("configureForPresentingLibraryViewController:"), library);
+                sbh_set_bool(rfc, "setLibraryPodIconEnabled:", YES);
+                sbh_set_bool(rfc, "setLibraryPodIconVisible:", YES);
+                sbh_set_bool(dock, "setLibraryPodIconEnabled:", YES);
+                sbh_set_bool(dock, "setLibraryPodIconVisible:", YES);
+                CLOG("[library] attached to root folder controller and icon manager");
+            }
+        }
         CLOG("[graph] ic=%p ic.model=%p im=%p im.model=%p model=%p", g_sbh_icon_controller,
              sbh_home_object(g_sbh_icon_controller, "iconModel"), nativeIconManager,
              sbh_home_object(nativeIconManager, "iconModel"), mdl);
@@ -6826,6 +7150,49 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
             if ([rfc isKindOfClass:UIViewController.class]) [(UIViewController *)rfc didMoveToParentViewController:root];
             g_sbh_rfc = rfc;
             g_sbh_homeView = hv;
+            if (g_sbh_native_library) {
+                Class rootViewClass = NSClassFromString(@"SBRootFolderView");
+                UIView *rootFolderView = nil;
+                NSMutableArray *viewQueue = [NSMutableArray arrayWithObject:hv];
+                while (viewQueue.count) {
+                    UIView *candidate = viewQueue.lastObject; [viewQueue removeLastObject];
+                    if (rootViewClass && [candidate isKindOfClass:rootViewClass]) { rootFolderView = candidate; break; }
+                    [viewQueue addObjectsFromArray:candidate.subviews];
+                }
+                if (!rootFolderView) rootFolderView = hv;
+                g_sbh_root_folder_view = rootFolderView;
+                sbh_set_object(rootFolderView, "setTrailingCustomViewController:", g_sbh_native_library);
+                sbh_set_object(rootFolderView, "setTrailingCustomViewControllers:", @[g_sbh_native_library]);
+                if ([g_sbh_native_library isKindOfClass:UIViewController.class])
+                    [(UIViewController *)g_sbh_native_library loadViewIfNeeded];
+                [rootFolderView setNeedsLayout];
+                [rootFolderView layoutIfNeeded];
+                id controllers = sbh_home_object(rootFolderView, "trailingCustomViewControllers");
+                NSInteger pageCount = 0;
+                if ([rootFolderView respondsToSelector:sel_registerName("trailingCustomPageCount")])
+                    pageCount = ((NSInteger(*)(id,SEL))objc_msgSend)(rootFolderView, sel_registerName("trailingCustomPageCount"));
+                CLOG("[library] rootFolderView class=%s respondsSet=%d trailing controllers=%s pages=%ld", class_getName(rootFolderView.class),
+                     (int)[rootFolderView respondsToSelector:sel_registerName("setTrailingCustomViewControllers:")],
+                     [[controllers description] UTF8String] ?: "-", (long)pageCount);
+                id trailingView = sbh_home_object(rootFolderView, "trailingCustomView");
+                UIView *libraryView = [g_sbh_native_library isKindOfClass:UIViewController.class] ? ((UIViewController *)g_sbh_native_library).view : nil;
+                CLOG("[library] trailingView=%p frame=%s super=%s libraryView=%p frame=%s super=%s hidden=%d",
+                     trailingView, trailingView ? NSStringFromCGRect([(UIView *)trailingView frame]).UTF8String : "-",
+                     trailingView ? class_getName([(UIView *)trailingView superview].class) : "-",
+                     libraryView, libraryView ? NSStringFromCGRect(libraryView.frame).UTF8String : "-",
+                     libraryView ? class_getName(libraryView.superview.class) : "-", (int)libraryView.hidden);
+                if (trailingView && libraryView) {
+                    CGRect pageFrame = ((UIView *)hv).bounds;
+                    [(UIView *)trailingView setFrame:pageFrame];
+                    [libraryView setFrame:pageFrame];
+                    [rootFolderView setNeedsLayout];
+                    [rootFolderView layoutIfNeeded];
+                    CLOG("[library] forced trailing frame=%s", NSStringFromCGRect(pageFrame).UTF8String);
+                }
+                [hv setNeedsLayout];
+                [hv layoutIfNeeded];
+            }
+
             // Wire the real SBHIconManager as the root folder controller's delegate so SpringBoard's
             // own drag manager handles the drop (reorder) and folder creation.
             if (nativeIconManager && rfc && [rfc respondsToSelector:sel_registerName("setDelegate:")]) {
@@ -6851,6 +7218,15 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
                 tap.cancelsTouchesInView = NO;
                 tap.delegate = self;
                 [hv addGestureRecognizer:tap];
+                UISwipeGestureRecognizer *librarySwipe = [[UISwipeGestureRecognizer alloc] initWithTarget:self action:@selector(sbhLibrarySwipe:)];
+                librarySwipe.direction = UISwipeGestureRecognizerDirectionLeft;
+                librarySwipe.cancelsTouchesInView = NO;
+                librarySwipe.delegate = self;
+                [hv addGestureRecognizer:librarySwipe];
+                UIPanGestureRecognizer *libraryPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(sbhLibraryPan:)];
+                libraryPan.cancelsTouchesInView = NO;
+                libraryPan.delegate = self;
+                [hv addGestureRecognizer:libraryPan];
                 // Icon taps land on the SBIconView itself, so give every icon its own recogniser.
                 g_sbh_scene_delegate = self;
                 sbh_install_icon_tap_hook();
@@ -6999,7 +7375,10 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
                         @try { repoIcons = ((id(*)(id,SEL))objc_msgSend)(iconRepository, sel_registerName("icons")); } @catch (NSException* e) {}
                         SEL addOpts = sel_registerName("addIcon:options:");
                         unsigned long idx = 0;
+                        id dockIcons = nil;
+                        @try { dockIcons = ((id(*)(id,SEL))objc_msgSend)(dockModel, sel_registerName("icons")); } @catch (NSException* e) {}
                         for (id ic in repoIcons) {
+                            if (dockIcons && [dockIcons containsObject:ic]) continue;
                             if ([pageModel respondsToSelector:addOpts]) { @try { ((void(*)(id,SEL,id,NSUInteger))objc_msgSend)(pageModel, addOpts, ic, (NSUInteger)0); idx++; } @catch (NSException* e) { CLOG("[sbhome] page add threw %s", e.reason.UTF8String); } }
                             if (idx >= 8) break;
                         }
@@ -7166,12 +7545,44 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
         @catch (NSException* e) { CLOG("[show] home bar failed: %s", e.reason.UTF8String); }
         @try { sbh_install_catalog_buttons(root.view, root, (UIWindowScene*)scene); }
         @catch (NSException* e) { CLOG("[catalog] controls failed: %s", e.reason.UTF8String); }
+        if (g_sbh_native_library) {
+            [NSTimer scheduledTimerWithTimeInterval:0.35 target:self selector:@selector(sbhMonitorTrailingLibraryPage) userInfo:nil repeats:YES];
+        }
         if (KGRGetenv("KAGURA_SWITCHER_TEST")) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 extern void KGGuestUIShowAppSwitcherForTest(void);
                 KGGuestUIShowAppSwitcherForTest();
             });
         }
+    }
+    if (KGRGetenv("KAGURA_NATIVE_LIBRARY_TEST")) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            id map = sbh_home_object(g_sbh_native_library_provider, "libraryCategoryMap");
+            CLOG("[library] categoryMap before present=%p (%s)", map, map ? class_getName([map class]) : "-");
+            // Exercise the native last-page/overlay path rather than a modal
+            // presentation. SBHIconManager owns this visibility state.
+            if (g_sbh_icon_manager && [g_sbh_icon_manager respondsToSelector:sel_registerName("presentTrailingCustomViewWithCompletion:")]) {
+                ((void(*)(id,SEL,id))objc_msgSend)(g_sbh_icon_manager,
+                    sel_registerName("presentTrailingCustomViewWithCompletion:"), nil);
+                CLOG("[library] SBHIconManager presentTrailingCustomView requested");
+            } else if (g_sbh_icon_manager) {
+                sbh_set_bool(g_sbh_icon_manager, "setMainDisplayLibraryViewVisibilityTransitioning:", NO);
+                sbh_set_bool(g_sbh_icon_manager, "setMainDisplayLibraryViewVisible:", YES);
+                CLOG("[library] main display library visible requested");
+            } else {
+                sbh_present_native_library(root);
+            }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                id map2 = sbh_home_object(g_sbh_native_library_provider, "libraryCategoryMap");
+                CLOG("[library] categoryMap after wait=%p (%s)", map2, map2 ? class_getName([map2 class]) : "-");
+                if (map2 && g_sbh_native_library) {
+                    sbh_set_object(g_sbh_native_library, "setLibraryCategoryMap:", map2);
+                    id cats = sbh_home_object(map2, "categoryIdentifiers");
+                    CLOG("[library] pushed categories=%s", [[cats description] UTF8String] ?: "-");
+                }
+                sbh_refresh_native_library(g_sbh_model);
+            });
+        });
     }
     if (KGRGetenv("KAGURA_OPEN_FOLDER_TEST")) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
