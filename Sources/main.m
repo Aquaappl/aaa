@@ -5767,40 +5767,35 @@ static void sbh_install_icon_tap_hook(void) {
     KGGuestInProcLaunchOrResume(icv.window.windowScene, icv.window, icv);
 }
 - (BOOL)sbhFolderIsOpen {
-    if (sbh_home_object(g_sbh_icon_manager, "openedFolder") != nil ||
-        sbh_home_object(g_sbh_icon_manager, "openedFolderController") != nil ||
-        sbh_home_object(g_sbh_rfc, "openedFolder") != nil ||
-        sbh_home_object(g_sbh_rfc, "openedFolderController") != nil) return YES;
-    SEL openSelector = sel_registerName("isFolderOpenForIconDragManager:");
-    if (g_sbh_icon_manager && [g_sbh_icon_manager respondsToSelector:openSelector] &&
-        ((BOOL(*)(id,SEL))objc_msgSend)(g_sbh_icon_manager, openSelector)) return YES;
+    // Use the actual presented folder view. The manager's openedFolder
+    // properties can remain non-nil during/after the close transition, which
+    // previously left the search controls hidden on the home screen.
     Class folderViewClass = NSClassFromString(@"SBFolderView");
-    if (folderViewClass) {
-        NSMutableArray *stack = [NSMutableArray arrayWithObject:g_sbh_homeView ?: (id)[NSNull null]];
-        while (stack.count) {
-            id view = stack.lastObject; [stack removeLastObject];
-            if (view == NSNull.null) continue;
-            if ([view isKindOfClass:folderViewClass] && !((UIView *)view).hidden && ((UIView *)view).window)
-                return YES;
-            if ([view isKindOfClass:UIView.class]) [stack addObjectsFromArray:((UIView *)view).subviews];
-        }
+    UIView *rootView = g_sbh_homeView.window ?: g_sbh_homeView;
+    if (!folderViewClass || !rootView) return NO;
+    NSMutableArray *stack = [NSMutableArray arrayWithObject:rootView];
+    while (stack.count) {
+        UIView *view = stack.lastObject; [stack removeLastObject];
+        if ([view isKindOfClass:folderViewClass] && !view.hidden && view.alpha > 0.05 && view.window)
+            return YES;
+        [stack addObjectsFromArray:view.subviews];
     }
     return NO;
 }
 - (void)sbhUpdateCatalogVisibility {
     if (!g_sbh_catalog_buttons) return;
-    BOOL open = [self sbhFolderIsOpen];
-    g_sbh_catalog_buttons.hidden = open;
-    if (!open) {
-        if (g_sbh_catalog_buttons.superview) [g_sbh_catalog_buttons.superview bringSubviewToFront:g_sbh_catalog_buttons];
-        return;
-    }
+    // A folder temporarily covers the home view. Hide the controls during the
+    // transition, then restore them; a persistent openedFolder flag must not
+    // leave search/library inaccessible after the folder closes.
+    g_sbh_catalog_buttons.hidden = YES;
     __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [weakSelf sbhUpdateCatalogVisibility];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.9 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        (void)weakSelf;
+        if ([KGGuestHost shared].guestRunning) return;
+        g_sbh_catalog_buttons.hidden = NO;
+        [g_sbh_catalog_buttons.superview bringSubviewToFront:g_sbh_catalog_buttons];
     });
 }
-
 - (BOOL)sbhOpenFolderForIconView:(UIView *)iconView {
     id icon = sbh_icv_icon(iconView);
     if (!icon) return NO;
