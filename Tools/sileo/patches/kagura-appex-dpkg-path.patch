@@ -1,0 +1,13 @@
+--- a/Sileo/Backend/Root Wrapper/Bootstrap.swift
++++ b/Sileo/Backend/Root Wrapper/Bootstrap.swift
+@@ -10,7 +10,9 @@
+ 
+ enum Bootstrap: String, Codable {
+         
+-    static let procursus_rootless = URL(fileURLWithPath: "/var/jb/.procursus_strapped").exists
++    // KAGURA hosts the Procursus tree behind the guest bindfs. The process cannot see the
++    // kernel-level /var/jb path, so force the rootless layout that the guest filesystem exposes.
++    static let procursus_rootless = true
+     static let procursus_rootful = URL(fileURLWithPath: "/.procursus_strapped").exists
+     
+     case procursus = "Procursus"

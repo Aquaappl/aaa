@@ -515,6 +515,15 @@ void KGAPTMethodsInstall(void) {
         // Methods outlive the spawn that started them and run beside apt itself: their stdio
         // must stay private or apt's own status output gets written into the method's pipe.
         KGExecBridgeMarkPrivateStdio(paths[i]);
+        // libapt's method existence check uses the kernel namespace, not the
+        // guest hooks. The config names the physical directory; dispatch that
+        // same absolute name to the protocol implementation, never real spawn.
+        const char *root = KGBindfsRoot();
+        if (root && root[0]) {
+            NSString *physical = [NSString stringWithFormat:@"%s%s", root, paths[i]];
+            KGExecBridgeRegister(physical.fileSystemRepresentation, (void *)aptMethodMain);
+            KGExecBridgeMarkPrivateStdio(physical.fileSystemRepresentation);
+        }
     }
     MLOG("[aptm] registered in-process acquire methods\n");
 }

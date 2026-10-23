@@ -484,6 +484,21 @@ int LiveProcessMain(int argc, char *argv[]) {
     // iOS 26+ cannot use the dyld lib-validation bypass; the guest runs without a JIT certificate.
     setenv("KAGURA_SKIP_CERT_CHECK", "1", 1);
 
+    NSString *installDeb = appInfo[@"sileoInstallDeb"];
+    if ([installDeb isKindOfClass:NSString.class] && installDeb.length) {
+        NSString *probeDir = [@(getenv("HOME")) stringByAppendingPathComponent:@"Documents/InstallProbe"];
+        NSFileManager *fm = NSFileManager.defaultManager;
+        [fm createDirectoryAtPath:probeDir withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString *localDeb = [probeDir stringByAppendingPathComponent:@"install-probe.deb"];
+        [fm removeItemAtPath:localDeb error:nil];
+        NSError *copyError = nil;
+        if ([fm copyItemAtPath:installDeb toPath:localDeb error:&copyError]) {
+            setenv("KAGURA_SILEO_INSTALL_DEB", localDeb.fileSystemRepresentation, 1);
+        } else {
+            KGGuestLogf("install-probe: copy failed: %s", copyError.localizedDescription.UTF8String);
+        }
+    }
+
     // Pass selected app info to user defaults (LiveContainerMain reads these).
     NSUserDefaults *lcUserDefaults = NSUserDefaults.standardUserDefaults;
     [lcUserDefaults setObject:appInfo[@"hostUrlScheme"] forKey:@"hostUrlScheme"];

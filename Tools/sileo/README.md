@@ -1,8 +1,13 @@
 # Sileo payload (rootless build)
 
-SBHost ships Sileo as `Resources/SileoPayload`. The app is dlopen()ed into the host process, so the
+KAGURA ships Sileo as `Resources/SileoPayload`. The app is loaded in its own `LiveProcess.appex`, so the
 payload cannot be a stock `.ipa`: it has to be a re-signed `MH_DYLIB` whose paths work with the
 rootless layout (`CommandPath.prefix == "/var/jb"`).
+
+The appex exports the real dpkg directory as `KAGURA_DPKG_DIR`; Sileo uses it for
+Foundation reads while command paths retain the rootless namespace. See
+`docs/sileo-appex-install-verification.md` for the real Sileo → apt → dpkg placement
+test, its independently verified result, and the opt-in fixture test instructions.
 
 Upstream Sileo does not build against the current SDK and expects rootful semantics in one place
 (the database/cache directory), so it is built from source with a handful of small patches.

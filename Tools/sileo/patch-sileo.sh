@@ -289,3 +289,5 @@ PY
 else
     echo "note: $ALDERIS not present yet - resolve packages first, then run this script again" >&2
 fi
+
+python3 "$(dirname "$0")/patch-appex-sileo.py" "$SRC"

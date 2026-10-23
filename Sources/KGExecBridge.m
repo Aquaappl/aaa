@@ -178,6 +178,8 @@ typedef struct {
     // the method's protocol pipe ("Get:1 ... InRelease" read back as a partial message, then a
     // blocking WaitFd). Such a guest only ever uses its private descriptors.
     int privateStdio;
+    int inheritsPackageIoLock;
+    int ownsPackageIoLock;
 } EBProc;
 
 // Paths whose guest is implemented in-process with private stdio (see EBProc.privateStdio).
@@ -520,9 +522,27 @@ static void restoreActions(EBSavedFd *saved, int nSaved, int changedCwd, const c
 // Runner
 // ------------------------------------------------------------------------------------------
 
+static pthread_mutex_t g_aptInvocationLock = PTHREAD_MUTEX_INITIALIZER;
+
 static void *runnerMain(void *arg) {
     EBProc *p = (EBProc *)arg;
     (void)pthread_setspecific(g_tlsProc, p);
+    const char *program = strrchr(p->path ?: "", '/');
+    program = program ? program + 1 : p->path;
+    BOOL aptInvocation = !p->inheritsPackageIoLock && program &&
+        (!strcmp(program, "apt-get") || !strcmp(program, "apt") ||
+         !strcmp(program, "apt-config") || !strcmp(program, "gpgv") ||
+         !strcmp(program, "kagura-gpgv-verify") || !strcmp(program, "dpkg-deb") ||
+         !strcmp(program, "dpkg-query") || !strcmp(program, "dpkg"));
+    // libapt configuration/cache globals are shared by its entry points. Source
+    // refresh and queue resolution may arrive concurrently from Sileo. Its gpgv
+    // and dpkg-deb queries also redirect process-global stdio; serialize those
+    // top-level operations too, without blocking apt's own nested children.
+    // Runner scope ensures exit's longjmp also reaches the unlock below.
+    if (aptInvocation) {
+        pthread_mutex_lock(&g_aptInvocationLock);
+        p->ownsPackageIoLock = 1;
+    }
 
     char cwdBackup[1024] = {0};
     int changedCwd = 0, nSaved = 0;
@@ -583,6 +603,10 @@ static void *runnerMain(void *arg) {
     }
 
     restoreActions(saved, nSaved, changedCwd, cwdBackup);
+    if (aptInvocation) {
+        p->ownsPackageIoLock = 0;
+        pthread_mutex_unlock(&g_aptInvocationLock);
+    }
     if (p->ownsStdio) {
         for (int i = 0; i < 3; i++) {
             if (p->stdioFd[i] > 2) { close(p->stdioFd[i]); p->stdioFd[i] = -1; }
@@ -652,8 +676,20 @@ static void KGEnsureGawkPostinstNoop(void) {
     EBLOG(@"patched gawk.postinst to skip unavailable update-alternatives");
 }
 
+// A rewrite belongs to one bridgeSpawn invocation, including while a recursive
+// spawn borrows it. Preserve errno because cleanup also runs on error returns.
+static void ebFreeSpawnArgv(char ***owned) {
+    int savedErrno = errno;
+    if (*owned) {
+        for (size_t i = 0; (*owned)[i]; i++) free((*owned)[i]);
+        free(*owned);
+    }
+    errno = savedErrno;
+}
+
 static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_actions_t *fa,
                        const posix_spawnattr_t *attr, char *const argv[], char *const envp[]) {
+    char **ownedArgv __attribute__((cleanup(ebFreeSpawnArgv))) = NULL;
     if (path && strstr(path, "dpkg")) KGEnsureGawkPostinstNoop();
     if (bridgeIsAptKeyVerify(path, argv)) {
         char *rewritten[32];
@@ -689,15 +725,23 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
                 char mapBuf[2048];
                 const char *admin = KGBindfsMapPath("/var/jb/var/lib/dpkg", mapBuf,
                                                      sizeof(mapBuf), 1);
-                char *rewritten[32];
-                int n = 0;
-                while (argv[n] && n < 30) { rewritten[n] = argv[n]; n++; }
                 char adminArg[2048];
                 snprintf(adminArg, sizeof(adminArg), "--admindir=%s", admin);
-                rewritten[n++] = adminArg;
-                rewritten[n] = NULL;
+                size_t count = 0;
+                while (argv[count]) count++;
+                char **rewritten = calloc(count + 2, sizeof(*rewritten));
+                if (!rewritten) { if (pid) *pid = -1; errno = ENOMEM; return ENOMEM; }
+                rewritten[0] = argv[0];
+                // dpkg stops parsing options at --unpack/--install. Appending
+                // admindir made it an archive operand instead of an option.
+                rewritten[1] = adminArg;
+                for (size_t i = 1; i < count; i++) rewritten[i + 1] = argv[i];
                 EBLOG(@"dpkg admindir rewrite %s -> %s", argv[0] ?: "-", adminArg);
-                return bridgeSpawn(pid, path, fa, attr, rewritten, envp);
+                int result = bridgeSpawn(pid, path, fa, attr, rewritten, envp);
+                int savedErrno = errno;
+                free(rewritten);
+                errno = savedErrno;
+                return result;
             }
         }
         BOOL hasStatusFd = NO;
@@ -731,16 +775,28 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
         // /var/jb paths inside -o options to the physical bootstrap path before apt
         // sees them; otherwise -oDir::State::lists=/var/jb/... asks the kernel for a
         // path that only exists through our hooks.
-        char aptStore[32][1024];
-        char *aptArgv[32];
-        int ap = 0;
-        for (int i = 0; argv[i] && ap < 31; i++) {
+        size_t argc = 0;
+        while (argv[argc]) argc++;
+        // Include space for the simulation override and the terminating NULL.
+        ownedArgv = calloc(argc + 2, sizeof(*ownedArgv));
+        if (!ownedArgv) {
+            if (pid) *pid = -1;
+            errno = ENOMEM;
+            return ENOMEM;
+        }
+        size_t ap = 0;
+        for (size_t i = 0; i < argc; i++) {
             const char *a = argv[i];
             // The status-fd stripping branch calls bridgeSpawn recursively with the
             // already-rewritten argv. Never translate a physical bindfs path again:
             // doing so produced .../Documents/bindfs/var/mobile/.../Documents/bindfs/...
             if (strstr(a, "/Documents/bindfs/")) {
-                aptArgv[ap++] = argv[i];
+                ownedArgv[ap] = strdup(a);
+                if (!ownedArgv[ap++]) {
+                    if (pid) *pid = -1;
+                    errno = ENOMEM;
+                    return ENOMEM;
+                }
                 continue;
             }
             const char *hit = strstr(a, "/var/jb/");
@@ -757,18 +813,24 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
                 int mapForce = strstr(a, "Dir::State::lists") ? 0 : 1;
                 const char *physical = KGBindfsMapPath(hit, mapped, sizeof(mapped), mapForce);
                 size_t prefix = (size_t)(hit - a);
-                if (prefix > sizeof(aptStore[ap]) - 2) prefix = sizeof(aptStore[ap]) - 2;
-                memcpy(aptStore[ap], a, prefix);
-                snprintf(aptStore[ap] + prefix, sizeof(aptStore[ap]) - prefix, "%s", physical);
-                aptArgv[ap] = aptStore[ap];
-                EBLOG(@"apt path rewrite [%s] -> [%s]", a, aptArgv[ap]);
+                size_t length = strlen(physical);
+                ownedArgv[ap] = malloc(prefix + length + 1);
+                if (ownedArgv[ap]) {
+                    memcpy(ownedArgv[ap], a, prefix);
+                    memcpy(ownedArgv[ap] + prefix, physical, length + 1);
+                    EBLOG(@"apt path rewrite [%s] -> [%s]", a, ownedArgv[ap]);
+                }
             } else {
-                aptArgv[ap] = argv[i];
+                ownedArgv[ap] = strdup(a);
+            }
+            if (!ownedArgv[ap]) {
+                if (pid) *pid = -1;
+                errno = ENOMEM;
+                return ENOMEM;
             }
             ap++;
         }
-        aptArgv[ap] = NULL;
-        if (ap != 0) argv = aptArgv;
+        argv = ownedArgv;
 
         // apt-get is a dlopen'd singleton in this process. Sileo first runs a
         // simulation (-sqf) to build its install plan, then a real install. The
@@ -781,9 +843,14 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
             else if (argv[i][0] == '-' && argv[i][1] == 's') sim = YES;
             else if (!strcmp(argv[i], "-oAPT::Get::Simulate=false")) simOption = YES;
         }
-        if (!sim && !simOption && ap < 30) {
-            aptArgv[ap++] = (char *)"-oAPT::Get::Simulate=false";
-            aptArgv[ap] = NULL;
+        if (!sim && !simOption) {
+            ownedArgv[ap] = strdup("-oAPT::Get::Simulate=false");
+            if (!ownedArgv[ap]) {
+                if (pid) *pid = -1;
+                errno = ENOMEM;
+                return ENOMEM;
+            }
+            ap++;
         }
 
         BOOL strip = NO;
@@ -792,17 +859,18 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
                 !strncmp(argv[i], "-oAPT::Keep-Fds", 15)) { strip = YES; break; }
         }
         if (strip) {
-            char *rewritten[128];
-            int n = 0;
-            rewritten[n++] = argv[0];
-            for (int i = 1; argv[i] && n < 127; i++) {
+            size_t n = ap ? 1 : 0;
+            for (size_t i = 1; i < ap; i++) {
                 if (!strncmp(argv[i], "-oAPT::Status-Fd=", 17) ||
-                    !strncmp(argv[i], "-oAPT::Keep-Fds", 15)) continue;
-                rewritten[n++] = argv[i];
+                    !strncmp(argv[i], "-oAPT::Keep-Fds", 15)) {
+                    free(ownedArgv[i]);
+                    continue;
+                }
+                ownedArgv[n++] = ownedArgv[i];
             }
-            rewritten[n] = NULL;
-            EBLOG(@"stripped apt status-fd options for in-process install (%d args)", n - 1);
-            return bridgeSpawn(pid, path, fa, attr, rewritten, envp);
+            ownedArgv[n] = NULL;
+            EBLOG(@"stripped apt status-fd options for in-process install (%zu args)", n - 1);
+            return bridgeSpawn(pid, path, fa, attr, ownedArgv, envp);
         }
     }
     NSString *key = [NSString stringWithUTF8String:path ?: "(null)"];
@@ -885,6 +953,9 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
             // stay until the guest exits, so keep it referenced and do not preload it away
             EBLOG(@"isolated guest %@ copy=%p (globals fresh)", key, copy);
             p = (EBProc *)calloc(1, sizeof(EBProc));
+            EBProc *parentRunner = tlsProc();
+            p->inheritsPackageIoLock = parentRunner &&
+                (parentRunner->ownsPackageIoLock || parentRunner->inheritsPackageIoLock);
     p->stdioFd[0] = 0; p->stdioFd[1] = 1; p->stdioFd[2] = 2;
             p->stdioFd[0] = 0; p->stdioFd[1] = 1; p->stdioFd[2] = 2;
             p->vpid = g_nextPid++;
@@ -968,6 +1039,9 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
 
     // Non-isolated registered guest: direct main pointer from the registry.
     p = (EBProc *)calloc(1, sizeof(EBProc));
+    EBProc *parentRunner = tlsProc();
+    p->inheritsPackageIoLock = parentRunner &&
+        (parentRunner->ownsPackageIoLock || parentRunner->inheritsPackageIoLock);
     // No file actions means the guest inherits the caller's stdio. calloc leaves
     // these zero, which would redirect stdout/stderr to stdin for direct tools
     // such as gpgv and make their protocol output disappear.
@@ -1231,6 +1305,17 @@ static int h_fa_open(posix_spawn_file_actions_t *a, int fd, const char *path, in
 static __thread EBChild *g_child;
 static _Atomic uint64_t g_forkHookHits = 0;
 
+// ExecFork takes its keep-fd std::set by value. Both branches destroy that
+// temporary, but our child shares the parent's heap: deleting its tree nodes
+// makes the resumed parent's destructor traverse freed memory (DPKG_COLORS was
+// observed in the reused nodes). A child-side delete cannot reclaim shared
+// allocations. Leave reclamation to the resumed parent, just as vfork requires.
+static void (*o_aptDelete)(void *);
+static void h_aptDelete(void *pointer) {
+    if (g_child && g_child->active) return;
+    if (o_aptDelete) o_aptDelete(pointer);
+}
+
 // Copy the parent's stack frames (everything at or above the fork caller's frame base) so
 // the child branch cannot leak its writes into them. `frame' must be the caller's frame
 // base: starting at fp (not below it) leaves this function's own locals alone -- the resume
@@ -1343,15 +1428,16 @@ static int ebStartForkChild(EBChild *c, const char *path, char *const argv[],
     KGExecBridgeFaInit(&fa);
     // apt spawns dpkg with its own lock/status pipes but without explicit stdio
     // actions. In-process dpkg then inherits apt's pipe ends, and its nested
-    // dpkg-deb/zstd fork can block on them. Give dpkg a private, inert stdio;
-    // apt only needs its exit status.
+    // dpkg-deb/zstd fork can block on stdin. Give dpkg inert stdin, but inherit
+    // the parent's private output descriptors so installation errors reach Sileo.
     BOOL isolateDpkg = path && strstr(path, "dpkg") != NULL;
+    EBProc *parent = tlsProc();
     if (c->fd_in >= 0) KGExecBridgeFaAddDup2(&fa, c->fd_in, 0);
     else if (isolateDpkg) KGExecBridgeFaAddOpen(&fa, 0, "/dev/null", O_RDONLY, 0);
     if (c->fd_out >= 0) KGExecBridgeFaAddDup2(&fa, c->fd_out, 1);
-    else if (isolateDpkg) KGExecBridgeFaAddOpen(&fa, 1, "/dev/null", O_WRONLY, 0);
+    else if (isolateDpkg) KGExecBridgeFaAddDup2(&fa, parent ? parent->stdioFd[1] : 1, 1);
     if (c->fd_err >= 0) KGExecBridgeFaAddDup2(&fa, c->fd_err, 2);
-    else if (isolateDpkg) KGExecBridgeFaAddOpen(&fa, 2, "/dev/null", O_WRONLY, 0);
+    else if (isolateDpkg) KGExecBridgeFaAddDup2(&fa, parent ? parent->stdioFd[2] : 2, 2);
     pid_t pid = -1;
     int r;
     if (KGRGetenv("KAGURA_FORK_NOSPAWN")) {
@@ -2603,6 +2689,15 @@ void KGExecBridgeRebindGuestImage(void *anyAddrInGuest) {
     }
     const char *bn = strrchr(di.dli_fname, '/'); bn = bn ? bn + 1 : di.dli_fname;
     const struct mach_header_64 *mh = (const struct mach_header_64 *)di.dli_fbase;
+    // Limit this ownership rule to apt's C++ image, not arbitrary guest apps or
+    // the system allocator. Once the child execs, its actual tool runs in its own
+    // runner and g_child is inactive, so ordinary deallocation is unchanged.
+    if (!strcmp(bn, "libapt-pkg.6.0.dylib")) {
+        if (!o_aptDelete) o_aptDelete = (void (*)(void *))dlsym(RTLD_DEFAULT, "_ZdlPv");
+        if (o_aptDelete)
+            litehook_rebind_symbol((const mach_header_u *)mh, (void *)o_aptDelete,
+                                   (void *)h_aptDelete, NULL);
+    }
     uint32_t postSections = 0;
     uint64_t postSlots = 0;
     long forkPre = o_fork ? ebCountPtrInImage(mh, (void *)o_fork, NULL, NULL) : -1;

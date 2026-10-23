@@ -1,0 +1,15 @@
+--- a/Sileo/Backend/APT Wrapper/APTWrapper.swift
++++ b/Sileo/Backend/APT Wrapper/APTWrapper.swift
+@@ -300,6 +300,12 @@
+             }
+             
+             if spawnStatus != 0 {
++                for descriptor in pipestdout + pipestderr + pipestatusfd + pipesileo {
++                    close(descriptor)
++                }
++                posix_spawn_file_actions_destroy(&fileActions)
++                outputCallback("Unable to launch \(command): \(String(cString: strerror(spawnStatus))) (\(spawnStatus))\n", Int(STDERR_FILENO))
++                completionCallback(Int(spawnStatus), finish, false)
+                 return
+             }
+ 

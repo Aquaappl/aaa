@@ -1,9 +1,9 @@
 #!/bin/bash
 # Package the locally built Sileo.app as KAGURA's Resources/SileoPayload.
 #
-# The in-process guest loader expects a Mach-O filetype MH_DYLIB (the shipped payload is
+# The appex guest loader expects a Mach-O filetype MH_DYLIB (the shipped payload is
 # filetype 6) signed with the same Apple Development identity as KAGURA, because the binary is
-# dlopen()ed into the host process. The stock payload is prepared by hand, so replicate it:
+# dlopen()ed into LiveProcess.appex, never the host's guest UI backend. Replicate it:
 #   build (MH_EXECUTE) -> patch filetype 2 -> 6 -> sign -> copy into Resources/SileoPayload
 set -euo pipefail
 

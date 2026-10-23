@@ -1,0 +1,209 @@
+--- a/Sileo/AppDelegate.swift
++++ b/Sileo/AppDelegate.swift
+@@ -9,7 +9,184 @@
+ import Foundation
+ import UserNotifications
+ import Evander
++import MachO
++
++// Opt-in integration probe. Never substitutes for the normal downloader or APT runner.
++enum KaguraInstallProbe {
++    private static let packageID = "jp.amania.kagura.install-probe"
++    private static var active = false
++    private static var confirmed = false
++    private static var dpkgDirectory = ""
++    private static var fixture = ""
++
++    static func startIfRequested() {
++        let env = ProcessInfo.processInfo.environment
++        guard let path = env["KAGURA_SILEO_INSTALL_DEB"], !path.isEmpty else { return }
++        active = true
++        fixture = path
++        write(outcome: "pending", reason: "Waiting for package initialization")
++        #if TARGET_SANDBOX || targetEnvironment(simulator)
++        finish(reason: "Real APT required; sandbox/simulator installation is simulated")
++        #else
++        // Fail closed outside the extension process, even if the opt-in leaks to an app.
++        guard let executable = _dyld_get_image_name(0),
++              String(cString: executable).contains(".appex/") else {
++            finish(reason: "Install probe requires an appex executable")
++            return
++        }
++        guard let directory = env["KAGURA_DPKG_DIR"], directory.hasPrefix("/"),
++              directory.hasSuffix("/var/lib/dpkg"),
++              FileManager.default.isReadableFile(atPath: directory + "/status"),
++              CommandPath.dpkgDir.standardizedFileURL.path == URL(fileURLWithPath: directory).standardizedFileURL.path,
++              path.hasPrefix("/"), path.hasSuffix(".deb"),
++              FileManager.default.isReadableFile(atPath: path) else {
++            finish(reason: "Readable absolute fixture and canonical KAGURA_DPKG_DIR required")
++            return
++        }
++        dpkgDirectory = directory
++        DispatchQueue.global(qos: .userInitiated).async {
++            PackageListManager.shared.initWait()
++            DispatchQueue.main.async {
++                guard active else { return }
++                let manager = DownloadManager.shared
++                guard manager.operationCount() == 0, !manager.queueStarted, !manager.lockedForInstallation,
++                      let package = PackageListManager.shared.package(url: URL(fileURLWithPath: path)),
++                      package.packageID == packageID, package.version == "1.0",
++                      PackageListManager.shared.installedPackages[packageID].map({ $0.version == "1.0" }) ?? true else {
++                    finish(reason: "Invalid fixture, unexpected installed version, or nonempty/busy queue")
++                    return
++                }
++                manager.viewController.loadViewIfNeeded()
++                DownloadManager.aptQueue.async {
++                    manager.add(package: package, queue: .installations)
++                    manager.reloadData(recheckPackages: true) {
++                        DownloadManager.aptQueue.async {
++                            manager.viewController.loadData {
++                                guard active else { return }
++                                let controller = manager.viewController
++                                let evidence: [String: Any] = [
++                                    "managerPlan": plan(installations: Array(manager.installations.raw),
++                                                        upgrades: Array(manager.upgrades.raw),
++                                                        removals: Array(manager.uninstallations.raw),
++                                                        installDeps: Array(manager.installdeps.raw),
++                                                        removeDeps: Array(manager.uninstalldeps.raw),
++                                                        errors: Array(manager.errors.raw)),
++                                    "controllerPlan": plan(installations: controller.installations,
++                                                           upgrades: controller.upgrades,
++                                                           removals: controller.uninstallations,
++                                                           installDeps: controller.installdeps,
++                                                           removeDeps: controller.uninstalldeps,
++                                                           errors: Array(controller.errors)),
++                                    "operationCount": manager.operationCount(),
++                                    "queueStarted": manager.queueStarted,
++                                    "lockedForInstallation": manager.lockedForInstallation,
++                                    "fixturePackagePath": package.package,
++                                    "fixtureControl": package.rawControl
++                                ]
++                                guard manager.operationCount() == 1, manager.installations.count == 1,
++                                      manager.installations.raw.allSatisfy({
++                                          $0.package.packageID == packageID && $0.package.version == "1.0" &&
++                                          $0.package.package == package.package
++                                      }),
++                                      manager.upgrades.count == 0, manager.uninstallations.count == 0,
++                                      manager.installdeps.count == 0, manager.uninstalldeps.count == 0,
++                                      manager.errors.count == 0,
++                                      controller.installations.count == 1,
++                                      controller.installations.first?.package.packageID == packageID,
++                                      controller.installations.first?.package.version == "1.0",
++                                      controller.installations.first?.package.package == package.package,
++                                      controller.upgrades.isEmpty, controller.uninstallations.isEmpty,
++                                      controller.installdeps.isEmpty, controller.uninstalldeps.isEmpty,
++                                      controller.errors.isEmpty else {
++                                    finish(reason: "Rejected resolved plan: expected only fixture installation", evidence: evidence)
++                                    return
++                                }
++                                confirmed = true
++                                write(outcome: "pending", reason: "Confirmed normal Sileo queue; awaiting real APT completion",
++                                      evidence: evidence)
++                                controller.confirmQueued(NSObject())
++                            }
++                        }
++                    }
++                }
++            }
++        }
++        // A timeout is not an APT failure and never counts as success; APT may still be running.
++        DispatchQueue.main.asyncAfter(deadline: .now() + 180) {
++            guard active else { return }
++            finish(reason: "Timed out awaiting initialization, queue resolution, download, or APT; operation may still be running")
++        }
++        #endif
++    }
++
++    static func aptCompleted(status: Int) {
++        guard active, confirmed else { return }
++        let root = String(dpkgDirectory.dropLast("/var/lib/dpkg".count))
++        let payload = root + "/usr/share/kagura-install-probe/payload.txt"
++        let contents = try? String(contentsOfFile: payload, encoding: .utf8)
++        let database = try? String(contentsOfFile: dpkgDirectory + "/status", encoding: .utf8)
++        let stanzas = (database ?? "").replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n\n")
++        let records = stanzas.filter { $0.components(separatedBy: "\n").contains("Package: " + packageID) }
++        let lines = records.first?.components(separatedBy: "\n") ?? []
++        let registered = records.count == 1 && lines.contains("Version: 1.0") && lines.contains("Status: install ok installed")
++        let placed = contents == "kagura-real-dpkg-placement-v1\n"
++        write(outcome: status == 0 && registered && placed ? "success" : "failure",
++              reason: "Real APT completed; checked physical payload and canonical dpkg status",
++              evidence: ["aptExitStatus": status, "payloadPath": payload,
++                         "logicalPayloadPath": "/var/jb/usr/share/kagura-install-probe/payload.txt",
++                         "payloadMatches": placed, "dpkgRegistered": registered,
++                         "dpkgStanza": records.first ?? ""])
++        active = false
++    }
++
++    private static func plan(installations: [DownloadPackage], upgrades: [DownloadPackage],
++                             removals: [DownloadPackage], installDeps: [DownloadPackage],
++                             removeDeps: [DownloadPackage], errors: [APTBrokenPackage]) -> [String: Any] {
++        func ids(_ packages: [DownloadPackage]) -> [String] {
++            packages.map { $0.package.packageID }.sorted()
++        }
++        func details(_ packages: [DownloadPackage]) -> [[String: String]] {
++            packages.sorted { $0.package.packageID < $1.package.packageID }.map {
++                ["packageID": $0.package.packageID, "version": $0.package.version, "packagePath": $0.package.package]
++            }
++        }
++        return ["installations": ids(installations), "upgrades": ids(upgrades),
++                "uninstallations": ids(removals), "installdeps": ids(installDeps),
++                "uninstalldeps": ids(removeDeps),
++                "installationDetails": details(installations), "dependencyDetails": details(installDeps),
++                "errors": errors.sorted { $0.packageID < $1.packageID }.map { error -> [String: Any] in
++                    ["packageID": error.packageID,
++                     "conflicts": error.conflictingPackages.map {
++                         ["package": $0.package, "type": $0.conflict.rawValue]
++                     }]
++                }]
++    }
+ 
++    private static func finish(reason: String, evidence: [String: Any] = [:]) {
++        write(outcome: "failure", reason: reason, evidence: evidence)
++        active = false
++    }
++
++    private static func write(outcome: String, reason: String, evidence: [String: Any] = [:]) {
++        var result = evidence
++        result["outcome"] = outcome
++        result["reason"] = reason
++        result["package"] = packageID
++        result["version"] = "1.0"
++        result["fixture"] = fixture
++        result["dpkgDirectory"] = dpkgDirectory
++        result["timestamp"] = ISO8601DateFormatter().string(from: Date())
++        do {
++            let documents = try FileManager.default.url(for: .documentDirectory, in: .userDomainMask,
++                                                        appropriateFor: nil, create: true)
++            let data = try JSONSerialization.data(withJSONObject: result, options: [.prettyPrinted, .sortedKeys])
++            try data.write(to: documents.appendingPathComponent("kagura-install-result.json"), options: .atomic)
++        } catch {
++            NSLog("Kagura install result write failed: %@", String(describing: error))
++        }
++    }
++}
++
+ #if canImport(BackgroundTasks)
+ import BackgroundTasks
+ #endif
+@@ -101,6 +278,7 @@
+                 controller.tabBarItem._setInternalTitle(String(localizationKey: "Search_Page"))
+             }
+         }
++        KaguraInstallProbe.startIfRequested()
+     }
+     
+     private func backgroundRepoRefreshTask(_ completion: @escaping () -> Void) {
+--- a/Sileo/UI/DownloadsViewController/DownloadsTableViewController.swift
++++ b/Sileo/UI/DownloadsViewController/DownloadsTableViewController.swift
+@@ -580,7 +580,10 @@
+                 
+                 self.detailsTextView?.scrollRangeToVisible(NSRange(location: detailsAttributedString.string.count - 1, length: 1))
+             }
+-        }, completionCallback: { _, finish, refresh in
++        }, completionCallback: { status, finish, refresh in
++            DispatchQueue.main.async {
++                KaguraInstallProbe.aptCompleted(status: status)
++            }
+             PackageListManager.shared.installChange()
+             DispatchQueue.main.async {
+                 

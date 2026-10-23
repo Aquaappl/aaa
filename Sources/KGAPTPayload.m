@@ -109,6 +109,9 @@ static void KGAptRebindImages(void) {
     }
 }
 
+static void **g_aptConfiguration;
+static void (*g_aptClearConfiguration)(void *);
+
 static void *KGAptLoadMain(const char *name) {
     NSString *path = [KGAptStageDir() stringByAppendingPathComponent:
                       [NSString stringWithUTF8String:name]];
@@ -118,6 +121,8 @@ static void *KGAptLoadMain(const char *name) {
         return NULL;
     }
     void *m = dlsym(h, "main");
+    g_aptConfiguration = (void **)dlsym(h, "_config");
+    g_aptClearConfiguration = (void (*)(void *))dlsym(h, "_ZN13Configuration5ClearEv");
     KGAPTPLog("[apt] loaded %s handle=%p main=%p\n", name, h, m);
     // apt's libc++ file calls (open/stat) were not present when the bindfs hooks were
     // first installed. Re-apply them to the freshly loaded image before the first run.
@@ -137,12 +142,18 @@ extern int KGGpgvProbe(void);
 static int KGAptGetEntry(int argc, char **argv, char **envp) {
     if (!g_aptGetMain) g_aptGetMain = (int (*)(int, char **, char **))KGAptLoadMain("apt-get");
     if (!g_aptGetMain) return 100;
+    // A normal apt process starts with an empty Configuration. Re-entering main
+    // otherwise retains --version, --simulate, and previous package operands.
+    if (g_aptConfiguration && *g_aptConfiguration && g_aptClearConfiguration)
+        g_aptClearConfiguration(*g_aptConfiguration);
     return g_aptGetMain(argc, argv, envp);
 }
 
 static int KGAptEntry(int argc, char **argv, char **envp) {
     if (!g_aptMain) g_aptMain = (int (*)(int, char **, char **))KGAptLoadMain("apt");
     if (!g_aptMain) return 100;
+    if (g_aptConfiguration && *g_aptConfiguration && g_aptClearConfiguration)
+        g_aptClearConfiguration(*g_aptConfiguration);
     return g_aptMain(argc, argv, envp);
 }
 
@@ -151,6 +162,8 @@ static int KGAptConfigEntry(int argc, char **argv, char **envp) {
     if (!g_aptConfigMain)
         g_aptConfigMain = (int (*)(int, char **, char **))KGAptLoadMain("apt-config");
     if (!g_aptConfigMain) return 100;
+    if (g_aptConfiguration && *g_aptConfiguration && g_aptClearConfiguration)
+        g_aptClearConfiguration(*g_aptConfiguration);
     return g_aptConfigMain(argc, argv, envp);
 }
 
@@ -266,7 +279,7 @@ static NSString *KGAptWriteAptConfig(void) {
         @"Dir::Log \"%@var/log/apt\";\n"
         @"Dir::Bin::dpkg \"/var/jb/usr/bin/dpkg\";\n"
         @"Dir::Bin::dpkg-deb \"/var/jb/usr/bin/dpkg-deb\";\n"
-        @"Dir::Bin::methods \"/var/jb/usr/libexec/apt/methods\";\n"
+        @"Dir::Bin::methods \"%@/usr/libexec/apt/methods\";\n"
         @"Dir::dpkg::cputable \"%@/usr/share/dpkg/cputable\";\n"
         @"Dir::dpkg::tupletable \"%@/usr/share/dpkg/tupletable\";\n"
         @"Dir::dpkg::triplettable \"%@/usr/share/dpkg/triplettable\";\n"
@@ -275,7 +288,7 @@ static NSString *KGAptWriteAptConfig(void) {
         @"Acquire::IndexTargets::deb::Packages::CompressionTypes \"uncompressed\";\n"
         @"Acquire::IndexTargets::deb::Sources::CompressionTypes \"uncompressed\";\n"
         @"Acquire::Languages \"none\";\n",
-        r, r, r, r, r, r, r, r, r, r, r, r, r, root, root, root];
+        r, r, r, r, r, r, r, r, r, r, r, r, r, root, root, root, root];
     NSError *error = nil;
     if (![body writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&error]) {
         KGAPTPLog("[apt] failed to write %s: %s\n", path.UTF8String, error.localizedDescription.UTF8String);

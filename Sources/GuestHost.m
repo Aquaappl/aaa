@@ -250,6 +250,14 @@ extern void dump_threads_pc(void);
     if (home) userInfo[@"bindfsRoot"] = [home stringByAppendingPathComponent:@"Documents/bindfs"];
     userInfo[@"noExecBridge"] = @(KGRGetenv("KAGURA_APEX_NO_EXEC") != NULL);
     userInfo[@"execProbe"] = @(KGRGetenv("KAGURA_APEX_EXEC_PROBE") != NULL);
+    // Explicit opt-in integration test. Only forward this named input, never the
+    // host environment wholesale (the extension has its own sandbox and HOME).
+    const char *installProbe = KGRGetenv("KAGURA_SILEO_INSTALL_DEB");
+    if (installProbe && installProbe[0]) {
+        NSString *probePath = [NSString stringWithUTF8String:installProbe];
+        if (!probePath.isAbsolutePath) probePath = [home stringByAppendingPathComponent:probePath];
+        userInfo[@"sileoInstallDeb"] = probePath;
+    }
     userInfo[@"bookmarks"] = bookmarks ?: @[];
     item.userInfo = userInfo;
     KGHostLogf(@"apex userInfo keys=%@ selected=%@ container=%@ home=%@",
