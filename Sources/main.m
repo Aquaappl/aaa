@@ -5522,6 +5522,23 @@ static void sbh_present_catalog(UIViewController *presenter, BOOL library, UIWin
     [presenter presentViewController:controller animated:!UIAccessibilityIsReduceMotionEnabled() completion:nil];
 }
 
+static void sbh_update_page_control_visibility(UIView *view, BOOL hide) {
+    if (!view) return;
+    NSMutableArray *stack = [NSMutableArray arrayWithObject:view];
+    int hidden = 0;
+    while (stack.count) {
+        UIView *candidate = stack.lastObject; [stack removeLastObject];
+        NSString *name = NSStringFromClass(candidate.class) ?: @"";
+        if ([name containsString:@"PageControl"] || [name containsString:@"PageIndicator"] ||
+            [name containsString:@"PageDot"]) {
+            candidate.hidden = hide;
+            hidden++;
+        }
+        [stack addObjectsFromArray:candidate.subviews];
+    }
+    CLOG("[sbhome] page-control sweep hidden=%d hide=%d", hidden, (int)hide);
+}
+
 static void sbh_install_catalog_buttons(UIView *host, UIViewController *presenter, UIWindowScene *scene) {
     if (!host || !presenter) return;
     UIStackView *stack = [[UIStackView alloc] init];
@@ -6526,7 +6543,7 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
              // A stored IconState can contain an empty trailing page. SpringBoardHome's
              // page control would then show two dots for a one-app home. Drop only empty
              // trailing lists; never remove a list that contains an icon.
-             if (KGRGetenv("KAGURA_SILEO_ONLY") && rf) {
+             if (KGRGetenv("KAGURA_SBHOME") && rf) {
                  id lists = nil;
                  @try { lists = ((id(*)(id,SEL))objc_msgSend)(rf, sel_registerName("lists")); } @catch (NSException* e) {}
                  int guard = 0;
@@ -7008,6 +7025,15 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
                     });
                 }
             } @catch (NSException* e) { CLOG("[sbhome] page list wiring threw %s", e.reason.UTF8String); }
+        }
+        for (double delay = 1.0; delay <= 3.0; delay += 1.0) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                id rootLists = nil;
+                @try { rootLists = ((id(*)(id,SEL))objc_msgSend)(rf, sel_registerName("lists")); } @catch (NSException *e) {}
+                BOOL hide = ([rootLists count] < 2);
+                sbh_update_page_control_visibility(root.view, hide);
+                CLOG("[sbhome] page control hidden=%d lists=%lu", (int)hide, (unsigned long)[rootLists count]);
+            });
         }
         // Inspect and, if needed, repair the drag/drop delegation chain (list -> folder view ->
         // folder controller -> SBHIconManager.iconDragManager).
