@@ -68,6 +68,8 @@ targets:
       - target: KGTools
         embed: true
         codeSign: true
+      - target: KAGURASettings
+        embed: false
       - package: swift-nio
         product: NIOCore
       - package: swift-nio
@@ -79,6 +81,17 @@ targets:
     scheme:
       configVariants: []
     postBuildScripts:
+      - name: Bundle Settings guest
+        basedOnDependencyAnalysis: false
+        script: |
+          set -eu
+          source="${BUILT_PRODUCTS_DIR}/KAGURASettings.app"
+          destination="${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/KAGURASettings.app"
+          test -f "$source/KAGURASettings"
+          /usr/bin/ditto "$source" "$destination"
+          if [ "${CODE_SIGNING_ALLOWED:-NO}" = YES ] && [ -n "${EXPANDED_CODE_SIGN_IDENTITY:-}" ]; then
+            /usr/bin/codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" "$destination"
+          fi
       - name: Remove obsolete bundled firmware
         basedOnDependencyAnalysis: false
         script: |
@@ -98,6 +111,34 @@ targets:
         TARGETED_DEVICE_FAMILY: "1"
         CODE_SIGN_ENTITLEMENTS: entitlements_device.plist
         ENABLE_DEBUG_DYLIB: NO
+  KAGURASettings:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: SettingsApp/main.m
+      - path: SettingsApp/AppIcon60x60@2x.png
+        buildPhase: resources
+      - path: SettingsApp/AppIcon60x60@3x.png
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: jp.amania.kagura.settings
+        PRODUCT_NAME: KAGURASettings
+        INFOPLIST_FILE: SettingsApp/Info.plist
+        TARGETED_DEVICE_FAMILY: "1"
+        ENABLE_DEBUG_DYLIB: NO
+        SKIP_INSTALL: YES
+        ARCHS: arm64
+        ONLY_ACTIVE_ARCH: NO
+        GCC_SYMBOLS_PRIVATE_EXTERN: NO
+        OTHER_LDFLAGS: "$(inherited) -Wl,-export_dynamic"
+    postBuildScripts:
+      - name: Convert Settings executable for LiveProcess
+        basedOnDependencyAnalysis: false
+        script: |
+          set -eu
+          /usr/bin/python3 "${SRCROOT}/SettingsApp/convert-executable.py" "${TARGET_BUILD_DIR}/${EXECUTABLE_PATH}"
   LiveProcess:
     type: app-extension
     platform: iOS

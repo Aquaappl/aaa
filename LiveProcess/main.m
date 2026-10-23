@@ -22,6 +22,7 @@
 #import <errno.h>
 #import <fcntl.h>
 #import <unistd.h>
+#import <notify.h>
 
 #import "../Sources/LC/utils.h"
 #import "../Sources/LC/Tweaks.h"
@@ -428,6 +429,8 @@ static void KGBuildGuestUIInAppex(void) {
     }
 }
 
+static void KGInstallAppexHomeStrip(void);
+
 int LiveProcessMain(int argc, char *argv[]) {
     KGRedirectStderrToOSLog();
     KGInstallWindowProbe();
@@ -506,6 +509,16 @@ int LiveProcessMain(int argc, char *argv[]) {
     [lcUserDefaults setObject:appInfo[@"selected"] forKey:@"selected"];
     [lcUserDefaults setObject:appInfo[@"selectedContainer"] forKey:@"selectedContainer"];
 
+    NSDictionary *settingsConfig = appInfo[@"settingsConfig"];
+    if ([settingsConfig isKindOfClass:NSDictionary.class] && settingsConfig.count) {
+        NSString *home = [NSString stringWithUTF8String:getenv("HOME") ?: "/tmp"];
+        NSString *path = [home stringByAppendingPathComponent:@"Documents/KAGURASettingsConfig.json"];
+        NSData *data = [NSJSONSerialization dataWithJSONObject:settingsConfig options:NSJSONWritingPrettyPrinted error:nil];
+        if ([data writeToFile:path atomically:YES]) {
+            setenv("KAGURA_SETTINGS_CONFIG", path.fileSystemRepresentation, 1);
+            KGGuestLogf("settings: config=%s", path.UTF8String);
+        }
+    }
     NSString *appName = appInfo[@"selected"];
     if (appName.length) {
         NSString *appPath = KGInstallGuestPayload(appName);
@@ -521,9 +534,12 @@ int LiveProcessMain(int argc, char *argv[]) {
         uint32_t guestSDKVersion = KGGuestAppSDKVersionAtPath([appPath stringByAppendingPathComponent:exeName].fileSystemRepresentation);
         KGGuestLogf("liveprocess: guest=%s sdk=%#x", exeName.UTF8String, guestSDKVersion);
 
+        NSDictionary *guestPlist = [NSDictionary dictionaryWithContentsOfFile:
+            [appPath stringByAppendingPathComponent:@"Info.plist"]];
+        NSString *guestBundleID = guestPlist[@"CFBundleIdentifier"] ?: @"org.coolstar.SileoStore";
         NSMutableDictionary *guestInfo = [@{
             @"LCDataUUID": appInfo[@"selectedContainer"] ?: @"SileoData",
-            @"LCOrignalBundleIdentifier": @"org.coolstar.SileoStore",
+            @"LCOrignalBundleIdentifier": guestBundleID,
         } mutableCopy];
         if (guestSDKVersion) {
             guestInfo[@"spoofSDKVersion"] = @(guestSDKVersion);
@@ -595,12 +611,17 @@ int LiveProcessMain(int argc, char *argv[]) {
         });
     }
 
+    // The guest's UIApplicationMain normally never returns, so install the appex-side
+    // home strip from the guest run loop. Retry until the guest's scene exists.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ KGInstallAppexHomeStrip(); });
     int guestResult = LiveContainerMain(argc, argv);
     KGGuestLogf("liveprocess: LiveContainerMain returned %d", guestResult);
     // Some guests return from main without keeping a run loop (YouTube). Build
     // their delegate/window here; this is still the same appex process, not an
     // in-process fallback.
     KGBuildGuestUIInAppex();
+    KGInstallAppexHomeStrip();
     id app = [NSClassFromString(@"UIApplication") performSelector:@selector(sharedApplication)];
     NSArray *windows = [app performSelector:@selector(windows)];
     KGGuestLogf("liveprocess: post-main windows=%lu", (unsigned long)windows.count);
@@ -617,6 +638,96 @@ int LiveProcessMain(int argc, char *argv[]) {
     CFRunLoopRun();
     return guestResult;
 }
+
+@interface KGAppexHomeStripTarget : NSObject
+@end
+
+// Appex-side home affordance. The host process cannot overlay the remote guest
+// scene reliably (the extension owns touch routing), so the strip lives in the
+// guest process and signals the host through Darwin notifications instead.
+static void KGInstallAppexHomeStrip(void) {
+    static BOOL installed = NO;
+    if (installed) return;
+    id app = [NSClassFromString(@"UIApplication") performSelector:@selector(sharedApplication)];
+    if (!app) return;
+    UIWindow *guestWindow = nil;
+    for (UIWindow *window in [app windows]) {
+        if (!window.hidden && window.rootViewController && window.windowScene) { guestWindow = window; break; }
+    }
+    if (!guestWindow) guestWindow = [app keyWindow];
+    UIViewController *guestRoot = guestWindow.rootViewController;
+    UIView *guestView = guestRoot.view;
+    if (!guestWindow || !guestView) {
+        KGGuestLogf("home controls: no guest window yet; retrying");
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ KGInstallAppexHomeStrip(); });
+        return;
+    }
+    installed = YES;
+    if ([guestRoot isKindOfClass:UINavigationController.class])
+        guestRoot = ((UINavigationController *)guestRoot).topViewController;
+    if ([guestRoot isKindOfClass:UITabBarController.class])
+        guestRoot = ((UITabBarController *)guestRoot).selectedViewController;
+    if (guestRoot.navigationController) guestView = guestRoot.navigationController.view;
+
+    KGAppexHomeStripTarget *target = [KGAppexHomeStripTarget new];
+    objc_setAssociatedObject(guestView, "KAGURA_appex_home_target", target, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    UINavigationController *nav = guestRoot.navigationController;
+    if (nav) {
+        UIBarButtonItem *home = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"house.fill"]
+                                                                 style:UIBarButtonItemStylePlain
+                                                                target:target action:@selector(kgHomeButtonTap:)];
+        home.accessibilityLabel = @"KAGURAホームへ戻る";
+        UIBarButtonItem *switcher = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"rectangle.on.rectangle"]
+                                                                     style:UIBarButtonItemStylePlain
+                                                                    target:target action:@selector(kgSwitcherButtonTap:)];
+        switcher.accessibilityLabel = @"KAGURA App Switcher";
+        NSMutableArray *left = [guestRoot.navigationItem.leftBarButtonItems mutableCopy] ?: [NSMutableArray array];
+        [left insertObject:home atIndex:0];
+        [left insertObject:switcher atIndex:1];
+        guestRoot.navigationItem.leftBarButtonItems = left;
+        KGGuestLogf("home controls: added navigation-bar controls to %s", class_getName(guestRoot.class));
+    } else {
+        CGFloat width = guestView.bounds.size.width;
+        UIButton *home = [UIButton buttonWithType:UIButtonTypeSystem];
+        home.frame = CGRectMake(width - 112.0, 54.0, 44.0, 44.0);
+        [home setImage:[UIImage systemImageNamed:@"house.fill"] forState:UIControlStateNormal];
+        home.backgroundColor = [UIColor colorWithWhite:0.2 alpha:0.65];
+        home.layer.cornerRadius = 22.0;
+        home.accessibilityLabel = @"KAGURAホームへ戻る";
+        [home addTarget:target action:@selector(kgHomeButtonTap:) forControlEvents:UIControlEventTouchUpInside];
+        [guestView addSubview:home];
+        [guestView bringSubviewToFront:home];
+        UIButton *switcher = [UIButton buttonWithType:UIButtonTypeSystem];
+        switcher.frame = CGRectMake(width - 60.0, 54.0, 44.0, 44.0);
+        [switcher setImage:[UIImage systemImageNamed:@"rectangle.on.rectangle"] forState:UIControlStateNormal];
+        switcher.backgroundColor = [UIColor colorWithWhite:0.2 alpha:0.65];
+        switcher.layer.cornerRadius = 22.0;
+        switcher.accessibilityLabel = @"KAGURA App Switcher";
+        [switcher addTarget:target action:@selector(kgSwitcherButtonTap:) forControlEvents:UIControlEventTouchUpInside];
+        [guestView addSubview:switcher];
+        [guestView bringSubviewToFront:switcher];
+        KGGuestLogf("home controls: added floating controls to %s", class_getName(guestView.class));
+    }
+}
+@implementation KGAppexHomeStripTarget
+- (void)kgHomeSingleTap:(UITapGestureRecognizer *)g {
+    notify_post("jp.amania.kagura.guest.returnHome");
+    KGGuestLogf("home strip: single tap -> host");
+}
+- (void)kgHomeDoubleTap:(UITapGestureRecognizer *)g {
+    notify_post("jp.amania.kagura.guest.showSwitcher");
+    KGGuestLogf("home strip: double tap -> host switcher");
+}
+- (void)kgHomeButtonTap:(id)sender {
+    notify_post("jp.amania.kagura.guest.returnHome");
+    KGGuestLogf("home strip: nav home tap -> host");
+}
+- (void)kgSwitcherButtonTap:(id)sender {
+    notify_post("jp.amania.kagura.guest.showSwitcher");
+    KGGuestLogf("home strip: nav switcher tap -> host");
+}
+@end
 
 // this is our fake UIApplicationMain called from _xpc_objc_uimain (xpc_main)
 __attribute__((visibility("default")))

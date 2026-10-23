@@ -46,6 +46,7 @@
 		3EA7764AE11EBD78C8621E9F /* NIOPosix in Frameworks */ = {isa = PBXBuildFile; productRef = A9230D451FFF162AF229B621 /* NIOPosix */; };
 		3FBCC1E6E5BE3BB301DB72C5 /* alias.h in Headers */ = {isa = PBXBuildFile; fileRef = 0BEE7E92DABCF6E6DBF3C315 /* alias.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		416A5FCC7D5F3AB317AED4DD /* LCBootstrap.m in Sources */ = {isa = PBXBuildFile; fileRef = D2F353263BA6B40857D96854 /* LCBootstrap.m */; };
+		42DC0E5EDBF3937A0D59358B /* AppIcon60x60@2x.png in Resources */ = {isa = PBXBuildFile; fileRef = 1C4DA43E14C837089F30B16B /* AppIcon60x60@2x.png */; };
 		443E92A7C8773C9879785716 /* KGSetupRunner.m in Sources */ = {isa = PBXBuildFile; fileRef = 56F1558EF120122E61CF1715 /* KGSetupRunner.m */; };
 		45FEE0EF3D7D855FBDA5274D /* KGAppexBindfs.m in Sources */ = {isa = PBXBuildFile; fileRef = A7AD03E8F6250FB8C9EE16C2 /* KGAppexBindfs.m */; };
 		4A5871964D8B451360E06CF5 /* APTPayload in Resources */ = {isa = PBXBuildFile; fileRef = 8FE3F22665894381700EA798 /* APTPayload */; };
@@ -69,6 +70,7 @@
 		77114334AF2F437C2FFED350 /* Fonts in Resources */ = {isa = PBXBuildFile; fileRef = 75FB8709CBD2624A56058F72 /* Fonts */; };
 		77C17E4411C4BD1C4B864F90 /* trap.h in Headers */ = {isa = PBXBuildFile; fileRef = 8956A02256A30A6C212B3108 /* trap.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		7808D4CEA663BA478168C175 /* LCBootstrap.m in Sources */ = {isa = PBXBuildFile; fileRef = D2F353263BA6B40857D96854 /* LCBootstrap.m */; };
+		7AFB049257F1CA8BB07DB3DC /* AppIcon60x60@3x.png in Resources */ = {isa = PBXBuildFile; fileRef = 5111EF10314C63BC71F8F638 /* AppIcon60x60@3x.png */; };
 		7C0B1138AA54455623481EE9 /* token_vars.h in Headers */ = {isa = PBXBuildFile; fileRef = 24C2105D88E8F3A2320220D4 /* token_vars.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		7CACD0A41ABC8D3C15DDCCCF /* options.h in Headers */ = {isa = PBXBuildFile; fileRef = 00376AFCB92CDB7B1A369EF1 /* options.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		7E104E633A099410CAB3EF05 /* utils.m in Sources */ = {isa = PBXBuildFile; fileRef = 03091EB27DE47268F8BB2F8B /* utils.m */; };
@@ -99,6 +101,7 @@
 		A75121FB6AAD337A5C07F296 /* cd.c in Sources */ = {isa = PBXBuildFile; fileRef = 88F1EB9D0A623B8434891282 /* cd.c */; };
 		A77EFF96EE7510A6716F4B4C /* input.c in Sources */ = {isa = PBXBuildFile; fileRef = 3B31A65FC4695EDA937DFAF6 /* input.c */; };
 		A98DC7D98770053AF14B0869 /* syntax.h in Headers */ = {isa = PBXBuildFile; fileRef = 1876254F5612CA49E0BC7C79 /* syntax.h */; settings = {ATTRIBUTES = (Public, ); }; };
+		AB8A22DAEB2C34618AA92A01 /* KGHomeCatalogUI.m in Sources */ = {isa = PBXBuildFile; fileRef = 92BBB9DB33CE970E28C1332F /* KGHomeCatalogUI.m */; };
 		AE4303481F6E798389631DF2 /* init.h in Headers */ = {isa = PBXBuildFile; fileRef = 8CC56C2837B19D92261AE516 /* init.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		AEBCE681C16393D212F77AAD /* KGGuestDyldHooks.m in Sources */ = {isa = PBXBuildFile; fileRef = AB1AAD65A309879FD7D7E056 /* KGGuestDyldHooks.m */; };
 		B068ECEC6B10385E1D673F22 /* jobs.h in Headers */ = {isa = PBXBuildFile; fileRef = D37FA284C89348D6F7CD2D7A /* jobs.h */; settings = {ATTRIBUTES = (Public, ); }; };
@@ -120,6 +123,7 @@
 		CF19484A27D541B64D47BF10 /* NIOCore in Frameworks */ = {isa = PBXBuildFile; productRef = 6B96125D6FE0E4A40FA1EDE4 /* NIOCore */; };
 		D1F532A9C0C9846478A669D3 /* tools.c in Sources */ = {isa = PBXBuildFile; fileRef = 6D9F535103F4E9CE8988B094 /* tools.c */; };
 		D234AC2AAA2BD92627711B60 /* lc_stubs.m in Sources */ = {isa = PBXBuildFile; fileRef = 21B238117AEC758CABC74D97 /* lc_stubs.m */; };
+		D254E72579BE1F4320E3C904 /* main.m in Sources */ = {isa = PBXBuildFile; fileRef = 610D0F20396FB07C0CF3A572 /* main.m */; };
 		D3A411409B45DB5ACC271521 /* memalloc.c in Sources */ = {isa = PBXBuildFile; fileRef = 25B0C2679014711505BDB4B0 /* memalloc.c */; };
 		D3A50764239F227C73655CC1 /* mystring.c in Sources */ = {isa = PBXBuildFile; fileRef = 159D5C0D0F1977687233104C /* mystring.c */; };
 		D712BA5CC4FFF2C9AA724F5A /* KGSSHServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4059E273BF10409419E57744 /* KGSSHServer.swift */; };
@@ -160,6 +164,13 @@
 			proxyType = 1;
 			remoteGlobalIDString = BA68EC0DDEBEEF8720F86FC7;
 			remoteInfo = KGProbeTool;
+		};
+		4D1D47DF6EB43488DE0FCE04 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = D62CD7590034770725E368B2 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 9A62C5E994DA9F56811C6350;
+			remoteInfo = KAGURASettings;
 		};
 		9905AFE4C3C7CFDCE515AF06 /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
@@ -231,6 +242,7 @@
 		1876254F5612CA49E0BC7C79 /* syntax.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = syntax.h; sourceTree = "<group>"; };
 		18CC2BDACE020D36D7A91F6F /* md5.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = md5.c; sourceTree = "<group>"; };
 		1B288B36A4BA5D817403699C /* arith_yylex.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = arith_yylex.c; sourceTree = "<group>"; };
+		1C4DA43E14C837089F30B16B /* AppIcon60x60@2x.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = "AppIcon60x60@2x.png"; sourceTree = "<group>"; };
 		1F00D778CD4360225BE7F06C /* redir.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = redir.h; sourceTree = "<group>"; };
 		21B238117AEC758CABC74D97 /* lc_stubs.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = lc_stubs.m; sourceTree = "<group>"; };
 		2352226CCC782C236D9F92AC /* exec.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = exec.c; sourceTree = "<group>"; };
@@ -257,6 +269,7 @@
 		4CE77E4E6DB1F5F283DDE8C0 /* KGAppexBindfs.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGAppexBindfs.h; sourceTree = "<group>"; };
 		50377D9974BE8A3EA1332CF3 /* KGAppexEnvironmentStore.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGAppexEnvironmentStore.m; sourceTree = "<group>"; };
 		50F69A8E6E0F977B635FF2EF /* redir.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = redir.c; sourceTree = "<group>"; };
+		5111EF10314C63BC71F8F638 /* AppIcon60x60@3x.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = "AppIcon60x60@3x.png"; sourceTree = "<group>"; };
 		5228CF15969EBF914C973B4B /* KGBootloader.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGBootloader.h; sourceTree = "<group>"; };
 		52E8E1FDE5D6E0275021DE6D /* KGSwiftFileIO.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KGSwiftFileIO.swift; sourceTree = "<group>"; };
 		550D3E470162BDA33CBB2F58 /* shell.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = shell.h; sourceTree = "<group>"; };
@@ -264,13 +277,16 @@
 		557D68F87F83F64EE544C3AD /* LiveProcess.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = LiveProcess.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		56AAC72C4DB2535592C61EE3 /* parser.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = parser.h; sourceTree = "<group>"; };
 		56F1558EF120122E61CF1715 /* KGSetupRunner.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGSetupRunner.m; sourceTree = "<group>"; };
+		572C3B7BE74C113B5FDAAC33 /* KGHomeCatalogUI.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGHomeCatalogUI.h; sourceTree = "<group>"; };
 		578BC398705C26B4BFDBE9F6 /* miscbltin.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = miscbltin.h; sourceTree = "<group>"; };
 		578C1AC0A4B1A2D252B07160 /* GuestHost.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = GuestHost.h; sourceTree = "<group>"; };
 		5851DAB5B01B503AD40B2A8B /* jobs.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = jobs.c; sourceTree = "<group>"; };
 		5FD81AFC05C6C4B71059BB3D /* mail.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = mail.c; sourceTree = "<group>"; };
+		610D0F20396FB07C0CF3A572 /* main.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = main.m; sourceTree = "<group>"; };
 		6187FC23955E832B1257B28E /* KGIPAInstaller.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGIPAInstaller.h; sourceTree = "<group>"; };
 		64E76A6A9CAA7D049360D0F4 /* SileoPayload */ = {isa = PBXFileReference; lastKnownFileType = folder; name = SileoPayload; path = Resources/SileoPayload; sourceTree = SOURCE_ROOT; };
 		681BB3B23EFBD6C0045C7DC7 /* system.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = system.h; sourceTree = "<group>"; };
+		6A3708F92C0B22DE0FAE1C51 /* KAGURASettings.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = KAGURASettings.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		6B33E020D163CD2CF94E5991 /* token.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = token.h; sourceTree = "<group>"; };
 		6D67BF45E165EBB956C6F521 /* KGEnvironmentStore.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGEnvironmentStore.m; sourceTree = "<group>"; };
 		6D9F535103F4E9CE8988B094 /* tools.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = tools.c; sourceTree = "<group>"; };
@@ -302,6 +318,7 @@
 		8FE3F22665894381700EA798 /* APTPayload */ = {isa = PBXFileReference; lastKnownFileType = folder; name = APTPayload; path = Resources/APTPayload; sourceTree = SOURCE_ROOT; };
 		9018A67B2EBB3F8A86B8DB44 /* trap.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = trap.c; sourceTree = "<group>"; };
 		912DCC84E0DCBA418F48A272 /* myhistedit.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = myhistedit.h; sourceTree = "<group>"; };
+		92BBB9DB33CE970E28C1332F /* KGHomeCatalogUI.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGHomeCatalogUI.m; sourceTree = "<group>"; };
 		92E9244EED0A48B157FCAE53 /* KGFirmwareArchive.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGFirmwareArchive.m; sourceTree = "<group>"; };
 		96928FA3F43DC0BBDEB42EB0 /* litehook.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = litehook.h; sourceTree = "<group>"; };
 		982C0345780479631B3DDD8F /* error.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = error.h; sourceTree = "<group>"; };
@@ -422,6 +439,7 @@
 			isa = PBXGroup;
 			children = (
 				A54481EC273847897F5CFC04 /* KAGURA.app */,
+				6A3708F92C0B22DE0FAE1C51 /* KAGURASettings.app */,
 				368F831D7FB3CE98C158B318 /* KGProbeTool.framework */,
 				D4AC0C05157600C48479D370 /* KGTools.framework */,
 				557D68F87F83F64EE544C3AD /* LiveProcess.appex */,
@@ -554,6 +572,16 @@
 			path = minish;
 			sourceTree = "<group>";
 		};
+		7E12B3DDC8F80AE53904712F /* SettingsApp */ = {
+			isa = PBXGroup;
+			children = (
+				1C4DA43E14C837089F30B16B /* AppIcon60x60@2x.png */,
+				5111EF10314C63BC71F8F638 /* AppIcon60x60@3x.png */,
+				610D0F20396FB07C0CF3A572 /* main.m */,
+			);
+			path = SettingsApp;
+			sourceTree = "<group>";
+		};
 		7E97CC1C7305F4D478E4D8F2 /* probe */ = {
 			isa = PBXGroup;
 			children = (
@@ -577,6 +605,7 @@
 			children = (
 				89B8A6F62B0E3235DA350464 /* LiveProcess */,
 				114A8C54A40E73C28CF5EAEE /* Resources */,
+				7E12B3DDC8F80AE53904712F /* SettingsApp */,
 				CC52F69AF136EFD1392B84FF /* Sources */,
 				04A541CD461CC53E85C47220 /* Tools */,
 				1CEDD8F21ACE2B253CBF9928 /* Products */,
@@ -633,6 +662,8 @@
 				C21CEDD196D561840E6F954F /* KGFirmwareArchive.h */,
 				92E9244EED0A48B157FCAE53 /* KGFirmwareArchive.m */,
 				EC613180C65705DE17A50841 /* KGGpgvVerify.c */,
+				572C3B7BE74C113B5FDAAC33 /* KGHomeCatalogUI.h */,
+				92BBB9DB33CE970E28C1332F /* KGHomeCatalogUI.m */,
 				6187FC23955E832B1257B28E /* KGIPAInstaller.h */,
 				CED1EAD233368FF8E7E7DB02 /* KGIPAInstaller.m */,
 				79D6B024B2A5E37851D8414B /* KGLinuxRuntime.h */,
@@ -757,6 +788,7 @@
 				603D9E2EF1E54E745159DC72 /* Frameworks */,
 				140E143C1A4AF4F71E750C11 /* Embed Foundation Extensions */,
 				5180BB3411DD3AB023C6392D /* Embed Frameworks */,
+				2D0C440C58A23BF83359677D /* Bundle Settings guest */,
 				AC4CC1DC9122E8CAA7CC0CEC /* Remove obsolete bundled firmware */,
 			);
 			buildRules = (
@@ -765,6 +797,7 @@
 				937188D0BECE19AFFC2D1CDE /* PBXTargetDependency */,
 				832537939363D891433AD103 /* PBXTargetDependency */,
 				3F647084C922F1E6D9CC2CED /* PBXTargetDependency */,
+				A0F726FBF8AEA1B5745C9B53 /* PBXTargetDependency */,
 			);
 			name = KAGURA;
 			packageProductDependencies = (
@@ -775,6 +808,25 @@
 			);
 			productName = KAGURA;
 			productReference = A54481EC273847897F5CFC04 /* KAGURA.app */;
+			productType = "com.apple.product-type.application";
+		};
+		9A62C5E994DA9F56811C6350 /* KAGURASettings */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 1E423A5335F468826373A178 /* Build configuration list for PBXNativeTarget "KAGURASettings" */;
+			buildPhases = (
+				D0D50AE42BCFDEC4B29E6824 /* Sources */,
+				F1B5FE6558F2B6A6C4DA045B /* Resources */,
+				AC4E61A8FF859D5E43B86FCE /* Convert Settings executable for LiveProcess */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = KAGURASettings;
+			packageProductDependencies = (
+			);
+			productName = KAGURASettings;
+			productReference = 6A3708F92C0B22DE0FAE1C51 /* KAGURASettings.app */;
 			productType = "com.apple.product-type.application";
 		};
 		BA68EC0DDEBEEF8720F86FC7 /* KGProbeTool */ = {
@@ -830,6 +882,10 @@
 						DevelopmentTeam = "$(KAGURA_TEAM_ID)";
 						ProvisioningStyle = Automatic;
 					};
+					9A62C5E994DA9F56811C6350 = {
+						DevelopmentTeam = "$(KAGURA_TEAM_ID)";
+						ProvisioningStyle = Automatic;
+					};
 					BA68EC0DDEBEEF8720F86FC7 = {
 						DevelopmentTeam = "$(KAGURA_TEAM_ID)";
 						ProvisioningStyle = Automatic;
@@ -860,6 +916,7 @@
 			projectRoot = "";
 			targets = (
 				54983674B4FB6FBEDAAC07DF /* KAGURA */,
+				9A62C5E994DA9F56811C6350 /* KAGURASettings */,
 				1158F1098DD61F5B60A6D7F2 /* LiveProcess */,
 				BA68EC0DDEBEEF8720F86FC7 /* KGProbeTool */,
 				F533907020E4CC32BC16E1CF /* KGTools */,
@@ -900,9 +957,37 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		F1B5FE6558F2B6A6C4DA045B /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				42DC0E5EDBF3937A0D59358B /* AppIcon60x60@2x.png in Resources */,
+				7AFB049257F1CA8BB07DB3DC /* AppIcon60x60@3x.png in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXShellScriptBuildPhase section */
+		2D0C440C58A23BF83359677D /* Bundle Settings guest */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Bundle Settings guest";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -eu\nsource=\"${BUILT_PRODUCTS_DIR}/KAGURASettings.app\"\ndestination=\"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/KAGURASettings.app\"\ntest -f \"$source/KAGURASettings\"\n/usr/bin/ditto \"$source\" \"$destination\"\nif [ \"${CODE_SIGNING_ALLOWED:-NO}\" = YES ] && [ -n \"${EXPANDED_CODE_SIGN_IDENTITY:-}\" ]; then\n  /usr/bin/codesign --force --sign \"$EXPANDED_CODE_SIGN_IDENTITY\" \"$destination\"\nfi\n";
+		};
 		AC4CC1DC9122E8CAA7CC0CEC /* Remove obsolete bundled firmware */ = {
 			isa = PBXShellScriptBuildPhase;
 			alwaysOutOfDate = 1;
@@ -921,6 +1006,25 @@
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
 			shellScript = "set -eu\n: \"${TARGET_BUILD_DIR:?}\" \"${UNLOCALIZED_RESOURCES_FOLDER_PATH:?}\"\n# Also remove resources left behind by older incremental builds.\nfor component in ProcursusBootstrap APTPayload; do\n  rm -rf -- \"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/${component}\"\ndone\n";
+		};
+		AC4E61A8FF859D5E43B86FCE /* Convert Settings executable for LiveProcess */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Convert Settings executable for LiveProcess";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -eu\n/usr/bin/python3 \"${SRCROOT}/SettingsApp/convert-executable.py\" \"${TARGET_BUILD_DIR}/${EXECUTABLE_PATH}\"\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 
@@ -1017,6 +1121,7 @@
 				0C6AA88DEDB0FA2A97C41B99 /* KGFirmwareArchive.m in Sources */,
 				57A68A5FFDAF719DF93F2B69 /* KGGpgvVerify.c in Sources */,
 				F415EDED86ED84E6B94A3F66 /* KGGuestDyldHooks.m in Sources */,
+				AB8A22DAEB2C34618AA92A01 /* KGHomeCatalogUI.m in Sources */,
 				22D2DFA5AF751148E20ED611 /* KGIPAInstaller.m in Sources */,
 				3757DA9D57FDF36A90263CDA /* KGLinuxRuntime.m in Sources */,
 				D712BA5CC4FFF2C9AA724F5A /* KGSSHServer.swift in Sources */,
@@ -1031,6 +1136,14 @@
 				62E29EA3196603D4B1815E8C /* litehook.c in Sources */,
 				39D5DDD3209BAB4B0631F821 /* main.m in Sources */,
 				1772C1A60CA097F81EE15ACC /* utils.m in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		D0D50AE42BCFDEC4B29E6824 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				D254E72579BE1F4320E3C904 /* main.m in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1056,6 +1169,11 @@
 			isa = PBXTargetDependency;
 			target = 1158F1098DD61F5B60A6D7F2 /* LiveProcess */;
 			targetProxy = 21D9F5FE9BB965152E52D44E /* PBXContainerItemProxy */;
+		};
+		A0F726FBF8AEA1B5745C9B53 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 9A62C5E994DA9F56811C6350 /* KAGURASettings */;
+			targetProxy = 4D1D47DF6EB43488DE0FCE04 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -1202,6 +1320,54 @@
 				VERSIONING_SYSTEM = "apple-generic";
 			};
 			name = Release;
+		};
+		899E5D26CD3CE2332968DA4F /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ARCHS = arm64;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				ENABLE_DEBUG_DYLIB = NO;
+				GCC_SYMBOLS_PRIVATE_EXTERN = NO;
+				INFOPLIST_FILE = SettingsApp/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				ONLY_ACTIVE_ARCH = NO;
+				OTHER_LDFLAGS = "$(inherited) -Wl,-export_dynamic";
+				PRODUCT_BUNDLE_IDENTIFIER = jp.amania.kagura.settings;
+				PRODUCT_NAME = KAGURASettings;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+		9CF2824322029A33D0C2D6C5 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ARCHS = arm64;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				ENABLE_DEBUG_DYLIB = NO;
+				GCC_SYMBOLS_PRIVATE_EXTERN = NO;
+				INFOPLIST_FILE = SettingsApp/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				ONLY_ACTIVE_ARCH = NO;
+				OTHER_LDFLAGS = "$(inherited) -Wl,-export_dynamic";
+				PRODUCT_BUNDLE_IDENTIFIER = jp.amania.kagura.settings;
+				PRODUCT_NAME = KAGURASettings;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
 		};
 		A86B0AD66D292DEF7B22DAAB /* Debug */ = {
 			isa = XCBuildConfiguration;
@@ -1357,6 +1523,15 @@
 			buildConfigurations = (
 				5480DDA269C7A63B061108B5 /* Debug */,
 				5246EAA09DDD7491D61E32D1 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		1E423A5335F468826373A178 /* Build configuration list for PBXNativeTarget "KAGURASettings" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				9CF2824322029A33D0C2D6C5 /* Debug */,
+				899E5D26CD3CE2332968DA4F /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;

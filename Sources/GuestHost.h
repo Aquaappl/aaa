@@ -13,6 +13,16 @@ NS_ASSUME_NONNULL_BEGIN
 
 + (instancetype)shared;
 
+/// Main-thread APIs. Each dictionary has app, container, name, state (running/launching/stopped),
+/// visible and optionally snapshot (UIImage captured from the remote guest surface only).
+- (NSArray<NSDictionary *> *)sessions;
+- (BOOL)launchTarget:(NSString *)target inWindowScene:(UIWindowScene *)scene error:(NSString *_Nullable *_Nullable)errorMessage;
+- (void)terminateTarget:(NSString *)target;
+- (void)captureGuestSnapshot;
+/// Called by the appex-side home strip through a Darwin notification. Hides the
+/// hosted guest window without terminating the extension process.
+- (void)returnHomeFromGuest;
+
 /// YES while the guest extension process is alive.
 @property (nonatomic, readonly) BOOL guestRunning;
 /// YES while the guest's fullscreen window is on screen (not the home).

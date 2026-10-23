@@ -44,6 +44,7 @@ extern CFStringRef SecCopyErrorMessageString(OSStatus status, void *unused);
 extern char **environ;
 #import "GuestHost.h"
 #import "KGStatusBar.h"
+#import "KGHomeCatalogUI.h"
 #import "KGBootloader.h"
 #import "KGEnvironmentStore.h"
 #import "KGIPAInstaller.h"
@@ -4456,9 +4457,79 @@ static id g_sbh_icon_image_cache = nil;
 static id g_sbh_rfc = nil;
 static UIView* g_sbh_homeView = nil;   // the SpringBoard home view (SBRootFolderView) we gesture on
 static id g_sbh_model = nil;
+static id g_sbh_icon_controller = nil;
+static id g_sbh_icon_manager = nil;
+static NSString *g_sbh_icon_state_path = nil;
+static id sbh_home_object(id object, const char *name) {
+    SEL selector = sel_registerName(name);
+    Method method = object ? class_getInstanceMethod(object_getClass(object), selector) : NULL;
+    if (!method || method_getNumberOfArguments(method) != 2) return nil;
+    char result[32]; method_getReturnType(method, result, sizeof(result));
+    if (result[0] != '@') return nil;
+    return ((id(*)(id,SEL))objc_msgSend)(object, selector);
+}
+
+static BOOL sbh_save_home_state(void) {
+    if (!g_sbh_model || !g_sbh_icon_state_path) return NO;
+    SEL selector = sel_registerName("exportState:");
+    Method method = class_getInstanceMethod(object_getClass(g_sbh_model), selector);
+    NSMethodSignature *signature = method ? [g_sbh_model methodSignatureForSelector:selector] : nil;
+    CLOG("[home-state] export signature=%s", method ? method_getTypeEncoding(method) : "missing");
+    if (signature && signature.numberOfArguments == 3 && signature.methodReturnType[0] == '@') {
+        const char *argType = [signature getArgumentTypeAtIndex:2];
+        if (strchr("BcCsSiIlLqQ", argType[0])) {
+            NSInvocation *call = [NSInvocation invocationWithMethodSignature:signature];
+            BOOL includeMissing = YES;
+            call.target = g_sbh_model;
+            call.selector = selector;
+            [call setArgument:&includeMissing atIndex:2];
+            @try {
+                [call invoke];
+                __unsafe_unretained id state = nil;
+                [call getReturnValue:&state];
+                if ([state isKindOfClass:NSDictionary.class] && [state count]) {
+                    BOOL saved = [state writeToFile:g_sbh_icon_state_path atomically:YES];
+                    CLOG("[home-state] exported object saved=%d bytes=%lu", saved, (unsigned long)[state count]);
+                    return saved;
+                }
+            } @catch (NSException *e) { CLOG("[home-state] export object failed %s", e.reason.UTF8String); }
+            return NO;
+        }
+    }
+    if (signature && signature.numberOfArguments == 3 && signature.methodReturnType[0] == 'v' &&
+        [signature getArgumentTypeAtIndex:2][0] == '@') {
+        NSMutableDictionary *state = [NSMutableDictionary dictionary];
+        @try {
+            ((void(*)(id,SEL,id))objc_msgSend)(g_sbh_model, selector, state);
+            if (!state.count) return NO;
+            BOOL saved = [state writeToFile:g_sbh_icon_state_path atomically:YES];
+            CLOG("[home-state] exported dictionary saved=%d", saved);
+            return saved;
+        } @catch (NSException *e) { CLOG("[home-state] dictionary export failed %s", e.reason.UTF8String); return NO; }
+    }
+    if (!signature || signature.numberOfArguments != 3 || signature.methodReturnType[0] != '@') return NO;
+    const char *argumentType = [signature getArgumentTypeAtIndex:2];
+    if (!strchr("BcCsSiIlLqQ^", argumentType[0])) return NO;
+    NSInvocation *call = [NSInvocation invocationWithMethodSignature:signature];
+    uint64_t options = 0;
+    call.target = g_sbh_model; call.selector = selector;
+    [call setArgument:&options atIndex:2];
+    @try {
+        [call invoke];
+        __unsafe_unretained id result = nil; [call getReturnValue:&result];
+        if (![result isKindOfClass:NSDictionary.class]) return NO;
+        BOOL saved = [result writeToFile:g_sbh_icon_state_path atomically:YES];
+        CLOG("[home-state] saved=%d path=%s", saved, g_sbh_icon_state_path.UTF8String);
+        return saved;
+    } @catch (NSException *e) { CLOG("[home-state] save failed %s", e.reason.UTF8String); }
+    return NO;
+}
 static NSArray *g_sbh_local_apps;
 static NSDictionary<NSString *, NSDictionary *> *g_sbh_guest_catalog;
+static UIView *g_sbh_catalog_buttons = nil;
+static NSString* sbh_icon_bundle_id(id icon);
 static void sbh_build_local_apps(void);
+void KGSBHSetCatalogVisible(int visible);
 static Class g_sbh_sileo_proxy_class = Nil;
 static Class g_sbh_sileo_bound_icon_info_class = Nil;
 static IMP g_sbh_ls_bundle_url_original = NULL;
@@ -4778,8 +4849,11 @@ static void sbh_build_local_apps(void) {
                 ![fm fileExistsAtPath:[path stringByAppendingPathComponent:executable]]) continue;
             if (catalog[identifier]) continue;
             NSBundle *bundle = [NSBundle bundleWithPath:path];
-            NSString *name = bundle.localizedInfoDictionary[@"CFBundleDisplayName"] ?: info[@"CFBundleDisplayName"]
-                             ?: info[@"CFBundleName"] ?: entry.stringByDeletingPathExtension;
+            NSString *name = bundle.localizedInfoDictionary[@"CFBundleDisplayName"];
+            if (![name isKindOfClass:NSString.class] || !name.length) name = info[@"CFBundleDisplayName"];
+            if (![name isKindOfClass:NSString.class] || !name.length) name = info[@"CFBundleName"];
+            if (![name isKindOfClass:NSString.class] || !name.length) name = entry.stringByDeletingPathExtension;
+            if (![name isKindOfClass:NSString.class] || !name.length) name = [identifier isEqualToString:g_sbh_sileo_bundle_id] ? @"Sileo" : identifier;
             NSString *container = [identifier isEqualToString:g_sbh_sileo_bundle_id] ? @"SileoData"
                                   : ([entry isEqualToString:@"NewTerm.app"] ? @"NewTermData" : identifier);
             catalog[identifier] = @{@"id": identifier, @"name": name, @"path": path,
@@ -4790,7 +4864,7 @@ static void sbh_build_local_apps(void) {
     // The SpringBoardHome milestone intentionally exposes only Sileo. Keep the
     // discovery catalog for diagnostics but never feed Apple/system apps into
     // the icon model. The legacy multi-app home remains available for debugging.
-    if (KGRGetenv("KAGURA_SBHOME")) {
+    if (KGRGetenv("KAGURA_SILEO_ONLY")) {
         NSDictionary *sileoRecord = catalog[g_sbh_sileo_bundle_id];
         [catalog removeAllObjects];
         if (sileoRecord) catalog[g_sbh_sileo_bundle_id] = sileoRecord;
@@ -4893,6 +4967,58 @@ static UIImage* sbh_catalog_icon_image(NSDictionary* entry) {
     if (img) { cache[identifier] = img; CLOG("[catalog-icon] built %s image %s", identifier.UTF8String, NSStringFromCGSize(img.size).UTF8String); }
     return img;
 }
+static IMP g_sbh_avoid_first_page_original;
+static BOOL sbh_local_icon_avoid_first_page(id self, SEL cmd, id icon) {
+    // SpringBoard's system-app placement policy is not applicable to app-local
+    // bundles. Keep their native model but permit local guests on page zero.
+    if (sbh_catalog_entry_for_icon(icon)) return NO;
+    return g_sbh_avoid_first_page_original
+        ? ((BOOL(*)(id,SEL,id))g_sbh_avoid_first_page_original)(self, cmd, icon) : NO;
+}
+static Class sbh_home_model_class(Class base) {
+    SEL selector = sel_registerName("shouldAvoidPlacingIconOnFirstPage:");
+    Method method = class_getInstanceMethod(base, selector);
+    if (!method || method_getNumberOfArguments(method) != 3) return base;
+    Class local = NSClassFromString(@"KGHomeIconModel");
+    if (!local) {
+        local = objc_allocateClassPair(base, "KGHomeIconModel", 0);
+        if (!local) return base;
+        g_sbh_avoid_first_page_original = method_getImplementation(method);
+        class_addMethod(local, selector, (IMP)sbh_local_icon_avoid_first_page, method_getTypeEncoding(method));
+        objc_registerClassPair(local);
+    }
+    return local;
+}
+static void sbh_seed_dock_if_empty(id rootFolder) {
+    if (!rootFolder || !KGRGetenv("KAGURA_SBHOME")) return;
+    id dock = nil; @try { dock = ((id(*)(id,SEL))objc_msgSend)(rootFolder, sel_registerName("dock")); } @catch (NSException *e) {}
+    id dockIcons = nil; @try { dockIcons = ((id(*)(id,SEL))objc_msgSend)(dock, sel_registerName("icons")); } @catch (NSException *e) {}
+    if (!dock || [dockIcons count]) return;
+    NSArray *lists = nil; @try { lists = ((id(*)(id,SEL))objc_msgSend)(rootFolder, sel_registerName("lists")); } @catch (NSException *e) {}
+    NSMutableArray *chosen = [NSMutableArray array];
+    for (id list in lists) {
+        NSArray *icons = nil; @try { icons = ((id(*)(id,SEL))objc_msgSend)(list, sel_registerName("icons")); } @catch (NSException *e) {}
+        for (id icon in icons) {
+            if (chosen.count >= 4) break;
+            NSString *bundleID = sbh_icon_bundle_id(icon);
+            if (!bundleID.length) continue;
+            // A folder icon has no bundle id; only real app icons are docked.
+            [chosen addObject:icon];
+        }
+        if (chosen.count >= 4) break;
+    }
+    if (!chosen.count) return;
+    for (id list in lists) {
+        NSArray *icons = nil; @try { icons = ((id(*)(id,SEL))objc_msgSend)(list, sel_registerName("icons")); } @catch (NSException *e) {}
+        for (id icon in icons) {
+            if (![chosen containsObject:icon]) continue;
+            @try { ((void(*)(id,SEL,id))objc_msgSend)(list, sel_registerName("removeIcon:"), icon); } @catch (NSException *e) {}
+        }
+    }
+    @try { ((void(*)(id,SEL,id,NSUInteger,NSUInteger))objc_msgSend)(dock, sel_registerName("insertIcons:atIndex:options:"), chosen, (NSUInteger)0, (NSUInteger)0); } @catch (NSException *e) {}
+    CLOG("[home] seeded dock with %lu app icons", (unsigned long)chosen.count);
+}
+
 static IMP sbh_iic_orig_for(SEL c) {
     for (int i = 0; i < g_sbh_iic_n; i++) if (g_sbh_iic_sels[i] == c) return g_sbh_iic_orig[i];
     return NULL;
@@ -5101,6 +5227,26 @@ static void sbh_install_ls_workspace_shim(void) {
     }
     CLOG("[ls-shim] workspace/proxy installed-state shim installed");
 }
+static void sbh_stage_embedded_settings(void) {
+    NSString *hostBundle = g_sbhHostAppBundle[0] ? @(g_sbhHostAppBundle) : NSBundle.mainBundle.bundlePath;
+    NSString *source = [hostBundle stringByAppendingPathComponent:@"KAGURASettings.app"];
+    NSString *destination = [[NSHomeDirectory() stringByAppendingPathComponent:@"Documents/Applications"]
+                             stringByAppendingPathComponent:@"KAGURASettings.app"];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSDictionary *srcAttrs = [fm attributesOfItemAtPath:[source stringByAppendingPathComponent:@"KAGURASettings"] error:nil];
+    NSDictionary *dstAttrs = [fm attributesOfItemAtPath:[destination stringByAppendingPathComponent:@"KAGURASettings"] error:nil];
+    if (!srcAttrs) { CLOG("[settings] embedded app missing at %s", source.UTF8String); return; }
+    NSDate *srcDate = srcAttrs[NSFileModificationDate];
+    NSDate *dstDate = dstAttrs[NSFileModificationDate];
+    if (dstAttrs && dstDate && [dstDate compare:srcDate] != NSOrderedAscending) return;
+    [fm createDirectoryAtPath:destination.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+    [fm removeItemAtPath:destination error:nil];
+    NSError *error = nil;
+    if (![fm copyItemAtPath:source toPath:destination error:&error])
+        CLOG("[settings] stage failed: %s", error.localizedDescription.UTF8String);
+    else CLOG("[settings] staged %s", destination.UTF8String);
+}
+
 static NSURL* sbh_install_sileo_bindfs_bundle(void) {
     NSString* home=NSHomeDirectory();
     NSURL* source=[NSURL fileURLWithPath:[KGEnvironmentStore componentPath:@"SileoPayload"] isDirectory:YES];
@@ -5233,6 +5379,18 @@ static BOOL KGHandleIPAURL(NSURL *url) {
 @property (nonatomic) BOOL homeStarted;
 - (void)startHomeInScene:(UIScene *)scene;
 @end
+
+// Keep native SBIconDragManager in charge of interactive mutations. Its preview
+// window belongs to the host scene, not a synthetic SpringBoard system scene.
+@interface KGHomeRootVC : KGStatusBarHostVC
+@end
+@implementation KGHomeRootVC
+- (BOOL)iconManagerCanBeginIconDrags:(id)manager { return YES; }
+- (BOOL)iconManager:(id)manager canBeginDragForIconView:(id)iconView { return YES; }
+- (UIWindow *)windowForIconDragPreviewsForIconManager:(id)manager { return self.view.window; }
+- (CGFloat)iconManager:(id)manager additionalDragLiftScaleForIconView:(id)iconView { return 1.0; }
+- (void)iconManager:(id)manager willUseRootFolderControllerConfiguration:(id)configuration {}
+@end
 // --- custom icon drag (move / folder) -------------------------------------
 static UIView* g_dv_lifted = nil;      // snapshot view that follows the finger
 static UIView* g_dv_srcIconView = nil; // source SBIconView
@@ -5319,12 +5477,17 @@ static BOOL sbh_guest_backend_is_apex(void) {
 // In-process guest launch target selection: extend beyond Sileo to any dpkg-installed
 // guest we know how to drive (NewTerm 3's scene-based Swift UI lives in the bindfs).
 static void sbh_set_guest_target_for_bundle(NSString* bundleId) {
+    if (bundleId.length) KGSBHSetCatalogVisible(0);
     if (!bundleId) return;
     extern void KGGuestUISetLaunchTarget(const char* appName, const char* containerUUID, const char* displayName);
     if (sbh_bundle_is_sileo(bundleId)) {
         // The launch target is global state: after opening another guest, tapping Sileo
         // must reset it instead of retaining the previous app.
         KGGuestUISetLaunchTarget("Sileo.app", "SileoData", "Sileo");
+        return;
+    }
+    if ([bundleId isEqualToString:@"jp.amania.kagura.settings"]) {
+        KGGuestUISetLaunchTarget("KAGURASettings.app", "KAGURASettingsData", "Settings");
         return;
     }
     NSDictionary* record = g_sbh_guest_catalog[bundleId];
@@ -5337,6 +5500,103 @@ static void sbh_set_guest_target_for_bundle(NSString* bundleId) {
         KGGuestUISetLaunchTarget("NewTerm.app", "NewTermData", "NewTerm");
     }
 }
+static void sbh_present_catalog(UIViewController *presenter, BOOL library, UIWindowScene *scene) {
+    if (!presenter || presenter.presentedViewController) return;
+    NSArray *apps = g_sbh_guest_catalog.allValues ?: @[];
+    void (^launch)(NSString *) = ^(NSString *bundleID) {
+        if (!bundleID.length) return;
+        sbh_set_guest_target_for_bundle(bundleID);
+        NSString *error = nil;
+        BOOL ok = [[KGGuestHost shared] launchOrResumeInWindowScene:scene error:&error];
+        CLOG("[catalog] launch %s ok=%d err=%s", bundleID.UTF8String, ok, error.UTF8String ?: "(nil)");
+    };
+    UIViewController *controller = library ? KGCreateHomeLibraryController(apps, launch)
+                                           : KGCreateHomeSearchController(apps, launch);
+    KGSBHSetCatalogVisible(0);
+    __block id closeObserver = nil;
+    closeObserver = [[NSNotificationCenter defaultCenter] addObserverForName:@"KGHomeCatalogDidCloseNotification"
+        object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+        [[NSNotificationCenter defaultCenter] removeObserver:closeObserver];
+        if (![KGGuestHost shared].guestRunning) KGSBHSetCatalogVisible(1);
+    }];
+    [presenter presentViewController:controller animated:!UIAccessibilityIsReduceMotionEnabled() completion:nil];
+}
+
+static void sbh_install_catalog_buttons(UIView *host, UIViewController *presenter, UIWindowScene *scene) {
+    if (!host || !presenter) return;
+    UIStackView *stack = [[UIStackView alloc] init];
+    stack.axis = UILayoutConstraintAxisHorizontal;
+    stack.spacing = 8;
+    stack.distribution = UIStackViewDistributionFillEqually;
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    NSArray *titles = @[@"検索", @"一覧", @"切替"];
+    NSArray *symbols = @[@"magnifyingglass", @"square.grid.2x2", @"rectangle.on.rectangle"];
+    for (NSUInteger i = 0; i < titles.count; i++) {
+        UIButtonConfiguration *configuration = [UIButtonConfiguration tintedButtonConfiguration];
+        configuration.title = titles[i];
+        configuration.image = [UIImage systemImageNamed:symbols[i]];
+        configuration.imagePadding = 5;
+        configuration.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
+        configuration.baseBackgroundColor = [UIColor colorWithWhite:0.5 alpha:0.28];
+        configuration.baseForegroundColor = UIColor.whiteColor;
+        configuration.contentInsets = NSDirectionalEdgeInsetsMake(9, 10, 9, 10);
+        UIButton *button = [UIButton buttonWithConfiguration:configuration primaryAction:nil];
+        button.translatesAutoresizingMaskIntoConstraints = NO;
+        button.titleLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightSemibold];
+        button.titleLabel.adjustsFontSizeToFitWidth = YES;
+        button.titleLabel.minimumScaleFactor = 0.70;
+        button.titleLabel.numberOfLines = 1;
+        button.backgroundColor = [UIColor colorWithWhite:0.12 alpha:0.26];
+        button.layer.cornerRadius = 22;
+        button.layer.cornerCurve = kCACornerCurveContinuous;
+        button.clipsToBounds = YES;
+        button.accessibilityLabel = i == 0 ? @"KAGURAのアプリを検索" : i == 1 ? @"KAGURA App Library" : @"KAGURA App Switcher";
+        button.accessibilityHint = i == 0 ? @"インストール済みのローカルアプリを検索します" : i == 1 ? @"インストール済みのローカルアプリを一覧します" : @"実行中と最近のアプリを切り替えます";
+        __weak typeof(presenter) weakPresenter = presenter;
+        [button addAction:[UIAction actionWithHandler:^(__kindof UIAction *action) {
+            CLOG("[catalog] button %lu action", (unsigned long)i);
+            if (i == 2) {
+                extern void KGGuestUIShowAppSwitcherForTest(void);
+                KGGuestUIShowAppSwitcherForTest();
+            } else {
+                sbh_present_catalog(weakPresenter, i == 1, scene);
+            }
+        }] forControlEvents:UIControlEventTouchUpInside];
+        [stack addArrangedSubview:button];
+    }
+    // A normal subview of the home view can be covered by SpringBoardHome's
+    // page list for hit testing. The buttons are therefore visual-only; the
+    // home tap recognizer maps the bottom strip to the three actions. This
+    // avoids a separate key window swallowing touches on the Dock/page.
+    [host addSubview:stack];
+    [host bringSubviewToFront:stack];
+    stack.userInteractionEnabled = NO;
+    g_sbh_catalog_buttons = stack;
+    [NSLayoutConstraint activateConstraints:@[
+        [stack.centerXAnchor constraintEqualToAnchor:host.centerXAnchor],
+        [stack.bottomAnchor constraintEqualToAnchor:host.safeAreaLayoutGuide.bottomAnchor constant:-122],
+        [stack.heightAnchor constraintEqualToConstant:44],
+        [stack.widthAnchor constraintEqualToConstant:356],
+    ]];
+    if (KGRGetenv("KAGURA_CATALOG_TEST")) {
+        BOOL library = !strcmp(KGRGetenv("KAGURA_CATALOG_TEST"), "library");
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            sbh_present_catalog(presenter, library, scene);
+        });
+    }
+    CLOG("[catalog] search/library/switcher controls installed");
+}
+
+void KGSBHSetCatalogVisible(int visible) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!g_sbh_catalog_buttons) return;
+        g_sbh_catalog_buttons.hidden = visible ? NO : YES;
+        if (visible) {
+            [g_sbh_catalog_buttons.superview bringSubviewToFront:g_sbh_catalog_buttons];
+        }
+    });
+}
+
 static void sbh_set_guest_target_from_env(void) {
     const char* t = KGRGetenv("KAGURA_GUEST_TARGET");   // "NewTerm.app:NewTermData:NewTerm"
     if (!t || !t[0]) return;
@@ -5374,6 +5634,7 @@ static void sbh_augment_icon_view(UIView* icv) {
     }
     KGIconTapGesture* t = [[KGIconTapGesture alloc] initWithTarget:g_sbh_scene_delegate action:@selector(sbhIconTap:)];
     t.cancelsTouchesInView = NO;
+    t.delegate = (id<UIGestureRecognizerDelegate>)g_sbh_scene_delegate;
     [icv addGestureRecognizer:t];
     CLOG("[sbhome] icon tap gesture added to %s", class_getName([icv class]));
 }
@@ -5413,9 +5674,22 @@ static void sbh_install_icon_tap_hook(void) {
 }
 
 @implementation KGShowSceneDelegate
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
+    // Never starve SpringBoardHome's own long-press/drag recognizers.
+    return YES;
+}
 - (void)sbhHomeLongPress:(UILongPressGestureRecognizer*)g {
     UIView* hv = g.view;
     CGPoint pt = [g locationInView:hv];
+    if (KGRGetenv("KAGURA_SBHOME") && !KGRGetenv("KAGURA_LEGACY_DRAG")) {
+        if (g.state == UIGestureRecognizerStateBegan) {
+            if (class_getInstanceMethod(object_getClass(g_sbh_icon_manager), sel_registerName("setEditing:")))
+                ((void(*)(id,SEL,BOOL))objc_msgSend)(g_sbh_icon_manager, sel_registerName("setEditing:"), YES);
+            if (class_getInstanceMethod(object_getClass(g_sbh_rfc), sel_registerName("setEditing:animated:")))
+                ((void(*)(id,SEL,BOOL,BOOL))objc_msgSend)(g_sbh_rfc, sel_registerName("setEditing:animated:"), YES, !UIAccessibilityIsReduceMotionEnabled());
+        }
+        return; // Native SBIconDragManager owns all interactive model mutations.
+    }
     if (g.state == UIGestureRecognizerStateBegan) {
         if (g_sbh_rfc) @try { ((void(*)(id,SEL,BOOL,BOOL))objc_msgSend)(g_sbh_rfc, sel_registerName("setEditing:animated:"), YES, YES); } @catch (NSException* e) {}
         UIView* icv = sbh_iconview_at(hv, pt);
@@ -5461,6 +5735,7 @@ static void sbh_install_icon_tap_hook(void) {
 }
 - (void)sbhIconTap:(UITapGestureRecognizer*)g {
     UIView* icv = g.view;
+    if ([self sbhOpenFolderForIconView:icv]) return;
     NSString* bundleId = sbh_icon_bundle_id(sbh_icv_icon(icv));
     CLOG("[guest] icon-tap bundle=%s", bundleId.UTF8String ?: "(nil)");
     sbh_set_guest_target_for_bundle(bundleId);
@@ -5474,10 +5749,128 @@ static void sbh_install_icon_tap_hook(void) {
     extern void KGGuestInProcLaunchOrResume(UIWindowScene* scene, UIWindow* homeWindow, UIView* iconView);
     KGGuestInProcLaunchOrResume(icv.window.windowScene, icv.window, icv);
 }
+- (BOOL)sbhFolderIsOpen {
+    if (sbh_home_object(g_sbh_icon_manager, "openedFolder") != nil ||
+        sbh_home_object(g_sbh_icon_manager, "openedFolderController") != nil ||
+        sbh_home_object(g_sbh_rfc, "openedFolder") != nil ||
+        sbh_home_object(g_sbh_rfc, "openedFolderController") != nil) return YES;
+    SEL openSelector = sel_registerName("isFolderOpenForIconDragManager:");
+    if (g_sbh_icon_manager && [g_sbh_icon_manager respondsToSelector:openSelector] &&
+        ((BOOL(*)(id,SEL))objc_msgSend)(g_sbh_icon_manager, openSelector)) return YES;
+    Class folderViewClass = NSClassFromString(@"SBFolderView");
+    if (folderViewClass) {
+        NSMutableArray *stack = [NSMutableArray arrayWithObject:g_sbh_homeView ?: (id)[NSNull null]];
+        while (stack.count) {
+            id view = stack.lastObject; [stack removeLastObject];
+            if (view == NSNull.null) continue;
+            if ([view isKindOfClass:folderViewClass] && !((UIView *)view).hidden && ((UIView *)view).window)
+                return YES;
+            if ([view isKindOfClass:UIView.class]) [stack addObjectsFromArray:((UIView *)view).subviews];
+        }
+    }
+    return NO;
+}
+- (void)sbhUpdateCatalogVisibility {
+    if (!g_sbh_catalog_buttons) return;
+    BOOL open = [self sbhFolderIsOpen];
+    g_sbh_catalog_buttons.hidden = open;
+    if (!open) {
+        if (g_sbh_catalog_buttons.superview) [g_sbh_catalog_buttons.superview bringSubviewToFront:g_sbh_catalog_buttons];
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [weakSelf sbhUpdateCatalogVisibility];
+    });
+}
+
+- (BOOL)sbhOpenFolderForIconView:(UIView *)iconView {
+    id icon = sbh_icv_icon(iconView);
+    if (!icon) return NO;
+    NSString *className = NSStringFromClass([icon class]) ?: @"";
+    if (![className containsString:@"Folder"]) return NO;
+    id folder = sbh_home_object(icon, "folder");
+    CLOG("[folder-open] icon=%s folder=%s", className.UTF8String, folder ? class_getName([folder class]) : "-");
+    if (g_sbh_catalog_buttons) {
+        g_sbh_catalog_buttons.hidden = YES;
+        // The folder transition is asynchronous. Re-evaluate after it settles; the
+        // manager's openedFolder property is the authoritative signal.
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [weakSelf sbhUpdateCatalogVisibility];
+        });
+    }
+    // SBHIconManager performs the transition; location is the icon's grid
+    // location context (0 = current root folder list, which is correct for a
+    // home-screen folder icon).
+    SEL openIcon = sel_registerName("openFolderIcon:location:animated:withCompletion:");
+    if (g_sbh_icon_manager && [g_sbh_icon_manager respondsToSelector:openIcon]) {
+        NSMethodSignature *signature = [g_sbh_icon_manager methodSignatureForSelector:openIcon];
+        NSInvocation *call = [NSInvocation invocationWithMethodSignature:signature];
+        call.target = g_sbh_icon_manager; call.selector = openIcon;
+        NSUInteger location = 0;
+        BOOL animated = !UIAccessibilityIsReduceMotionEnabled();
+        id completion = nil;
+        @try {
+            [call setArgument:&icon atIndex:2];
+            [call setArgument:&location atIndex:3];
+            [call setArgument:&animated atIndex:4];
+            [call setArgument:&completion atIndex:5];
+            [call invoke];
+            CLOG("[folder-open] SBHIconManager openFolderIcon ok");
+            return YES;
+        } @catch (NSException *e) { CLOG("[folder-open] openFolderIcon threw %s", e.reason.UTF8String); }
+    }
+    NSMutableArray *targets = [NSMutableArray array];
+    if (g_sbh_rfc) [targets addObject:g_sbh_rfc];
+    if (g_sbh_icon_manager) [targets addObject:g_sbh_icon_manager];
+    for (id target in targets) {
+        for (NSString *name in @[@"presentFolderForIcon:location:animated:completion:", @"openFolder:animated:", @"openFolder:", @"presentFolder:animated:", @"pushFolder:animated:"]) {
+            SEL selector = NSSelectorFromString(name);
+            if (![target respondsToSelector:selector]) continue;
+            NSMethodSignature *signature = [target methodSignatureForSelector:selector];
+            NSInvocation *call = [NSInvocation invocationWithMethodSignature:signature];
+            call.target = target; call.selector = selector;
+            @try {
+                [call setArgument:&icon atIndex:2];
+                if (signature.numberOfArguments > 3) { NSUInteger location = 0; [call setArgument:&location atIndex:3]; }
+                if (signature.numberOfArguments > 4) { BOOL animated = !UIAccessibilityIsReduceMotionEnabled(); [call setArgument:&animated atIndex:4]; }
+                if (signature.numberOfArguments > 5) { id completion = nil; [call setArgument:&completion atIndex:5]; }
+                [call invoke];
+                CLOG("[folder-open] %s %s ok", class_getName([target class]), name.UTF8String);
+                return YES;
+            } @catch (NSException *e) { CLOG("[folder-open] %s %s threw %s", class_getName([target class]), name.UTF8String, e.reason.UTF8String); }
+        }
+    }
+    return NO;
+}
+
+- (BOOL)sbhHandleCatalogTapAtPoint:(CGPoint)pt inView:(UIView *)hv {
+    UIStackView *stack = (UIStackView *)g_sbh_catalog_buttons;
+    if (!stack || stack.hidden) return NO;
+    for (NSUInteger i = 0; i < stack.arrangedSubviews.count; i++) {
+        UIView *button = stack.arrangedSubviews[i];
+        CGRect frame = [button convertRect:button.bounds toView:hv];
+        if (!CGRectContainsPoint(CGRectInset(frame, -4, -4), pt)) continue;
+        CLOG("[catalog] tap control %lu", (unsigned long)i);
+        if (i == 2) {
+            extern void KGGuestUIShowAppSwitcherForTest(void);
+            KGGuestUIShowAppSwitcherForTest();
+        } else {
+            UIViewController *presenter = hv.window.rootViewController;
+            sbh_present_catalog(presenter, i == 1, hv.window.windowScene);
+        }
+        return YES;
+    }
+    return NO;
+}
+
 - (void)sbhHomeTap:(UITapGestureRecognizer*)g {    UIView* hv = g.view;
     CGPoint pt = [g locationInView:hv];
+    if ([self sbhHandleCatalogTapAtPoint:pt inView:hv]) return;
     UIView* icv = sbh_iconview_at(hv, pt);
     if (!icv) { UIView* hit = [hv hitTest:pt withEvent:nil]; CLOG("[guest] tap: no icon at %.0f,%.0f (hit=%s)", pt.x, pt.y, hit?class_getName([hit class]):"nil"); return; }
+    if ([self sbhOpenFolderForIconView:icv]) return;
     id icon = sbh_icv_icon(icv);
     NSString* bundleId = sbh_icon_bundle_id(icon);
     CLOG("[guest] tap icon bundle=%s", bundleId.UTF8String ?: "(nil)");
@@ -5522,61 +5915,190 @@ static void sbh_install_icon_tap_hook(void) {
     NSArray* after = nil; @try { after = ((id(*)(id,SEL))objc_msgSend)(model, sel_registerName("icons")); } @catch (NSException* e) {}
     CLOG("[drag] after move icons=%lu", (unsigned long)[after count]);
 }
-- (void)sbhFolderFromIcon:(id)a andIcon:(id)b {
-    // Build an SBFolder containing both icons and replace them in the root model with a folder icon.
-    Class sbf = NSClassFromString(@"SBFolder");
-    Class fico = NSClassFromString(@"SBFolderIcon");
-    if (!sbf) { CLOG("[drag] folder: no SBFolder"); return; }
-    SEL i4 = sel_registerName("initWithUniqueIdentifier:displayName:maxListCount:listGridSize:");
-    id folder = nil;
-    @try { folder = ((id(*)(id,SEL,id,id,unsigned long,unsigned long))objc_msgSend)([sbf alloc], i4, @"com.apple.springboard.folder", @"Folder", (unsigned long)1, (unsigned long)4); } @catch (NSException* e) { CLOG("[drag] folder init threw %s", e.reason.UTF8String); }
-    if (!folder) { CLOG("[drag] folder: init nil"); return; }
-    if (g_sbh_model && [folder respondsToSelector:sel_registerName("setModel:")]) @try { ((void(*)(id,SEL,id))objc_msgSend)(folder, sel_registerName("setModel:"), g_sbh_model); } @catch (NSException* e) {}
-    if ([folder respondsToSelector:sel_registerName("addEmptyList")]) @try { ((void(*)(id,SEL))objc_msgSend)(folder, sel_registerName("addEmptyList")); } @catch (NSException* e) {}
-    id flist = nil; @try { flist = ((id(*)(id,SEL,unsigned long))objc_msgSend)(folder, sel_registerName("listAtIndex:"), (unsigned long)0); } @catch (NSException* e) {}
-    SEL ins = sel_registerName("insertIcons:atIndex:options:");
-    CLOG("[drag] folder resp addIcon=%d addIconOpts=%d insertIconAtIndex=%d addEmptyList=%d setModel=%d listAtIndex=%d flist=%p",
-         (int)[folder respondsToSelector:sel_registerName("addIcon:")],
-         (int)[folder respondsToSelector:sel_registerName("addIcon:options:")],
-         (int)[folder respondsToSelector:sel_registerName("insertIcon:atIndex:")],
-         (int)[folder respondsToSelector:sel_registerName("addEmptyList")],
-         (int)[folder respondsToSelector:sel_registerName("setModel:")],
-         (int)[folder respondsToSelector:sel_registerName("listAtIndex:")],
-         flist);
-    id model = g_dv_srcModel;
-    NSArray* icons = nil; @try { icons = ((id(*)(id,SEL))objc_msgSend)(model, sel_registerName("icons")); } @catch (NSException* e) {}
-    NSUInteger idx = [icons indexOfObject:a]; if (idx == NSNotFound) idx = 0;
-    // Remove from the source list FIRST (an icon can only belong to one list model), then insert
-    // into the folder's list, then create the folder icon.
-    @try {
-        if ([model respondsToSelector:sel_registerName("removeIcon:")]) { ((void(*)(id,SEL,id))objc_msgSend)(model, sel_registerName("removeIcon:"), a); ((void(*)(id,SEL,id))objc_msgSend)(model, sel_registerName("removeIcon:"), b); }
-    } @catch (NSException* e) { CLOG("[drag] remove a,b threw %s", e.reason.UTF8String); }
-    SEL addOpts = sel_registerName("addIcon:options:");
-    SEL addOne = sel_registerName("addIcon:");
-    for (id ic in @[a,b]) {
-        if ([folder respondsToSelector:addOpts]) @try { ((void(*)(id,SEL,id,NSUInteger))objc_msgSend)(folder, addOpts, ic, (NSUInteger)0); CLOG("[drag] folder addIcon:options: ok"); } @catch (NSException* e) { CLOG("[drag] folder addIcon:options: threw %s", e.reason.UTF8String); }
-        else if ([folder respondsToSelector:addOne]) @try { ((void(*)(id,SEL,id))objc_msgSend)(folder, addOne, ic); CLOG("[drag] folder addIcon: ok"); } @catch (NSException* e) { CLOG("[drag] folder addIcon: threw %s", e.reason.UTF8String); }
-        else if (flist && [flist respondsToSelector:ins]) @try { ((void(*)(id,SEL,id,unsigned long,NSUInteger))objc_msgSend)(flist, ins, @[ic], (unsigned long)0, (NSUInteger)0); } @catch (NSException* e) {}
+// Folder construction belongs to the active model, including its size classes.
+static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSString *name, NSUInteger maxLists) {
+    (void)folderClass; (void)maxLists;
+    SEL selector = sel_registerName("makeFolderWithDisplayName:uniqueIdentifier:");
+    if (!g_sbh_model || !class_getInstanceMethod(object_getClass(g_sbh_model), selector)) {
+        CLOG("[folder] active model has no folder factory");
+        return nil;
     }
-    id srcAfter = nil; @try { srcAfter = ((id(*)(id,SEL))objc_msgSend)(model, sel_registerName("icons")); } @catch (NSException* e) {}
-    id flModel = nil; @try { flModel = ((id(*)(id,SEL))objc_msgSend)(flist, sel_registerName("model")); } @catch (NSException* e) {}
-    CLOG("[drag] src icons after remove=%lu flist.model=%p", (unsigned long)[srcAfter count], flModel);
-    id fic = nil;
-    if (fico && [fico instancesRespondToSelector:sel_registerName("initWithFolder:")]) @try { fic = ((id(*)(id,SEL,id))objc_msgSend)([fico alloc], sel_registerName("initWithFolder:"), folder); } @catch (NSException* e) { CLOG("[drag] folderIcon threw %s", e.reason.UTF8String); }
-    for (int li = 0; li < 4; li++) {
-        id lm = nil; @try { lm = ((id(*)(id,SEL,unsigned long))objc_msgSend)(folder, sel_registerName("listAtIndex:"), (unsigned long)li); } @catch (NSException* e) {}
-        if (!lm) break;
-        id lc = nil; @try { lc = ((id(*)(id,SEL))objc_msgSend)(lm, sel_registerName("icons")); } @catch (NSException* e) {}
-        CLOG("[drag] folder list[%d]=%p icons=%lu", li, lm, (unsigned long)[lc count]);
-    }
-    CLOG("[drag] folder=%p folderIcon=%p", folder, fic);
-    if (!fic) return;
     @try {
-        ((void(*)(id,SEL,id,unsigned long,NSUInteger))objc_msgSend)(model, ins, @[fic], (unsigned long)idx, (NSUInteger)0);
-        CLOG("[drag] folder icon inserted at %lu", (unsigned long)idx);
-    } @catch (NSException* e) { CLOG("[drag] folder model update threw %s", e.reason.UTF8String); }
-    if (g_dv_srcList) { if ([g_dv_srcList respondsToSelector:sel_registerName("layoutIconsIfNeeded")]) @try { ((void(*)(id,SEL))objc_msgSend)(g_dv_srcList, sel_registerName("layoutIconsIfNeeded")); } @catch (NSException* e) {} [g_dv_srcList setNeedsLayout]; [g_dv_srcList layoutIfNeeded]; }
+        id folder = ((id(*)(id,SEL,id,id))objc_msgSend)(g_sbh_model, selector, name, uniqueID);
+        CLOG("[folder] model factory model=%p folder=%p", g_sbh_model, folder);
+        return folder;
+    } @catch (NSException *e) { CLOG("[folder] model factory threw: %s", e.reason.UTF8String); }
+    return nil;
 }
+
+- (void)sbhFolderFromIcon:(id)a andIcon:(id)b {
+    Class folderClass = NSClassFromString(@"SBFolder");
+    Class folderIconClass = NSClassFromString(@"SBFolderIcon");
+    id sourceModel = g_dv_srcModel;
+    if (!folderClass || !folderIconClass || !sourceModel || !a || !b) {
+        CLOG("[folder] missing class/model/icon");
+        return;
+    }
+    if (a == b) return;
+    NSArray *sourceIcons = nil;
+    @try { sourceIcons = ((id(*)(id,SEL))objc_msgSend)(sourceModel, sel_registerName("icons")); } @catch (NSException *e) {}
+    NSUInteger idxA = [sourceIcons indexOfObject:a];
+    NSUInteger idxB = [sourceIcons indexOfObject:b];
+    sourceIcons = [sourceIcons copy];
+    if (idxA == NSNotFound || idxB == NSNotFound) {
+        CLOG("[folder] refusing cross-list/stale selection");
+        return;
+    }
+    NSUInteger insertIndex = (idxA != NSNotFound && idxB != NSNotFound) ? MIN(idxA, idxB) : 0;
+    CLOG("[folder] create source=%p icons=%lu idxA=%lu idxB=%lu", sourceModel,
+         (unsigned long)[sourceIcons count], (unsigned long)idxA, (unsigned long)idxB);
+
+    id folder = sbh_make_private_folder(folderClass,
+        [NSString stringWithFormat:@"com.apple.springboard.folder.%@", NSUUID.UUID.UUIDString],
+        @"Folder", 1);
+    if (!folder) { CLOG("[folder] init returned nil"); return; }
+    id parentFolder = nil;
+    if (g_sbh_model && class_getInstanceMethod(object_getClass(g_sbh_model), sel_registerName("rootFolder")))
+        parentFolder = ((id(*)(id,SEL))objc_msgSend)(g_sbh_model, sel_registerName("rootFolder"));
+    if (parentFolder && class_getInstanceMethod(object_getClass(folder), sel_registerName("setTreeParent:")))
+        ((void(*)(id,SEL,id))objc_msgSend)(folder, sel_registerName("setTreeParent:"), parentFolder);
+    // Roll back the two selected icons on every failed stage. Never commit an
+    // empty folder simply because the mutation selector returned normally.
+    void (^restoreSelection)(void) = ^{
+        @try {
+            if ([folder respondsToSelector:sel_registerName("removeIcons:options:")])
+                ((void(*)(id,SEL,id,NSUInteger))objc_msgSend)(folder, sel_registerName("removeIcons:options:"), @[a,b], (NSUInteger)0);
+            for (id icon in sourceIcons) {
+                if (icon != a && icon != b) continue;
+                NSArray *current = ((id(*)(id,SEL))objc_msgSend)(sourceModel, sel_registerName("icons"));
+                if (![current containsObject:icon]) {
+                    NSUInteger index = MIN([sourceIcons indexOfObject:icon], current.count);
+                    ((void(*)(id,SEL,id,NSUInteger,NSUInteger))objc_msgSend)(sourceModel,
+                        sel_registerName("insertIcons:atIndex:options:"), @[icon], index, (NSUInteger)0);
+                }
+            }
+            CLOG("[folder] selection restored after failed creation");
+        } @catch (NSException *e) { CLOG("[folder] restore failed: %s", e.reason.UTF8String); }
+    };
+
+    // An icon belongs to only one list. Remove the originals before creating the
+    // folder list, then use SBFolder's own list constructor so its model/folder
+    // back-links are established by SpringBoardHome.
+    @try {
+        if ([sourceModel respondsToSelector:sel_registerName("removeIcons:options:")])
+            ((void(*)(id,SEL,id,NSUInteger))objc_msgSend)(sourceModel, sel_registerName("removeIcons:options:"), @[a,b], (NSUInteger)0);
+        else {
+            if ([sourceModel respondsToSelector:sel_registerName("removeIcon:")]) {
+                ((void(*)(id,SEL,id))objc_msgSend)(sourceModel, sel_registerName("removeIcon:"), a);
+                ((void(*)(id,SEL,id))objc_msgSend)(sourceModel, sel_registerName("removeIcon:"), b);
+            }
+        }
+    } @catch (NSException *e) { CLOG("[folder] source remove threw: %s", e.reason.UTF8String); }
+    NSArray *afterRemoval = ((id(*)(id,SEL))objc_msgSend)(sourceModel, sel_registerName("icons"));
+    CLOG("[folder] source after removal count=%lu containsA=%d containsB=%d", (unsigned long)afterRemoval.count,
+         [afterRemoval containsObject:a], [afterRemoval containsObject:b]);
+
+    BOOL added = NO;
+    @try {
+        if ([folder respondsToSelector:sel_registerName("addListWithIcons:")]) {
+            ((void(*)(id,SEL,id))objc_msgSend)(folder, sel_registerName("addListWithIcons:"), @[a,b]);
+            added = YES;
+            CLOG("[folder] addListWithIcons accepted");
+        }
+    } @catch (NSException *e) { CLOG("[folder] addListWithIcons threw: %s", e.reason.UTF8String); }
+    if (!added) {
+        @try {
+            if ([folder respondsToSelector:sel_registerName("addEmptyList")])
+                ((void(*)(id,SEL))objc_msgSend)(folder, sel_registerName("addEmptyList"));
+            id list = nil;
+            @try { list = ((id(*)(id,SEL,NSUInteger))objc_msgSend)(folder, sel_registerName("listAtIndex:"), (NSUInteger)0); } @catch (NSException *e) {}
+            if (list) {
+                if (class_getInstanceMethod(object_getClass(list), sel_registerName("setTreeParent:")))
+                    ((void(*)(id,SEL,id))objc_msgSend)(list, sel_registerName("setTreeParent:"), folder);
+                if (class_getInstanceMethod(object_getClass(list), sel_registerName("setDelegate:")))
+                    ((void(*)(id,SEL,id))objc_msgSend)(list, sel_registerName("setDelegate:"), folder);
+                if ([list respondsToSelector:sel_registerName("insertIcons:atIndex:options:")])
+                    ((void(*)(id,SEL,id,NSUInteger,NSUInteger))objc_msgSend)(list, sel_registerName("insertIcons:atIndex:options:"), @[a,b], (NSUInteger)0, (NSUInteger)0);
+                added = YES;
+            }
+        } @catch (NSException *e) { CLOG("[folder] fallback list threw: %s", e.reason.UTF8String); }
+    }
+    id folderIcon = nil;
+    NSArray *createdLists = [((id(*)(id,SEL))objc_msgSend)(folder, sel_registerName("lists")) copy];
+    NSMutableArray *createdIcons = [NSMutableArray array];
+    id createdList = nil;
+    for (id list in createdLists) {
+        NSArray *icons = ((id(*)(id,SEL))objc_msgSend)(list, sel_registerName("icons"));
+        CLOG("[folder] candidate list=%p count=%lu", list, (unsigned long)icons.count);
+        [createdIcons addObjectsFromArray:icons ?: @[]];
+        if (icons.count) createdList = list;
+    }
+    CLOG("[folder] validate list=%p count=%lu", createdList, (unsigned long)createdIcons.count);
+    for (id object in @[folder, createdList ?: NSNull.null, parentFolder ?: NSNull.null, sourceModel]) {
+        if (object == NSNull.null) continue;
+        for (NSString *name in @[@"listGridSize", @"gridSize", @"maxIconCount", @"iconGridSizeClassSizes", @"gridSizeClassDomain", @"effectiveGridSizeClassDomain", @"listAllowedGridSizeClasses", @"model", @"folder"]) {
+            SEL selector = NSSelectorFromString(name);
+            if (!class_getInstanceMethod(object_getClass(object), selector)) continue;
+            NSMethodSignature *signature = [object methodSignatureForSelector:selector];
+            if (!signature || signature.numberOfArguments != 2 || signature.methodReturnLength > 128) continue;
+            NSInvocation *call = [NSInvocation invocationWithMethodSignature:signature];
+            call.target = object; call.selector = selector;
+            @try {
+                [call invoke];
+                unsigned char value[128] = {0}; [call getReturnValue:value];
+                if (signature.methodReturnType[0] == '@') {
+                    __unsafe_unretained id result = nil; [call getReturnValue:&result];
+                    CLOG("[folder-diag] %s %s type=%s value=%s", object_getClassName(object), name.UTF8String,
+                         signature.methodReturnType, result ? [[result description] UTF8String] : "nil");
+                } else {
+                    CLOG("[folder-diag] %s %s type=%s first16=%s", object_getClassName(object), name.UTF8String,
+                         signature.methodReturnType, [[NSData dataWithBytes:value length:MIN(signature.methodReturnLength, 16)] description].UTF8String);
+                }
+            } @catch (NSException *e) { CLOG("[folder-diag] %s threw %s", name.UTF8String, e.reason.UTF8String); }
+        }
+    }
+    if (createdIcons.count != 2 || ![createdIcons containsObject:a] || ![createdIcons containsObject:b]) {
+        restoreSelection();
+        return;
+    }
+    // The model factory supplies an initial empty page. addListWithIcons: may
+    // append a populated second page; do not mistake the first empty page for
+    // rejected icons. Remove only empty pages after validating the full folder.
+    for (id list in createdLists) {
+        if (list == createdList) continue;
+        NSArray *icons = ((id(*)(id,SEL))objc_msgSend)(list, sel_registerName("icons"));
+        if (!icons.count && class_getInstanceMethod(object_getClass(folder), sel_registerName("removeList:")))
+            ((void(*)(id,SEL,id))objc_msgSend)(folder, sel_registerName("removeList:"), list);
+    }
+    if (added) {
+        @try { folderIcon = ((id(*)(id,SEL,id))objc_msgSend)([folderIconClass alloc], sel_registerName("initWithFolder:"), folder); } @catch (NSException *e) { CLOG("[folder] folderIcon init threw: %s", e.reason.UTF8String); }
+    }
+    CLOG("[folder] folder=%p folderIcon=%p added=%d", folder, folderIcon, (int)added);
+    if (!folderIcon) { restoreSelection(); return; }
+    @try {
+        ((void(*)(id,SEL,id,NSUInteger,NSUInteger))objc_msgSend)(sourceModel, sel_registerName("insertIcons:atIndex:options:"), @[folderIcon], insertIndex, (NSUInteger)0);
+    } @catch (NSException *e) { CLOG("[folder] root insert threw: %s", e.reason.UTF8String); restoreSelection(); return; }
+    NSArray *newSource = ((id(*)(id,SEL))objc_msgSend)(sourceModel, sel_registerName("icons"));
+    if (![newSource containsObject:folderIcon]) { restoreSelection(); return; }
+
+    if (g_sbh_model && [g_sbh_model respondsToSelector:sel_registerName("saveIconState")])
+        @try { ((void(*)(id,SEL))objc_msgSend)(g_sbh_model, sel_registerName("saveIconState")); } @catch (NSException *e) { CLOG("[folder] saveIconState threw: %s", e.reason.UTF8String); }
+    sbh_save_home_state();
+    if (g_sbh_rfc && [g_sbh_rfc respondsToSelector:sel_registerName("reloadData")])
+        @try { ((void(*)(id,SEL))objc_msgSend)(g_sbh_rfc, sel_registerName("reloadData")); } @catch (NSException *e) {}
+    if (g_dv_srcList) {
+        if ([g_dv_srcList respondsToSelector:sel_registerName("reloadData")])
+            @try { ((void(*)(id,SEL))objc_msgSend)(g_dv_srcList, sel_registerName("reloadData")); } @catch (NSException *e) {}
+        if ([g_dv_srcList respondsToSelector:sel_registerName("layoutIconsIfNeeded")])
+            @try { ((void(*)(id,SEL))objc_msgSend)(g_dv_srcList, sel_registerName("layoutIconsIfNeeded")); } @catch (NSException *e) {}
+        [g_dv_srcList setNeedsLayout]; [g_dv_srcList layoutIfNeeded];
+    }
+    id folderLists = nil; @try { folderLists = ((id(*)(id,SEL))objc_msgSend)(folder, sel_registerName("lists")); } @catch (NSException *e) {}
+    id folderFirst = [folderLists count] ? folderLists[0] : nil;
+    id folderFirstIcons = nil; @try { folderFirstIcons = ((id(*)(id,SEL))objc_msgSend)(folderFirst, sel_registerName("icons")); } @catch (NSException *e) {}
+    CLOG("[folder] result folderLists=%lu firstIcons=%lu", (unsigned long)[folderLists count], (unsigned long)[folderFirstIcons count]);
+}
+
 - (void)scene:(UIScene*)scene willConnectToSession:(UISceneSession*)session options:(UISceneConnectionOptions*)opts {
     CLOG("[show] scene willConnect role=%s class=%s", session.role.UTF8String, class_getName([scene class]));
     if (![scene isKindOfClass:UIWindowScene.class]) return;
@@ -5686,7 +6208,7 @@ static void sbh_install_icon_tap_hook(void) {
     } else {
         w = [[UIWindow alloc] initWithFrame:CGRectMake(0,0,402,874)];
     }
-    UIViewController* root = [[KGStatusBarHostVC alloc] init];
+    UIViewController* root = [[KGHomeRootVC alloc] init];
     root.view.backgroundColor = nil;   // let the SpringBoard home view show through
     {
         // Wallpaper behind the home view: the Clear (glass) icons sample this backdrop.
@@ -5761,6 +6283,7 @@ static void sbh_install_icon_tap_hook(void) {
                 Class sbac = NSClassFromString(@"SBApplication");
                 id proxy = nil;
                NSURL* sileoBundleURL = sbh_install_sileo_bindfs_bundle();
+               sbh_stage_embedded_settings();
                SEL supportedTypesSel = sel_registerName("supportedTypes");
                if (lsp && !class_getInstanceMethod(lsp, supportedTypesSel))
                    class_addMethod(lsp, supportedTypesSel, (IMP)sbh_empty_supported_types, "@@:");
@@ -5826,9 +6349,40 @@ static void sbh_install_icon_tap_hook(void) {
          sbh_make_fake_tree();
          char iconpath[700]; snprintf(iconpath, sizeof(iconpath),
             "%s/Documents/bindfs/var/mobile/Library/SpringBoard/IconState.plist", home ? home : "/tmp");
+         if (KGRGetenv("KAGURA_SBHOME")) {
+             // Separate the real SBH layout from the historical boot fixture.
+             // Never overwrite a user's saved pages/folders on normal startup.
+             NSString *mode = (KGRGetenv("KAGURA_FOLDER_AUTO_TEST") || KGRGetenv("KAGURA_FOLDER_TEST")) ? @"UserAppsTest" :
+                 (KGRGetenv("KAGURA_SILEO_ONLY") ? @"Sileo" : @"UserApps-v2");
+             NSString *directory = [[NSHomeDirectory() stringByAppendingPathComponent:@"Documents/Library/KAGURAHome"] stringByAppendingPathComponent:mode];
+             [NSFileManager.defaultManager createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:nil];
+             NSString *statePath = [directory stringByAppendingPathComponent:@"IconState.plist"];
+             if (![NSFileManager.defaultManager fileExistsAtPath:statePath]) {
+                 NSMutableArray *identifiers = [NSMutableArray array];
+                 if ([g_sbh_guest_catalog objectForKey:g_sbh_sileo_bundle_id])
+                     [identifiers addObject:g_sbh_sileo_bundle_id];
+                 for (NSString *identifier in [g_sbh_guest_catalog.allKeys sortedArrayUsingSelector:@selector(compare:)])
+                     if (![identifiers containsObject:identifier]) [identifiers addObject:identifier];
+                 NSMutableArray *dock = [NSMutableArray array];
+                 NSMutableArray *pages = [NSMutableArray array];
+                 for (NSUInteger i = 0; i < identifiers.count; i++) {
+                     NSDictionary *entry = @{@"iconType": @"app", @"displayIdentifier": identifiers[i]};
+                     if (i < 4 && !KGRGetenv("KAGURA_SILEO_ONLY")) [dock addObject:entry];
+                     else [pages addObject:entry];
+                 }
+                 NSMutableArray *iconState = [NSMutableArray array];
+                 if (pages.count) [iconState addObject:pages];
+                 [@{@"buttonBar": dock, @"iconState": iconState} writeToFile:statePath atomically:YES];
+                 CLOG("[home-state] seeded dock=%lu page=%lu", (unsigned long)dock.count, (unsigned long)pages.count);
+             }
+             g_sbh_icon_state_path = statePath;
+             snprintf(iconpath, sizeof(iconpath), "%s", statePath.fileSystemRepresentation);
+             CLOG("[home-state] loading %s", iconpath);
+         }
          Class storeC = NSClassFromString(@"SBIconModelPropertyListFileStore");
          Class modelC = NSClassFromString(@"SBIconModel");
          if (!modelC || ![modelC instancesRespondToSelector:sel_registerName("initWithStore:iconRepository:")]) modelC = NSClassFromString(@"SBHIconModel");
+         if (modelC && KGRGetenv("KAGURA_SBHOME")) modelC = sbh_home_model_class(modelC);
          CLOG("[sbhome] modelC=%s", modelC?class_getName(modelC):"-");
           Class infoProviderClass = NSClassFromString(@"SBIconRepositoryInfoProvider");
           Class repoC = NSClassFromString(@"SBHIconRepository");
@@ -5867,7 +6421,7 @@ static void sbh_install_icon_tap_hook(void) {
            }
          id nativeRootController = nil;
          id nativeIconManager = nil;
-         if (KGRGetenv("KAGURA_NATIVE_ICON_CONTROLLER") && applicationController && placeholderController && iconRepository) {
+         if (KGRGetenv("KAGURA_LEGACY_ICON_CONTROLLER") && applicationController && placeholderController && iconRepository) {
              Class icc = NSClassFromString(@"SBIconController");
              SEL fullInit = sel_registerName("initWithApplicationController:applicationPlaceholderController:analyticsClient:iconRepository:lockScreenCoordinator:");
              // The initialiser nil-checks its 5 arguments in order (applicationController@0xe0,
@@ -5890,15 +6444,18 @@ static void sbh_install_icon_tap_hook(void) {
                  @catch (NSException* e) { CLOG("[native-ic] init threw: %s", e.reason.UTF8String); }
                  CLOG("[native-ic] init returned %p (%s)", nic, nic ? class_getName([nic class]) : "-");
                  if (nic) {
+                     g_sbh_icon_controller = nic;
                      @try { id m = ((id(*)(id,SEL))objc_msgSend)(nic, sel_registerName("iconModel")); CLOG("[native-ic] iconModel=%p", m); if (m) mdl = m; } @catch (NSException* e) {}
                      @try { id f = ((id(*)(id,SEL))objc_msgSend)(nic, sel_registerName("rootFolder")); CLOG("[native-ic] rootFolder=%p", f); if (f) rf = f; } @catch (NSException* e) {}
-                     @try { nativeRootController = ((id(*)(id,SEL))objc_msgSend)(nic, sel_registerName("rootFolderController")); CLOG("[native-ic] rootFolderController=%p (%s)", nativeRootController, nativeRootController ? class_getName([nativeRootController class]) : "-"); } @catch (NSException* e) {}
                      // The stock list view only renders icon images when it has an SBHIconImageCache.
                      // SBIconController's SBHIconManager owns the real one; capture it for the Dock list.
                      @try {
                          id im2 = ((id(*)(id,SEL))objc_msgSend)(nic, sel_registerName("iconManager"));
                          CLOG("[native-ic] iconManager=%p (%s)", im2, im2 ? class_getName([im2 class]) : "-");
                          nativeIconManager = im2;
+                         g_sbh_icon_manager = im2;
+                         if (im2 && class_getInstanceMethod(object_getClass(im2), sel_registerName("rootFolderController")))
+                             nativeRootController = ((id(*)(id,SEL))objc_msgSend)(im2, sel_registerName("rootFolderController"));
                          if (im2) { id cc = ((id(*)(id,SEL))objc_msgSend)(im2, sel_registerName("iconImageCache")); CLOG("[native-ic] iconManager.iconImageCache=%p", cc); if (cc) g_sbh_icon_image_cache = cc; }
                      } @catch (NSException* e) { CLOG("[native-ic] iconManager lookup threw: %s", e.reason.UTF8String); }
                  }
@@ -5928,7 +6485,9 @@ static void sbh_install_icon_tap_hook(void) {
          }
          if (modelC) {
              SEL is2 = sel_registerName("initWithStore:iconRepository:");
-             @try { mdl = ((id(*)(id,SEL,id,id))objc_msgSend)([modelC alloc], is2, st, iconRepository); } @catch (NSException* e) {}
+             // Preserve the icon controller's model. Replacing only the manager's
+             // model creates two independent graphs and breaks folder ownership.
+             if (!mdl) @try { mdl = ((id(*)(id,SEL,id,id))objc_msgSend)([modelC alloc], is2, st, iconRepository); } @catch (NSException* e) {}
              if (mdl) {
                  @try { ((void(*)(id,SEL))objc_msgSend)(mdl, sel_registerName("loadAllIcons")); } @catch (NSException* e) { CLOG("[sbhome] loadAllIcons threw %s", e.reason.UTF8String); }
                  @try { rf = ((id(*)(id,SEL))objc_msgSend)(mdl, sel_registerName("rootFolder")); } @catch (NSException* e) {}
@@ -5939,6 +6498,7 @@ static void sbh_install_icon_tap_hook(void) {
                      CLOG("[sbhome] after importState rootFolder=%p (%s)", rf, rf?class_getName([rf class]):"-");
                  }
                  if (rf) { id rfl = nil; @try { rfl = ((id(*)(id,SEL))objc_msgSend)(rf, sel_registerName("lists")); } @catch (NSException* e) {} CLOG("[sbhome] model rootFolder lists=%lu", (unsigned long)[rfl count]); }
+                 sbh_seed_dock_if_empty(rf);
              }
              // SBH home mode: build the root folder from the explicit Sileo-only
              // application icons. The file-store root above can retain old system
@@ -5966,7 +6526,7 @@ static void sbh_install_icon_tap_hook(void) {
              // A stored IconState can contain an empty trailing page. SpringBoardHome's
              // page control would then show two dots for a one-app home. Drop only empty
              // trailing lists; never remove a list that contains an icon.
-             if (KGRGetenv("KAGURA_SBHOME") && rf) {
+             if (KGRGetenv("KAGURA_SILEO_ONLY") && rf) {
                  id lists = nil;
                  @try { lists = ((id(*)(id,SEL))objc_msgSend)(rf, sel_registerName("lists")); } @catch (NSException* e) {}
                  int guard = 0;
@@ -6000,7 +6560,7 @@ static void sbh_install_icon_tap_hook(void) {
           // The imported IconState can put Sileo on a later page. Move it to the
           // first page and remove only the resulting empty trailing lists. The
           // root folder and list-model APIs below are present on iOS 27.
-          if (KGRGetenv("KAGURA_SBHOME") && rf && modelSileoIcon) {
+          if (KGRGetenv("KAGURA_SILEO_ONLY") && rf && modelSileoIcon) {
               id lists = nil; @try { lists = ((id(*)(id,SEL))objc_msgSend)(rf, sel_registerName("lists")); } @catch (NSException* e) {}
               id firstList = [lists count] ? lists[0] : nil;
               id sourceList = nil;
@@ -6126,8 +6686,26 @@ static void sbh_install_icon_tap_hook(void) {
          // Feasibility probe: hand our icon model to the real SBHIconManager and see whether it
          // produces a native root folder + root folder controller (which brings the native icon
          // drag manager and folder creation).
+         if (!nativeIconManager && mdl) {
+             Class managerClass = NSClassFromString(@"SBHIconManager");
+             SEL initScene = sel_registerName("initWithWindowScene:");
+             if ([managerClass instancesRespondToSelector:initScene]) {
+                 @try {
+                     nativeIconManager = ((id(*)(id,SEL,id))objc_msgSend)([managerClass alloc], initScene, scene);
+                     g_sbh_icon_manager = nativeIconManager;
+                     if (nativeIconManager && class_getInstanceMethod(object_getClass(nativeIconManager), sel_registerName("setDelegate:")))
+                         ((void(*)(id,SEL,id))objc_msgSend)(nativeIconManager, sel_registerName("setDelegate:"), root);
+                     if (nativeIconManager && class_getInstanceMethod(object_getClass(nativeIconManager), sel_registerName("setIconModel:")))
+                         ((void(*)(id,SEL,id))objc_msgSend)(nativeIconManager, sel_registerName("setIconModel:"), mdl);
+                     id cache = sbh_home_object(nativeIconManager, "iconImageCache");
+                     if (cache) g_sbh_icon_image_cache = cache;
+                     CLOG("[graph] scene-based manager=%p model=%p cache=%p", nativeIconManager, mdl, cache);
+                 } @catch (NSException *e) { CLOG("[graph] scene-based manager threw: %s", e.reason.UTF8String); }
+             } else CLOG("[graph] SBHIconManager initWithWindowScene: unavailable");
+         }
          if (nativeIconManager && mdl) {
              g_sbh_model = mdl;
+             sbh_save_home_state();
              @try {
                  id im0 = ((id(*)(id,SEL))objc_msgSend)(nativeIconManager, sel_registerName("iconModel"));
                  id imRoot0 = ((id(*)(id,SEL))objc_msgSend)(nativeIconManager, sel_registerName("rootFolder"));
@@ -6219,13 +6797,21 @@ static void sbh_install_icon_tap_hook(void) {
                 }
             } }
         CLOG("[sbhome] rfc=%p", rfc);
+        CLOG("[graph] ic=%p ic.model=%p im=%p im.model=%p model=%p", g_sbh_icon_controller,
+             sbh_home_object(g_sbh_icon_controller, "iconModel"), nativeIconManager,
+             sbh_home_object(nativeIconManager, "iconModel"), mdl);
+        CLOG("[graph] ic.root=%p im.root=%p model.root=%p rfc.folder=%p root=%p root.model=%p",
+             sbh_home_object(g_sbh_icon_controller, "rootFolder"), sbh_home_object(nativeIconManager, "rootFolder"),
+             sbh_home_object(mdl, "rootFolder"), sbh_home_object(rfc, "folder"), rf, sbh_home_object(rf, "model"));
         UIView* hv = nil;
+        if ([rfc isKindOfClass:UIViewController.class]) [root addChildViewController:(UIViewController *)rfc];
         if (rfc) { @try { hv = ((id(*)(id,SEL))objc_msgSend)(rfc, sel_registerName("view")); } @catch (NSException* e) {} }
         CLOG("[sbhome] homeView=%p (%s)", hv, hv?class_getName([hv class]):"-");
         if (hv) {
             hv.frame = root.view.bounds;
             hv.autoresizingMask = UIViewAutoresizingFlexibleWidth|UIViewAutoresizingFlexibleHeight;
             [root.view addSubview:hv];
+            if ([rfc isKindOfClass:UIViewController.class]) [(UIViewController *)rfc didMoveToParentViewController:root];
             g_sbh_rfc = rfc;
             g_sbh_homeView = hv;
             // Wire the real SBHIconManager as the root folder controller's delegate so SpringBoard's
@@ -6246,8 +6832,12 @@ static void sbh_install_icon_tap_hook(void) {
                 UILongPressGestureRecognizer* lp = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(sbhHomeLongPress:)];
                 lp.minimumPressDuration = 0.4;
                 lp.allowableMovement = 1e9;
+                lp.cancelsTouchesInView = NO;
+                lp.delegate = self;
                 [hv addGestureRecognizer:lp];
                 UITapGestureRecognizer* tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(sbhHomeTap:)];
+                tap.cancelsTouchesInView = NO;
+                tap.delegate = self;
                 [hv addGestureRecognizer:tap];
                 // Icon taps land on the SBIconView itself, so give every icon its own recogniser.
                 g_sbh_scene_delegate = self;
@@ -6258,6 +6848,31 @@ static void sbh_install_icon_tap_hook(void) {
                     });
                 }
                 CLOG("[sbhome] long-press + tap gestures added");
+                if (KGRGetenv("KAGURA_FOLDER_AUTO_TEST")) {
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        id rootModel = g_sbh_model;
+                        id root = nil;
+                        @try { root = ((id(*)(id,SEL))objc_msgSend)(rootModel, sel_registerName("rootFolder")); } @catch (NSException *e) {}
+                        NSArray *lists = nil; @try { lists = ((id(*)(id,SEL))objc_msgSend)(root, sel_registerName("lists")); } @catch (NSException *e) {}
+                        id chosenList = nil, a = nil, b = nil;
+                        for (id list in lists) {
+                            id icons = nil; @try { icons = ((id(*)(id,SEL))objc_msgSend)(list, sel_registerName("icons")); } @catch (NSException *e) {}
+                            for (id icon in icons) {
+                                if (!sbh_icon_bundle_id(icon).length) continue;
+                                if (!a) a = icon;
+                                else { b = icon; chosenList = list; break; }
+                            }
+                            if (b) break;
+                            a = nil;
+                        }
+                        CLOG("[folder-auto] root=%p lists=%lu source=%p a=%p b=%p", root, (unsigned long)[lists count], chosenList, a, b);
+                        if (chosenList && a && b) {
+                            g_dv_srcModel = chosenList;
+                            g_dv_srcList = nil;
+                            [self sbhFolderFromIcon:a andIcon:b];
+                        }
+                    });
+                }
                 if (KGRGetenv("KAGURA_GUEST_AUTOLAUNCH") && sbh_guest_backend_is_apex()) {
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                         NSString* err = nil;
@@ -6266,10 +6881,12 @@ static void sbh_install_icon_tap_hook(void) {
                     });
                 }
                 // Our custom long-press drag needs to win over SpringBoard's native UIDragInteraction.
-                sbh_strip_drag_interactions(hv);
+                if (KGRGetenv("KAGURA_LEGACY_DRAG")) sbh_strip_drag_interactions(hv);
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                    sbh_strip_drag_interactions(hv);
-                    CLOG("[sbhome] stripped drag interactions (delayed)");
+                    if (KGRGetenv("KAGURA_LEGACY_DRAG")) {
+                        sbh_strip_drag_interactions(hv);
+                        CLOG("[sbhome] stripped drag interactions (legacy mode)");
+                    }
                 });
             }
             [hv setNeedsLayout]; [hv layoutIfNeeded];
@@ -6348,7 +6965,10 @@ static void sbh_install_icon_tap_hook(void) {
             }
             [dockListView setNeedsLayout];
             [dockListView layoutIfNeeded];
-            CLOG("[sbhome] automatic dock layout subviews=%lu", (unsigned long)dockListView.subviews.count);
+            // SBDockView's blurred background is a sibling; keep the icon list above it.
+            if (dockListView.superview) [dockListView.superview bringSubviewToFront:dockListView];
+            CLOG("[sbhome] automatic dock layout subviews=%lu front=%d", (unsigned long)dockListView.subviews.count,
+                 (int)(dockListView.superview.subviews.lastObject == dockListView));
         }
         // Wire the main page's SBIconListView to the root folder's first list and, if the store did
         // not populate it, seed it from the repository icons (same idea as the Dock list). No
@@ -6523,6 +7143,33 @@ static void sbh_install_icon_tap_hook(void) {
         extern void KGGuestUIInstallHomeBar(UIWindowScene* scene);
         @try { KGGuestUIInstallHomeBar((UIWindowScene*)scene); CLOG("[show] home bar installed"); }
         @catch (NSException* e) { CLOG("[show] home bar failed: %s", e.reason.UTF8String); }
+        @try { sbh_install_catalog_buttons(root.view, root, (UIWindowScene*)scene); }
+        @catch (NSException* e) { CLOG("[catalog] controls failed: %s", e.reason.UTF8String); }
+        if (KGRGetenv("KAGURA_SWITCHER_TEST")) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                extern void KGGuestUIShowAppSwitcherForTest(void);
+                KGGuestUIShowAppSwitcherForTest();
+            });
+        }
+    }
+    if (KGRGetenv("KAGURA_OPEN_FOLDER_TEST")) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            Class icvClass = NSClassFromString(@"SBIconView");
+            NSMutableArray *stack = [NSMutableArray arrayWithObject:root.view];
+            while (stack.count) {
+                UIView *view = stack.lastObject; [stack removeLastObject];
+                if ([view isKindOfClass:icvClass]) {
+                    id icon = sbh_icv_icon(view);
+                    if ([[NSStringFromClass([icon class]) ?: @"" lowercaseString] containsString:@"folder"]) {
+                        CLOG("[folder-open-test] found %s", class_getName([icon class]));
+                        [self sbhOpenFolderForIconView:view];
+                        return;
+                    }
+                }
+                [stack addObjectsFromArray:view.subviews];
+            }
+            CLOG("[folder-open-test] no folder icon found");
+        });
     }
     if (KGRGetenv("KAGURA_ICON_DEBUG")) {
         // Diagnostic: tint every icon's *hit* rect (icon bounds plus the tap slop) so the effective

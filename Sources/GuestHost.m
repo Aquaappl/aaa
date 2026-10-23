@@ -15,6 +15,7 @@
 #import <os/log.h>
 #import <mach/mach.h>
 extern void KGGuestLogf(const char *format, ...) NS_FORMAT_FUNCTION(1, 2);
+extern void KGSBHSetCatalogVisible(int visible);
 
 // ---------------------------------------------------------------------------------------------
 // Logging (public so it is readable from idevicesyslog).
@@ -145,6 +146,9 @@ static void KGHostLogf(NSString *format, ...) {
 @property (nonatomic, copy) NSString *selectedApp;
 @property (nonatomic, copy) NSString *selectedContainer;
 @property (nonatomic, strong) UIWindowScene *pendingScene;
+@property (nonatomic, strong) NSMutableArray<NSMutableDictionary *> *recents;
+@property (nonatomic) NSUInteger generation;
+@property (nonatomic) BOOL wantsVisible;
 @end
 
 // Set once the hosted scene is on screen; the watchdog below only dumps threads when it is not.
@@ -171,37 +175,80 @@ extern void dump_threads_pc(void);
     return self.guestWindow != nil && !self.guestWindow.hidden;
 }
 
+- (NSArray<NSDictionary *> *)sessions {
+    NSMutableArray *result = [NSMutableArray array];
+    for (NSDictionary *entry in self.recents) {
+        NSMutableDictionary *row = [entry mutableCopy];
+        BOOL current = [row[@"app"] isEqual:self.selectedApp] && [row[@"container"] isEqual:self.selectedContainer];
+        row[@"state"] = current && self.launching ? @"launching" : (current && self.guestRunning ? @"running" : @"stopped");
+        row[@"visible"] = @(current && self.guestVisible);
+        [result addObject:row];
+    }
+    return result;
+}
+
+- (BOOL)launchTarget:(NSString *)target inWindowScene:(UIWindowScene *)scene error:(NSString **)errorMessage {
+    NSArray *parts = [target componentsSeparatedByString:@":"];
+    if (parts.count < 2 || ![parts[0] length] || ![parts[1] length]) {
+        if (errorMessage) *errorMessage = @"Invalid app target";
+        return NO;
+    }
+    return [self launchApp:parts[0] container:parts[1] name:parts.count > 2 ? parts[2] : [parts[0] stringByDeletingPathExtension] scene:scene error:errorMessage];
+}
+
+- (void)terminateTarget:(NSString *)target {
+    NSArray *parts = [target componentsSeparatedByString:@":"];
+    if (parts.count >= 2 && [parts[0] isEqual:self.selectedApp] && [parts[1] isEqual:self.selectedContainer]) [self terminateGuest];
+}
+
+- (void)captureGuestSnapshot {
+    if (!self.guestVisible || !self.hostingController) return;
+    UIView *surface = self.hostingController.sceneViewController.view;
+    if (CGRectIsEmpty(surface.bounds)) return;
+    // Never capture UIApplication windows: those include the home and switcher.
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:surface.bounds.size];
+    __block BOOL captured = NO;
+    UIImage *image = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+        captured = [surface drawViewHierarchyInRect:surface.bounds afterScreenUpdates:NO];
+    }];
+    if (captured && self.recents.count) self.recents.firstObject[@"snapshot"] = image;
+}
+
 - (BOOL)launchOrResumeInWindowScene:(UIWindowScene *)windowScene error:(NSString **)errorMessage {
     const char *target = KGRGetenv("KAGURA_GUEST_TARGET");
     NSString *targetString = target ? @(target) : @"Sileo.app:SileoData:Sileo";
-    NSArray *targetParts = [targetString componentsSeparatedByString:@":"];
-    NSString *wantedApp = targetParts.count > 0 ? targetParts[0] : @"Sileo.app";
-    NSString *wantedContainer = targetParts.count > 1 ? targetParts[1] : @"SileoData";
-    // Fresh launches must publish the parsed target too; otherwise the extension
-    // receives an empty `selected` value and exits before loading the guest.
-    self.selectedApp = wantedApp;
-    self.selectedContainer = wantedContainer;
-    if (self.guestRunning && self.guestWindow) {
-        if ([self.selectedApp isEqualToString:wantedApp] &&
-            [self.selectedContainer isEqualToString:wantedContainer]) {
-            [self showGuestWindow];
-            return YES;
-        }
-        // Appex gives each guest its own process, so switching is a clean terminate +
-        // new extension request rather than reusing the old process/address space.
-        KGHostLogf(@"apex switching %@ -> %@", self.selectedApp, wantedApp);
-        [self terminateGuest];
-        [self tearDownGuestWindow];
-        self.selectedApp = wantedApp;
-        self.selectedContainer = wantedContainer;
-    }
-    if (self.launching) {
-        return YES;
-    }
+    return [self launchTarget:targetString inWindowScene:windowScene error:errorMessage];
+}
+
+- (BOOL)launchApp:(NSString *)wantedApp container:(NSString *)wantedContainer name:(NSString *)name scene:(UIWindowScene *)windowScene error:(NSString **)errorMessage {
     if (!windowScene) {
         if (errorMessage) *errorMessage = @"No window scene to host the guest in";
         return NO;
     }
+    KGSBHSetCatalogVisible(0);
+    self.wantsVisible = YES;
+    BOOL same = [self.selectedApp isEqual:wantedApp] && [self.selectedContainer isEqual:wantedContainer];
+    if (same && self.launching) return YES;
+    if (same && self.guestRunning && self.hostingController) { [self showGuestWindow]; return YES; }
+    [self captureGuestSnapshot];
+    [self terminateGuest];
+    self.wantsVisible = YES;
+    self.selectedApp = wantedApp;
+    self.selectedContainer = wantedContainer;
+    if (!self.recents) self.recents = [NSMutableArray array];
+    NSMutableDictionary *recent = nil;
+    for (NSMutableDictionary *row in self.recents) {
+        if ([row[@"app"] isEqual:wantedApp] && [row[@"container"] isEqual:wantedContainer]) { recent = row; break; }
+    }
+    if (recent) [self.recents removeObject:recent];
+    else recent = [@{@"app": wantedApp, @"container": wantedContainer, @"name": name} mutableCopy];
+    NSString *bundlePath = [NSHomeDirectory() stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"Documents/Applications/%@", wantedApp]];
+    NSDictionary *bundleInfo = [NSDictionary dictionaryWithContentsOfFile:
+        [bundlePath stringByAppendingPathComponent:@"Info.plist"]];
+    if (bundleInfo[@"CFBundleIdentifier"]) recent[@"bundle"] = bundleInfo[@"CFBundleIdentifier"];
+    [self.recents insertObject:recent atIndex:0];
+    NSUInteger generation = ++self.generation;
     self.pendingScene = windowScene;
     g_guestScenePresented = NO;
     self.launching = YES;
@@ -258,6 +305,26 @@ extern void dump_threads_pc(void);
         if (!probePath.isAbsolutePath) probePath = [home stringByAppendingPathComponent:probePath];
         userInfo[@"sileoInstallDeb"] = probePath;
     }
+    {
+        NSMutableDictionary *settings = [NSMutableDictionary dictionary];
+        settings[@"hostVersion"] = NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"] ?: @"KAGURA";
+        Class environment = NSClassFromString(@"KGEnvironmentStore");
+        if (environment) {
+            NSDictionary *firmware = ((id(*)(id,SEL))objc_msgSend)(environment, sel_registerName("firmwareInfo"));
+            if ([firmware isKindOfClass:NSDictionary.class])
+                settings[@"firmware"] = firmware[@"version"] ?: firmware[@"iosVersion"] ?: firmware[@"release"] ?: @"Imported";
+            else
+                settings[@"firmware"] = @"Not imported";
+            BOOL identity = ((BOOL(*)(id,SEL))objc_msgSend)(environment, sel_registerName("hasImportedIdentity"));
+            settings[@"signing"] = identity ? @"Imported signing identity" : @"Not imported";
+        } else {
+            settings[@"firmware"] = @"Unavailable";
+            settings[@"signing"] = @"Unavailable";
+        }
+        settings[@"ipa"] = @"Available from KAGURA host";
+        settings[@"ssh"] = [NSUserDefaults.standardUserDefaults boolForKey:@"KAGURA_SSH_ENABLED"] ? @"Enabled" : @"Disabled";
+        userInfo[@"settingsConfig"] = settings;
+    }
     userInfo[@"bookmarks"] = bookmarks ?: @[];
     item.userInfo = userInfo;
     KGHostLogf(@"apex userInfo keys=%@ selected=%@ container=%@ home=%@",
@@ -266,16 +333,17 @@ extern void dump_threads_pc(void);
     __weak typeof(self) weakSelf = self;
     [extension setRequestCancellationBlock:^(NSUUID *uuid, NSError *error) {
         KGHostLogf(@"extension request cancelled: %@", error);
-        [weakSelf tearDownGuestWindow];
+        dispatch_async(dispatch_get_main_queue(), ^{ if (weakSelf.generation == generation) [weakSelf tearDownGuestWindow]; });
     }];
     [extension setRequestInterruptionBlock:^(NSUUID *uuid) {
         KGHostLogf(@"extension request interrupted");
-        [weakSelf tearDownGuestWindow];
+        dispatch_async(dispatch_get_main_queue(), ^{ if (weakSelf.generation == generation) [weakSelf tearDownGuestWindow]; });
     }];
 
     [extension beginExtensionRequestWithInputItems:@[item] completion:^(NSUUID *identifier) {
+        dispatch_async(dispatch_get_main_queue(), ^{
         __strong typeof(self) self = weakSelf;
-        if (!self) return;
+        if (!self || self.generation != generation) return;
         self.launching = NO;
         if (!identifier) {
             KGHostLogf(@"beginExtensionRequest failed (nil identifier)");
@@ -294,9 +362,9 @@ extern void dump_threads_pc(void);
         if (delayEnv) delay = atof(delayEnv);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
-            [self setUpAppPresenter];
+            if (self.generation == generation && self.guestRunning) [self setUpAppPresenter];
         });
-
+        });
     }];
     return YES;
 }
@@ -320,6 +388,7 @@ extern void dump_threads_pc(void);
 
 - (void)showGuestWindow {
     if (!self.guestWindow) return;
+    self.wantsVisible = YES;
     self.guestWindow.hidden = NO;
     [self.guestWindow makeKeyAndVisible];
     KGHostLogf(@"guest window shown");
@@ -491,8 +560,13 @@ extern void dump_threads_pc(void);
                 NSStringFromCGRect(self.hostContainer.view.bounds).UTF8String,
                 NSStringFromCGRect(UIScreen.mainScreen.bounds).UTF8String);
 
+    KGGuestLogf("apex presenter sceneView=%s hostView=%s window=%s",
+                NSStringFromCGRect(contentView.frame).UTF8String,
+                NSStringFromCGRect(self.hostContainer.view.bounds).UTF8String,
+                NSStringFromCGRect(self.guestWindow.bounds).UTF8String);
     [self installHomeOverlay];
-    [self showGuestWindow];
+    KGGuestLogf("apex presenter after install wantsVisible=%d", (int)self.wantsVisible);
+    if (self.wantsVisible) [self showGuestWindow];
     g_guestScenePresented = YES;
     KGHostLogf(@"guest scene hosted fullscreen");
 }
@@ -516,13 +590,21 @@ extern void dump_threads_pc(void);
     [self returnHome];
 }
 
+- (void)returnHomeFromGuest {
+    [self returnHome];
+}
+
 - (void)returnHome {
+    KGSBHSetCatalogVisible(1);
+    self.wantsVisible = NO;
+    [self captureGuestSnapshot];
     if (!self.guestWindow) return;
     self.guestWindow.hidden = YES;
     KGHostLogf(@"returned home; guest pid=%d still alive=%d", self.guestPid, self.guestRunning);
 }
 
 - (void)tearDownGuestWindow {
+    self.launching = NO;
     if (self.hostingController) {
         [self.hostingController invalidate];
         self.hostingController = nil;
@@ -537,12 +619,10 @@ extern void dump_threads_pc(void);
 }
 
 - (void)terminateGuest {
-    if (self.guestRunning && self.extension) {
-        [self.extension _kill:SIGTERM];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [self.extension _kill:SIGKILL];
-        });
-    }
+    ++self.generation;
+    // Kill before reusing the sole extension identity. Never schedule a delayed kill
+    // against self.extension: it may refer to a newly launched app by then.
+    if (self.extension) [self.extension _kill:SIGKILL];
     [self tearDownGuestWindow];
     self.extension = nil;
     KGHostLogf(@"guest terminated");

@@ -21,6 +21,7 @@
 //
 
 #import <UIKit/UIKit.h>
+#import <notify.h>
 #import "KGRuntime.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -313,7 +314,28 @@ static void KGInstallGuestHomeGestures(UIWindow *window) {
 
 // Public: install the home bar / switcher strip as soon as the host home exists, so the switcher
 // is reachable from the home screen too.
+static void KGGuestUIShowAppSwitcher(void);
+static void KGInstallGuestSignalObserver(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        int homeToken = 0, switcherToken = 0;
+        notify_register_dispatch("jp.amania.kagura.guest.returnHome", &homeToken, dispatch_get_main_queue(), ^(int token) {
+            GUI_LOG("appex signal: return home");
+            [[KGGuestHost shared] returnHomeFromGuest];
+        });
+        notify_register_dispatch("jp.amania.kagura.guest.showSwitcher", &switcherToken, dispatch_get_main_queue(), ^(int token) {
+            GUI_LOG("appex signal: show switcher");
+            [[KGGuestHost shared] returnHomeFromGuest];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                KGGuestUIShowAppSwitcher();
+            });
+        });
+        GUI_LOG("appex signal: observers installed");
+    });
+}
+
 void KGGuestUIInstallHomeBar(UIWindowScene *scene) {
+    KGInstallGuestSignalObserver();
     if (scene) g_hostScene = scene;
     KGInstallOverlay(scene);
     if (g_overlayWindow) g_overlayWindow.hidden = NO;
@@ -849,10 +871,12 @@ static void KGInstallOverlay(UIWindowScene *scene) {
     // without stealing taps from the guest UI. KAGURA_BAR_DEBUG=1 tints it for inspection.
     CGSize screen = [UIScreen mainScreen].bounds.size;
     CGFloat hitW = screen.width;
-    CGFloat hitH = 34.0;
+    CGFloat hitH = 40.0;
     BOOL debugTint = KGRGetenv("KAGURA_BAR_DEBUG") != NULL;
     UIWindow *w = [[UIWindow alloc] init];
-    w.frame = CGRectMake(0, screen.height - hitH, hitW, hitH);
+    // The system owns the last 34pt for its home-indicator gesture; place our hit strip
+    // immediately above it so taps and the home gesture reach KAGURA.
+    w.frame = CGRectMake(0, screen.height - hitH - 34.0, hitW, hitH);
     if (scene) w.windowScene = scene;
     w.windowLevel = UIWindowLevelAlert + 10;
     w.backgroundColor = [UIColor clearColor];
@@ -877,10 +901,11 @@ static void KGInstallOverlay(UIWindowScene *scene) {
     homeSwipe.maximumNumberOfTouches = 1;
     [vc.view addGestureRecognizer:homeSwipe];
 
-    UIView *bar = [[UIView alloc] initWithFrame:CGRectMake((hitW - 140.0) / 2.0, hitH - 14.0, 140.0, 6.0)];
-    bar.backgroundColor = [UIColor colorWithWhite:1.0 alpha:debugTint ? 0.9 : 0.5];
+    UIView *bar = [[UIView alloc] initWithFrame:CGRectMake((hitW - 140.0) / 2.0, hitH - 8.0, 140.0, 6.0)];
+    bar.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.5];
     bar.layer.cornerRadius = 3.0;
     bar.userInteractionEnabled = NO;
+    bar.hidden = !debugTint;
     [vc.view addSubview:bar];
 
     KGInstallPopupTapFix(w);
@@ -3109,7 +3134,9 @@ void KGGuestInProcLaunchOrResume(UIWindowScene *scene, UIWindow *homeWindow, UIV
             NSString *bundleID = info[@"CFBundleIdentifier"];
             if (![bundleID isKindOfClass:NSString.class] || !bundleID.length || [seen containsObject:bundleID]) continue;
             [seen addObject:bundleID];
-            NSString *display = info[@"CFBundleDisplayName"] ?: info[@"CFBundleName"] ?: entry.stringByDeletingPathExtension;
+            NSString *display = info[@"CFBundleDisplayName"];
+            if (![display isKindOfClass:NSString.class] || !display.length) display = info[@"CFBundleName"];
+            if (![display isKindOfClass:NSString.class] || !display.length) display = entry.stringByDeletingPathExtension;
             NSString *container = [NSString stringWithFormat:@"%@Data", entry.stringByDeletingPathExtension];
             NSDictionary *lc = [NSDictionary dictionaryWithContentsOfFile:
                 [path stringByAppendingPathComponent:@"LCAppInfo.plist"]];
@@ -3132,8 +3159,11 @@ void KGGuestInProcLaunchOrResume(UIWindowScene *scene, UIWindow *homeWindow, UIV
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"Apps";
-    self.apps = [self loadApps];
+    self.title = @"App Switcher";
+    const char *backend = getenv("KAGURA_GUEST_BACKEND");
+    BOOL apex = !backend || (strcmp(backend, "inproc") != 0 && strcmp(backend, "legacy-inproc") != 0);
+    NSArray *sessions = apex ? [[KGGuestHost shared] sessions] : nil;
+    self.apps = sessions.count ? sessions : [self loadApps];
     self.view.backgroundColor = [UIColor systemBackgroundColor];
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
                                                                                            target:self action:@selector(done)];
@@ -3159,17 +3189,16 @@ void KGGuestInProcLaunchOrResume(UIWindowScene *scene, UIWindow *homeWindow, UIV
     cell.imageView.layer.cornerCurve = kCACornerCurveContinuous;
     cell.imageView.clipsToBounds = YES;
     cell.textLabel.text = app[@"name"];
-    BOOL current = [app[@"app"] isEqualToString:g_loadedAppName];
-    cell.detailTextLabel.text = current
-        ? (g_guestBackgrounded ? @"バックグラウンド" : @"実行中") : app[@"bundle"];
-    cell.detailTextLabel.textColor = current
-        ? (g_guestBackgrounded ? [UIColor secondaryLabelColor] : [UIColor systemGreenColor])
-        : [UIColor secondaryLabelColor];
+    NSString *state = app[@"state"];
+    BOOL running = [state isEqual:@"running"] || [state isEqual:@"launching"];
+    cell.detailTextLabel.text = state.length ? (running ? @"実行中" : @"停止中") : app[@"bundle"];
+    cell.detailTextLabel.textColor = running ? [UIColor systemGreenColor] : [UIColor secondaryLabelColor];
+    if (app[@"snapshot"] && [app[@"snapshot"] isKindOfClass:UIImage.class]) cell.imageView.image = app[@"snapshot"];
     cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     return cell;
 }
 - (NSString *)tableView:(UITableView *)tv titleForHeaderInSection:(NSInteger)section {
-    return @"タップで切り替え / 左スワイプでバックグラウンドへ";
+    return @"タップで切り替え / 左スワイプで終了";
 }
 - (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tv deselectRowAtIndexPath:indexPath animated:YES];
@@ -3190,17 +3219,27 @@ void KGGuestInProcLaunchOrResume(UIWindowScene *scene, UIWindow *homeWindow, UIV
     });
 }
 - (UISwipeActionsConfiguration *)tableView:(UITableView *)tv trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
+    NSDictionary *app = self.apps[indexPath.row];
     UIContextualAction *close = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleDestructive
-                                                                        title:@"バックグラウンド"
+                                                                        title:@"終了"
                                                                       handler:^(UIContextualAction *action, UIView *src, void (^completion)(BOOL)) {
-        [KGAppSwitcherTarget closeCard:nil];
+        NSString *target = [NSString stringWithFormat:@"%@:%@", app[@"app"], app[@"container"]];
+        if (app[@"state"]) [[KGGuestHost shared] terminateTarget:target];
+        NSMutableArray *remaining = [self.apps mutableCopy];
+        [remaining removeObjectAtIndex:indexPath.row];
+        self.apps = remaining;
+        [tv deleteRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationAutomatic];
         completion(YES);
     }];
     return [UISwipeActionsConfiguration configurationWithActions:@[close]];
 }
 @end
 
+void KGGuestUIShowAppSwitcherForTest(void);
+void KGGuestUIShowAppSwitcherForTest(void) { KGGuestUIShowAppSwitcher(); }
+
 static void KGGuestUIShowAppSwitcher(void) {
+    [[KGGuestHost shared] captureGuestSnapshot];
     KGPrepareSwitcherWindow();
     UIWindow *w = g_switcherWindow;
     if (!w || !w.rootViewController) return;
