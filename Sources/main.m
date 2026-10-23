@@ -4787,6 +4787,15 @@ static void sbh_build_local_apps(void) {
             CLOG("[catalog] found %s name=%s path=%s", identifier.UTF8String, name.UTF8String, path.UTF8String);
         }
     }
+    // The SpringBoardHome milestone intentionally exposes only Sileo. Keep the
+    // discovery catalog for diagnostics but never feed Apple/system apps into
+    // the icon model. The legacy multi-app home remains available for debugging.
+    if (KGRGetenv("KAGURA_SBHOME")) {
+        NSDictionary *sileoRecord = catalog[g_sbh_sileo_bundle_id];
+        [catalog removeAllObjects];
+        if (sileoRecord) catalog[g_sbh_sileo_bundle_id] = sileoRecord;
+        CLOG("[catalog] SBH home mode: keeping only %s", g_sbh_sileo_bundle_id.UTF8String);
+    }
     g_sbh_guest_catalog = [catalog copy];
     NSMutableArray *apps = [NSMutableArray array];
     Class proxyClass = NSClassFromString(@"LSApplicationProxy");
@@ -5931,6 +5940,55 @@ static void sbh_install_icon_tap_hook(void) {
                  }
                  if (rf) { id rfl = nil; @try { rfl = ((id(*)(id,SEL))objc_msgSend)(rf, sel_registerName("lists")); } @catch (NSException* e) {} CLOG("[sbhome] model rootFolder lists=%lu", (unsigned long)[rfl count]); }
              }
+             // SBH home mode: build the root folder from the explicit Sileo-only
+             // application icons. The file-store root above can retain old system
+             // pages; this constructor starts with exactly the supplied list.
+             if (KGRGetenv("KAGURA_SBHOME") && iconRepository) {
+                 id repoIcons = nil;
+                 @try { repoIcons = ((id(*)(id,SEL))objc_msgSend)(iconRepository, sel_registerName("icons")); } @catch (NSException* e) {}
+                 Class rootC = NSClassFromString(@"SBRootFolder");
+                 SEL initApps = sel_registerName("initWithApplications:pageCapacity:aliases:readOnly:");
+                 CLOG("[sbhome] SBRootFolder=%p apps=%lu respondsApps=%d", rootC, (unsigned long)[repoIcons count],
+                      (int)(rootC && [rootC instancesRespondToSelector:initApps]));
+                 if (rootC && [repoIcons count] && [rootC instancesRespondToSelector:initApps]) {
+                     id appRoot = nil;
+                     @try { appRoot = ((id(*)(id,SEL,id,NSUInteger,id,BOOL))objc_msgSend)(
+                         [rootC alloc], initApps, repoIcons, (NSUInteger)24, @{}, NO); }
+                     @catch (NSException* e) { CLOG("[sbhome] initWithApplications threw: %s", e.reason.UTF8String); }
+                     if (appRoot) {
+                         rf = appRoot;
+                         CLOG("[sbhome] applications rootFolder=%p (%s)", rf, class_getName([rf class]));
+                         id lists = nil; @try { lists = ((id(*)(id,SEL))objc_msgSend)(rf, sel_registerName("lists")); } @catch (NSException* e) {}
+                         CLOG("[sbhome] applications rootFolder lists=%lu", (unsigned long)[lists count]);
+                     }
+                 }
+             }
+             // A stored IconState can contain an empty trailing page. SpringBoardHome's
+             // page control would then show two dots for a one-app home. Drop only empty
+             // trailing lists; never remove a list that contains an icon.
+             if (KGRGetenv("KAGURA_SBHOME") && rf) {
+                 id lists = nil;
+                 @try { lists = ((id(*)(id,SEL))objc_msgSend)(rf, sel_registerName("lists")); } @catch (NSException* e) {}
+                 int guard = 0;
+                 while (lists && [lists count] > 1 && guard++ < 8) {
+                     id last = [lists lastObject];
+                     id icons = nil; @try { icons = ((id(*)(id,SEL))objc_msgSend)(last, sel_registerName("icons")); } @catch (NSException* e) {}
+                     if ([icons count]) break;
+                     BOOL removed = NO;
+                     @try {
+                         if ([rf respondsToSelector:sel_registerName("removeList:")]) {
+                             ((void(*)(id,SEL,id))objc_msgSend)(rf, sel_registerName("removeList:"), last);
+                             removed = YES;
+                         } else if ([rf respondsToSelector:sel_registerName("removeListAtIndex:")]) {
+                             ((void(*)(id,SEL,unsigned long))objc_msgSend)(rf, sel_registerName("removeListAtIndex:"), (unsigned long)([lists count] - 1));
+                             removed = YES;
+                         }
+                     } @catch (NSException* e) { CLOG("[sbhome] remove empty list threw: %s", e.reason.UTF8String); }
+                     if (!removed) break;
+                     @try { lists = ((id(*)(id,SEL))objc_msgSend)(rf, sel_registerName("lists")); } @catch (NSException* e) { lists = nil; }
+                 }
+                 CLOG("[sbhome] SBH root lists after trim=%lu", (unsigned long)[lists count]);
+             }
          }
           id modelSileoIcon = nil;
           SEL appIconForBundleID = sel_registerName("applicationIconForBundleIdentifier:");
@@ -6068,6 +6126,15 @@ static void sbh_install_icon_tap_hook(void) {
                     if ([cfg respondsToSelector:sel_registerName("setFolder:")]) ((void(*)(id,SEL,id))objc_msgSend)(cfg, sel_registerName("setFolder:"), rf);
                     if (layoutProv && [cfg respondsToSelector:sel_registerName("setListLayoutProvider:")]) ((void(*)(id,SEL,id))objc_msgSend)(cfg, sel_registerName("setListLayoutProvider:"), layoutProv);
                     if (g_sbh_icon_image_cache && [cfg respondsToSelector:sel_registerName("setIconImageCache:")]) ((void(*)(id,SEL,id))objc_msgSend)(cfg, sel_registerName("setIconImageCache:"), g_sbh_icon_image_cache);
+                    // The stock controller creates its SBIconViews through this provider and
+                    // its drag/folder machinery through the folder delegate. Without these the
+                    // controller can render the outer folder view but leave the dock/page empty.
+                    if (nativeIconManager && [cfg respondsToSelector:sel_registerName("setIconViewProvider:")])
+                        ((void(*)(id,SEL,id))objc_msgSend)(cfg, sel_registerName("setIconViewProvider:"), nativeIconManager);
+                    if (nativeIconManager && [cfg respondsToSelector:sel_registerName("setFolderDelegate:")])
+                        ((void(*)(id,SEL,id))objc_msgSend)(cfg, sel_registerName("setFolderDelegate:"), nativeIconManager);
+                    if (nativeIconManager && [cfg respondsToSelector:sel_registerName("setDelegate:")])
+                        ((void(*)(id,SEL,id))objc_msgSend)(cfg, sel_registerName("setDelegate:"), nativeIconManager);
                     rfc = ((id(*)(id,SEL,id))objc_msgSend)([rfcC alloc], sel_registerName("initWithConfiguration:"), cfg);
                     CLOG("[sbhome] rfc initWithConfiguration -> %p (%s)", rfc, rfc?class_getName([rfc class]):"-");
                 } @catch (NSException* e) { CLOG("[sbhome] initWithConfiguration threw %s", e.reason.UTF8String); }
@@ -7010,6 +7077,7 @@ int main(int argc, char** argv, char** envp) {
             setenv("KAGURA_BINDFS", "/var/mobile/Library/SpringBoard,/Applications,/var/jb", 0);
             setenv("KAGURA_HOME", "1", 0);
             setenv("KAGURA_NATIVE_ICON_CONTROLLER", "1", 0);
+            setenv("KAGURA_SBHOME", "1", 0);
         }
     }
     // The bindfs constructor ran before this point, so it may have seen no KAGURA_BINDFS. Re-init
