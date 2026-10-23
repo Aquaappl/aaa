@@ -330,6 +330,124 @@ static int KGAptUpdateAlternativesMain(int argc, char **argv, char **envp) {
     return 0;
 }
 
+// dpkg-deb invokes `xz -dc` for data.tar.xz members. The appex has no executable
+// process table, so run the same filter in-process through the liblzma already
+// shipped beside apt. The stream struct is the public ABI of liblzma 5.
+typedef struct {
+    const uint8_t *next_in;
+    size_t avail_in;
+    uint64_t total_in;
+    uint8_t *next_out;
+    size_t avail_out;
+    uint64_t total_out;
+    const void *allocator;
+    void *internal;
+    void *reserved_ptr1;
+    void *reserved_ptr2;
+    void *reserved_ptr3;
+    void *reserved_ptr4;
+    uint64_t seek_pos;
+    uint64_t reserved_int2;
+    size_t reserved_int3;
+    size_t reserved_int4;
+    int reserved_enum1;
+    int reserved_enum2;
+} KGXZStream;
+
+typedef int (*KGXZInit)(KGXZStream *, uint64_t, uint32_t);
+typedef int (*KGXZCode)(KGXZStream *, int);
+typedef void (*KGXZEnd)(KGXZStream *);
+
+static int KGAptXzMain(int argc, char **argv, char **envp) {
+    (void)envp;
+    const char *inputPath = NULL;
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (!strcmp(a, "--version") || !strcmp(a, "-V")) {
+            dprintf(1, "xz 5.4.6 (KAGURA in-process)\n");
+            return 0;
+        }
+        if (!strcmp(a, "-d") || !strcmp(a, "--decompress") ||
+            !strcmp(a, "-c") || !strcmp(a, "--stdout") ||
+            !strcmp(a, "-q") || !strcmp(a, "--quiet") ||
+            !strcmp(a, "-f") || !strcmp(a, "--force") ||
+            !strncmp(a, "--threads", 9) || !strncmp(a, "-T", 2))
+            continue;
+        if (a[0] != '-') inputPath = a;
+    }
+    NSString *lib = [KGAptStageDir() stringByAppendingPathComponent:@"lzmasbh.5.dylib"];
+    void *handle = dlopen(lib.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
+    if (!handle) {
+        dprintf(2, "xz: cannot load liblzma: %s\n", dlerror());
+        return 1;
+    }
+    KGXZInit init = (KGXZInit)dlsym(handle, "lzma_auto_decoder");
+    KGXZCode code = (KGXZCode)dlsym(handle, "lzma_code");
+    KGXZEnd end = (KGXZEnd)dlsym(handle, "lzma_end");
+    if (!init || !code || !end) {
+        dprintf(2, "xz: liblzma symbols missing\n");
+        dlclose(handle);
+        return 1;
+    }
+    int inFd = 0;
+    if (inputPath && strcmp(inputPath, "-") != 0) {
+        char mapped[2048];
+        extern const char *KGBindfsMapPath(const char *, char *, size_t, int);
+        inFd = open(KGBindfsMapPath(inputPath, mapped, sizeof(mapped), 0), O_RDONLY);
+        if (inFd < 0) {
+            dprintf(2, "xz: cannot open %s\n", inputPath);
+            dlclose(handle);
+            return 1;
+        }
+    }
+    KGXZStream stream;
+    memset(&stream, 0, sizeof(stream));
+    int rc = init(&stream, UINT64_MAX, 0);
+    if (rc != 0) {
+        dprintf(2, "xz: decoder initialization failed (%d)\n", rc);
+        if (inFd > 0) close(inFd);
+        dlclose(handle);
+        return 1;
+    }
+    uint8_t inbuf[65536], outbuf[65536];
+    int eof = 0, finished = 0, result = 0;
+    while (!finished) {
+        if (stream.avail_in == 0 && !eof) {
+            ssize_t n = read(inFd, inbuf, sizeof(inbuf));
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) eof = 1;
+            else { stream.next_in = inbuf; stream.avail_in = (size_t)n; }
+        }
+        stream.next_out = outbuf;
+        stream.avail_out = sizeof(outbuf);
+        int r = code(&stream, eof ? 3 /* LZMA_FINISH */ : 0 /* LZMA_RUN */);
+        size_t produced = sizeof(outbuf) - stream.avail_out;
+        size_t off = 0;
+        while (off < produced) {
+            ssize_t w = write(1, outbuf + off, produced - off);
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) { result = 1; finished = 1; break; }
+            off += (size_t)w;
+        }
+        if (r == 1 /* LZMA_STREAM_END */) finished = 1;
+        else if (r != 0 && r != 2 && r != 3 && r != 4) {
+            dprintf(2, "xz: decompression failed (%d)\n", r);
+            result = 1;
+            finished = 1;
+        } else if (eof && stream.avail_in == 0 && produced == 0 && r == 0) {
+            // Prevent a malformed/truncated stream from spinning forever.
+            dprintf(2, "xz: truncated stream\n");
+            result = 1;
+            finished = 1;
+        }
+        if (finished) break;
+    }
+    end(&stream);
+    if (inFd > 0) close(inFd);
+    dlclose(handle);
+    return result;
+}
+
 // dpkg-deb shells out to `zstd -d` for zstd-compressed .deb members. There is no
 // zstd executable in the sandbox, so provide the same stdin/stdout contract from
 // the real libzstd already shipped in the apt payload.
@@ -444,6 +562,11 @@ void KGAPTPayloadInstall(void) {
     };
     for (size_t i = 0; i < sizeof(zstdPaths) / sizeof(zstdPaths[0]); i++)
         KGExecBridgeRegister(zstdPaths[i], (void *)KGAptZstdMain);
+    static const char *xzPaths[] = {
+        "/var/jb/usr/bin/xz", "/var/jb/bin/xz", "/usr/bin/xz", "/bin/xz",
+    };
+    for (size_t i = 0; i < sizeof(xzPaths) / sizeof(xzPaths[0]); i++)
+        KGExecBridgeRegister(xzPaths[i], (void *)KGAptXzMain);
     static const char *altPaths[] = {
         "/var/jb/usr/bin/update-alternatives", "/var/jb/usr/sbin/update-alternatives",
         "/usr/bin/update-alternatives", "/usr/sbin/update-alternatives",

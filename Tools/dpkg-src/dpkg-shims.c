@@ -196,7 +196,7 @@ int sbh_prog_bridgeable(const char *prog) {
     if (!prog) return 0;
     static const char *const known[] = {
         "sh", "rm", "tar", "gtar", "diff", "dpkg-deb", "dpkg-query",
-        "dpkg-split", "dpkg-trigger", "start-stop-daemon", NULL
+        "dpkg-split", "dpkg-trigger", "start-stop-daemon", "xz", NULL
     };
     for (int i = 0; known[i]; i++)
         if (strcmp(prog, known[i]) == 0) return 1;
