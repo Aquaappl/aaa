@@ -874,9 +874,10 @@ static void KGInstallOverlay(UIWindowScene *scene) {
     CGFloat hitH = 40.0;
     BOOL debugTint = KGRGetenv("KAGURA_BAR_DEBUG") != NULL;
     UIWindow *w = [[UIWindow alloc] init];
-    // The system owns the last 34pt for its home-indicator gesture; place our hit strip
-    // immediately above it so taps and the home gesture reach KAGURA.
-    w.frame = CGRectMake(0, screen.height - hitH - 34.0, hitW, hitH);
+    // Keep this invisible hit strip above the Dock. The Dock itself occupies the
+    // bottom ~108pt; an overlay there would steal taps from the app icons. The
+    // third home control (切替) is the primary App Switcher affordance.
+    w.frame = CGRectMake(0, screen.height - hitH - 140.0, hitW, hitH);
     if (scene) w.windowScene = scene;
     w.windowLevel = UIWindowLevelAlert + 10;
     w.backgroundColor = [UIColor clearColor];
