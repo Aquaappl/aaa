@@ -5997,6 +5997,45 @@ static void sbh_install_icon_tap_hook(void) {
               @catch (NSException* e) { CLOG("[sbhome] repository app icon lookup threw: %s", e.reason.UTF8String); }
           }
           CLOG("[sbhome] repository Sileo icon=%p (%s)", modelSileoIcon, modelSileoIcon ? class_getName([modelSileoIcon class]) : "-");
+          // The imported IconState can put Sileo on a later page. Move it to the
+          // first page and remove only the resulting empty trailing lists. The
+          // root folder and list-model APIs below are present on iOS 27.
+          if (KGRGetenv("KAGURA_SBHOME") && rf && modelSileoIcon) {
+              id lists = nil; @try { lists = ((id(*)(id,SEL))objc_msgSend)(rf, sel_registerName("lists")); } @catch (NSException* e) {}
+              id firstList = [lists count] ? lists[0] : nil;
+              id sourceList = nil;
+              for (id list in lists) {
+                  id icons = nil; @try { icons = ((id(*)(id,SEL))objc_msgSend)(list, sel_registerName("icons")); } @catch (NSException* e) {}
+                  if ([icons containsObject:modelSileoIcon]) { sourceList = list; break; }
+              }
+              CLOG("[sbhome] Sileo list before move: lists=%lu first=%p source=%p", (unsigned long)[lists count], firstList, sourceList);
+              if (!sourceList && firstList) {
+                  if ([firstList respondsToSelector:sel_registerName("insertIcons:atIndex:options:")])
+                      @try { ((void(*)(id,SEL,id,unsigned long,NSUInteger))objc_msgSend)(firstList, sel_registerName("insertIcons:atIndex:options:"), @[modelSileoIcon], (unsigned long)0, (NSUInteger)0); } @catch (NSException* e) { CLOG("[sbhome] insert Sileo into first list threw: %s", e.reason.UTF8String); }
+                  else if ([firstList respondsToSelector:sel_registerName("addIcon:options:")])
+                      @try { ((void(*)(id,SEL,id,NSUInteger))objc_msgSend)(firstList, sel_registerName("addIcon:options:"), modelSileoIcon, (NSUInteger)0); } @catch (NSException* e) {}
+              } else if (sourceList && sourceList != firstList && firstList) {
+                  if ([firstList respondsToSelector:sel_registerName("insertIcons:atIndex:options:")])
+                      @try { ((void(*)(id,SEL,id,unsigned long,NSUInteger))objc_msgSend)(firstList, sel_registerName("insertIcons:atIndex:options:"), @[modelSileoIcon], (unsigned long)0, (NSUInteger)0); } @catch (NSException* e) { CLOG("[sbhome] move Sileo into first list threw: %s", e.reason.UTF8String); }
+                  if ([sourceList respondsToSelector:sel_registerName("removeIcon:")])
+                      @try { ((void(*)(id,SEL,id))objc_msgSend)(sourceList, sel_registerName("removeIcon:"), modelSileoIcon); } @catch (NSException* e) { CLOG("[sbhome] remove Sileo from old list threw: %s", e.reason.UTF8String); }
+                  else if ([sourceList respondsToSelector:sel_registerName("removeIcons:options:")])
+                      @try { ((void(*)(id,SEL,id,NSUInteger))objc_msgSend)(sourceList, sel_registerName("removeIcons:options:"), @[modelSileoIcon], (NSUInteger)0); } @catch (NSException* e) {}
+              }
+              // Remove trailing pages that no longer contain any icon.
+              lists = nil; @try { lists = ((id(*)(id,SEL))objc_msgSend)(rf, sel_registerName("lists")); } @catch (NSException* e) {}
+              while (lists && [lists count] > 1) {
+                  id last = [lists lastObject];
+                  id icons = nil; @try { icons = ((id(*)(id,SEL))objc_msgSend)(last, sel_registerName("icons")); } @catch (NSException* e) {}
+                  if ([icons count]) break;
+                  BOOL removed = NO;
+                  @try { if ([rf respondsToSelector:sel_registerName("removeList:")]) { ((void(*)(id,SEL,id))objc_msgSend)(rf, sel_registerName("removeList:"), last); removed = YES; } } @catch (NSException* e) {}
+                  if (!removed) break;
+                  @try { lists = ((id(*)(id,SEL))objc_msgSend)(rf, sel_registerName("lists")); } @catch (NSException* e) { lists = nil; }
+              }
+              id firstIcons = nil; @try { firstIcons = ((id(*)(id,SEL))objc_msgSend)(firstList, sel_registerName("icons")); } @catch (NSException* e) {}
+              CLOG("[sbhome] Sileo list after move: lists=%lu firstIcons=%lu", (unsigned long)[lists count], (unsigned long)[firstIcons count]);
+          }
           id layoutProv = nil; // the SBHDefaultIconListLayoutProvider we install
         // Introspect the controller's ivars to find the folder it built internally
         // Build a root folder with the SAFE 4-arg initialiser, then give it lists and a controller.
@@ -6075,7 +6114,7 @@ static void sbh_install_icon_tap_hook(void) {
             }
         }
          CLOG("[sbhome] store=%p model=%p rootFolder=%p", st, mdl, rf);
-         if (rf && modelSileoIcon) {
+         if (rf && modelSileoIcon && !KGRGetenv("KAGURA_SBHOME")) {
              id dockModelForInsert = nil;
              @try { dockModelForInsert = ((id(*)(id,SEL))objc_msgSend)(rf, sel_registerName("dock")); } @catch (NSException* e) {}
              SEL addWithOptions = sel_registerName("addIcon:options:");
