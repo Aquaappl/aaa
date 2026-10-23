@@ -7404,9 +7404,12 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 id rootLists = nil;
                 @try { rootLists = ((id(*)(id,SEL))objc_msgSend)(rf, sel_registerName("lists")); } @catch (NSException *e) {}
-                BOOL hide = ([rootLists count] < 2);
+                NSInteger trailingPages = 0;
+                if (g_sbh_root_folder_view && [g_sbh_root_folder_view respondsToSelector:sel_registerName("trailingCustomPageCount")])
+                    trailingPages = ((NSInteger(*)(id,SEL))objc_msgSend)(g_sbh_root_folder_view, sel_registerName("trailingCustomPageCount"));
+                BOOL hide = (([rootLists count] + (NSUInteger)trailingPages) < 2);
                 sbh_update_page_control_visibility(root.view, hide);
-                CLOG("[sbhome] page control hidden=%d lists=%lu", (int)hide, (unsigned long)[rootLists count]);
+                CLOG("[sbhome] page control hidden=%d lists=%lu trailing=%ld", (int)hide, (unsigned long)[rootLists count], (long)trailingPages);
             });
         }
         // Inspect and, if needed, repair the drag/drop delegation chain (list -> folder view ->
