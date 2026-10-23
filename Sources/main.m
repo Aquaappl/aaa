@@ -5698,7 +5698,7 @@ static void sbh_install_icon_tap_hook(void) {
 - (void)sbhHomeLongPress:(UILongPressGestureRecognizer*)g {
     UIView* hv = g.view;
     CGPoint pt = [g locationInView:hv];
-    if (KGRGetenv("KAGURA_SBHOME") && !KGRGetenv("KAGURA_LEGACY_DRAG")) {
+    if (KGRGetenv("KAGURA_SBHOME") && KGRGetenv("KAGURA_NATIVE_DRAG")) {
         if (g.state == UIGestureRecognizerStateBegan) {
             if (class_getInstanceMethod(object_getClass(g_sbh_icon_manager), sel_registerName("setEditing:")))
                 ((void(*)(id,SEL,BOOL))objc_msgSend)(g_sbh_icon_manager, sel_registerName("setEditing:"), YES);
@@ -5740,7 +5740,7 @@ static void sbh_install_icon_tap_hook(void) {
         if (g_dv_srcIcon) {
             // Folder creation is experimental (a hand-built SBFolder's list does not accept icons,
             // so the folder would be empty and the two icons would be lost). Default to a move.
-            if (dstIcon && dstIcon != g_dv_srcIcon && KGRGetenv("KAGURA_FOLDER_TEST")) {
+            if (dstIcon && dstIcon != g_dv_srcIcon) {
                 [self sbhFolderFromIcon:g_dv_srcIcon andIcon:dstIcon];
             } else {
                 [self sbhMoveIcon:g_dv_srcIcon toPoint:pt];
@@ -6898,11 +6898,11 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
                     });
                 }
                 // Our custom long-press drag needs to win over SpringBoard's native UIDragInteraction.
-                if (KGRGetenv("KAGURA_LEGACY_DRAG")) sbh_strip_drag_interactions(hv);
+                if (!KGRGetenv("KAGURA_NATIVE_DRAG")) sbh_strip_drag_interactions(hv);
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                    if (KGRGetenv("KAGURA_LEGACY_DRAG")) {
+                    if (!KGRGetenv("KAGURA_NATIVE_DRAG")) {
                         sbh_strip_drag_interactions(hv);
-                        CLOG("[sbhome] stripped drag interactions (legacy mode)");
+                        CLOG("[sbhome] stripped native drag interactions (custom drag mode)");
                     }
                 });
             }
