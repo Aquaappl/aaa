@@ -7218,15 +7218,6 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
                 tap.cancelsTouchesInView = NO;
                 tap.delegate = self;
                 [hv addGestureRecognizer:tap];
-                UISwipeGestureRecognizer *librarySwipe = [[UISwipeGestureRecognizer alloc] initWithTarget:self action:@selector(sbhLibrarySwipe:)];
-                librarySwipe.direction = UISwipeGestureRecognizerDirectionLeft;
-                librarySwipe.cancelsTouchesInView = NO;
-                librarySwipe.delegate = self;
-                [hv addGestureRecognizer:librarySwipe];
-                UIPanGestureRecognizer *libraryPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(sbhLibraryPan:)];
-                libraryPan.cancelsTouchesInView = NO;
-                libraryPan.delegate = self;
-                [hv addGestureRecognizer:libraryPan];
                 // Icon taps land on the SBIconView itself, so give every icon its own recogniser.
                 g_sbh_scene_delegate = self;
                 sbh_install_icon_tap_hook();
@@ -7546,11 +7537,7 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
         extern void KGGuestUIInstallHomeBar(UIWindowScene* scene);
         @try { KGGuestUIInstallHomeBar((UIWindowScene*)scene); CLOG("[show] home bar installed"); }
         @catch (NSException* e) { CLOG("[show] home bar failed: %s", e.reason.UTF8String); }
-        @try { sbh_install_catalog_buttons(root.view, root, (UIWindowScene*)scene); }
-        @catch (NSException* e) { CLOG("[catalog] controls failed: %s", e.reason.UTF8String); }
-        if (g_sbh_native_library) {
-            [NSTimer scheduledTimerWithTimeInterval:0.35 target:self selector:@selector(sbhMonitorTrailingLibraryPage) userInfo:nil repeats:YES];
-        }
+        // App Library is the native trailing page; no bottom shortcut buttons.
         if (KGRGetenv("KAGURA_SWITCHER_TEST")) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 extern void KGGuestUIShowAppSwitcherForTest(void);
