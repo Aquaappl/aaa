@@ -2790,9 +2790,13 @@ static int sbh_load_tweaks(void) {
     // takes KAGURA down. PreferenceLoader cannot resolve its libprefs dependency yet.
     // Set KAGURA_TWEAKS_SKIP="" to opt back in after those tweaks are ported.
     const char *skipTweaks = KGRGetenv("KAGURA_TWEAKS_SKIP");
-    if (!skipTweaks) skipTweaks = "Rail,PreferenceLoader";
     NSArray *onlyNames = (onlyTweaks && onlyTweaks[0]) ? [@(onlyTweaks) componentsSeparatedByString:@","] : nil;
-    NSArray *skipNames = (skipTweaks && skipTweaks[0]) ? [@(skipTweaks) componentsSeparatedByString:@","] : nil;
+    NSArray *skipNames;
+    if (skipTweaks) {
+        skipNames = skipTweaks[0] ? [@(skipTweaks) componentsSeparatedByString:@","] : @[];
+    } else {
+        skipNames = @[@"Rail", @"PreferenceLoader"];
+    }
     // also load dylibs shipped inside the app bundle (Tweaks/)
     NSString* bt = [[NSBundle mainBundle] builtInPlugInsPath];
     NSString* res = [[NSBundle mainBundle] resourcePath];
