@@ -5447,6 +5447,24 @@ static UIView* sbh_ancestor(UIView* v, NSString* cls) {
     for (UIView* p = v; p; p = p.superview) if ([p isKindOfClass:c]) return p;
     return nil;
 }
+static UIView* sbh_icon_list_at_point(UIView* root, CGPoint ptInRoot) {
+    Class listClass = NSClassFromString(@"SBIconListView");
+    if (!root || !listClass) return nil;
+    UIView* best = nil;
+    NSMutableArray* stack = [NSMutableArray arrayWithObject:root];
+    while (stack.count) {
+        UIView* v = stack.lastObject; [stack removeLastObject];
+        if ([v isKindOfClass:listClass] && !v.hidden && v.alpha > 0.05) {
+            CGRect frame = [v convertRect:v.bounds toView:root];
+            if (CGRectContainsPoint(frame, ptInRoot)) {
+                if (!best || frame.size.width * frame.size.height <= [best convertRect:best.bounds toView:root].size.width * [best convertRect:best.bounds toView:root].size.height)
+                    best = v;
+            }
+        }
+        [stack addObjectsFromArray:v.subviews];
+    }
+    return best;
+}
 // Icon lookup by geometry, not by hit testing: SpringBoard's SBIconViews can have
 // userInteractionEnabled = NO (the list view takes the touches), so -hitTest: never returns them.
 static UIView* sbh_iconview_at(UIView* root, CGPoint pt) {
@@ -6046,12 +6064,13 @@ static void sbh_install_icon_tap_hook(void) {
         id dstIcon = dstIcv ? sbh_icv_icon(dstIcv) : nil;
         if (g_dv_srcIconView) g_dv_srcIconView.alpha = 1.0;
         if (g_dv_srcIcon) {
-            // Folder creation is experimental (a hand-built SBFolder's list does not accept icons,
-            // so the folder would be empty and the two icons would be lost). Default to a move.
-            if (dstIcon && dstIcon != g_dv_srcIcon) {
+            UIView* dstList = dstIcv ? sbh_ancestor(dstIcv, @"SBIconListView") : nil;
+            if (!dstList) dstList = sbh_icon_list_at_point(hv, pt);
+            BOOL sameList = dstList && dstList == g_dv_srcList;
+            if (dstIcon && dstIcon != g_dv_srcIcon && sameList) {
                 [self sbhFolderFromIcon:g_dv_srcIcon andIcon:dstIcon];
             } else {
-                [self sbhMoveIcon:g_dv_srcIcon toPoint:pt];
+                [self sbhMoveIcon:g_dv_srcIcon toListView:dstList atPoint:pt];
             }
         }
         g_dv_srcIconView = nil; g_dv_srcList = nil; g_dv_srcModel = nil; g_dv_srcIcon = nil;
@@ -6275,10 +6294,52 @@ static void sbh_install_icon_tap_hook(void) {
     } @catch (NSException* e) { CLOG("[drag] move threw %s", e.reason.UTF8String); }
     if ([lv respondsToSelector:sel_registerName("reloadData")]) @try { ((void(*)(id,SEL))objc_msgSend)(lv, sel_registerName("reloadData")); } @catch (NSException* e) {}
     if ([lv respondsToSelector:sel_registerName("layoutIconsIfNeeded")]) @try { ((void(*)(id,SEL))objc_msgSend)(lv, sel_registerName("layoutIconsIfNeeded")); } @catch (NSException* e) {}
-    [lv setNeedsLayout]; [lv layoutIfNeeded];
+    [UIView animateWithDuration:UIAccessibilityIsReduceMotionEnabled() ? 0.0 : 0.24 animations:^{
+        [lv setNeedsLayout]; [lv layoutIfNeeded];
+    }];
     NSArray* after = nil; @try { after = ((id(*)(id,SEL))objc_msgSend)(model, sel_registerName("icons")); } @catch (NSException* e) {}
     CLOG("[drag] after move icons=%lu", (unsigned long)[after count]);
 }
+- (void)sbhMoveIcon:(id)icon toListView:(UIView *)dstList atPoint:(CGPoint)ptInHv {
+    UIView* srcList = g_dv_srcList;
+    id srcModel = g_dv_srcModel;
+    if (!icon || !srcModel) return;
+    if (!dstList || dstList == srcList) {
+        [self sbhMoveIcon:icon toPoint:ptInHv];
+        return;
+    }
+    id dstModel = sbh_lv_model(dstList);
+    if (!dstModel) { [self sbhMoveIcon:icon toPoint:ptInHv]; return; }
+    CGPoint p = [dstList convertPoint:ptInHv fromView:g_dv_hv ?: dstList];
+    NSArray* dstIcons = nil; @try { dstIcons = ((id(*)(id,SEL))objc_msgSend)(dstModel, sel_registerName("icons")); } @catch (NSException* e) {}
+    NSUInteger idx = [dstIcons count];
+    double best = 1e18;
+    for (UIView* sv in dstList.subviews) {
+        if (![sv isKindOfClass:NSClassFromString(@"SBIconView")]) continue;
+        CGPoint c = [sv convertPoint:CGPointMake(sv.bounds.size.width/2.0, sv.bounds.size.height/2.0) toView:dstList];
+        double dx = c.x - p.x, dy = c.y - p.y, d = dx*dx + dy*dy;
+        if (d < best) { best = d; id svIcon = sbh_icv_icon(sv); NSUInteger i = [dstIcons indexOfObject:svIcon]; if (i != NSNotFound) idx = (p.x < c.x) ? i : i + 1; }
+    }
+    CLOG("[drag] move icon across lists src=%s dst=%s index=%lu", class_getName(srcList.class), class_getName(dstList.class), (unsigned long)idx);
+    @try {
+        if ([srcModel respondsToSelector:sel_registerName("removeIcon:")])
+            ((void(*)(id,SEL,id))objc_msgSend)(srcModel, sel_registerName("removeIcon:"), icon);
+        else if ([srcModel respondsToSelector:sel_registerName("removeIcons:options:")])
+            ((void(*)(id,SEL,id,NSUInteger))objc_msgSend)(srcModel, sel_registerName("removeIcons:options:"), @[icon], (NSUInteger)0);
+        ((void(*)(id,SEL,id,NSUInteger,NSUInteger))objc_msgSend)(dstModel, sel_registerName("insertIcons:atIndex:options:"), @[icon], (NSUInteger)idx, (NSUInteger)0);
+        CLOG("[drag] cross-list insert ok");
+    } @catch (NSException* e) { CLOG("[drag] cross-list move threw %s", e.reason.UTF8String); }
+    if ([srcList respondsToSelector:sel_registerName("reloadData")]) @try { ((void(*)(id,SEL))objc_msgSend)(srcList, sel_registerName("reloadData")); } @catch (NSException* e) {}
+    if ([dstList respondsToSelector:sel_registerName("reloadData")]) @try { ((void(*)(id,SEL))objc_msgSend)(dstList, sel_registerName("reloadData")); } @catch (NSException* e) {}
+    for (UIView* list in @[srcList, dstList]) {
+        if ([list respondsToSelector:sel_registerName("layoutIconsIfNeeded")]) @try { ((void(*)(id,SEL))objc_msgSend)(list, sel_registerName("layoutIconsIfNeeded")); } @catch (NSException* e) {}
+        [UIView animateWithDuration:UIAccessibilityIsReduceMotionEnabled() ? 0.0 : 0.24 animations:^{
+            [list setNeedsLayout]; [list layoutIfNeeded];
+        }];
+    }
+    sbh_save_home_state();
+}
+
 // Folder construction belongs to the active model, including its size classes.
 static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSString *name, NSUInteger maxLists) {
     (void)folderClass; (void)maxLists;
@@ -7275,8 +7336,16 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
             if (nativeIconManager && rfc && [nativeIconManager respondsToSelector:sel_registerName("setRootFolderController:")]) {
                 @try { ((void(*)(id,SEL,id))objc_msgSend)(nativeIconManager, sel_registerName("setRootFolderController:"), rfc); CLOG("[sbhome] iconManager setRootFolderController: rfc"); }
                 @catch (NSException* e) { CLOG("[sbhome] setRootFolderController threw %s", e.reason.UTF8String); }
-                @try { id dm = ((id(*)(id,SEL))objc_msgSend)(nativeIconManager, sel_registerName("iconDragManager")); CLOG("[sbhome] iconDragManager=%p (%s)", dm, dm?class_getName([dm class]):"-"); }
-                @catch (NSException* e) { CLOG("[sbhome] iconDragManager threw %s", e.reason.UTF8String); }
+                @try {
+                    id dm = ((id(*)(id,SEL))objc_msgSend)(nativeIconManager, sel_registerName("iconDragManager"));
+                    id oldDelegate = sbh_home_object(dm, "delegate");
+                    CLOG("[sbhome] iconDragManager=%p (%s) delegate=%p (%s)", dm, dm?class_getName([dm class]):"-",
+                         oldDelegate, oldDelegate?class_getName([oldDelegate class]):"-");
+                    if (dm && [dm respondsToSelector:sel_registerName("setDelegate:")]) {
+                        @try { ((void(*)(id,SEL,id))objc_msgSend)(dm, sel_registerName("setDelegate:"), nativeIconManager); CLOG("[sbhome] iconDragManager delegate -> iconManager"); }
+                        @catch (NSException* e) { CLOG("[sbhome] iconDragManager setDelegate threw %s", e.reason.UTF8String); }
+                    }
+                } @catch (NSException* e) { CLOG("[sbhome] iconDragManager threw %s", e.reason.UTF8String); }
             }
             if (hv) {
                 UILongPressGestureRecognizer* lp = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(sbhHomeLongPress:)];
@@ -7419,6 +7488,9 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
             if (dockListView.superview) [dockListView.superview bringSubviewToFront:dockListView];
             CLOG("[sbhome] automatic dock layout subviews=%lu front=%d", (unsigned long)dockListView.subviews.count,
                  (int)(dockListView.superview.subviews.lastObject == dockListView));
+            NSMutableArray *dockInteractions = [NSMutableArray array];
+            for (id interaction in dockListView.interactions) [dockInteractions addObject:NSStringFromClass([interaction class])];
+            CLOG("[sbhome] dock interactions=[%s]", [[dockInteractions componentsJoinedByString:@"|"] UTF8String]);
         }
         // Wire the main page's SBIconListView to the root folder's first list and, if the store did
         // not populate it, seed it from the repository icons (same idea as the Dock list). No
