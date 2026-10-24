@@ -598,6 +598,12 @@ int LiveProcessMain(int argc, char *argv[]) {
         if (guestSDKVersion) {
             guestInfo[@"spoofSDKVersion"] = @(guestSDKVersion);
         }
+        // YouTube's packaged executable has a chained-fixups segment count that dyld
+        // rejects on iOS 27 unless the loader-side validation bypass is enabled.
+        if ([guestBundleID isEqualToString:@"com.google.ios.youtube"]) {
+            guestInfo[@"segCountMismatch"] = @YES;
+            KGGuestLogf("liveprocess: enabled segCountMismatch for %s", guestBundleID.UTF8String);
+        }
         [guestInfo writeToFile:[appPath stringByAppendingPathComponent:@"LCAppInfo.plist"] atomically:YES];
 
         NSString *container = [[getenv("LC_HOME_PATH") ? @(getenv("LC_HOME_PATH")) : @""

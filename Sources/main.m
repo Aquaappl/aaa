@@ -5696,10 +5696,133 @@ static void KGIPAAlert(NSString *title, NSString *message) {
     });
 }
 
+static void sbh_apply_wallpaper_to_view(UIView *host) {
+    if (!host) return;
+    [[host viewWithTag:0x57414C4C] removeFromSuperview];
+    for (CALayer *layer in [host.layer.sublayers copy]) {
+        if ([layer.name isEqualToString:@"KAGURAWallpaper"]) [layer removeFromSuperlayer];
+    }
+    NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:
+        @"Documents/Library/KAGURA/Settings/wallpaper.jpg"];
+    UIImage *image = [UIImage imageWithContentsOfFile:path];
+    if (!image) {
+        path = [path stringByDeletingPathExtension];
+        path = [path stringByAppendingPathExtension:@"png"];
+        image = [UIImage imageWithContentsOfFile:path];
+    }
+    CALayer *gradient = nil;
+    for (CALayer *layer in host.layer.sublayers) {
+        if ([layer.name isEqualToString:@"KAGURAGradient"]) { gradient = layer; break; }
+    }
+    gradient.hidden = image != nil;
+    if (!image) return;
+    CALayer *wallpaper = [CALayer layer];
+    wallpaper.name = @"KAGURAWallpaper";
+    wallpaper.contents = (__bridge id)image.CGImage;
+    wallpaper.contentsGravity = kCAGravityResizeAspectFill;
+    wallpaper.frame = host.bounds;
+    wallpaper.masksToBounds = YES;
+    [host.layer insertSublayer:wallpaper atIndex:0];
+    CLOG("[wallpaper] applied image layer %s", path.UTF8String);
+}
+static void sbh_reload_wallpaper(void) {
+    [[KGGuestHost shared] returnHome];
+    UIView *host = g_sbh_homeView.window.rootViewController.view ?: g_sbh_homeView;
+    sbh_apply_wallpaper_to_view(host);
+    CLOG("[wallpaper] reload requested");
+}
+static void sbh_reset_wallpaper(void) {
+    NSString *directory = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/Library/KAGURA/Settings"];
+    [[NSFileManager defaultManager] removeItemAtPath:[directory stringByAppendingPathComponent:@"wallpaper.jpg"] error:nil];
+    [[NSFileManager defaultManager] removeItemAtPath:[directory stringByAppendingPathComponent:@"wallpaper.png"] error:nil];
+    sbh_reload_wallpaper();
+    CLOG("[wallpaper] reset to gradient");
+}
+static void sbh_soft_respring(void) {
+    CLOG("[respring] home reload requested");
+    [[KGGuestHost shared] returnHome];
+    sbh_save_home_state();
+    @try {
+        if ([g_sbh_icon_manager respondsToSelector:sel_registerName("setEditing:")])
+            ((void(*)(id,SEL,BOOL))objc_msgSend)(g_sbh_icon_manager, sel_registerName("setEditing:"), NO);
+        if ([g_sbh_icon_manager respondsToSelector:sel_registerName("reloadData")])
+            ((void(*)(id,SEL))objc_msgSend)(g_sbh_icon_manager, sel_registerName("reloadData"));
+        if ([g_sbh_rfc respondsToSelector:sel_registerName("reloadData")])
+            ((void(*)(id,SEL))objc_msgSend)(g_sbh_rfc, sel_registerName("reloadData"));
+        if (g_sbh_root_folder_view) {
+            [g_sbh_root_folder_view setNeedsLayout];
+            [g_sbh_root_folder_view layoutIfNeeded];
+        }
+        sbh_refresh_native_library(g_sbh_model);
+    } @catch (NSException *e) { CLOG("[respring] threw %s", e.reason.UTF8String); }
+}
+static void sbh_present_bootloader_mode(void) {
+    [[KGGuestHost shared] returnHome];
+    UIViewController *presenter = g_sbh_homeView.window.rootViewController;
+    if (!presenter || presenter.presentedViewController) return;
+    KGBootloaderController *boot = [[KGBootloaderController alloc] initWithContinue:^{
+        [presenter dismissViewControllerAnimated:YES completion:nil];
+    }];
+    [boot presentMenu];
+    boot.modalPresentationStyle = UIModalPresentationFullScreen;
+    [presenter presentViewController:boot animated:YES completion:nil];
+    CLOG("[settings] bootloader menu presented");
+}
+static void sbh_install_local_ipa(NSString *path) {
+    if (!path.length) { KGIPAAlert(@"Install IPA", @"No IPA path was supplied."); return; }
+    NSString *standard = [path.stringByStandardizingPath stringByResolvingSymlinksInPath];
+    CLOG("[ipa] local install path=%s exists=%d", standard.UTF8String, (int)[NSFileManager.defaultManager fileExistsAtPath:standard]);
+    if (![standard.pathExtension.lowercaseString isEqualToString:@"ipa"] ||
+        ![NSFileManager.defaultManager fileExistsAtPath:standard]) {
+        KGIPAAlert(@"Install IPA", @"The selected IPA could not be found.");
+        return;
+    }
+    [[KGGuestHost shared] returnHome];
+    KGIPAAlert(@"Install IPA", @"Installing…");
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *error = nil;
+        BOOL ok = [KGIPAInstaller installIPAAtURL:[NSURL fileURLWithPath:standard] error:&error];
+        [[NSFileManager defaultManager] removeItemAtPath:standard error:nil];
+        KGIPAAlert(ok ? @"IPA Installed" : @"Install Failed",
+                   ok ? @"Restart KAGURA to show the new app icon." : (error.localizedDescription ?: @"Unknown error"));
+    });
+}
+
 static BOOL KGHandleIPAURL(NSURL *url) {
     CLOG("[ipa] URL %s", url.absoluteString.UTF8String ?: "-");
     if (![url.scheme.lowercaseString isEqual:@"kagura"]) return NO;
     NSURLComponents *components = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+    NSString *routeHost = components.host;
+    NSString *routePath = components.path ?: @"";
+    if ([routeHost isEqualToString:@"settings"] || [routePath hasPrefix:@"/settings"]) {
+        NSString *action = routePath.lastPathComponent;
+        if (!action.length) action = routeHost;
+        if ([action isEqualToString:@"wallpaper"]) {
+            sbh_reload_wallpaper();
+            return YES;
+        }
+        if ([action isEqualToString:@"wallpaper-reset"]) {
+            sbh_reset_wallpaper();
+            return YES;
+        }
+        if ([action isEqualToString:@"respring"]) {
+            sbh_soft_respring();
+            return YES;
+        }
+        if ([action isEqualToString:@"bootloader"]) {
+            sbh_present_bootloader_mode();
+            return YES;
+        }
+        if ([action isEqualToString:@"install-local"]) {
+            NSString *path = nil;
+            for (NSURLQueryItem *item in components.queryItems)
+                if ([item.name isEqualToString:@"path"]) path = item.value;
+            sbh_install_local_ipa(path);
+            return YES;
+        }
+        KGIPAAlert(@"Settings", @"Unknown KAGURA settings command.");
+        return YES;
+    }
     NSString *remote = nil;
     for (NSURLQueryItem *item in components.queryItems)
         if ([item.name isEqual:@"url"]) remote = item.value;
@@ -7197,6 +7320,7 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
     {
         // Wallpaper behind the home view: the Clear (glass) icons sample this backdrop.
         CAGradientLayer* g = [CAGradientLayer layer];
+        g.name = @"KAGURAGradient";
         g.frame = w.bounds;
         g.colors = @[(id)[UIColor colorWithRed:0.98 green:0.45 blue:0.15 alpha:1.0].CGColor,
                      (id)[UIColor colorWithRed:0.20 green:0.50 blue:0.98 alpha:1.0].CGColor];
@@ -7204,6 +7328,7 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
         [root.view.layer insertSublayer:g atIndex:0];
         if (KGRGetenv("KAGURA_LIGHT")) { w.overrideUserInterfaceStyle = UIUserInterfaceStyleLight; CLOG("[show] forced light UI style"); }
         CLOG("[show] wallpaper gradient applied");
+        sbh_apply_wallpaper_to_view(root.view);
     }
     w.rootViewController = root;
     w.frame = UIScreen.mainScreen.bounds;

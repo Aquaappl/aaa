@@ -178,6 +178,12 @@ static UIFont *KGBootFont(CGFloat size, BOOL light, UIFontTextStyle style) {
        forControlEvents:UIControlEventTouchUpInside];
     [stack addArrangedSubview:button];
 }
+- (void)presentMenu {
+    [self.timer invalidate];
+    self.timer = nil;
+    [self showMenu];
+}
+
 - (void)showMenu {
     if (self.continued) return;
     self.showingMenu = YES;

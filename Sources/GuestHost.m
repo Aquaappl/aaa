@@ -356,6 +356,14 @@ extern void dump_threads_pc(void);
     {
         NSMutableDictionary *settings = [NSMutableDictionary dictionary];
         settings[@"hostVersion"] = NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"] ?: @"KAGURA";
+        settings[@"hostHome"] = home ?: @"";
+        settings[@"applicationsPath"] = home ? [home stringByAppendingPathComponent:@"Documents/Applications"] : @"";
+        settings[@"bindfsApplicationsPath"] = home ? [home stringByAppendingPathComponent:@"Documents/bindfs/var/jb/Applications"] : @"";
+        settings[@"bindfsPath"] = home ? [home stringByAppendingPathComponent:@"Documents/bindfs"] : @"";
+        settings[@"kaguraLibraryPath"] = home ? [home stringByAppendingPathComponent:@"Documents/Library/KAGURA"] : @"";
+        settings[@"wallpaperPath"] = home ? [home stringByAppendingPathComponent:@"Documents/Library/KAGURA/Settings/wallpaper.jpg"] : @"";
+        settings[@"inboxPath"] = home ? [home stringByAppendingPathComponent:@"Documents/Library/KAGURAInbox"] : @"";
+        settings[@"homeStatePath"] = home ? [home stringByAppendingPathComponent:@"Documents/Library/KAGURAHome/UserApps-v2/IconState.plist"] : @"";
         Class environment = NSClassFromString(@"KGEnvironmentStore");
         if (environment) {
             NSDictionary *firmware = ((id(*)(id,SEL))objc_msgSend)(environment, sel_registerName("firmwareInfo"));
@@ -407,7 +415,7 @@ extern void dump_threads_pc(void);
         }
         // Do not wait a fixed amount of time. The appex posts stageReady after it has
         // copied the guest payload and prepared bindfs; this is the safe point to attach.
-        double fallback = 2.5;
+        double fallback = 8.0;
         const char *delayEnv = KGRGetenv("KAGURA_APEX_SCENE_DELAY");
         if (delayEnv) fallback = atof(delayEnv);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(fallback * NSEC_PER_SEC)),
