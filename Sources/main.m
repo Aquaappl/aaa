@@ -600,6 +600,8 @@ static void h_winKey(id s, SEL c) {
     CLOG("[tl] UIWindow makeKeyAndVisible: %p frame=%p level=%.1f hidden=%d", s, NSStringFromCGRect(((UIWindow*)s).frame), ((UIWindow*)s).windowLevel, ((UIWindow*)s).hidden);
     if (strstr(class_getName([s class]), "HomeScreen") && !g_homeWin) { g_homeWin = s; CLOG("[tl] captured HomeScreen window %p", s); }
     if (o_winKey) ((void(*)(id,SEL))o_winKey)(s,c);
+    UIWindow *key = UIApplication.sharedApplication.keyWindow;
+    CLOG("[tl] after makeKey key=%p cls=%s", key, key ? class_getName(key.class) : "nil");
 }
 static void h_winSetHidden(id s, SEL c, BOOL h) {
     CLOG("[tl] UIWindow setHidden:%d on %p frame=%p level=%.1f cls=%s", h, s, NSStringFromCGRect(((UIWindow*)s).frame), ((UIWindow*)s).windowLevel, class_getName([s class]));
@@ -6641,7 +6643,17 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
 }
 - (void)sceneDidEnterBackground:(UIScene *)scene {
     CLOG("[show] scene did enter background");
+    sbh_log_window_state("sceneDidEnterBackground");
     [[KGSSHServer shared] stop];
+}
+- (void)applicationWillResignActive:(UIApplication *)application {
+    sbh_log_window_state("applicationWillResignActive");
+}
+- (void)applicationDidBecomeActive:(UIApplication *)application {
+    sbh_log_window_state("applicationDidBecomeActive");
+}
+- (void)applicationDidEnterBackground:(UIApplication *)application {
+    sbh_log_window_state("applicationDidEnterBackground");
 }
 - (void)startHomeInScene:(UIScene *)scene {
     if (self.homeStarted) return;
