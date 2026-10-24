@@ -4843,6 +4843,8 @@ static void sbh_prepare_catalog_proxy(id proxy, NSDictionary *record) {
     }
 }
 
+static BOOL sbh_bundle_is_uninstalled(NSString *identifier);
+
 static void sbh_build_local_apps(void) {
     extern char g_sbhHostHome[1024];
     NSFileManager *fm = NSFileManager.defaultManager;
@@ -4862,6 +4864,7 @@ static void sbh_build_local_apps(void) {
             if (![identifier isKindOfClass:NSString.class] || !identifier.length ||
                 ![executable isKindOfClass:NSString.class] || !executable.length ||
                 ![fm fileExistsAtPath:[path stringByAppendingPathComponent:executable]]) continue;
+            if (sbh_bundle_is_uninstalled(identifier)) continue;
             if (catalog[identifier]) continue;
             NSBundle *bundle = [NSBundle bundleWithPath:path];
             NSString *name = bundle.localizedInfoDictionary[@"CFBundleDisplayName"];
@@ -5142,6 +5145,7 @@ static void sbh_hook_icon_image_view(void) {
     swizzleAny(c, "updateImageAnimated:", (IMP)sbh_iciv_update, &g_sbh_iciv_update_orig);
     CLOG("[icon-image] hooked SBIconImageView setIcon/updateImageAnimated orig=%p/%p", g_sbh_iciv_seticon_orig, g_sbh_iciv_update_orig);
 }
+static id sbh_icv_icon(UIView* icv);
 static IMP g_sbh_orig_canAccept = NULL;
 static BOOL sbh_canAccept(id self, SEL c, id mgr, id session, id listView) {
     BOOL r = g_sbh_orig_canAccept ? ((BOOL(*)(id,SEL,id,id,id))g_sbh_orig_canAccept)(self,c,mgr,session,listView) : NO;
@@ -5164,6 +5168,7 @@ static IMP g_sbh_orig_droppedGrid = NULL;
 static id sbh_droppedGrid(id self, SEL c, id session, id listView, id ident) {
     id r = g_sbh_orig_droppedGrid ? ((id(*)(id,SEL,id,id,id))g_sbh_orig_droppedGrid)(self,c,session,listView,ident) : nil;
     CLOG("[drag] droppedGridPath=%p list=%s", r, listView?class_getName([listView class]):"-");
+    sbh_save_home_state();
     return r;
 }
 static IMP g_sbh_orig_canHandle = NULL;
@@ -5179,6 +5184,7 @@ static void sbh_performDrop(id self, SEL c, id listView, id session) {
         @try {
             ((void(*)(id,SEL,id,id))g_sbh_orig_performDrop)(self,c,listView,session);
             CLOG("[drag] performIconDrop returned");
+            sbh_save_home_state();
         } @catch (NSException *e) { CLOG("[drag] performIconDrop threw %s", e.reason.UTF8String); }
     }
 }
@@ -5188,6 +5194,101 @@ static id sbh_iconForDragItem(id self, SEL c, id item) {
     CLOG("[drag] list _iconForDragItem -> %p", r);
     return r;
 }
+static BOOL sbh_bundle_is_uninstalled(NSString *identifier) {
+    if (!identifier.length) return NO;
+    NSArray *ids = [NSUserDefaults.standardUserDefaults arrayForKey:@"KAGURAUninstalledBundleIDs"];
+    return [ids containsObject:identifier];
+}
+static void sbh_mark_bundle_uninstalled(NSString *identifier) {
+    if (!identifier.length) return;
+    NSMutableArray *ids = [[NSUserDefaults.standardUserDefaults arrayForKey:@"KAGURAUninstalledBundleIDs"] mutableCopy] ?: [NSMutableArray array];
+    if (![ids containsObject:identifier]) [ids addObject:identifier];
+    [NSUserDefaults.standardUserDefaults setObject:ids forKey:@"KAGURAUninstalledBundleIDs"];
+}
+
+static UIView *sbh_close_box_icon_view(UIView *hit) {
+    BOOL inCloseBox = NO;
+    for (UIView *view = hit; view; view = view.superview) {
+        NSString *name = NSStringFromClass(view.class) ?: @"";
+        if ([name containsString:@"CloseBox"]) inCloseBox = YES;
+        if (inCloseBox && ([name isEqualToString:@"SBIconView"] || [name hasSuffix:@"IconView"]))
+            return view;
+    }
+    return nil;
+}
+
+static IMP g_sbh_orig_displays_close_box;
+static IMP g_sbh_orig_close_box_tapped;
+static BOOL sbh_icon_view_displays_close_box(id self, SEL c, id iconView) {
+    id icon = sbh_icv_icon((UIView *)iconView);
+    NSString *className = icon ? NSStringFromClass([icon class]) : @"";
+    if ([className containsString:@"Folder"]) return NO;
+    return g_sbh_orig_displays_close_box ? ((BOOL(*)(id,SEL,id))g_sbh_orig_displays_close_box)(self,c,iconView) : YES;
+}
+static void sbh_icon_close_box_tapped(id self, SEL c, id iconView) {
+    id icon = sbh_icv_icon((UIView *)iconView);
+    NSString *className = icon ? NSStringFromClass([icon class]) : @"";
+    if ([className containsString:@"Folder"]) return;
+    NSString *bundleID = sbh_icon_bundle_id(icon);
+    NSDictionary *record = bundleID.length ? g_sbh_guest_catalog[bundleID] : nil;
+    if (!record) return;
+    NSString *name = record[@"name"] ?: bundleID;
+    UIViewController *rootPresenter = g_sbh_homeView.window.rootViewController;
+    if (rootPresenter.presentedViewController) return;
+    UIViewController *presenter = rootPresenter;
+    while (presenter.presentedViewController) presenter = presenter.presentedViewController;
+    if (!presenter) return;
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:
+        [NSString stringWithFormat:@"「%@」を削除", name]
+        message:@"このアプリをKAGURAから削除します。よろしいですか？"
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"キャンセル" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"削除" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+        NSString *identifier = bundleID;
+        id listView = nil;
+        for (UIView *view = (UIView *)iconView; view; view = view.superview) {
+            NSString *cn = NSStringFromClass(view.class) ?: @"";
+            if ([cn containsString:@"IconListView"]) { listView = view; break; }
+        }
+        id listModel = nil;
+        if (listView) @try { listModel = ((id(*)(id,SEL))objc_msgSend)(listView, sel_registerName("model")); } @catch (NSException *e) {}
+        NSUInteger before = NSNotFound;
+        @try {
+            NSArray *icons = listModel ? ((id(*)(id,SEL))objc_msgSend)(listModel, sel_registerName("icons")) : nil;
+            before = icons.count;
+            CLOG("[uninstall] list=%s model=%s icons=%lu",
+                 listView ? class_getName([listView class]) : "-", listModel ? class_getName([listModel class]) : "-",
+                 (unsigned long)before);
+            if (listModel && [listModel respondsToSelector:sel_registerName("removeIcon:")])
+                ((void(*)(id,SEL,id))objc_msgSend)(listModel, sel_registerName("removeIcon:"), icon);
+            icons = listModel ? ((id(*)(id,SEL))objc_msgSend)(listModel, sel_registerName("icons")) : nil;
+            CLOG("[uninstall] list icons after=%lu", (unsigned long)icons.count);
+            if (listView && [listView respondsToSelector:sel_registerName("reloadData")])
+                ((void(*)(id,SEL))objc_msgSend)(listView, sel_registerName("reloadData"));
+        } @catch (NSException *e) { CLOG("[uninstall] remove icon threw %s", e.reason.UTF8String); }
+        sbh_mark_bundle_uninstalled(identifier);
+        NSString *path = record[@"path"];
+        if (path.length) @try { [NSFileManager.defaultManager removeItemAtPath:path error:nil]; } @catch (NSException *e) {}
+        sbh_save_home_state();
+        CLOG("[uninstall] removed %s", identifier.UTF8String);
+    }]];
+    [presenter presentViewController:alert animated:YES completion:nil];
+}
+static void sbh_install_close_box_hooks(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Class manager = NSClassFromString(@"SBHIconManager");
+        if (!manager) return;
+        SEL displays = sel_registerName("iconViewDisplaysCloseBox:");
+        Method m1 = class_getInstanceMethod(manager, displays);
+        if (m1) { g_sbh_orig_displays_close_box = method_getImplementation(m1); method_setImplementation(m1, (IMP)sbh_icon_view_displays_close_box); }
+        SEL tapped = sel_registerName("iconCloseBoxTapped:");
+        Method m2 = class_getInstanceMethod(manager, tapped);
+        if (m2) { g_sbh_orig_close_box_tapped = method_getImplementation(m2); method_setImplementation(m2, (IMP)sbh_icon_close_box_tapped); }
+        CLOG("[uninstall] close-box hooks installed displays=%d tapped=%d", m1 != NULL, m2 != NULL);
+    });
+}
+
 static void sbh_hook_drag(void) {
     static int done = 0; if (done) return; done = 1;
     Class im = NSClassFromString(@"SBHIconManager");
@@ -5205,6 +5306,7 @@ static void sbh_hook_drag(void) {
     Class ilv = NSClassFromString(@"SBIconListView");
     if (ilv) swizzleAny(ilv, "_iconForDragItem:", (IMP)sbh_iconForDragItem, &g_sbh_orig_iconForDragItem);
     CLOG("[drag] hooks installed");
+    sbh_install_close_box_hooks();
 }
 static IMP g_sbh_ls_ws_installed_orig = NULL;
 static IMP g_sbh_ls_ws_install_orig = NULL;
@@ -5264,6 +5366,7 @@ static void sbh_install_ls_workspace_shim(void) {
     CLOG("[ls-shim] workspace/proxy installed-state shim installed");
 }
 static void sbh_stage_embedded_settings(void) {
+    if (sbh_bundle_is_uninstalled(@"jp.amania.kagura.settings")) return;
     NSString *hostBundle = g_sbhHostAppBundle[0] ? @(g_sbhHostAppBundle) : NSBundle.mainBundle.bundlePath;
     NSString *source = [hostBundle stringByAppendingPathComponent:@"KAGURASettings.app"];
     NSString *destination = [[NSHomeDirectory() stringByAppendingPathComponent:@"Documents/Applications"]
@@ -5284,6 +5387,16 @@ static void sbh_stage_embedded_settings(void) {
 }
 
 static NSURL* sbh_install_sileo_bindfs_bundle(void) {
+    if (sbh_bundle_is_uninstalled(@"org.coolstar.SileoStore")) {
+        // Keep the icon/drag/runtime seams alive after Sileo itself is uninstalled.
+        sbh_install_sileo_icon_data_hooks();
+        sbh_install_icon_image_seam();
+        sbh_hook_icon_image_view();
+        sbh_hook_drag();
+        sbh_install_ls_workspace_shim();
+        CLOG("[sileo-bindfs] staging skipped (uninstalled)");
+        return nil;
+    }
     NSString* home=NSHomeDirectory();
     NSURL* source=[NSURL fileURLWithPath:[KGEnvironmentStore componentPath:@"SileoPayload"] isDirectory:YES];
     NSString* fakeRoot=[home stringByAppendingPathComponent:@"Documents/bindfs"];
@@ -6060,6 +6173,28 @@ static void sbh_install_icon_tap_hook(void) {
 // only selected for a manual-touch session; automated HID sessions use the
 // deterministic custom path so a test harness can never be confused with a
 // real finger drag.
+static BOOL sbh_editing_now(void);
+static BOOL sbh_icon_tap_is_close_box(UIView *iconView, CGPoint localPoint) {
+    if (!sbh_editing_now()) return NO;
+    id icon = sbh_icv_icon(iconView);
+    NSString *className = icon ? NSStringFromClass([icon class]) : @"";
+    if ([className containsString:@"Folder"]) return NO;
+    // SpringBoardHome draws the close box at the icon view's top-left corner.
+    // The list view (not the close box) receives the touch, so use geometry.
+    return localPoint.x >= -14.0 && localPoint.x <= 14.0 &&
+           localPoint.y >= -14.0 && localPoint.y <= 14.0;
+}
+
+static BOOL sbh_editing_now(void) {
+    @try {
+        if (g_sbh_icon_manager && [g_sbh_icon_manager respondsToSelector:sel_registerName("isEditing")])
+            return ((BOOL(*)(id,SEL))objc_msgSend)(g_sbh_icon_manager, sel_registerName("isEditing"));
+        if (g_sbh_rfc && [g_sbh_rfc respondsToSelector:sel_registerName("isEditing")])
+            return ((BOOL(*)(id,SEL))objc_msgSend)(g_sbh_rfc, sel_registerName("isEditing"));
+    } @catch (NSException *e) {}
+    return NO;
+}
+
 static BOOL sbh_drag_mode_native(void) {
     const char *mode = KGRGetenv("KAGURA_DRAG_MODE");
     if (mode && !strcmp(mode, "native")) return YES;
@@ -6157,6 +6292,11 @@ static BOOL sbh_drag_mode_native(void) {
 }
 - (void)sbhIconTap:(UITapGestureRecognizer*)g {
     UIView* icv = g.view;
+    if (sbh_editing_now() && sbh_icon_tap_is_close_box(icv, [g locationInView:icv])) {
+        CLOG("[uninstall] icon-gesture close-box tap");
+        sbh_icon_close_box_tapped(nil, NULL, icv);
+        return;
+    }
     if ([self sbhOpenFolderForIconView:icv]) return;
     NSString* bundleId = sbh_icon_bundle_id(sbh_icv_icon(icv));
     CLOG("[guest] icon-tap bundle=%s", bundleId.UTF8String ?: "(nil)");
@@ -6337,6 +6477,7 @@ static BOOL sbh_drag_mode_native(void) {
     if ([self sbhHandleCatalogTapAtPoint:pt inView:hv]) return;
     UIView* icv = sbh_iconview_at(hv, pt);
     if (!icv) {
+        UIView* hit = [hv hitTest:pt withEvent:nil];
         BOOL editing = NO;
         @try {
             id manager = g_sbh_icon_manager;
@@ -6347,6 +6488,12 @@ static BOOL sbh_drag_mode_native(void) {
                 editing = ((BOOL(*)(id,SEL))objc_msgSend)(controller, sel_registerName("isEditing"));
         } @catch (NSException *e) {}
         if (editing) {
+            UIView *closeIconView = sbh_close_box_icon_view(hit);
+            if (closeIconView) {
+                CLOG("[uninstall] home tap on close box (%s)", class_getName(closeIconView.class));
+                sbh_icon_close_box_tapped(nil, NULL, closeIconView);
+                return;
+            }
             CLOG("[sbhome] empty tap -> leave editing mode");
             @try {
                 if (g_sbh_icon_manager && [g_sbh_icon_manager respondsToSelector:sel_registerName("setEditing:")])
@@ -6357,8 +6504,12 @@ static BOOL sbh_drag_mode_native(void) {
             } @catch (NSException *e) { CLOG("[sbhome] leave editing threw %s", e.reason.UTF8String); }
             return;
         }
-        UIView* hit = [hv hitTest:pt withEvent:nil];
         CLOG("[guest] tap: no icon at %.0f,%.0f (hit=%s)", pt.x, pt.y, hit?class_getName([hit class]):"nil");
+        return;
+    }
+    if (sbh_editing_now() && sbh_icon_tap_is_close_box(icv, [g locationInView:icv])) {
+        CLOG("[uninstall] close-box tap on icon");
+        sbh_icon_close_box_tapped(nil, NULL, icv);
         return;
     }
     if ([self sbhOpenFolderForIconView:icv]) return;
@@ -6696,6 +6847,7 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
 - (void)sceneDidEnterBackground:(UIScene *)scene {
     CLOG("[show] scene did enter background");
     sbh_log_window_state("sceneDidEnterBackground");
+    sbh_save_home_state();
     [[KGSSHServer shared] stop];
 }
 - (void)applicationWillResignActive:(UIApplication *)application {
