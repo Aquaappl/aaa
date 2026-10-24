@@ -164,6 +164,7 @@ static void KGInstallWindowProbe(void) {
 }
 
 static NSString *gAppexGuestPath;
+static NSString *gStageReadyNotification;
 
 // The guest's Foundation reads bypass the C-level bindfs hooks. The appex exports the
 // real bindfs dpkg directory through KAGURA_DPKG_DIR, and also materializes a fallback
@@ -456,6 +457,9 @@ int LiveProcessMain(int argc, char *argv[]) {
     }
 
     KGGuestLogf("liveprocess: appInfo=%@", appInfo);
+    NSString *stageReadyNotification = appInfo[@"stageReadyNotification"];
+    if ([stageReadyNotification isKindOfClass:NSString.class] && stageReadyNotification.length)
+        gStageReadyNotification = [stageReadyNotification copy];
     // The host and this extension have different sandboxes. Resolve the host's
     // security-scoped bookmarks before touching LC_HOME_PATH/Documents.
     static NSMutableArray<NSURL *> *accessedURLs;
@@ -584,6 +588,11 @@ int LiveProcessMain(int argc, char *argv[]) {
             KGProbeAppexExec();
             KGProbeAppexExecIsolated();
         }
+    }
+    if (gStageReadyNotification.length) {
+        notify_post(gStageReadyNotification.UTF8String);
+        KGGuestLogf("liveprocess: stageReady posted %s", gStageReadyNotification.UTF8String);
+        gStageReadyNotification = nil;
     }
 
     // Diagnostic: the guest app's bundle swap happens inside LiveContainerMain -> invokeAppMain.

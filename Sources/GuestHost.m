@@ -14,18 +14,38 @@
 #import <objc/message.h>
 #import <os/log.h>
 #import <mach/mach.h>
+#import <notify.h>
 extern void KGGuestLogf(const char *format, ...) NS_FORMAT_FUNCTION(1, 2);
 extern void KGSBHSetCatalogVisible(int visible);
 
 // ---------------------------------------------------------------------------------------------
 // Logging (public so it is readable from idevicesyslog).
 // ---------------------------------------------------------------------------------------------
+static void KGHostWriteFileLog(NSString *message) {
+    static dispatch_queue_t logQueue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ logQueue = dispatch_queue_create("jp.amania.kagura.hostlog", DISPATCH_QUEUE_SERIAL); });
+    dispatch_async(logQueue, ^{
+        NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:@"tmp/kagura.log"];
+        NSFileManager *fm = NSFileManager.defaultManager;
+        if (![fm fileExistsAtPath:path]) [fm createFileAtPath:path contents:nil attributes:nil];
+        NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:path];
+        if (!handle) return;
+        @try {
+            [handle seekToEndOfFile];
+            NSString *line = [NSString stringWithFormat:@"[KGHost %@] %@\n", [NSDate date], message];
+            [handle writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+        } @catch (__unused NSException *e) {}
+        [handle closeFile];
+    });
+}
 static void KGHostLogf(NSString *format, ...) {
     va_list args;
     va_start(args, format);
     NSString *message = [[NSString alloc] initWithFormat:format arguments:args];
     va_end(args);
     os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT, "[KGHost] %{public}@", message);
+    KGHostWriteFileLog(message);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -149,6 +169,10 @@ static void KGHostLogf(NSString *format, ...) {
 @property (nonatomic, strong) NSMutableArray<NSMutableDictionary *> *recents;
 @property (nonatomic) NSUInteger generation;
 @property (nonatomic) BOOL wantsVisible;
+@property (nonatomic, copy) NSString *stageReadyNotification;
+@property (nonatomic) int stageReadyToken;
+@property (nonatomic) BOOL stageReadyReceived;
+@property (nonatomic) BOOL presenterStarted;
 @end
 
 // Set once the hosted scene is on screen; the watchdog below only dumps threads when it is not.
@@ -173,6 +197,13 @@ extern void dump_threads_pc(void);
 
 - (BOOL)guestVisible {
     return self.guestWindow != nil && !self.guestWindow.hidden;
+}
+- (void)cancelStageReadyObserver {
+    if (self.stageReadyToken) {
+        notify_cancel(self.stageReadyToken);
+        self.stageReadyToken = 0;
+    }
+    self.stageReadyNotification = nil;
 }
 
 - (NSArray<NSDictionary *> *)sessions {
@@ -252,6 +283,20 @@ extern void dump_threads_pc(void);
     self.pendingScene = windowScene;
     g_guestScenePresented = NO;
     self.launching = YES;
+    [self cancelStageReadyObserver];
+    self.stageReadyReceived = NO;
+    self.presenterStarted = NO;
+    self.stageReadyNotification = [NSString stringWithFormat:@"jp.amania.kagura.guest.stageReady.%@", NSUUID.UUID.UUIDString];
+    __weak typeof(self) weakSelf = self;
+    int stageToken = 0;
+    notify_register_dispatch(self.stageReadyNotification.UTF8String, &stageToken, dispatch_get_main_queue(), ^(int token) {
+        __strong typeof(self) self = weakSelf;
+        if (!self || self.generation != generation) return;
+        self.stageReadyReceived = YES;
+        KGHostLogf(@"stageReady notification received pid=%d", self.guestPid);
+        if (self.guestPid > 0 && !self.presenterStarted) [self setUpAppPresenter];
+    });
+    self.stageReadyToken = stageToken;
 
     NSError *error = nil;
     NSExtension *extension = [NSClassFromString(@"NSExtension") extensionWithIdentifier:@"jp.amania.kagura.LiveProcess" error:&error];
@@ -326,11 +371,11 @@ extern void dump_threads_pc(void);
         userInfo[@"settingsConfig"] = settings;
     }
     userInfo[@"bookmarks"] = bookmarks ?: @[];
+    if (self.stageReadyNotification) userInfo[@"stageReadyNotification"] = self.stageReadyNotification;
     item.userInfo = userInfo;
     KGHostLogf(@"apex userInfo keys=%@ selected=%@ container=%@ home=%@",
                userInfo.allKeys, self.selectedApp, self.selectedContainer, home);
 
-    __weak typeof(self) weakSelf = self;
     [extension setRequestCancellationBlock:^(NSUUID *uuid, NSError *error) {
         KGHostLogf(@"extension request cancelled: %@", error);
         dispatch_async(dispatch_get_main_queue(), ^{ if (weakSelf.generation == generation) [weakSelf tearDownGuestWindow]; });
@@ -352,17 +397,22 @@ extern void dump_threads_pc(void);
         }
         self.requestIdentifier = identifier;
         self.guestPid = [extension pidForRequestIdentifier:identifier];
-        KGHostLogf(@"guest spawned pid=%d", self.guestPid);
-        // The extension copies the guest into its own container before loading it.
-        // Attaching _UISceneHostingController before that finishes makes the host block
-        // in FrontBoard and get watchdog-killed for large IPAs. Wait for the process to
-        // settle, then attach the remote scene.
-        double delay = 5.0;
+        KGHostLogf(@"guest spawned pid=%d stageReady=%d", self.guestPid, (int)self.stageReadyReceived);
+        if (self.stageReadyReceived && !self.presenterStarted) {
+            [self setUpAppPresenter];
+            return;
+        }
+        // Do not wait a fixed amount of time. The appex posts stageReady after it has
+        // copied the guest payload and prepared bindfs; this is the safe point to attach.
+        double fallback = 2.5;
         const char *delayEnv = KGRGetenv("KAGURA_APEX_SCENE_DELAY");
-        if (delayEnv) delay = atof(delayEnv);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
+        if (delayEnv) fallback = atof(delayEnv);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(fallback * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
-            if (self.generation == generation && self.guestRunning) [self setUpAppPresenter];
+            if (self.generation == generation && !self.presenterStarted && self.guestRunning) {
+                KGHostLogf(@"stageReady timeout after %.2fs; attaching fallback", fallback);
+                [self setUpAppPresenter];
+            }
         });
         });
     }];
@@ -395,6 +445,10 @@ extern void dump_threads_pc(void);
 }
 
 - (void)setUpAppPresenter {
+    if (self.presenterStarted) return;
+    self.presenterStarted = YES;
+    [self cancelStageReadyObserver];
+    KGHostLogf(@"setUpAppPresenter from %@", self.stageReadyReceived ? @"stageReady" : @"fallback");
     // LiveContainer performs this on the main thread: _UISceneHostingController's
     // FrontBoard/BoardServices setup is orchestrated by the main run loop. Dispatching it
     // off-main was the source of the 12-second hang in the earlier KAGURA port.
@@ -605,6 +659,9 @@ extern void dump_threads_pc(void);
 
 - (void)tearDownGuestWindow {
     self.launching = NO;
+    self.presenterStarted = NO;
+    self.stageReadyReceived = NO;
+    [self cancelStageReadyObserver];
     if (self.hostingController) {
         [self.hostingController invalidate];
         self.hostingController = nil;
