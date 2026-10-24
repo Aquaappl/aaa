@@ -5403,12 +5403,34 @@ static BOOL KGHandleIPAURL(NSURL *url) {
 
 // Keep native SBIconDragManager in charge of interactive mutations. Its preview
 // window belongs to the host scene, not a synthetic SpringBoard system scene.
+static void sbh_log_window_state(const char *tag) {
+    UIApplication *app = UIApplication.sharedApplication;
+    UIWindow *key = app.keyWindow;
+    NSMutableString *desc = [NSMutableString string];
+    for (UIWindow *w in app.windows) {
+        [desc appendFormat:@" [%s lvl=%.0f hid=%d key=%d frame=%@ scene=%p act=%ld]",
+         class_getName(w.class), w.windowLevel, (int)w.hidden, (int)(w == key),
+         NSStringFromCGRect(w.frame), w.windowScene,
+         (long)(w.windowScene ? w.windowScene.activationState : -1)];
+    }
+    CLOG("[winstate] %s appState=%ld scenes=%lu key=%s windows=%@",
+         tag, (long)app.applicationState, (unsigned long)app.connectedScenes.count,
+         key ? class_getName(key.class) : "nil", desc);
+}
+
 @interface KGHomeRootVC : KGStatusBarHostVC
 @end
 @implementation KGHomeRootVC
 - (BOOL)iconManagerCanBeginIconDrags:(id)manager { return YES; }
 - (BOOL)iconManager:(id)manager canBeginDragForIconView:(id)iconView { return YES; }
-- (UIWindow *)windowForIconDragPreviewsForIconManager:(id)manager { return self.view.window; }
+- (UIWindow *)windowForIconDragPreviewsForIconManager:(id)manager {
+    UIWindow *window = self.view.window;
+    CLOG("[drag-preview] window=%p cls=%s key=%d hidden=%d level=%.0f scene=%p act=%ld",
+         window, window ? class_getName(window.class) : "nil", (int)(window == UIApplication.sharedApplication.keyWindow),
+         (int)(window ? window.hidden : YES), window ? window.windowLevel : -1,
+         window.windowScene, (long)(window.windowScene ? window.windowScene.activationState : -1));
+    return window;
+}
 - (CGFloat)iconManager:(id)manager additionalDragLiftScaleForIconView:(id)iconView { return 1.0; }
 - (void)iconManager:(id)manager willUseRootFolderControllerConfiguration:(id)configuration {}
 - (NSArray<UIViewController *> *)libraryViewControllersForIconManager:(id)manager {
@@ -6529,6 +6551,25 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
 
 - (void)scene:(UIScene*)scene willConnectToSession:(UISceneSession*)session options:(UISceneConnectionOptions*)opts {
     CLOG("[show] scene willConnect role=%s class=%s", session.role.UTF8String, class_getName([scene class]));
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        [nc addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+            sbh_log_window_state("UIApplicationWillResignActive");
+        }];
+        [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+            sbh_log_window_state("UIApplicationDidBecomeActive");
+        }];
+        [nc addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+            sbh_log_window_state("UIApplicationDidEnterBackground");
+        }];
+        [nc addObserverForName:UISceneWillDeactivateNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+            sbh_log_window_state("UISceneWillDeactivate");
+        }];
+        [nc addObserverForName:UISceneDidActivateNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+            sbh_log_window_state("UISceneDidActivate");
+        }];
+    });
     if (![scene isKindOfClass:UIWindowScene.class]) return;
     // The Sileo sandbox dpkg view needs <prefix>/Library/dpkg. KGDpkgDatabase also
     // requires it to be the symlink to var/lib/dpkg; if an older build replaced it
