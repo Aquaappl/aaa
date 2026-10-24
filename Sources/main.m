@@ -4531,6 +4531,7 @@ static id g_sbh_native_library = nil;
 static id g_sbh_native_library_provider = nil;
 static id g_sbh_native_library_source = nil;
 static id g_sbh_native_library_delegate = nil;
+static id g_sbh_native_library_presenter = nil;
 static id g_sbh_icon_repository = nil;
 static UIView *g_sbh_root_folder_view = nil;
 static BOOL g_sbh_library_page_presented = NO;
@@ -5414,6 +5415,19 @@ static BOOL KGHandleIPAURL(NSURL *url) {
 }
 - (BOOL)isLibraryPresentationModal { return NO; }
 - (BOOL)hasBackgroundBlur { return YES; }
+- (UIView *)containerViewForModalLibraryPresenter:(id)presenter { return self.view; }
+- (id)animatorForTransition:(id)transition {
+    if (g_sbh_icon_manager && [g_sbh_icon_manager respondsToSelector:sel_registerName("animatorForTransition:")])
+        return ((id(*)(id,SEL,id))objc_msgSend)(g_sbh_icon_manager, sel_registerName("animatorForTransition:"), transition);
+    return nil;
+}
+- (id)animator:(id)animator animationSettingsForOperation:(NSUInteger)operation childViewController:(id)child {
+    if (g_sbh_icon_manager && [g_sbh_icon_manager respondsToSelector:sel_registerName("animator:animationSettingsForOperation:childViewController:")])
+        return ((id(*)(id,SEL,id,NSUInteger,id))objc_msgSend)(g_sbh_icon_manager,
+            sel_registerName("animator:animationSettingsForOperation:childViewController:"), animator, operation, child);
+    return nil;
+}
+- (BOOL)isPresentingLibraryInMostForegroundState:(id)library { return YES; }
 - (void)libraryViewControllerRequestsDismissal:(id)library {
     if (g_sbh_rfc && [g_sbh_rfc respondsToSelector:sel_registerName("dismissLibraryAnimated:completion:")])
         ((void(*)(id,SEL,BOOL,id))objc_msgSend)(g_sbh_rfc, sel_registerName("dismissLibraryAnimated:completion:"), YES, nil);
@@ -5599,6 +5613,51 @@ static void sbh_set_bool(id object, const char *selectorName, BOOL value) {
 }
 @end
 
+static IMP g_sbh_present_pod_original = NULL;
+static BOOL sbh_present_pod_animated(id self, SEL cmd, id category, BOOL animated, id completion) {
+    if (!animated || !g_sbh_present_pod_original)
+        return g_sbh_present_pod_original ? ((BOOL(*)(id,SEL,id,BOOL,id))g_sbh_present_pod_original)(self, cmd, category, animated, completion) : NO;
+    UIViewController *controller = (UIViewController *)self;
+    UIView *host = controller.view;
+    if (!host) return ((BOOL(*)(id,SEL,id,BOOL,id))g_sbh_present_pod_original)(self, cmd, category, NO, completion);
+    UIView *snapshot = [host snapshotViewAfterScreenUpdates:NO];
+    if (snapshot) {
+        snapshot.frame = host.bounds;
+        snapshot.userInteractionEnabled = NO;
+        [host addSubview:snapshot];
+    }
+    void (^finish)(void) = ^{
+        if (!snapshot) { if (completion) ((void (^)(void))completion)(); return; }
+        [UIView animateWithDuration:UIAccessibilityIsReduceMotionEnabled() ? 0.0 : 0.34
+                              delay:0.02
+                            options:UIViewAnimationOptionCurveEaseInOut
+                         animations:^{
+            snapshot.alpha = 0.0;
+            snapshot.transform = CGAffineTransformMakeScale(1.06, 1.06);
+        } completion:^(BOOL finished) {
+            [snapshot removeFromSuperview];
+            if (completion) ((void (^)(void))completion)();
+        }];
+    };
+    BOOL result = ((BOOL(*)(id,SEL,id,BOOL,id))g_sbh_present_pod_original)(self, cmd, category, NO, finish);
+    if (!result && snapshot) [snapshot removeFromSuperview];
+    CLOG("[library] animated pod presentation result=%d", (int)result);
+    return result;
+}
+static void sbh_install_library_animation_hooks(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Class libraryClass = NSClassFromString(@"SBHLibraryViewController");
+        SEL selector = sel_registerName("presentPodWithCategory:animated:completion:");
+        Method method = libraryClass ? class_getInstanceMethod(libraryClass, selector) : NULL;
+        if (method) {
+            g_sbh_present_pod_original = method_getImplementation(method);
+            method_setImplementation(method, (IMP)sbh_present_pod_animated);
+            CLOG("[library] installed animated pod presentation hook");
+        }
+    });
+}
+
 static id sbh_create_native_library(id model, id iconManager, id layoutProvider, id imageCache) {
     Class sourceClass = NSClassFromString(@"SBHLibraryCategoryMapProviderDefaultSource");
     Class providerClass = NSClassFromString(@"SBHLibraryCategoryMapProvider");
@@ -5688,6 +5747,7 @@ static id sbh_create_native_library(id model, id iconManager, id layoutProvider,
             CLOG("[library] category refresh requested");
         } @catch (NSException *e) { CLOG("[library] category refresh threw %s", e.reason.UTF8String); }
     }
+    sbh_install_library_animation_hooks();
     g_sbh_native_library = library;
     g_sbh_native_library_provider = provider;
     g_sbh_native_library_source = source;
@@ -7115,9 +7175,20 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
                 }
             } }
         CLOG("[sbhome] rfc=%p", rfc);
-        if (!KGRGetenv("KAGURA_DISABLE_NATIVE_LIBRARY") && mdl && nativeIconManager && rfc && !g_sbh_native_library) {
-            id library = sbh_create_native_library(mdl, nativeIconManager, layoutProv, g_sbh_icon_image_cache);
+        if (!KGRGetenv("KAGURA_DISABLE_NATIVE_LIBRARY") && mdl && nativeIconManager && rfc) {
+            id library = g_sbh_native_library ?: sbh_create_native_library(mdl, nativeIconManager, layoutProv, g_sbh_icon_image_cache);
             if (library) {
+                Class presenterClass = NSClassFromString(@"SBHModalLibraryPresenter");
+                SEL presenterInit = sel_registerName("initWithContainerViewController:libraryViewController:");
+                id nativePresenter = nil;
+                if (presenterClass && [presenterClass instancesRespondToSelector:presenterInit]) {
+                    @try { nativePresenter = ((id(*)(id,SEL,id,id))objc_msgSend)([presenterClass alloc], presenterInit, root, library); }
+                    @catch (NSException *e) { CLOG("[library] modal presenter init threw %s", e.reason.UTF8String); }
+                }
+                (void)nativePresenter;
+                sbh_set_object(library, "setPresenter:", root);
+                sbh_set_object(library, "setHomeScreenIconTransitionAnimatorDelegate:", root);
+                CLOG("[library] using forwarding library presenter %p", root);
                 sbh_set_object(rfc, "setOverlayLibraryViewController:", library);
                 sbh_set_object(nativeIconManager, "setOverlayLibraryViewController:", library);
                 if ([rfc respondsToSelector:sel_registerName("configureForPresentingLibraryViewController:")])
@@ -7569,6 +7640,24 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
                     sbh_set_object(g_sbh_native_library, "setLibraryCategoryMap:", map2);
                     id cats = sbh_home_object(map2, "categoryIdentifiers");
                     CLOG("[library] pushed categories=%s", [[cats description] UTF8String] ?: "-");
+                    if (KGRGetenv("KAGURA_LIBRARY_POD_TEST") && [cats count] &&
+                        [g_sbh_native_library respondsToSelector:sel_registerName("presentPodWithCategory:animated:completion:")]) {
+                        id firstCategory = cats[0];
+                        id podController = sbh_home_object(g_sbh_native_library, "podFolderViewController");
+                        id podDataSource = sbh_home_object(podController, "dataSource");
+                        id categoryFolder = nil;
+                        if (podDataSource && [podDataSource respondsToSelector:sel_registerName("categoryForIdentifier:")])
+                            @try { categoryFolder = ((id(*)(id,SEL,id))objc_msgSend)(podDataSource, sel_registerName("categoryForIdentifier:"), firstCategory); } @catch (NSException *e) { CLOG("[library] categoryForIdentifier threw %s", e.reason.UTF8String); }
+                        CLOG("[library] pod category=%p folder=%p", firstCategory, categoryFolder);
+                        if (categoryFolder) {
+                            @try {
+                                ((void(*)(id,SEL,id,BOOL,id))objc_msgSend)(g_sbh_native_library,
+                                    sel_registerName("presentPodWithCategory:animated:completion:"),
+                                    categoryFolder, YES, nil);
+                                CLOG("[library] presentPod animated requested");
+                            } @catch (NSException *e) { CLOG("[library] presentPod threw %s", e.reason.UTF8String); }
+                        }
+                    }
                 }
                 sbh_refresh_native_library(g_sbh_model);
             });
