@@ -6041,6 +6041,21 @@ static void sbh_install_icon_tap_hook(void) {
     });
 }
 
+// Explicit separation of manual and automated input. Native UIDragInteraction is
+// only selected for a manual-touch session; automated HID sessions use the
+// deterministic custom path so a test harness can never be confused with a
+// real finger drag.
+static BOOL sbh_drag_mode_native(void) {
+    const char *mode = KGRGetenv("KAGURA_DRAG_MODE");
+    if (mode && !strcmp(mode, "native")) return YES;
+    if (mode && !strcmp(mode, "custom")) return NO;
+    if (KGRGetenv("KAGURA_NATIVE_DRAG")) return YES;
+    if (KGRGetenv("KAGURA_CUSTOM_DRAG")) return NO;
+    if (KGRGetenv("KAGURA_AUTOMATED_TOUCH")) return NO;
+    if (KGRGetenv("KAGURA_MANUAL_TOUCH")) return YES;
+    return NO; // safe default: automated/HID and unknown input use custom
+}
+
 @implementation KGShowSceneDelegate
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
     // Never starve SpringBoardHome's own long-press/drag recognizers.
@@ -6049,7 +6064,7 @@ static void sbh_install_icon_tap_hook(void) {
 - (void)sbhHomeLongPress:(UILongPressGestureRecognizer*)g {
     UIView* hv = g.view;
     CGPoint pt = [g locationInView:hv];
-    if (KGRGetenv("KAGURA_SBHOME") && KGRGetenv("KAGURA_NATIVE_DRAG")) {
+    if (KGRGetenv("KAGURA_SBHOME") && sbh_drag_mode_native()) {
         if (g.state == UIGestureRecognizerStateBegan) {
             if (class_getInstanceMethod(object_getClass(g_sbh_icon_manager), sel_registerName("setEditing:")))
                 ((void(*)(id,SEL,BOOL))objc_msgSend)(g_sbh_icon_manager, sel_registerName("setEditing:"), YES);
@@ -7458,9 +7473,9 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
                     });
                 }
                 // Our custom long-press drag needs to win over SpringBoard's native UIDragInteraction.
-                if (!KGRGetenv("KAGURA_NATIVE_DRAG")) sbh_strip_drag_interactions(hv);
+                if (!sbh_drag_mode_native()) sbh_strip_drag_interactions(hv);
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                    if (!KGRGetenv("KAGURA_NATIVE_DRAG")) {
+                    if (!sbh_drag_mode_native()) {
                         sbh_strip_drag_interactions(hv);
                         CLOG("[sbhome] stripped native drag interactions (custom drag mode)");
                     }
@@ -7610,6 +7625,9 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
             id pdd = (pageListView && [pageListView respondsToSelector:sel_registerName("effectiveDragDelegate")]) ? ((id(*)(id,SEL))objc_msgSend)(pageListView, sel_registerName("effectiveDragDelegate")) : nil;
             id fvd = (folderView && [folderView respondsToSelector:sel_registerName("_dragDelegate")]) ? ((id(*)(id,SEL))objc_msgSend)(folderView, sel_registerName("_dragDelegate")) : nil;
             CLOG("[sbhome] drag chain list.effective=%p (%s) folderView._drag=%p (%s)", pdd, pdd?class_getName([pdd class]):"-", fvd, fvd?class_getName([fvd class]):"-");
+            CLOG("[drag-mode] %s automated=%d manual=%d env=%s", sbh_drag_mode_native()?"native":"custom",
+                 (int)(KGRGetenv("KAGURA_AUTOMATED_TOUCH")!=NULL), (int)(KGRGetenv("KAGURA_MANUAL_TOUCH")!=NULL),
+                 KGRGetenv("KAGURA_DRAG_MODE") ?: "-");
             if (folderView && !fvd && [folderView respondsToSelector:sel_registerName("setDelegate:")]) {
                 @try { ((void(*)(id,SEL,id))objc_msgSend)(folderView, sel_registerName("setDelegate:"), rfc); CLOG("[sbhome] folderView setDelegate: rfc"); } @catch (NSException* e) {}
             }

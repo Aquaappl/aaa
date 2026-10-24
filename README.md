@@ -78,6 +78,21 @@ releasing before one second resumes normal startup. Background time does not
 count. VoiceOver opens Bootloader directly so the entry is not time-limited.
 `Continue` starts the home screen; `Recovery` provides log export. `Firmware`
 imports a manifest-based ZIP and `Signing` imports a p12 identity into Keychain.
+
+### Home-screen drag modes
+
+Native `UIDragInteraction` and the deterministic SpringBoardHome model drag are
+kept separate so automated HID tests cannot be mistaken for a real finger:
+
+| Input | Selection |
+| --- | --- |
+| `KAGURA_MANUAL_TOUCH=1` | native `SBIconDragManager` path |
+| `KAGURA_AUTOMATED_TOUCH=1` | custom deterministic path |
+| `KAGURA_DRAG_MODE=native` | force native |
+| `KAGURA_DRAG_MODE=custom` | force custom |
+| default | custom (safe for HID/unknown input) |
+
+The mode is logged as `[drag-mode] native|... automated=... manual=...`.
 `Install IPA` stages an `.ipa` from Files; it extracts `Payload/*.app`, signs the
 Mach-O files with the imported identity, and places it under
 `Documents/Applications`. Restart KAGURA to rebuild the home icon catalog.
