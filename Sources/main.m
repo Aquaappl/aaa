@@ -1790,6 +1790,7 @@ static int (*g_real_getpid)(void);
 static int sbh_i_getpid(void) { WW("[interpose] getpid called\n"); return g_real_getpid ? g_real_getpid() : 1; }
 static void sbh_i_assert_rtn(const char* fn, const char* file, int line, const char* msg) {
     /* do not die: let the caller continue past the assertion when we are the ones being asserted */
+    CLOG("[KAGURA] assert %s:%d fn=%s msg=%s", file ?: "-", line, fn ?: "-", msg ?: "-");
     if (g_in_assert >= 64 && g_real_assert_rtn) { g_real_assert_rtn(fn, file, line, msg); return; }
     g_in_assert++;
     write(2, "[KAGURA] assert ignored\n", 25);
@@ -4538,6 +4539,8 @@ static id g_sbh_native_library_source = nil;
 static id g_sbh_native_library_delegate = nil;
 static id g_sbh_native_library_presenter = nil;
 static id g_sbh_icon_repository = nil;
+static NSArray<NSString*> *g_sbh_state_ignored_ids = nil;
+static NSMutableArray *g_sbh_dragged_icons = nil;
 static UIView *g_sbh_root_folder_view = nil;
 static BOOL g_sbh_library_page_presented = NO;
 static NSTimeInterval g_sbh_long_press_end_uptime = 0;
@@ -4845,9 +4848,10 @@ static void sbh_prepare_catalog_proxy(id proxy, NSDictionary *record) {
 
 static BOOL sbh_bundle_is_uninstalled(NSString *identifier);
 static void sbh_refresh_native_library(id model);
+static void sbh_log_icon_state(const char *reason);
+static void sbh_add_icon_to_ignored_list(id icon);
 static id sbh_root_folder_for_home(void);
 static BOOL sbh_list_is_hidden(id folder, id list);
-static void sbh_schedule_home_hidden_sync(void);
 
 static void sbh_build_local_apps(void) {
     extern char g_sbhHostHome[1024];
@@ -5158,6 +5162,7 @@ static BOOL sbh_canAccept(id self, SEL c, id mgr, id session, id listView) {
 }
 static IMP g_sbh_orig_startTrack = NULL;
 static void sbh_startTrack(id self, SEL c, id ident, id session) {
+    [g_sbh_dragged_icons removeAllObjects];
     // The identifier is an NSUUID (not NSString) on iOS 27. Calling UTF8String:
     // here threw NSInvalidArgumentException and terminated the host the moment a
     // native drag lift began. Keep the hook type-agnostic.
@@ -5173,7 +5178,9 @@ static id sbh_droppedGrid(id self, SEL c, id session, id listView, id ident) {
     id r = g_sbh_orig_droppedGrid ? ((id(*)(id,SEL,id,id,id))g_sbh_orig_droppedGrid)(self,c,session,listView,ident) : nil;
     CLOG("[drag] droppedGridPath=%p list=%s", r, listView?class_getName([listView class]):"-");
     sbh_save_home_state();
-    sbh_schedule_home_hidden_sync();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        sbh_log_icon_state("drop");
+    });
     return r;
 }
 static IMP g_sbh_orig_canHandle = NULL;
@@ -5185,12 +5192,26 @@ static BOOL sbh_canHandle(id self, SEL c, id listView, id session) {
 static IMP g_sbh_orig_performDrop = NULL;
 static void sbh_performDrop(id self, SEL c, id listView, id session) {
     CLOG("[drag] folderView performIconDrop list=%s session=%p", listView ? class_getName([listView class]) : "-", session);
+    NSString *listClass = listView ? NSStringFromClass([listView class]) : @"";
+    if ([listClass containsString:@"Library"]) {
+        NSArray *icons = [g_sbh_dragged_icons copy];
+        CLOG("[drag] intercepted App Library drop icons=%lu", (unsigned long)icons.count);
+        for (id icon in icons) {
+            sbh_add_icon_to_ignored_list(icon);
+        }
+        [g_sbh_dragged_icons removeAllObjects];
+        sbh_log_icon_state("library-drop");
+        return;
+    }
     if (g_sbh_orig_performDrop) {
         @try {
             ((void(*)(id,SEL,id,id))g_sbh_orig_performDrop)(self,c,listView,session);
             CLOG("[drag] performIconDrop returned");
             sbh_save_home_state();
-            sbh_schedule_home_hidden_sync();
+            [g_sbh_dragged_icons removeAllObjects];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                sbh_log_icon_state("perform-drop");
+            });
         } @catch (NSException *e) { CLOG("[drag] performIconDrop threw %s", e.reason.UTF8String); }
     }
 }
@@ -5198,6 +5219,10 @@ static IMP g_sbh_orig_iconForDragItem = NULL;
 static id sbh_iconForDragItem(id self, SEL c, id item) {
     id r = g_sbh_orig_iconForDragItem ? ((id(*)(id,SEL,id))g_sbh_orig_iconForDragItem)(self,c,item) : nil;
     CLOG("[drag] list _iconForDragItem -> %p", r);
+    if (r) {
+        if (!g_sbh_dragged_icons) g_sbh_dragged_icons = [NSMutableArray array];
+        if (![g_sbh_dragged_icons containsObject:r]) [g_sbh_dragged_icons addObject:r];
+    }
     return r;
 }
 static BOOL sbh_bundle_is_uninstalled(NSString *identifier) {
@@ -5211,55 +5236,32 @@ static void sbh_mark_bundle_uninstalled(NSString *identifier) {
     if (![ids containsObject:identifier]) [ids addObject:identifier];
     [NSUserDefaults.standardUserDefaults setObject:ids forKey:@"KAGURAUninstalledBundleIDs"];
 }
-static BOOL sbh_bundle_hidden_from_home(NSString *identifier) {
-    if (!identifier.length) return NO;
-    NSArray *ids = [NSUserDefaults.standardUserDefaults arrayForKey:@"KAGURAHomeHiddenBundleIDs"];
-    return [ids containsObject:identifier];
+static void sbh_add_icon_to_ignored_list(id icon) {
+    if (!icon || !g_sbh_icon_manager) { CLOG("[home-remove] ignored skipped icon=%p manager=%p", icon, g_sbh_icon_manager); return; }
+    SEL add = sel_registerName("addIconToIgnoredList:options:completion:");
+    CLOG("[home-remove] ignored add responds=%d can=%d", (int)[g_sbh_icon_manager respondsToSelector:add],
+         (int)([g_sbh_icon_manager respondsToSelector:sel_registerName("canAddIconToIgnoredList:")] && ((BOOL(*)(id,SEL,id))objc_msgSend)(g_sbh_icon_manager, sel_registerName("canAddIconToIgnoredList:"), icon)));
+    if (![g_sbh_icon_manager respondsToSelector:add]) return;
+    @try {
+        ((void(*)(id,SEL,id,NSUInteger,id))objc_msgSend)(g_sbh_icon_manager, add, icon, (NSUInteger)0, nil);
+        CLOG("[home-remove] moved %s to ignored list", sbh_icon_bundle_id(icon).UTF8String ?: "-");
+    } @catch (NSException *e) { CLOG("[home-remove] ignored list threw %s", e.reason.UTF8String); }
 }
-static void sbh_mark_bundle_hidden_from_home(NSString *identifier) {
-    if (!identifier.length) return;
-    NSMutableArray *ids = [[NSUserDefaults.standardUserDefaults arrayForKey:@"KAGURAHomeHiddenBundleIDs"] mutableCopy] ?: [NSMutableArray array];
-    if (![ids containsObject:identifier]) [ids addObject:identifier];
-    [NSUserDefaults.standardUserDefaults setObject:ids forKey:@"KAGURAHomeHiddenBundleIDs"];
-}
-static void sbh_collect_visible_home_ids(id list, id folder, NSMutableSet *visible) {
-    if (!list) return;
-    if (folder && sbh_list_is_hidden(folder, list)) return;
-    NSArray *icons = nil;
-    @try { icons = ((id(*)(id,SEL))objc_msgSend)(list, sel_registerName("icons")); } @catch (NSException *e) {}
-    for (id icon in icons) {
-        NSString *identifier = sbh_icon_bundle_id(icon);
-        if (identifier.length) [visible addObject:identifier];
-        NSString *className = NSStringFromClass([icon class]) ?: @"";
-        if ([className containsString:@"Folder"]) {
-            id child = nil;
-            @try { child = ((id(*)(id,SEL))objc_msgSend)(icon, sel_registerName("folder")); } @catch (NSException *e) {}
-            id childLists = nil;
-            @try { childLists = ((id(*)(id,SEL))objc_msgSend)(child, sel_registerName("lists")); } @catch (NSException *e) {}
-            for (id childList in childLists) sbh_collect_visible_home_ids(childList, child, visible);
-        }
+static void sbh_restore_ignored_icons(id iconRepository) {
+    if (!g_sbh_state_ignored_ids.count || !iconRepository) return;
+    SEL lookup = sel_registerName("applicationIconForBundleIdentifier:");
+    for (NSString *identifier in g_sbh_state_ignored_ids) {
+        id icon = nil;
+        @try {
+            if ([iconRepository respondsToSelector:lookup])
+                icon = ((id(*)(id,SEL,id))objc_msgSend)(iconRepository, lookup, identifier);
+        } @catch (NSException *e) {}
+        CLOG("[home-hidden] restore ignored %s icon=%p manager=%p", identifier.UTF8String, icon, g_sbh_icon_manager);
+        if (icon) sbh_add_icon_to_ignored_list(icon);
     }
-}
-static void sbh_sync_home_hidden_from_visible(void) {
-    id root = sbh_root_folder_for_home();
-    if (!root) return;
-    NSMutableSet *visible = [NSMutableSet set];
-    id lists = nil;
-    @try { lists = ((id(*)(id,SEL))objc_msgSend)(root, sel_registerName("lists")); } @catch (NSException *e) {}
-    for (id list in lists) sbh_collect_visible_home_ids(list, root, visible);
-    id dock = nil;
-    @try { dock = ((id(*)(id,SEL))objc_msgSend)(root, sel_registerName("dock")); } @catch (NSException *e) {}
-    if (dock) sbh_collect_visible_home_ids(dock, root, visible);
-    for (NSString *identifier in g_sbh_guest_catalog.allKeys) {
-        if (![visible containsObject:identifier]) sbh_mark_bundle_hidden_from_home(identifier);
-    }
-    CLOG("[home-hidden] synced visible=%lu hidden=%lu", (unsigned long)visible.count,
-         (unsigned long)[[NSUserDefaults.standardUserDefaults arrayForKey:@"KAGURAHomeHiddenBundleIDs"] count]);
-}
-static void sbh_schedule_home_hidden_sync(void) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.7 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        sbh_sync_home_hidden_from_visible();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         sbh_save_home_state();
+        sbh_log_icon_state("ignored-restore");
     });
 }
 static id sbh_root_folder_for_home(void) {
@@ -5279,6 +5281,67 @@ static BOOL sbh_list_is_hidden(id folder, id list) {
         NSUInteger index = ((NSUInteger(*)(id,SEL,id))objc_msgSend)(folder, sel, list);
         return index != NSNotFound;
     } @catch (NSException *e) { return NO; }
+}
+static NSString *sbh_icon_state_signature(void) {
+    id root = sbh_root_folder_for_home();
+    NSMutableString *signature = [NSMutableString string];
+    id lists = nil;
+    @try { lists = ((id(*)(id,SEL))objc_msgSend)(root, sel_registerName("lists")); } @catch (NSException *e) {}
+    [signature appendFormat:@"lists=%lu;", (unsigned long)[lists count]];
+    for (id list in lists) {
+        [signature appendFormat:@"h%d:", (int)sbh_list_is_hidden(root, list)];
+        id icons = nil; @try { icons = ((id(*)(id,SEL))objc_msgSend)(list, sel_registerName("icons")); } @catch (NSException *e) {}
+        for (id icon in icons) [signature appendFormat:@"%@,", sbh_icon_bundle_id(icon) ?: @"?"];
+        [signature appendString:@"|"];
+    }
+    id dock = nil; @try { dock = ((id(*)(id,SEL))objc_msgSend)(root, sel_registerName("dock")); } @catch (NSException *e) {}
+    id dockIcons = nil; @try { dockIcons = ((id(*)(id,SEL))objc_msgSend)(dock, sel_registerName("icons")); } @catch (NSException *e) {}
+    [signature appendString:@"dock:"];
+    for (id icon in dockIcons) [signature appendFormat:@"%@,", sbh_icon_bundle_id(icon) ?: @"?"];
+    return signature;
+}
+static void sbh_start_icon_state_monitor(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        __block NSString *lastSignature = nil;
+        __block void (^tick)(void);
+        tick = ^{
+            NSString *signature = sbh_icon_state_signature();
+            if (!lastSignature || ![signature isEqualToString:lastSignature]) {
+                lastSignature = signature;
+                sbh_log_icon_state("changed");
+            }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), tick);
+        };
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), tick);
+    });
+}
+static void sbh_log_icon_state(const char *reason) {
+    if (!g_sbh_icon_state_path) return;
+    sbh_save_home_state();
+    NSDictionary *persisted = [NSDictionary dictionaryWithContentsOfFile:g_sbh_icon_state_path];
+    CLOG("[icon-state] reason=%s path=%s", reason ?: "-", g_sbh_icon_state_path.UTF8String);
+    CLOG("[icon-state] persisted=%s", persisted.description.UTF8String ?: "-");
+    id root = sbh_root_folder_for_home();
+    id lists = nil;
+    @try { lists = ((id(*)(id,SEL))objc_msgSend)(root, sel_registerName("lists")); } @catch (NSException *e) {}
+    CLOG("[icon-state] root=%p lists=%lu", root, (unsigned long)[lists count]);
+    NSUInteger index = 0;
+    for (id list in lists) {
+        BOOL hidden = sbh_list_is_hidden(root, list);
+        id uid = nil; @try { uid = ((id(*)(id,SEL))objc_msgSend)(list, sel_registerName("uniqueIdentifier")); } @catch (NSException *e) {}
+        id icons = nil; @try { icons = ((id(*)(id,SEL))objc_msgSend)(list, sel_registerName("icons")); } @catch (NSException *e) {}
+        CLOG("[icon-state] list[%lu] hidden=%d count=%lu uid=%s", (unsigned long)index++, hidden,
+             (unsigned long)[icons count], [[uid description] UTF8String] ?: "-");
+        for (id icon in icons) {
+            NSString *bundleID = sbh_icon_bundle_id(icon);
+            CLOG("[icon-state]   icon=%s class=%s", bundleID.UTF8String ?: "-", class_getName([icon class]));
+        }
+    }
+    id dock = nil; @try { dock = ((id(*)(id,SEL))objc_msgSend)(root, sel_registerName("dock")); } @catch (NSException *e) {}
+    id dockIcons = nil; @try { dockIcons = ((id(*)(id,SEL))objc_msgSend)(dock, sel_registerName("icons")); } @catch (NSException *e) {}
+    CLOG("[icon-state] dock count=%lu", (unsigned long)[dockIcons count]);
+    for (id icon in dockIcons) CLOG("[icon-state]   dock icon=%s", sbh_icon_bundle_id(icon).UTF8String ?: "-");
 }
 static UIView *sbh_close_box_icon_view(UIView *hit) {
     BOOL inCloseBox = NO;
@@ -5339,10 +5402,9 @@ static void sbh_icon_close_box_tapped(id self, SEL c, id iconView) {
         message:@"ホーム画面から削除するか、アプリを削除できます。"
         preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"ホーム画面から削除" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-        sbh_mark_bundle_hidden_from_home(bundleID);
-        ((UIView *)iconView).hidden = YES;
+        sbh_add_icon_to_ignored_list(icon);
         sbh_save_home_state();
-        CLOG("[home-remove] hid %s on home only", bundleID.UTF8String);
+        sbh_log_icon_state("home-remove");
     }]];
     [alert addAction:[UIAlertAction actionWithTitle:@"削除" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
         sbh_remove_icon_from_home_screen(iconView, icon);
@@ -5355,39 +5417,6 @@ static void sbh_icon_close_box_tapped(id self, SEL c, id iconView) {
     [alert addAction:[UIAlertAction actionWithTitle:@"キャンセル" style:UIAlertActionStyleCancel handler:nil]];
     [presenter presentViewController:alert animated:YES completion:nil];
 }
-static IMP g_sbh_orig_add_hidden_list = NULL;
-static id sbh_add_hidden_list(id self, SEL c, id icons, BOOL removingHidden) {
-    id list = g_sbh_orig_add_hidden_list
-        ? ((id(*)(id,SEL,id,BOOL))g_sbh_orig_add_hidden_list)(self,c,icons,removingHidden) : nil;
-    for (id icon in icons) {
-        NSString *identifier = sbh_icon_bundle_id(icon);
-        if (identifier.length) sbh_mark_bundle_hidden_from_home(identifier);
-    }
-    if (list) {
-        CLOG("[home-remove] native added hidden list icons=%lu", (unsigned long)[icons count]);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            sbh_save_home_state();
-        });
-    }
-    return list;
-}
-static IMP g_sbh_orig_set_list_hidden = NULL;
-static void sbh_set_list_hidden(id self, SEL c, BOOL hidden, BOOL byUser, id date) {
-    if (g_sbh_orig_set_list_hidden)
-        ((void(*)(id,SEL,BOOL,BOOL,id))g_sbh_orig_set_list_hidden)(self,c,hidden,byUser,date);
-    if (hidden) {
-        id icons = nil;
-        @try { icons = ((id(*)(id,SEL))objc_msgSend)(self, sel_registerName("icons")); } @catch (NSException *e) {}
-        for (id icon in icons) {
-            NSString *identifier = sbh_icon_bundle_id(icon);
-            if (identifier.length) sbh_mark_bundle_hidden_from_home(identifier);
-        }
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            sbh_save_home_state();
-        });
-    }
-}
-
 static void sbh_install_close_box_hooks(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -5399,10 +5428,6 @@ static void sbh_install_close_box_hooks(void) {
         SEL tapped = sel_registerName("iconCloseBoxTapped:");
         Method m2 = class_getInstanceMethod(manager, tapped);
         if (m2) { g_sbh_orig_close_box_tapped = method_getImplementation(m2); method_setImplementation(m2, (IMP)sbh_icon_close_box_tapped); }
-        Class folderClass = NSClassFromString(@"SBFolder");
-        if (folderClass) swizzleAny(folderClass, "addListWithIcons:removingHiddenListsIfNecessary:", (IMP)sbh_add_hidden_list, &g_sbh_orig_add_hidden_list);
-        Class listModelClass = NSClassFromString(@"SBIconListModel");
-        if (listModelClass) swizzleAny(listModelClass, "setHidden:byUser:hiddenDate:", (IMP)sbh_set_list_hidden, &g_sbh_orig_set_list_hidden);
         CLOG("[uninstall] close-box hooks installed displays=%d tapped=%d", m1 != NULL, m2 != NULL);
     });
 }
@@ -6237,16 +6262,6 @@ static __weak id g_sbh_scene_delegate = nil;
 
 static void sbh_augment_icon_view(UIView* icv) {
     if (!icv || !g_sbh_scene_delegate) return;
-    id icon = sbh_icv_icon(icv);
-    NSString *bundleID = sbh_icon_bundle_id(icon);
-    NSString *viewClass = NSStringFromClass(icv.class) ?: @"";
-    BOOL isLibraryIcon = [viewClass containsString:@"Library"] || [viewClass containsString:@"Pod"];
-    if (!isLibraryIcon && bundleID.length && sbh_bundle_hidden_from_home(bundleID)) {
-        icv.hidden = YES;
-        CLOG("[home-hidden] hid home icon view %s", bundleID.UTF8String);
-        return;
-    }
-    if (!isLibraryIcon && bundleID.length && icv.hidden) icv.hidden = NO;
     for (UIGestureRecognizer* g in icv.gestureRecognizers) {
         if ([g isKindOfClass:[KGIconTapGesture class]]) return;
     }
@@ -6567,11 +6582,17 @@ static BOOL sbh_drag_mode_native(void) {
 }
 
 - (void)sbhMonitorTrailingLibraryPage {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [g_sbh_scene_delegate sbhMonitorTrailingLibraryPage];
+    });
     if (!g_sbh_native_library || !g_sbh_root_folder_view || !g_sbh_icon_manager) return;
     BOOL onTrailing = NO;
     if ([g_sbh_root_folder_view respondsToSelector:sel_registerName("isOnTrailingCustomPage")])
         onTrailing = ((BOOL(*)(id,SEL))objc_msgSend)(g_sbh_root_folder_view, sel_registerName("isOnTrailingCustomPage"));
-    if (!onTrailing) { g_sbh_library_page_presented = NO; return; }
+    if (!onTrailing) {
+        g_sbh_library_page_presented = NO;
+        return;
+    }
     if (g_sbh_library_page_presented) return;
     g_sbh_library_page_presented = YES;
     if ([g_sbh_icon_manager respondsToSelector:sel_registerName("presentTrailingCustomViewWithCompletion:")]) {
@@ -7337,6 +7358,8 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
                      else
                          loadedState = ((id(*)(id,SEL))objc_msgSend)(st, loadStateSel);
                      CLOG("[sbhome] file-store state=%s error=%s", [[loadedState description] UTF8String] ?: "-", loadError.localizedDescription.UTF8String ?: "-");
+                    if ([loadedState isKindOfClass:NSDictionary.class] && [loadedState[@"ignored"] isKindOfClass:NSArray.class])
+                        g_sbh_state_ignored_ids = loadedState[@"ignored"];
                  } @catch (NSException* e) { CLOG("[sbhome] loadCurrentIconState threw: %s", e.reason.UTF8String); }
              }
          }
@@ -7791,6 +7814,9 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
                 // Icon taps land on the SBIconView itself, so give every icon its own recogniser.
                 g_sbh_scene_delegate = self;
                 sbh_install_icon_tap_hook();
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    [self sbhMonitorTrailingLibraryPage];
+                });
                 for (int i = 1; i <= 5; i++) {
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(i * 2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                         sbh_augment_all_icon_views(g_sbh_homeView ?: root.view);
@@ -8100,6 +8126,17 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
     self.window = w;
     [w makeKeyAndVisible];
     CLOG("[show] scene window shown %p", w);
+    sbh_start_icon_state_monitor();
+    if (g_sbh_state_ignored_ids.count) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            sbh_restore_ignored_icons(g_sbh_icon_repository);
+        });
+    }
+    if (KGRGetenv("KAGURA_ICON_STATE_LOG")) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            sbh_log_icon_state("startup");
+        });
+    }
     if (KGRGetenv("KAGURA_HOME")) {
         // The replica draws its own status bar (the system one is hidden by KGStatusBarHostVC).
         // Never let a status-bar problem take the whole home down.
