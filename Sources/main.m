@@ -730,8 +730,12 @@ static IMP o_actFromSettings;
 static long h_actFromSettings(id cls, SEL c, id settings) {
     long orig = o_actFromSettings ? ((long(*)(id,SEL,id))o_actFromSettings)(cls,c,settings) : -99;
     static int n = 0;
-    if (n++ < 12) CLOG("[actf] _activationStateFromSceneSettings -> orig=%ld FORCING 2 (settings=%p)", orig, settings);
-    return 2; // UISceneActivationStateForegroundActive
+    BOOL force = KGRGetenv("KAGURA_FORCE_ACTIVE") != NULL;
+    if (n++ < 12) CLOG("[actf] _activationStateFromSceneSettings -> orig=%ld force=%d (settings=%p)", orig, (int)force, settings);
+    // Do not lie about scene activation for the host shell. Forcing ForegroundActive
+    // while the real scene is inactive creates resign/key-window churn and breaks
+    // native drag sessions. Guest-specific code has its own conditional hooks.
+    return force ? 2 : orig;
 }
 
 static IMP o_daemonAct, o_initLaunch;
@@ -1090,7 +1094,6 @@ static void sblc_bind(UIWindowScene* ws) {
                     CLOG("[bind] moved SB HomeScreen window to our scene");
                 }
                 g_homeWin.hidden = NO;
-                [g_homeWin makeKeyAndVisible];
             }
             sblc_bind(ws);
         });

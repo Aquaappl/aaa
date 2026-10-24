@@ -2783,7 +2783,7 @@ static NSArray *h_app_windows(UIApplication *self, SEL _cmd) {
     NSArray *w = o_app_windows ? ((NSArray *(*)(id, SEL))o_app_windows)(self, _cmd) : @[];
     // Reorder, do not filter: Sileo only needs its window first, and dropping the other windows from
     // this list made UIKit stop rendering them (the app switcher window never appeared).
-    if (g_guestWindow && w.count && [w containsObject:g_guestWindow] && w.firstObject != g_guestWindow) {
+    if (g_guestVisible && g_guestWindow && w.count && [w containsObject:g_guestWindow] && w.firstObject != g_guestWindow) {
         NSMutableArray *m = [w mutableCopy];
         [m removeObject:g_guestWindow];
         [m insertObject:g_guestWindow atIndex:0];
