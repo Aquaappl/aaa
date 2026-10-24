@@ -293,7 +293,10 @@ extern void dump_threads_pc(void);
         __strong typeof(self) self = weakSelf;
         if (!self || self.generation != generation) return;
         self.stageReadyReceived = YES;
-        KGHostLogf(@"stageReady notification received pid=%d", self.guestPid);
+        uint64_t payloadState = 0;
+        notify_get_state(token, &payloadState);
+        KGHostLogf(@"stageReady notification received pid=%d payload=%s", self.guestPid,
+                   payloadState == 1 ? "reused" : (payloadState == 2 ? "copied" : "unknown"));
         if (self.guestPid > 0 && !self.presenterStarted) [self setUpAppPresenter];
     });
     self.stageReadyToken = stageToken;

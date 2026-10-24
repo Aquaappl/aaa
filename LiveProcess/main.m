@@ -56,6 +56,27 @@ static NSDictionary *retrievedAppInfo;
 extern int LiveContainerMain(int argc, char *argv[]);
 static char **_envp, **_apple = NULL;
 
+static BOOL gPayloadReused = NO;
+static NSString *KGPathSignature(NSString *path) {
+    NSDictionary *attributes = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil];
+    if (!attributes) return nil;
+    NSDate *modificationDate = attributes[NSFileModificationDate] ?: [NSDate dateWithTimeIntervalSince1970:0];
+    unsigned long long size = [attributes[NSFileSize] unsignedLongLongValue];
+    return [NSString stringWithFormat:@"%@|%llu|%.3f", path, size, modificationDate.timeIntervalSince1970];
+}
+static NSString *KGSourcePayloadSignature(NSString *source, NSString *appName) {
+    NSString *directory = KGPathSignature(source);
+    if (!directory) return nil;
+    NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:
+        [source stringByAppendingPathComponent:@"Info.plist"]];
+    NSString *executable = info[@"CFBundleExecutable"] ?: appName.stringByDeletingPathExtension;
+    NSString *executablePath = [source stringByAppendingPathComponent:executable ?: @""];
+    NSString *infoPath = [source stringByAppendingPathComponent:@"Info.plist"];
+    return [NSString stringWithFormat:@"%@\n%@\n%@", directory,
+            KGPathSignature(infoPath) ?: @"no-info",
+            KGPathSignature(executablePath) ?: @"no-executable"];
+}
+
 // Copy the guest payload shipped in the host bundle into this extension's container so the guest
 // runtime can load it from $LC_HOME_PATH/Documents/Applications. Returns the destination path.
 static NSString *KGInstallGuestPayload(NSString *appName) {
@@ -91,11 +112,30 @@ static NSString *KGInstallGuestPayload(NSString *appName) {
         KGGuestLogf("payload: no guest app at %@, %@ or %@", sourcePath, bindfsSourcePath, payloadPath);
         return appPath;
     }
+    NSString *stampPath = [appsDir stringByAppendingPathComponent:
+        [NSString stringWithFormat:@".KAGURA-%@.stamp", appName]];
+    NSString *signature = KGSourcePayloadSignature(source, appName);
+    NSString *existingSignature = [NSString stringWithContentsOfFile:stampPath
+                                                           encoding:NSUTF8StringEncoding error:nil];
+    NSDictionary *destinationInfo = [NSDictionary dictionaryWithContentsOfFile:
+        [appPath stringByAppendingPathComponent:@"Info.plist"]];
+    NSString *destinationExecutable = destinationInfo[@"CFBundleExecutable"];
+    BOOL destinationReady = destinationExecutable.length &&
+        [fm fileExistsAtPath:[appPath stringByAppendingPathComponent:destinationExecutable]];
+    if (signature.length && [existingSignature isEqualToString:signature] && destinationReady) {
+        gPayloadReused = YES;
+        KGGuestLogf("payload: reused cached %@ (%@)", appPath, source);
+        return appPath;
+    }
+
+    gPayloadReused = NO;
     [fm removeItemAtPath:appPath error:nil];
     NSError *error = nil;
     if (![fm copyItemAtPath:source toPath:appPath error:&error]) {
         KGGuestLogf("payload: copy failed %@ -> %@: %@", source, appPath, error.localizedDescription);
+        [fm removeItemAtPath:stampPath error:nil];
     } else {
+        if (signature.length) [signature writeToFile:stampPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
         KGGuestLogf("payload: copied %@ -> %@", source, appPath);
     }
     return appPath;
@@ -165,6 +205,16 @@ static void KGInstallWindowProbe(void) {
 
 static NSString *gAppexGuestPath;
 static NSString *gStageReadyNotification;
+static void KGPostStageReady(void) {
+    if (!gStageReadyNotification.length) return;
+    int token = 0;
+    if (notify_register_check(gStageReadyNotification.UTF8String, &token) == NOTIFY_STATUS_OK) {
+        notify_set_state(token, gPayloadReused ? 1ULL : 2ULL);
+        notify_cancel(token);
+    }
+    notify_post(gStageReadyNotification.UTF8String);
+    KGGuestLogf("liveprocess: stageReady posted reused=%d", (int)gPayloadReused);
+}
 
 // The guest's Foundation reads bypass the C-level bindfs hooks. The appex exports the
 // real bindfs dpkg directory through KAGURA_DPKG_DIR, and also materializes a fallback
@@ -590,8 +640,7 @@ int LiveProcessMain(int argc, char *argv[]) {
         }
     }
     if (gStageReadyNotification.length) {
-        notify_post(gStageReadyNotification.UTF8String);
-        KGGuestLogf("liveprocess: stageReady posted %s", gStageReadyNotification.UTF8String);
+        KGPostStageReady();
         gStageReadyNotification = nil;
     }
 
