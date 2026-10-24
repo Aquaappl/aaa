@@ -6260,8 +6260,30 @@ static void sbh_strip_drag_interactions(UIView* v) {
 
 static __weak id g_sbh_scene_delegate = nil;
 
+static BOOL sbh_is_state_ignored_identifier(NSString *identifier) {
+    return identifier.length && [g_sbh_state_ignored_ids containsObject:identifier];
+}
+static void sbh_hide_state_ignored_views(UIView *rootView) {
+    Class icvClass = NSClassFromString(@"SBIconView");
+    if (!rootView || !icvClass) return;
+    NSMutableArray *stack = [NSMutableArray arrayWithObject:rootView];
+    while (stack.count) {
+        UIView *view = stack.lastObject; [stack removeLastObject];
+        if ([view isKindOfClass:icvClass]) {
+            NSString *identifier = sbh_icon_bundle_id(sbh_icv_icon(view));
+            if (sbh_is_state_ignored_identifier(identifier)) view.hidden = YES;
+        }
+        [stack addObjectsFromArray:view.subviews];
+    }
+}
 static void sbh_augment_icon_view(UIView* icv) {
     if (!icv || !g_sbh_scene_delegate) return;
+    NSString *ignoredID = sbh_icon_bundle_id(sbh_icv_icon(icv));
+    if (sbh_is_state_ignored_identifier(ignoredID)) {
+        icv.hidden = YES;
+        CLOG("[home-hidden] hid ignored icon view %s before restore", ignoredID.UTF8String);
+        return;
+    }
     for (UIGestureRecognizer* g in icv.gestureRecognizers) {
         if ([g isKindOfClass:[KGIconTapGesture class]]) return;
     }
@@ -8128,7 +8150,13 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
     CLOG("[show] scene window shown %p", w);
     sbh_start_icon_state_monitor();
     if (g_sbh_state_ignored_ids.count) {
+        sbh_hide_state_ignored_views(g_sbh_homeView);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            sbh_hide_state_ignored_views(g_sbh_homeView);
+            sbh_restore_ignored_icons(g_sbh_icon_repository);
+        });
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            sbh_hide_state_ignored_views(g_sbh_homeView);
             sbh_restore_ignored_icons(g_sbh_icon_repository);
         });
     }
