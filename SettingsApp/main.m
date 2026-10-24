@@ -1,5 +1,6 @@
 #import <UIKit/UIKit.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <PhotosUI/PhotosUI.h>
 
 static NSString *const KGAppearance = @"KAGURASettings.appearance";
 static NSString *const KGReduceMotion = @"KAGURASettings.reduceMotion";
@@ -228,7 +229,7 @@ static NSArray<NSDictionary *> *KGScanApplications(NSDictionary *config) {
 }
 @end
 
-@interface KGWallpaperController : UIViewController <UIDocumentPickerDelegate>
+@interface KGWallpaperController : UIViewController <PHPickerViewControllerDelegate>
 @property(nonatomic, copy) NSDictionary *config;
 @property(nonatomic, strong) UIImageView *preview;
 @end
@@ -274,25 +275,38 @@ static NSArray<NSDictionary *> *KGScanApplications(NSDictionary *config) {
     KGAlert(self, @"Wallpaper", @"Custom wallpaper removed.");
 }
 - (void)chooseImage {
-    UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeImage]];
+    PHPickerConfiguration *configuration = [[PHPickerConfiguration alloc] init];
+    configuration.filter = [PHPickerFilter imagesFilter];
+    configuration.selectionLimit = 1;
+    PHPickerViewController *picker = [[PHPickerViewController alloc] initWithConfiguration:configuration];
     picker.delegate = self;
     [self presentViewController:picker animated:YES completion:nil];
 }
-- (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
-    NSURL *url = urls.firstObject;
-    if (!url) return;
-    BOOL access = [url startAccessingSecurityScopedResource];
-    UIImage *image = [UIImage imageWithContentsOfFile:url.path];
+- (void)picker:(PHPickerViewController *)picker didFinishPicking:(NSArray<PHPickerResult *> *)results {
+    [picker dismissViewControllerAnimated:YES completion:nil];
+    PHPickerResult *result = results.firstObject;
+    if (!result) return;
+    NSItemProvider *provider = result.itemProvider;
+    [provider loadObjectOfClass:UIImage.class completionHandler:^(id object, NSError *loadError) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (loadError || ![object isKindOfClass:UIImage.class]) {
+                KGAlert(self, @"Wallpaper", loadError.localizedDescription ?: @"Could not read the selected photo.");
+                return;
+            }
+            [self applyWallpaperImage:(UIImage *)object];
+        });
+    }];
+}
+- (void)applyWallpaperImage:(UIImage *)image {
     NSString *destination = KGConfigString(self.config, @"wallpaperPath");
     NSData *data = image ? UIImageJPEGRepresentation(image, 0.92) : nil;
     NSError *error = nil;
-    if (!data || !destination.length) error = [NSError errorWithDomain:@"KAGURA" code:1 userInfo:@{NSLocalizedDescriptionKey: @"Could not read the selected image or host path."}];
+    if (!data || !destination.length) error = [NSError errorWithDomain:@"KAGURA" code:1 userInfo:@{NSLocalizedDescriptionKey: @"Could not prepare the wallpaper."}];
     if (!error) {
         [[NSFileManager defaultManager] createDirectoryAtPath:destination.stringByDeletingLastPathComponent
                                   withIntermediateDirectories:YES attributes:nil error:&error];
         if (!error) [data writeToFile:destination atomically:YES];
     }
-    if (access) [url stopAccessingSecurityScopedResource];
     if (error) { KGAlert(self, @"Wallpaper", error.localizedDescription); return; }
     self.preview.image = image;
     KGOpenHostCommand(self, @"wallpaper");

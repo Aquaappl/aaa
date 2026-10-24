@@ -333,4 +333,56 @@ static BOOL IPASignWithDevelopmentIdentity(NSString *directory, NSError **error)
     [fm removeItemAtPath:stage error:nil];
     return YES;
 }
++ (BOOL)prepareTweakAtPath:(NSString *)path error:(NSError **)error {
+    if (![self thinFatFileAtPath:path error:error]) return NO;
+    if (![self rewriteTweakDependenciesAtPath:path error:error]) return NO;
+    NSData *p12 = nil;
+    NSString *password = nil;
+    if ([KGEnvironmentStore hasImportedIdentity]) {
+        // signGuestAt uses the imported identity and preserves the current path.
+        return [KGEnvironmentStore signGuestAt:path error:error];
+    }
+    NSString *p12Path = [[[NSBundle mainBundle] bundlePath] stringByAppendingPathComponent:@"P12/devidentity.p12"];
+    p12 = [NSData dataWithContentsOfFile:p12Path];
+    password = @"7216";
+    if (!p12) return IPAError(error, @"No signing identity is available.");
+    return [KGCSigner signFileAt:path p12:p12 pass:password dynamicRequirements:YES error:error] != nil;
+}
++ (BOOL)thinFatFileAtPath:(NSString *)path error:(NSError **)error {
+    return IPAThinFatFile(path, error);
+}
++ (BOOL)rewriteTweakDependenciesAtPath:(NSString *)path error:(NSError **)error {
+    NSMutableData *data = [NSMutableData dataWithContentsOfFile:path options:0 error:error];
+    if (!data) return NO;
+    if (data.length < sizeof(struct mach_header_64)) return IPAError(error, @"Invalid Mach-O header.");
+    struct mach_header_64 *header = data.mutableBytes;
+    if (header->magic != MH_MAGIC_64) return YES;
+    uint8_t *base = data.mutableBytes;
+    uint32_t offset = sizeof(struct mach_header_64);
+    BOOL changed = NO;
+    for (uint32_t i = 0; i < header->ncmds && offset + sizeof(struct load_command) <= data.length; i++) {
+        struct load_command *command = (struct load_command *)(base + offset);
+        if (command->cmdsize < sizeof(struct load_command) || offset + command->cmdsize > data.length) break;
+        if (command->cmd == LC_LOAD_DYLIB || command->cmd == LC_LOAD_WEAK_DYLIB || command->cmd == LC_REEXPORT_DYLIB) {
+            struct dylib_command *dylib = (struct dylib_command *)command;
+            if (dylib->dylib.name.offset < command->cmdsize) {
+                char *oldPath = (char *)command + dylib->dylib.name.offset;
+                size_t available = command->cmdsize - dylib->dylib.name.offset;
+                const char *replacement = NULL;
+                if (strstr(oldPath, "CydiaSubstrate.framework/CydiaSubstrate") || strstr(oldPath, "libsubstrate.dylib"))
+                    replacement = "@loader_path/.KGEllekit";
+                else if (strstr(oldPath, "libprefs.dylib"))
+                    replacement = "@loader_path/libprefs";
+                if (replacement && strlen(replacement) + 1 <= available) {
+                    memset(oldPath, 0, available);
+                    strcpy(oldPath, replacement);
+                    changed = YES;
+                }
+            }
+        }
+        offset += command->cmdsize;
+    }
+    if (!changed) return YES;
+    return [data writeToFile:path atomically:YES] ? YES : IPAError(error, @"Could not update tweak dependencies.");
+}
 @end

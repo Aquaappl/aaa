@@ -21,6 +21,25 @@ research and sideloaded distribution.
 The app is a development preview. Expect rough edges, and read
 [Security](#security) before installing anything.
 
+### SpringBoard tweaks
+
+KAGURA embeds **KGEllekit**, an iOS build of
+[ElleKit](https://github.com/tealbathingsuit/ellekit), and loads it before
+scanning tweak dylibs. Tweaks can be placed in `Documents/tweaks` or in the
+emulated rootless paths under `Documents/bindfs`
+(`/var/jb/Library/MobileSubstrate/DynamicLibraries`,
+`/var/jb/Library/TweakInject`, etc.).
+The bindfs map also exposes `/Library` and `/var/mobile/Library`, so
+SnowBoard themes and Cylinder preferences resolve without editing the tweaks.
+
+SnowBoard and Cylinder load and hook the hosted SpringBoardHome classes. Tweak
+dependencies on the old rootful `CydiaSubstrate` path are rewritten to the
+embedded KGEllekit image when the tweak is prepared, and a CydiaSubstrate
+framework symlink is provided under `/var/jb`. `Rail` and `PreferenceLoader`
+are skipped by default: Rail dereferences SpringBoard-only state that the
+hosted process does not provide, and PreferenceLoader still needs a resolvable
+`libprefs`. Set `KAGURA_TWEAKS_SKIP=""` to opt back in.
+
 ## Requirements
 
 - macOS with Xcode 27 (the iOS 27 SDK) and [XcodeGen](https://github.com/yonaskolb/XcodeGen).

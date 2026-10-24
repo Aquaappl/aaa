@@ -36,6 +36,11 @@ if [ -d "$APPEX" ]; then
     fi
 fi
 
+if [ -f "$APP/Fonts/KGEllekit.dylib" ]; then
+    codesign -f -s "$IDENT" "$APP/Fonts/KGEllekit.dylib" >/dev/null 2>&1 || true
+    echo "KGEllekit signed"
+fi
+
 ENT=$(mktemp -t sbh-ent)
 codesign -d --entitlements :"$ENT" "$APP/KAGURA" 2>/dev/null
 codesign --force --sign "$IDENT" --entitlements "$ENT" "$APP" 2>/dev/null

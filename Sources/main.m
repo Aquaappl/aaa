@@ -2580,12 +2580,12 @@ static void* sbh_make_trampoline(void* target) {
     return mem;
 }
 
-void MSHookFunction(void* symbol, void* hook, void** old) {
+__attribute__((visibility("hidden"))) void MSHookFunction(void* symbol, void* hook, void** old) {
     CLOG("[ms] MSHookFunction(%p, %p)", symbol, hook);
     if (old) *old = sbh_make_trampoline(symbol);
     sbh_jitless_hook(symbol, hook);
 }
-void MSHookMessageEx(Class klass, SEL selector, void* hook, void** old) {
+__attribute__((visibility("hidden"))) void MSHookMessageEx(Class klass, SEL selector, void* hook, void** old) {
     CLOG("[ms] MSHookMessageEx(%s, %s)", klass?class_getName(klass):"?", sel_getName(selector));
     Method m = klass ? class_getInstanceMethod(klass, selector) : NULL;
     if (!m) m = klass ? class_getClassMethod(klass, selector) : NULL;
@@ -2593,37 +2593,206 @@ void MSHookMessageEx(Class klass, SEL selector, void* hook, void** old) {
     if (old) *old = (void*)method_getImplementation(m);
     method_setImplementation(m, (IMP)hook);
 }
-void* MSFindSymbol(void* image, const char* name) {
+__attribute__((visibility("hidden"))) void* MSFindSymbol(void* image, const char* name) {
     void* h = image ? (void*)image : RTLD_DEFAULT;
     void* p = dlsym(h, name);
     CLOG("[ms] MSFindSymbol(%s) -> %p", name, p);
     return p;
 }
-void* MSGetImageByName(const char* path) { return dlopen(path, RTLD_NOW); }
+__attribute__((visibility("hidden"))) void* MSGetImageByName(const char* path) { return dlopen(path, RTLD_NOW); }
 
-// exported under the names tweaks look up
-__attribute__((used)) static struct { const char* name; void* fn; } g_ms_exports[] = {
-    {"MSHookFunction",   (void*)MSHookFunction},
-    {"MSHookMessageEx",  (void*)MSHookMessageEx},
-    {"MSFindSymbol",     (void*)MSFindSymbol},
-    {"MSGetImageByName", (void*)MSGetImageByName},
-    // ElleKit compat
-    {"hookFunction",     (void*)MSHookFunction},
-    {"hookMessage",      (void*)MSHookMessageEx},
-};
+// ---- KGEllekit + SpringBoard compatibility ------------------------------------------------
+static id g_sbh_icon_manager;
+static id g_sbh_rfc;
+static id g_sbh_model;
+static BOOL sbh_editing_now(void);
+static int g_tweaks_loaded = 0;
+static void sbh_install_springboard_compat(void) {
+    Class controller = NSClassFromString(@"SBIconController");
+    BOOL created = NO;
+    if (!controller) {
+        controller = objc_allocateClassPair(NSObject.class, "SBIconController", 0);
+        created = YES;
+    }
+    if (controller) {
+        if (!class_getClassMethod(controller, sel_registerName("sharedInstance"))) {
+            class_addMethod(object_getClass(controller), sel_registerName("sharedInstance"),
+                            imp_implementationWithBlock(^id(id _self) {
+                static id shared = nil;
+                static dispatch_once_t once;
+                dispatch_once(&once, ^{ shared = [controller new]; });
+                return shared;
+            }), "@@:");
+        }
+        struct { const char *name; const char *types; id block; } methods[] = {
+            {"iconManager", "@@:", ^id(id _self) { return g_sbh_icon_manager; }},
+            {"rootFolderController", "@@:", ^id(id _self) { return g_sbh_rfc; }},
+            {"iconModel", "@@:", ^id(id _self) { return g_sbh_model; }},
+            {"model", "@@:", ^id(id _self) { return g_sbh_model; }},
+            {"rootFolder", "@@:", ^id(id _self) {
+                @try { return ((id(*)(id,SEL))objc_msgSend)(g_sbh_model, sel_registerName("rootFolder")); }
+                @catch (NSException *e) { return nil; }
+            }},
+            {"isEditing", "B@:", ^BOOL(id _self) { return sbh_editing_now(); }},
+            {"setEditing:", "v@:B", ^(id _self, BOOL editing) {
+                @try {
+                    if (g_sbh_icon_manager && [g_sbh_icon_manager respondsToSelector:sel_registerName("setEditing:")])
+                        ((void(*)(id,SEL,BOOL))objc_msgSend)(g_sbh_icon_manager, sel_registerName("setEditing:"), editing);
+                } @catch (NSException *e) {}
+            }},
+        };
+        for (size_t i = 0; i < sizeof(methods) / sizeof(methods[0]); i++) {
+            SEL sel = sel_registerName(methods[i].name);
+            if (!class_getInstanceMethod(controller, sel))
+                class_addMethod(controller, sel, imp_implementationWithBlock(methods[i].block), methods[i].types);
+        }
+        if (created) {
+            objc_registerClassPair(controller);
+            CLOG("[compat] created SBIconController shim");
+        } else {
+            CLOG("[compat] completed SBIconController methods");
+        }
+    }
+    Class listView = NSClassFromString(@"SBIconListView");
+    if (listView && !NSClassFromString(@"SBIconList")) {
+        Class legacyList = objc_allocateClassPair(listView, "SBIconList", 0);
+        if (legacyList) { objc_registerClassPair(legacyList); CLOG("[compat] created SBIconList alias"); }
+    }
+    if (listView && !class_getInstanceMethod(listView, sel_registerName("maximumIconCount"))) {
+        class_addMethod(listView, sel_registerName("maximumIconCount"), imp_implementationWithBlock(^NSUInteger(id _self) { return 24; }), "Q@:");
+        CLOG("[compat] added SBIconListView maximumIconCount");
+    }
+    Class folderView = NSClassFromString(@"SBFolderView");
+    Class rootFolderView = NSClassFromString(@"SBRootFolderView");
+    const char *folderSelectors[] = {"scrollViewDidScroll:", "scrollViewWillBeginDragging:", "scrollViewDidEndDragging:willDecelerate:", "scrollViewDidEndDecelerating:", "updateVisibleColumnRangeWithTotalLists:columnsPerList:iconVisibilityHandling:", NULL};
+    for (int i = 0; rootFolderView && folderSelectors[i]; i++) {
+        SEL sel = sel_registerName(folderSelectors[i]);
+        Method own = class_getInstanceMethod(rootFolderView, sel);
+        Method base = class_getInstanceMethod(folderView, sel);
+        CLOG("[compat] SBRootFolderView %s own=%d base=%d", folderSelectors[i], own != NULL, base != NULL);
+    }
+    for (int i = 0; folderView && folderSelectors[i]; i++) {
+        SEL sel = sel_registerName(folderSelectors[i]);
+        CLOG("[compat] SBFolderView %s=%d", folderSelectors[i], class_getInstanceMethod(folderView, sel) != NULL);
+    }
+}
 
+static BOOL sbh_sign_tweak_if_possible(const char *path) {
+    if (!path) return NO;
+    NSError *error = nil;
+    BOOL signedOK = NO;
+    signedOK = [KGIPAInstaller prepareTweakAtPath:@(path) error:&error];
+    CLOG("[tw] sign %s ok=%d err=%s", path, signedOK, error.localizedDescription.UTF8String ?: "-");
+    return signedOK;
+}
+static void sbh_install_substrate_compat(void) {
+    const char *home = getenv("HOME");
+    if (!home) return;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *frameworkDir = [[NSString stringWithUTF8String:home]
+        stringByAppendingPathComponent:@"Documents/bindfs/var/jb/Library/Frameworks/CydiaSubstrate.framework"];
+    NSString *substrate = [frameworkDir stringByAppendingPathComponent:@"CydiaSubstrate"];
+    NSString *ellekit = [[NSBundle mainBundle] pathForResource:@"KGEllekit" ofType:@"dylib" inDirectory:@"Fonts"];
+    NSError *error = nil;
+    if (ellekit.length) {
+        [fm createDirectoryAtPath:frameworkDir withIntermediateDirectories:YES attributes:nil error:&error];
+        // Do not copy KGEllekit here: loading a second copy registers duplicate Swift
+        // classes and crashes. A symlink makes dyld reuse the already-loaded image.
+        char target[PATH_MAX] = {0};
+        ssize_t targetLen = readlink(substrate.fileSystemRepresentation, target, sizeof(target) - 1);
+        BOOL pointsToEllekit = (targetLen > 0 && strcmp(target, ellekit.fileSystemRepresentation) == 0);
+        if (!pointsToEllekit) {
+            [fm removeItemAtPath:substrate error:nil];
+            if (symlink(ellekit.fileSystemRepresentation, substrate.fileSystemRepresentation) == 0) {
+                CLOG("[compat] linked CydiaSubstrate bridge %s -> %s", substrate.UTF8String, ellekit.UTF8String);
+            } else {
+                CLOG("[compat] substrate bridge symlink failed: %s", strerror(errno));
+            }
+        }
+    }
+    NSArray *tweakDirs = @[
+        [[NSString stringWithUTF8String:home] stringByAppendingPathComponent:@"Documents/bindfs/var/jb/Library/MobileSubstrate/DynamicLibraries"],
+        [[NSString stringWithUTF8String:home] stringByAppendingPathComponent:@"Documents/bindfs/var/jb/Library/TweakInject"],
+        [[NSString stringWithUTF8String:home] stringByAppendingPathComponent:@"Documents/tweaks"],
+        [[NSString stringWithUTF8String:home] stringByAppendingPathComponent:@"Documents/Tweaks"],
+        [NSString stringWithUTF8String:home],
+    ];
+    for (NSString *directory in tweakDirs) {
+        [fm createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString *jbroot = [directory stringByAppendingPathComponent:@".jbroot"];
+        NSString *jbrootTarget = [[NSString stringWithUTF8String:home]
+            stringByAppendingPathComponent:@"Documents/bindfs/var/jb"];
+        char currentTarget[PATH_MAX] = {0};
+        ssize_t currentLen = readlink(jbroot.fileSystemRepresentation, currentTarget, sizeof(currentTarget) - 1);
+        if (currentLen <= 0 || strcmp(currentTarget, jbrootTarget.fileSystemRepresentation) != 0) {
+            [fm removeItemAtPath:jbroot error:nil];
+            if (symlink(jbrootTarget.fileSystemRepresentation, jbroot.fileSystemRepresentation) == 0)
+                CLOG("[compat] created .jbroot link at %s", jbroot.UTF8String);
+        }
+        if (ellekit.length) {
+            NSString *bridge = [directory stringByAppendingPathComponent:@".KGEllekit"];
+            [fm removeItemAtPath:bridge error:nil];
+            symlink(ellekit.fileSystemRepresentation, bridge.fileSystemRepresentation);
+        }
+        NSString *libprefsLink = [directory stringByAppendingPathComponent:@"libprefs"];
+        if ([fm fileExistsAtPath:libprefsLink]) [fm removeItemAtPath:libprefsLink error:nil];
+        NSString *libprefsTarget = [[NSString stringWithUTF8String:home] stringByAppendingPathComponent:@"Documents/bindfs/var/jb/usr/lib/libprefs.dylib"];
+        if ([fm fileExistsAtPath:libprefsTarget]) symlink(libprefsTarget.fileSystemRepresentation, libprefsLink.fileSystemRepresentation);
+    }
+    NSString *libprefs = [[NSString stringWithUTF8String:home]
+        stringByAppendingPathComponent:@"Documents/bindfs/var/jb/usr/lib/libprefs.dylib"];
+    if ([fm fileExistsAtPath:libprefs]) {
+        NSError *signError = nil;
+        if ([KGIPAInstaller prepareTweakAtPath:libprefs error:&signError])
+            CLOG("[compat] signed libprefs");
+        else
+            CLOG("[compat] libprefs signing failed: %s", signError.localizedDescription.UTF8String ?: "-");
+    }
+}
+static void sbh_load_kgellekit(void) {
+    if (NSClassFromString(@"KGEllekitLoaded")) return;
+    NSString *path = [[NSBundle mainBundle] pathForResource:@"KGEllekit" ofType:@"dylib" inDirectory:@"Fonts"];
+    if (!path.length) { CLOG("[ellekit] KGEllekit.dylib missing"); return; }
+    void *handle = dlopen(path.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL);
+    CLOG("[ellekit] dlopen %s => %p %s", path.UTF8String, handle, handle ? "" : dlerror());
+    if (handle) {
+        CLOG("[ellekit] MSHookFunction=%p MSHookMessageEx=%p", dlsym(handle, "MSHookFunction"), dlsym(handle, "MSHookMessageEx"));
+        Class marker = objc_allocateClassPair(NSObject.class, "KGEllekitLoaded", 0);
+        if (marker) objc_registerClassPair(marker);
+    }
+}
 
 // ---- tweak loader: dlopen every dylib in Documents/tweaks and run its constructors ------------
 static int sbh_load_tweaks(void) {
+    if (g_tweaks_loaded) return 0;
+    g_tweaks_loaded = 1;
+    sbh_install_springboard_compat();
+    sbh_load_kgellekit();
+    sbh_install_substrate_compat();
     const char* home = getenv("HOME");
     if (!home) { CLOG("[tw] no HOME"); return 0; }
     { const char* t = NSTemporaryDirectory().UTF8String;
       char f[600]; snprintf(f, sizeof(f), "%s/sbhprobe", t);
       FILE* fp = fopen(f, "w"); CLOG("[tw] probe write %s => %p errno=%d", f, fp, errno); if (fp) fclose(fp); }
-    char dirs[2][512];
+    char dirs[8][512];
     snprintf(dirs[0], sizeof(dirs[0]), "%s/Documents", home);
     snprintf(dirs[1], sizeof(dirs[1]), "%s/Documents/tweaks", home);
+    snprintf(dirs[2], sizeof(dirs[2]), "%s/Documents/bindfs/var/jb/Library/MobileSubstrate/DynamicLibraries", home);
+    snprintf(dirs[3], sizeof(dirs[3]), "%s/Documents/bindfs/Library/MobileSubstrate/DynamicLibraries", home);
+    snprintf(dirs[4], sizeof(dirs[4]), "%s/Documents/bindfs/var/jb/Library/TweakInject", home);
+    snprintf(dirs[5], sizeof(dirs[5]), "%s/Documents/bindfs/Library/TweakInject", home);
+    snprintf(dirs[6], sizeof(dirs[6]), "%s/Documents/Tweaks", home);
+    snprintf(dirs[7], sizeof(dirs[7]), "%s/Documents/bindfs/var/jb/Library/PreferenceBundles", home);
     int n = 0;
+    NSMutableSet *loadedNames = [NSMutableSet set];
+    const char *onlyTweaks = KGRGetenv("KAGURA_TWEAKS_ONLY");
+    // Rail's hooks dereference SpringBoard-only state in the hosted process; loading it
+    // takes KAGURA down. PreferenceLoader cannot resolve its libprefs dependency yet.
+    // Set KAGURA_TWEAKS_SKIP="" to opt back in after those tweaks are ported.
+    const char *skipTweaks = KGRGetenv("KAGURA_TWEAKS_SKIP");
+    if (!skipTweaks) skipTweaks = "Rail,PreferenceLoader";
+    NSArray *onlyNames = (onlyTweaks && onlyTweaks[0]) ? [@(onlyTweaks) componentsSeparatedByString:@","] : nil;
+    NSArray *skipNames = (skipTweaks && skipTweaks[0]) ? [@(skipTweaks) componentsSeparatedByString:@","] : nil;
     // also load dylibs shipped inside the app bundle (Tweaks/)
     NSString* bt = [[NSBundle mainBundle] builtInPlugInsPath];
     NSString* res = [[NSBundle mainBundle] resourcePath];
@@ -2638,13 +2807,17 @@ static int sbh_load_tweaks(void) {
             if (L < 7 || strcmp(nm + L - 6, ".dylib")) continue;
             char full[1200]; snprintf(full, sizeof(full), "%s/%s", cand, nm);
             void* h = dlopen(full, RTLD_NOW|RTLD_GLOBAL);
+            if (!h && sbh_sign_tweak_if_possible(full)) {
+                CLOG("[tw] re-signed bundle tweak %s", nm);
+                h = dlopen(full, RTLD_NOW|RTLD_GLOBAL);
+            }
             CLOG("[tw] dlopen(bundle) %s => %p %s", nm, h, h ? "" : dlerror());
             if (h) n++;
         }
         closedir(bd);
     }
     (void)bt;
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < 8; i++) {
         errno = 0;
         DIR* d = opendir(dirs[i]);
         CLOG("[tw] opendir %s => %p errno=%d", dirs[i], d, errno);
@@ -2656,8 +2829,19 @@ static int sbh_load_tweaks(void) {
             const char* nm = e->d_name;
             size_t L = strlen(nm);
             if (L < 7 || strcmp(nm + L - 6, ".dylib")) continue;
+            if (strstr(nm, ".disabled") || strstr(nm, "KGProbeTweak")) continue;
+            NSString *tweakBase = [@(nm) stringByDeletingPathExtension];
+            if (onlyNames && ![onlyNames containsObject:tweakBase]) continue;
+            if (skipNames && [skipNames containsObject:tweakBase]) continue;
+            NSString *loadedName = @(nm);
+            if ([loadedNames containsObject:loadedName]) continue;
+            [loadedNames addObject:loadedName];
             char full[1024]; snprintf(full, sizeof(full), "%s/%s", dirs[i], nm);
             void* h = dlopen(full, RTLD_NOW|RTLD_GLOBAL);
+            if (!h && sbh_sign_tweak_if_possible(full)) {
+                CLOG("[tw] re-signed tweak %s", nm);
+                h = dlopen(full, RTLD_NOW|RTLD_GLOBAL);
+            }
             CLOG("[tw] dlopen %s => %p %s", nm, h, h ? "" : dlerror());
             if (h) n++;
         }
@@ -8359,6 +8543,7 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
     self.window = w;
     [w makeKeyAndVisible];
     CLOG("[show] scene window shown %p", w);
+    sbh_load_tweaks();
     sbh_start_icon_state_monitor();
     if (g_sbh_state_ignored_ids.count) {
         sbh_hide_state_ignored_views(g_sbh_homeView);
@@ -8960,7 +9145,7 @@ int main(int argc, char** argv, char** envp) {
         @autoreleasepool {
             // bindfs must be up before the applet runs (the default init below is skipped
             // by this early-return branch).
-            setenv("KAGURA_BINDFS", "/var/mobile/Library/SpringBoard,/Applications,/var/jb", 1);
+            setenv("KAGURA_BINDFS", "/var/mobile/Library,/Applications,/var/jb,/Library", 1);
             sbh_bindfs_init(); sbh_bindfs_objc_init(); sbh_link_bundled_bootstrap();
             // busybox via the in-process bridge; route the applet's stdout to a Documents
             // file so we can verify the actual output on the mac side.
@@ -9052,7 +9237,7 @@ int main(int argc, char** argv, char** envp) {
         if (!any) {
             setenv("KAGURA_SHOW", "1", 0);
             setenv("KAGURA_FIXBUNDLE", "1", 0);
-            setenv("KAGURA_BINDFS", "/var/mobile/Library/SpringBoard,/Applications,/var/jb", 0);
+            setenv("KAGURA_BINDFS", "/var/mobile/Library,/Applications,/var/jb,/Library", 0);
             setenv("KAGURA_HOME", "1", 0);
             setenv("KAGURA_NATIVE_ICON_CONTROLLER", "1", 0);
             setenv("KAGURA_SBHOME", "1", 0);
@@ -9465,7 +9650,6 @@ CLOG("[boot] 1 main entered");
         if (KGRGetenv("KAGURA_A3")) { sbh_a3_run(); for(;;) sleep(1); }
         if (KGRGetenv("KAGURA_BINDFS")) sbh_make_fake_tree();
         if (KGRGetenv("KAGURA_A3B")) { sbh_a3b_run(); for(;;) sleep(1); }
-        if (KGRGetenv("KAGURA_TWEAKS")) { sbh_load_tweaks(); }
         WW("[mark] calling SBSystemAppMain now\n");
         r = SBSystemAppMain(argc, argv, envp);
         WW("[mark] SBSystemAppMain returned\n");
