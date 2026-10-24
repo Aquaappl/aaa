@@ -4540,6 +4540,7 @@ static id g_sbh_native_library_presenter = nil;
 static id g_sbh_icon_repository = nil;
 static UIView *g_sbh_root_folder_view = nil;
 static BOOL g_sbh_library_page_presented = NO;
+static BOOL g_sbh_suppress_home_tap = NO;
 static id g_sbh_floating_dock = nil;
 static NSString* sbh_icon_bundle_id(id icon);
 static void sbh_build_local_apps(void);
@@ -6081,6 +6082,12 @@ static BOOL sbh_drag_mode_native(void) {
 - (void)sbhHomeLongPress:(UILongPressGestureRecognizer*)g {
     UIView* hv = g.view;
     CGPoint pt = [g locationInView:hv];
+    if (g.state == UIGestureRecognizerStateBegan) {
+        g_sbh_suppress_home_tap = YES;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.55 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            g_sbh_suppress_home_tap = NO;
+        });
+    }
     if (KGRGetenv("KAGURA_SBHOME") && sbh_drag_mode_native()) {
         if (g.state == UIGestureRecognizerStateBegan) {
             if (class_getInstanceMethod(object_getClass(g_sbh_icon_manager), sel_registerName("setEditing:")))
@@ -6320,6 +6327,12 @@ static BOOL sbh_drag_mode_native(void) {
 }
 
 - (void)sbhHomeTap:(UITapGestureRecognizer*)g {    UIView* hv = g.view;
+    if (g_sbh_suppress_home_tap) {
+        // The tap recognizer can fire on finger-up after a long press. Do not
+        // interpret that release as an "empty space" tap and leave editing.
+        CLOG("[sbhome] tap suppressed after long press");
+        return;
+    }
     CGPoint pt = [g locationInView:hv];
     if ([self sbhHandleCatalogTapAtPoint:pt inView:hv]) return;
     UIView* icv = sbh_iconview_at(hv, pt);
