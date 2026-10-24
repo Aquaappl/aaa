@@ -6084,7 +6084,8 @@ static void sbh_install_icon_tap_hook(void) {
         return;
     }
     if (g.state == UIGestureRecognizerStateEnded || g.state == UIGestureRecognizerStateCancelled) {
-        [g_dv_lifted removeFromSuperview]; g_dv_lifted = nil;
+        UIView *dropSnapshot = g_dv_lifted;
+        g_dv_lifted = nil;
         UIView* dstIcv = sbh_iconview_at(hv, pt);
         id dstIcon = dstIcv ? sbh_icv_icon(dstIcv) : nil;
         if (g_dv_srcIconView) g_dv_srcIconView.alpha = 1.0;
@@ -6096,6 +6097,19 @@ static void sbh_install_icon_tap_hook(void) {
                 [self sbhFolderFromIcon:g_dv_srcIcon andIcon:dstIcon];
             } else {
                 [self sbhMoveIcon:g_dv_srcIcon toListView:dstList atPoint:pt];
+            }
+        }
+        if (dropSnapshot) {
+            if (UIAccessibilityIsReduceMotionEnabled()) {
+                [dropSnapshot removeFromSuperview];
+            } else {
+                [UIView animateWithDuration:0.22 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
+                    dropSnapshot.center = pt;
+                    dropSnapshot.alpha = 0.0;
+                    dropSnapshot.transform = CGAffineTransformMakeScale(0.86, 0.86);
+                } completion:^(BOOL finished) {
+                    [dropSnapshot removeFromSuperview];
+                }];
             }
         }
         g_dv_srcIconView = nil; g_dv_srcList = nil; g_dv_srcModel = nil; g_dv_srcIcon = nil;
