@@ -6260,6 +6260,14 @@ static void sbh_strip_drag_interactions(UIView* v) {
 
 static __weak id g_sbh_scene_delegate = nil;
 
+static BOOL sbh_is_library_icon_view(UIView *view) {
+    for (UIView *candidate = view; candidate; candidate = candidate.superview) {
+        NSString *name = NSStringFromClass(candidate.class) ?: @"";
+        if ([name containsString:@"Library"] || [name containsString:@"Pod"]) return YES;
+        if ([candidate isKindOfClass:UIWindow.class]) break;
+    }
+    return NO;
+}
 static BOOL sbh_is_state_ignored_identifier(NSString *identifier) {
     return identifier.length && [g_sbh_state_ignored_ids containsObject:identifier];
 }
@@ -6269,7 +6277,7 @@ static void sbh_hide_state_ignored_views(UIView *rootView) {
     NSMutableArray *stack = [NSMutableArray arrayWithObject:rootView];
     while (stack.count) {
         UIView *view = stack.lastObject; [stack removeLastObject];
-        if ([view isKindOfClass:icvClass]) {
+        if ([view isKindOfClass:icvClass] && !sbh_is_library_icon_view(view)) {
             NSString *identifier = sbh_icon_bundle_id(sbh_icv_icon(view));
             if (sbh_is_state_ignored_identifier(identifier)) view.hidden = YES;
         }
@@ -6279,7 +6287,7 @@ static void sbh_hide_state_ignored_views(UIView *rootView) {
 static void sbh_augment_icon_view(UIView* icv) {
     if (!icv || !g_sbh_scene_delegate) return;
     NSString *ignoredID = sbh_icon_bundle_id(sbh_icv_icon(icv));
-    if (sbh_is_state_ignored_identifier(ignoredID)) {
+    if (!sbh_is_library_icon_view(icv) && sbh_is_state_ignored_identifier(ignoredID)) {
         icv.hidden = YES;
         CLOG("[home-hidden] hid ignored icon view %s before restore", ignoredID.UTF8String);
         return;
