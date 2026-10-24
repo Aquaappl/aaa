@@ -5149,8 +5149,15 @@ static BOOL sbh_canAccept(id self, SEL c, id mgr, id session, id listView) {
 }
 static IMP g_sbh_orig_startTrack = NULL;
 static void sbh_startTrack(id self, SEL c, id ident, id session) {
-    CLOG("[drag] startTracking ident=%s session=%p", ident?[(NSString*)ident UTF8String]:"-", session);
-    if (g_sbh_orig_startTrack) ((void(*)(id,SEL,id,id))g_sbh_orig_startTrack)(self,c,ident,session);
+    // The identifier is an NSUUID (not NSString) on iOS 27. Calling UTF8String:
+    // here threw NSInvalidArgumentException and terminated the host the moment a
+    // native drag lift began. Keep the hook type-agnostic.
+    NSString *identDescription = ident ? [ident description] : @"-";
+    CLOG("[drag] startTracking ident=%s session=%p", identDescription.UTF8String, session);
+    if (g_sbh_orig_startTrack) {
+        @try { ((void(*)(id,SEL,id,id))g_sbh_orig_startTrack)(self,c,ident,session); }
+        @catch (NSException *e) { CLOG("[drag] startTracking threw %s", e.reason.UTF8String); }
+    }
 }
 static IMP g_sbh_orig_droppedGrid = NULL;
 static id sbh_droppedGrid(id self, SEL c, id session, id listView, id ident) {
@@ -5165,9 +5172,14 @@ static BOOL sbh_canHandle(id self, SEL c, id listView, id session) {
     return r;
 }
 static IMP g_sbh_orig_performDrop = NULL;
-static void sbh_performDrop(id self, SEL c, id session) {
-    CLOG("[drag] folderView performIconDrop session=%p", session);
-    if (g_sbh_orig_performDrop) ((void(*)(id,SEL,id))g_sbh_orig_performDrop)(self,c,session);
+static void sbh_performDrop(id self, SEL c, id listView, id session) {
+    CLOG("[drag] folderView performIconDrop list=%s session=%p", listView ? class_getName([listView class]) : "-", session);
+    if (g_sbh_orig_performDrop) {
+        @try {
+            ((void(*)(id,SEL,id,id))g_sbh_orig_performDrop)(self,c,listView,session);
+            CLOG("[drag] performIconDrop returned");
+        } @catch (NSException *e) { CLOG("[drag] performIconDrop threw %s", e.reason.UTF8String); }
+    }
 }
 static IMP g_sbh_orig_iconForDragItem = NULL;
 static id sbh_iconForDragItem(id self, SEL c, id item) {
@@ -6055,7 +6067,10 @@ static BOOL sbh_drag_mode_native(void) {
     if (KGRGetenv("KAGURA_CUSTOM_DRAG")) return NO;
     if (KGRGetenv("KAGURA_AUTOMATED_TOUCH")) return NO;
     if (KGRGetenv("KAGURA_MANUAL_TOUCH")) return YES;
-    return NO; // safe default: automated/HID and unknown input use custom
+    // Native drag is the default now that the drag hooks are type-safe and
+    // performIconDrop receives its full argument list. Automated HID can still
+    // opt into the deterministic path with KAGURA_AUTOMATED_TOUCH=1.
+    return YES;
 }
 
 @implementation KGShowSceneDelegate
