@@ -5282,6 +5282,81 @@ static BOOL sbh_list_is_hidden(id folder, id list) {
         return index != NSNotFound;
     } @catch (NSException *e) { return NO; }
 }
+static UIView *g_sbh_launch_wait_view = nil;
+static NSUInteger g_sbh_launch_wait_generation = 0;
+static void sbh_hide_launch_wait(void) {
+    g_sbh_launch_wait_generation++;
+    UIView *overlay = g_sbh_launch_wait_view;
+    g_sbh_launch_wait_view = nil;
+    if (overlay) [overlay removeFromSuperview];
+}
+static void sbh_poll_launch_wait(NSUInteger generation, NSTimeInterval deadline, NSTimeInterval startedAt) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (generation != g_sbh_launch_wait_generation) return;
+        KGGuestHost *host = [KGGuestHost shared];
+        NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+        BOOL processNeverStarted = !host.guestRunning && now - startedAt > 2.0;
+        if (host.guestVisible || processNeverStarted || now >= deadline) {
+            sbh_hide_launch_wait();
+            return;
+        }
+        sbh_poll_launch_wait(generation, deadline, startedAt);
+    });
+}
+static void sbh_show_launch_wait(NSString *appName) {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ sbh_show_launch_wait(appName); });
+        return;
+    }
+    UIView *host = g_sbh_homeView.window.rootViewController.view ?: g_sbh_homeView.window;
+    if (!host) return;
+    sbh_hide_launch_wait();
+    UIView *overlay = [[UIView alloc] initWithFrame:host.bounds];
+    overlay.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.32];
+    overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    overlay.userInteractionEnabled = YES;
+    overlay.accessibilityViewIsModal = YES;
+
+    UIVisualEffectView *card = [[UIVisualEffectView alloc] initWithEffect:
+        [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterialDark]];
+    card.frame = CGRectMake((host.bounds.size.width - 228.0) / 2.0,
+                            (host.bounds.size.height - 142.0) / 2.0, 228.0, 142.0);
+    card.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin |
+                            UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin;
+    card.layer.cornerRadius = 20.0;
+    card.layer.cornerCurve = kCACornerCurveContinuous;
+    card.clipsToBounds = YES;
+
+    UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:
+        UIActivityIndicatorViewStyleLarge];
+    spinner.color = UIColor.whiteColor;
+    spinner.frame = CGRectMake((card.bounds.size.width - 37.0) / 2.0, 28.0, 37.0, 37.0);
+    [spinner startAnimating];
+    [card.contentView addSubview:spinner];
+
+    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(12.0, 78.0, card.bounds.size.width - 24.0, 24.0)];
+    title.text = @"Please wait...";
+    title.textColor = UIColor.whiteColor;
+    title.font = [UIFont systemFontOfSize:17.0 weight:UIFontWeightSemibold];
+    title.textAlignment = NSTextAlignmentCenter;
+    [card.contentView addSubview:title];
+
+    UILabel *subtitle = [[UILabel alloc] initWithFrame:CGRectMake(12.0, 103.0, card.bounds.size.width - 24.0, 18.0)];
+    subtitle.text = appName;
+    subtitle.textColor = [UIColor colorWithWhite:1.0 alpha:0.7];
+    subtitle.font = [UIFont systemFontOfSize:12.0];
+    subtitle.textAlignment = NSTextAlignmentCenter;
+    [card.contentView addSubview:subtitle];
+
+    [overlay addSubview:card];
+    [host addSubview:overlay];
+    [host bringSubviewToFront:overlay];
+    g_sbh_launch_wait_view = overlay;
+    NSUInteger generation = ++g_sbh_launch_wait_generation;
+    NSTimeInterval startedAt = NSProcessInfo.processInfo.systemUptime;
+    sbh_poll_launch_wait(generation, startedAt + 15.0, startedAt);
+}
+
 static NSString *sbh_icon_state_signature(void) {
     id root = sbh_root_folder_for_home();
     NSMutableString *signature = [NSMutableString string];
@@ -6512,8 +6587,11 @@ static BOOL sbh_drag_mode_native(void) {
     sbh_set_guest_target_for_bundle(bundleId);
     if (!sbh_bundle_is_sileo(bundleId) && ![bundleId hasPrefix:@"ws.hbang"] && !g_sbh_guest_catalog[bundleId]) return;
     if (sbh_guest_backend_is_apex()) {
+        NSString *displayName = g_sbh_guest_catalog[bundleId][@"name"] ?: bundleId ?: @"App";
+        sbh_show_launch_wait(displayName);
         NSString* error = nil;
         BOOL ok = [[KGGuestHost shared] launchOrResumeInWindowScene:icv.window.windowScene error:&error];
+        if (!ok) sbh_hide_launch_wait();
         CLOG("[guest] apex icon launch ok=%d err=%s", ok, error.UTF8String ?: "(nil)");
         return;
     }
