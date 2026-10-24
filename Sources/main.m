@@ -6323,7 +6323,31 @@ static BOOL sbh_drag_mode_native(void) {
     CGPoint pt = [g locationInView:hv];
     if ([self sbhHandleCatalogTapAtPoint:pt inView:hv]) return;
     UIView* icv = sbh_iconview_at(hv, pt);
-    if (!icv) { UIView* hit = [hv hitTest:pt withEvent:nil]; CLOG("[guest] tap: no icon at %.0f,%.0f (hit=%s)", pt.x, pt.y, hit?class_getName([hit class]):"nil"); return; }
+    if (!icv) {
+        BOOL editing = NO;
+        @try {
+            id manager = g_sbh_icon_manager;
+            id controller = g_sbh_rfc;
+            if (manager && [manager respondsToSelector:sel_registerName("isEditing")])
+                editing = ((BOOL(*)(id,SEL))objc_msgSend)(manager, sel_registerName("isEditing"));
+            if (!editing && controller && [controller respondsToSelector:sel_registerName("isEditing")])
+                editing = ((BOOL(*)(id,SEL))objc_msgSend)(controller, sel_registerName("isEditing"));
+        } @catch (NSException *e) {}
+        if (editing) {
+            CLOG("[sbhome] empty tap -> leave editing mode");
+            @try {
+                if (g_sbh_icon_manager && [g_sbh_icon_manager respondsToSelector:sel_registerName("setEditing:")])
+                    ((void(*)(id,SEL,BOOL))objc_msgSend)(g_sbh_icon_manager, sel_registerName("setEditing:"), NO);
+                if (g_sbh_rfc && [g_sbh_rfc respondsToSelector:sel_registerName("setEditing:animated:")])
+                    ((void(*)(id,SEL,BOOL,BOOL))objc_msgSend)(g_sbh_rfc, sel_registerName("setEditing:animated:"), NO,
+                        !UIAccessibilityIsReduceMotionEnabled());
+            } @catch (NSException *e) { CLOG("[sbhome] leave editing threw %s", e.reason.UTF8String); }
+            return;
+        }
+        UIView* hit = [hv hitTest:pt withEvent:nil];
+        CLOG("[guest] tap: no icon at %.0f,%.0f (hit=%s)", pt.x, pt.y, hit?class_getName([hit class]):"nil");
+        return;
+    }
     if ([self sbhOpenFolderForIconView:icv]) return;
     id icon = sbh_icv_icon(icv);
     NSString* bundleId = sbh_icon_bundle_id(icon);
