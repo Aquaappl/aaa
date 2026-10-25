@@ -6544,7 +6544,56 @@ static BOOL sbh_guest_backend_is_apex(void) {
 }
 // In-process guest launch target selection: extend beyond Sileo to any dpkg-installed
 // guest we know how to drive (NewTerm 3's scene-based Swift UI lives in the bindfs).
+// Repair the common "dpkg was interrupted" state without running dpkg's
+// maintainer scripts. A half-configured package (usually SnowBoard) plus a
+// numeric updates/NNNN file makes Sileo show its FixingDpkg alert and then
+// block/crash while it tries to run `dpkg --configure -a` inside the guest.
+// Keep a backup of status and discard only the stale update journal; the
+// unpacked package files remain in place.
+static void sbh_repair_dpkg_state(void) {
+    NSString *home = NSHomeDirectory();
+    NSString *dpkg = [[home stringByAppendingPathComponent:@"Documents/bindfs/var/jb/var/lib/dpkg"] copy];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *updates = [dpkg stringByAppendingPathComponent:@"updates"];
+    NSString *statusPath = [dpkg stringByAppendingPathComponent:@"status"];
+    NSString *status = [NSString stringWithContentsOfFile:statusPath encoding:NSUTF8StringEncoding error:nil];
+    if (!status.length) return;
+    NSArray *entries = [fm contentsOfDirectoryAtPath:updates error:nil] ?: @[];
+    BOOL hasJournal = NO;
+    for (NSString *entry in entries) {
+        if (entry.length && [entry rangeOfCharacterFromSet:NSCharacterSet.decimalDigitCharacterSet.invertedSet].location == NSNotFound) {
+            hasJournal = YES;
+            break;
+        }
+    }
+    BOOL halfConfigured = [status containsString:@"Status: install ok half-configured"];
+    if (!hasJournal && !halfConfigured) return;
+    NSString *stamp = [NSString stringWithFormat:@"status.kagura-repair-%lld", (long long)NSDate.date.timeIntervalSince1970];
+    [status writeToFile:[dpkg stringByAppendingPathComponent:stamp] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    if (entries.count) {
+        NSString *backup = [dpkg stringByAppendingPathComponent:@"updates.kagura-repair"];
+        [fm createDirectoryAtPath:backup withIntermediateDirectories:YES attributes:nil error:nil];
+        for (NSString *entry in entries) {
+            [fm moveItemAtPath:[updates stringByAppendingPathComponent:entry]
+                         toPath:[backup stringByAppendingPathComponent:entry] error:nil];
+        }
+    }
+    if (halfConfigured) {
+        status = [status stringByReplacingOccurrencesOfString:@"Status: install ok half-configured"
+                                                   withString:@"Status: install ok installed"];
+        [status writeToFile:statusPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        [status writeToFile:[dpkg stringByAppendingPathComponent:@"status-old"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    }
+    // The SnowBoard postinst only creates these; do it here instead of waiting
+    // for a maintainer script that may not return through the exec bridge.
+    [fm createDirectoryAtPath:[home stringByAppendingPathComponent:@"Documents/bindfs/var/jb/Library/Themes"]
+        withIntermediateDirectories:YES attributes:nil error:nil];
+    [fm createDirectoryAtPath:[home stringByAppendingPathComponent:@"Documents/bindfs/var/jb/var/mobile/Library/Preferences"]
+        withIntermediateDirectories:YES attributes:nil error:nil];
+    CLOG("[dpkg-repair] cleared journal=%d halfConfigured=%d", (int)hasJournal, (int)halfConfigured);
+}
 static void sbh_set_guest_target_for_bundle(NSString* bundleId) {
+    if ([bundleId isEqualToString:@"org.coolstar.SileoStore"]) sbh_repair_dpkg_state();
     if (bundleId.length) KGSBHSetCatalogVisible(0);
     if (!bundleId) return;
     extern void KGGuestUISetLaunchTarget(const char* appName, const char* containerUUID, const char* displayName);
@@ -8875,6 +8924,7 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
     CLOG("[show] scene window shown %p", w);
     sbh_load_tweaks();
     sbh_notify_springboard_class();
+    sbh_repair_dpkg_state();
     sbh_start_icon_state_monitor();
     if (g_sbh_state_ignored_ids.count) {
         sbh_hide_state_ignored_views(g_sbh_homeView);

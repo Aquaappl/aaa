@@ -48,7 +48,12 @@ The loader also:
   no-op so tweak lifecycle hooks can run without taking over the host;
 - keeps a crash marker while tweaks load and automatically disables the last
   tweak if startup dies. The **Tweak Safe Mode** row in Settings clears that
-  state; `KAGURA_TWEAKS_RESET=1` does the same from the environment.
+  state; `KAGURA_TWEAKS_RESET=1` does the same from the environment;
+- repairs a stale `dpkg/updates/NNNN` journal and half-configured package entry
+  before launching Sileo. The original status is kept as
+  `status.kagura-repair-*`, and the stale journal is moved to
+  `updates.kagura-repair`, so Sileo does not enter its blocking
+  `dpkg --configure -a` recovery path.
 
 `Rail` and `PreferenceLoader` are skipped by default: Rail dereferences
 SpringBoard-only state that the hosted process does not provide, and

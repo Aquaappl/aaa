@@ -240,7 +240,9 @@ static void KGSyncDpkgIntoSileoBundle(NSString *appPath, NSString *bindfsRoot) {
         [fm removeItemAtPath:infoDest error:nil];
         [fm copyItemAtPath:info toPath:infoDest error:nil];
     }
-    [fm createDirectoryAtPath:[appPath stringByAppendingPathComponent:@"updates"]
+    NSString *guestUpdates = [appPath stringByAppendingPathComponent:@"updates"];
+    [fm removeItemAtPath:guestUpdates error:nil];
+    [fm createDirectoryAtPath:guestUpdates
         withIntermediateDirectories:YES attributes:nil error:nil];
     // Sileo's CommandPath.dpkgDir uses <prefix>/Library/dpkg, which the bootstrap
     // exposes as a symlink to var/lib/dpkg. Keep that symlink intact: KGDpkgDatabase
