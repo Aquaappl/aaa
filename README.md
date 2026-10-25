@@ -80,7 +80,9 @@ staged preference bundles live beside it, and LiveProcess loads them from the
 guest bundle so the sandbox can `mmap` them. A rootless local APT repository is
 staged under `var/jb/var/local/kagura-repo`; refresh Sileo and install
 `com.r333d.cylinder` from there. Felicity Pro is installed under
-`var/jb/Library/Themes` for SnowBoard theme validation.
+`var/jb/Library/Themes` for SnowBoard theme validation. A draggable floating home
+button is installed over the KAGURA home and guest: one tap returns home, two
+taps open the running-app switcher, and its position is saved.
 
 ## Requirements
 
