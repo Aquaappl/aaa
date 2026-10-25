@@ -24,3 +24,7 @@ void KGInstallImageContextGuard(void) {
         rebind_symbols(&rebind, 1);
     });
 }
+
+__attribute__((constructor)) static void KGImageGuardCtor(void) {
+    KGInstallImageContextGuard();
+}

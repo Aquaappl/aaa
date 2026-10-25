@@ -47,8 +47,10 @@ static NSString *TSStagedBundlePath(NSString *bundleName);
 static void TSLoadSnowBoardSupport(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        NSString *support = [[NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"SnowBoardSupport"]
-            stringByAppendingPathComponent:@"SnowboardBase.dylib"];
+        NSString *supportDirectory = [[NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"SnowBoardSupport"] copy];
+        dlopen([[supportDirectory stringByAppendingPathComponent:@"TSImageGuard.dylib"] fileSystemRepresentation],
+               RTLD_NOW | RTLD_GLOBAL);
+        NSString *support = [supportDirectory stringByAppendingPathComponent:@"SnowboardBase.dylib"];
         void *handle = dlopen(support.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL);
         if (!handle) return;
         Class cls = NSClassFromString(@"SnowBoardLocalisation");
