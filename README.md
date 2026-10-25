@@ -52,8 +52,13 @@ The loader also:
 - repairs a stale `dpkg/updates/NNNN` journal and half-configured package entry
   before launching Sileo. The original status is kept as
   `status.kagura-repair-*`, and the stale journal is moved to
-  `updates.kagura-repair`, so Sileo does not enter its blocking
-  `dpkg --configure -a` recovery path.
+  `updates.kagura-repair`, so Sileo does not enter its blocking recovery path;
+- runs dpkg maintainer scripts through the in-process POSIX shell with the full
+  script path, makes `waitpid(-1)` honor virtual parent/child relationships, and
+  treats maintainer-script `killall` as a no-op. `dpkg --configure -a` now
+  completes and updates `status` without hanging or taking down the guest. The
+  same operation is available manually at
+  `kagura://settings/dpkg-configure`.
 
 `Rail` and `PreferenceLoader` are skipped by default: Rail dereferences
 SpringBoard-only state that the hosted process does not provide, and

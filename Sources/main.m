@@ -6290,6 +6290,29 @@ static void sbh_install_local_ipa(NSString *path) {
     });
 }
 
+static void sbh_run_dpkg_configure(void) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *outPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"kagura-dpkg-configure.out"];
+        int fd = open(outPath.fileSystemRepresentation, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+        if (fd < 0) { CLOG("[dpkg-configure] open failed errno=%d", errno); return; }
+        char *argv[] = { (char *)"/var/jb/usr/bin/dpkg", (char *)"--configure", (char *)"-a", NULL };
+        char *envp[] = {
+            (char *)"PATH=/var/jb/usr/bin:/var/jb/bin:/usr/bin:/bin",
+            (char *)"HOME=/var/jb/var/mobile",
+            (char *)"DEBIAN_FRONTEND=noninteractive",
+            NULL
+        };
+        int status = KGExecBridgeRunCaptured("/var/jb/usr/bin/dpkg", argv, envp, fd, fd);
+        close(fd);
+        NSString *text = [NSString stringWithContentsOfFile:outPath encoding:NSUTF8StringEncoding error:nil] ?: @"";
+        CLOG("[dpkg-configure] status=%d output=%s", status,
+             text.length > 2000 ? [[text substringToIndex:2000] UTF8String] : text.UTF8String);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSString *message = status == 0 ? @"dpkg --configure -a completed." : [NSString stringWithFormat:@"dpkg --configure -a exited with status %d.\n%@", status, text];
+            KGIPAAlert(@"DPKG", message);
+        });
+    });
+}
 static void sbh_reset_tweak_safety(void) {
     NSString *home = NSHomeDirectory();
     NSString *dir = [home stringByAppendingPathComponent:@"Documents/tweaks"];
@@ -6304,8 +6327,10 @@ static BOOL KGHandleIPAURL(NSURL *url) {
     NSURLComponents *components = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
     NSString *routeHost = components.host;
     NSString *routePath = components.path ?: @"";
+    CLOG("[ipa] route host=%s path=%s", routeHost.UTF8String ?: "-", routePath.UTF8String ?: "-");
     if ([routeHost isEqualToString:@"settings"] || [routePath hasPrefix:@"/settings"]) {
         NSString *action = routePath.lastPathComponent;
+        CLOG("[ipa] settings action=%s", action.UTF8String ?: "-");
         if (!action.length) action = routeHost;
         if ([action isEqualToString:@"wallpaper"]) {
             sbh_reload_wallpaper();
@@ -6313,6 +6338,11 @@ static BOOL KGHandleIPAURL(NSURL *url) {
         }
         if ([action isEqualToString:@"wallpaper-reset"]) {
             sbh_reset_wallpaper();
+            return YES;
+        }
+        if ([action isEqualToString:@"dpkg-configure"]) {
+            CLOG("[ipa] dpkg-configure route");
+            sbh_run_dpkg_configure();
             return YES;
         }
         if ([action isEqualToString:@"tweaks-reset"]) {
@@ -6551,6 +6581,7 @@ static BOOL sbh_guest_backend_is_apex(void) {
 // Keep a backup of status and discard only the stale update journal; the
 // unpacked package files remain in place.
 static void sbh_repair_dpkg_state(void) {
+    if (KGRGetenv("KAGURA_DPKG_REPAIR_SKIP")) return;
     NSString *home = NSHomeDirectory();
     NSString *dpkg = [[home stringByAppendingPathComponent:@"Documents/bindfs/var/jb/var/lib/dpkg"] copy];
     NSFileManager *fm = NSFileManager.defaultManager;

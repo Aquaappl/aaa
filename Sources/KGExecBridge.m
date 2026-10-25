@@ -137,6 +137,7 @@ typedef struct {
 
 typedef struct {
     pid_t vpid;
+    pid_t parentVpid;   // virtual parent for waitpid(-1) semantics
     pthread_t thread;
     int hasThread;      // runner thread was created (joinable at reap)
     pthread_mutex_t lock;
@@ -959,6 +960,7 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
     p->stdioFd[0] = 0; p->stdioFd[1] = 1; p->stdioFd[2] = 2;
             p->stdioFd[0] = 0; p->stdioFd[1] = 1; p->stdioFd[2] = 2;
             p->vpid = g_nextPid++;
+            { EBProc *parent = tlsProc(); p->parentVpid = parent ? parent->vpid : -1; }
             pthread_mutex_init(&p->lock, NULL);
             pthread_cond_init(&p->cond, NULL);
             pthread_mutex_init(&p->applyLock, NULL);
@@ -1016,6 +1018,23 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
             if (pid) *pid = p->vpid;
             return 0;
         }
+        // dpkg maintainer scripts are POSIX shell scripts. Running them through
+        // the upstream bash payload in-process makes bash's fork/wait bookkeeping
+        // fragile (and some scripts end with killall). Use the bridge's POSIX
+        // shell entry instead; this is the same shell used by /bin/sh and it
+        // supports the commands used by postinst/prerm scripts.
+        if (path && strstr(path, "/var/lib/dpkg/info/")) {
+            char *shArgv[32];
+            int sn = 0;
+            shArgv[sn++] = (char *)"/bin/sh";
+            // dpkg calls the maintainer script with argv[0] = "postinst" (basename),
+            // not the full path. minish treats argv[1] as the script to open.
+            shArgv[sn++] = (char *)path;
+            for (int i = 1; argv && argv[i] && sn < 31; i++) shArgv[sn++] = argv[i];
+            shArgv[sn] = NULL;
+            EBLOG(@"maintainer script %s -> /bin/sh", path);
+            return bridgeSpawn(pid, "/bin/sh", fa, attr, shArgv, envp);
+        }
         // Not converted (yet). If the caller exec'd a #!/bin/sh script (dpkg maintainer
         // scripts), rewrite to the registered interpreter and retry the lookup once.
         char *interpPath = NULL; char **interpArgv = NULL;
@@ -1049,6 +1068,7 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
     BOOL isPTYLogin = (atomic_load_explicit(&g_fakePtyMaster, memory_order_relaxed) >= 0 &&
                        [key isEqualToString:@"/var/jb/usr/bin/login"]);
     p->vpid = isPTYLogin ? getpid() : g_nextPid++;
+    { EBProc *parent = tlsProc(); p->parentVpid = parent ? parent->vpid : -1; }
     if (isPTYLogin)
         atomic_store_explicit(&g_fakePtyVirtualPid, p->vpid, memory_order_relaxed);
     pthread_mutex_init(&p->lock, NULL);
@@ -1391,6 +1411,7 @@ static pid_t finishForkChildWithoutExec(int code) {
     pthread_mutex_init(&q->applyLock, NULL);
     pthread_cond_init(&q->applyCond, NULL);
     q->vpid = g_nextPid++;
+    { EBProc *parent = tlsProc(); q->parentVpid = parent ? parent->vpid : -1; }
     q->done = 1;
     q->status = (code & 0xff) << 8;
     pthread_mutex_lock(&g_procsLock);
@@ -1942,13 +1963,19 @@ static pid_t h_waitpid(pid_t pid, int *status, int options) {
         }
     } else if (pid == -1) {
         EBProc *p = NULL;
+        // A guest calling waitpid(-1) must never select its own runner. A shell
+        // (bash in particular) forks a child and calls waitpid(-1) before the
+        // child has finished; including the caller in this scan made the shell
+        // wait for itself forever. That is what stalled dpkg's maintainer
+        // scripts at the first mkdir/chmod and made `dpkg --configure -a` hang.
+        EBProc *self = tlsProc();
         pthread_mutex_lock(&g_procsLock);
         for (NSValue *v in g_procs) {
             EBProc *q = (EBProc *)[v pointerValue];
-            if (!q->reaped) {
-                if (!p || q->done) p = q;
-                if (q->done) break;
-            }
+            if (q == self || q->reaped) continue;
+            if (self && q->parentVpid != self->vpid) continue;
+            if (!p || q->done) p = q;
+            if (q->done) break;
         }
         pthread_mutex_unlock(&g_procsLock);
         if (p) {
@@ -3607,6 +3634,15 @@ static int ebToolMain(int argc, char **argv, char **envp) {
         return 0;
     }
 
+    if (!strcmp(tool, "killall")) {
+        // Maintainer scripts commonly end with `killall -9 sharingd || true`.
+        // There is no separate sharingd in KAGURA, and falling through to the
+        // real Procursus killall can terminate the host process. Treat it as a
+        // successful no-op for guest package scripts.
+        EBLOG(@"builtin tool: killall ignored");
+        return 0;
+    }
+
     EBLOG(@"builtin tool: unsupported '%@'", @(tool));
     return 127;
 }
@@ -3616,7 +3652,7 @@ static void KGExecBridgeRegisterBuiltinTools(void) {
     const char *names[] = {
         "mkdir", "rmdir", "rm", "chmod", "chown", "chgrp", "ln", "cp", "mv",
         "touch", "install", "cat", "ls", "readlink", "true", "false", "sleep",
-        "uname", "whoami", "id", "env", NULL
+        "uname", "whoami", "id", "env", "killall", NULL
     };
     const char *dirs[] = { "/var/jb/usr/bin/", "/var/jb/bin/", "/usr/bin/", "/bin/" };
     for (int i = 0; names[i]; i++) {
