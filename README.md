@@ -33,12 +33,27 @@ The bindfs map also exposes `/Library` and `/var/mobile/Library`, so
 SnowBoard themes and Cylinder preferences resolve without editing the tweaks.
 
 SnowBoard and Cylinder load and hook the hosted SpringBoardHome classes. Tweak
-dependencies on the old rootful `CydiaSubstrate` path are rewritten to the
-embedded KGEllekit image when the tweak is prepared, and a CydiaSubstrate
-framework symlink is provided under `/var/jb`. `Rail` and `PreferenceLoader`
-are skipped by default: Rail dereferences SpringBoard-only state that the
-hosted process does not provide, and PreferenceLoader still needs a resolvable
-`libprefs`. Set `KAGURA_TWEAKS_SKIP=""` to opt back in.
+dependencies on the old rootful `CydiaSubstrate` path are rewritten to a thin
+`KGCydiaSubstrate` shim, which routes every hook through KAGURA's guarded
+`KGHook*` entry points and then KGEllekit. This keeps hook installation logged,
+guards missing classes/methods, and avoids loading a second copy of ElleKit.
+
+The loader also:
+
+- spoofs `com.apple.springboard` during tweak constructors and process-name
+  checks;
+- provides common SpringBoard classes/methods (`SBIconController`,
+  `SBIconListView`, `SBFolderView`, floating-dock and DashBoard shims);
+- replaces SpringBoard's own blocking `applicationDidFinishLaunching:` with a
+  no-op so tweak lifecycle hooks can run without taking over the host;
+- keeps a crash marker while tweaks load and automatically disables the last
+  tweak if startup dies. The **Tweak Safe Mode** row in Settings clears that
+  state; `KAGURA_TWEAKS_RESET=1` does the same from the environment.
+
+`Rail` and `PreferenceLoader` are skipped by default: Rail dereferences
+SpringBoard-only state that the hosted process does not provide, and
+PreferenceLoader still needs a resolvable `libprefs`. Set
+`KAGURA_TWEAKS_SKIP=""` to opt back in.
 
 ## Requirements
 

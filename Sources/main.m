@@ -2580,34 +2580,206 @@ static void* sbh_make_trampoline(void* target) {
     return mem;
 }
 
-__attribute__((visibility("hidden"))) void MSHookFunction(void* symbol, void* hook, void** old) {
-    CLOG("[ms] MSHookFunction(%p, %p)", symbol, hook);
+// KGEllekit is loaded after these declarations. The host wrappers stay exported so
+// tweaks resolve them first; each call is guarded/logged and forwarded to ElleKit.
+static void (*g_ek_MSHookFunction)(void*, void*, void**);
+static void (*g_ek_MSHookMessageEx)(Class, SEL, void*, void**);
+static void* (*g_ek_MSFindSymbol)(void*, const char*);
+static void* (*g_ek_MSGetImageByName)(const char*);
+static int g_tweak_hook_count = 0;
+static int g_tweak_hook_missing = 0;
+
+static void sbh_legacy_MSHookFunction(void* symbol, void* hook, void** old) {
+    CLOG("[ms] legacy MSHookFunction(%p, %p)", symbol, hook);
     if (old) *old = sbh_make_trampoline(symbol);
     sbh_jitless_hook(symbol, hook);
 }
-__attribute__((visibility("hidden"))) void MSHookMessageEx(Class klass, SEL selector, void* hook, void** old) {
-    CLOG("[ms] MSHookMessageEx(%s, %s)", klass?class_getName(klass):"?", sel_getName(selector));
+static void sbh_legacy_MSHookMessageEx(Class klass, SEL selector, void* hook, void** old) {
+    CLOG("[ms] legacy MSHookMessageEx(%s, %s)", klass?class_getName(klass):"?", sel_getName(selector));
     Method m = klass ? class_getInstanceMethod(klass, selector) : NULL;
     if (!m) m = klass ? class_getClassMethod(klass, selector) : NULL;
     if (!m) { CLOG("[ms]   method not found"); if (old) *old = NULL; return; }
     if (old) *old = (void*)method_getImplementation(m);
     method_setImplementation(m, (IMP)hook);
 }
-__attribute__((visibility("hidden"))) void* MSFindSymbol(void* image, const char* name) {
+
+__attribute__((visibility("default"))) void KGHookFunction(void* symbol, void* hook, void** old) {
+    if (!symbol || !hook) { CLOG("[hook] invalid MSHookFunction symbol=%p hook=%p", symbol, hook); if (old) *old = NULL; return; }
+    g_tweak_hook_count++;
+    if (KGRGetenv("KAGURA_HOOK_LOG")) CLOG("[hook] F %p -> %p", symbol, hook);
+    if (g_ek_MSHookFunction) {
+        @try { g_ek_MSHookFunction(symbol, hook, old); return; }
+        @catch (NSException *e) { CLOG("[hook] MSHookFunction exception: %s", e.reason.UTF8String); }
+    }
+    sbh_legacy_MSHookFunction(symbol, hook, old);
+}
+
+__attribute__((visibility("default"))) void KGHookMessageEx(Class klass, SEL selector, void* hook, void** old) {
+    if (!klass || !selector || !hook) {
+        CLOG("[hook] invalid MSHookMessageEx class=%p sel=%s hook=%p", klass, selector ? sel_getName(selector) : "?", hook);
+        if (old) *old = NULL;
+        return;
+    }
+    Method method = class_getInstanceMethod(klass, selector);
+    if (!method) method = class_getClassMethod(klass, selector);
+    if (!method) {
+        g_tweak_hook_missing++;
+        CLOG("[hook] MISSING %s %s", class_getName(klass), sel_getName(selector));
+        if (old) *old = NULL;
+        return;
+    }
+    g_tweak_hook_count++;
+    if (KGRGetenv("KAGURA_HOOK_LOG")) CLOG("[hook] M %s %s", class_getName(klass), sel_getName(selector));
+    if (g_ek_MSHookMessageEx) {
+        @try { g_ek_MSHookMessageEx(klass, selector, hook, old); return; }
+        @catch (NSException *e) { CLOG("[hook] MSHookMessageEx exception: %s", e.reason.UTF8String); }
+    }
+    sbh_legacy_MSHookMessageEx(klass, selector, hook, old);
+}
+
+__attribute__((visibility("default"))) void* KGHookFindSymbol(void* image, const char* name) {
+    if (!name) return NULL;
+    if (g_ek_MSFindSymbol) {
+        @try { return g_ek_MSFindSymbol(image, name); }
+        @catch (NSException *e) { CLOG("[hook] MSFindSymbol exception: %s", e.reason.UTF8String); }
+    }
     void* h = image ? (void*)image : RTLD_DEFAULT;
     void* p = dlsym(h, name);
-    CLOG("[ms] MSFindSymbol(%s) -> %p", name, p);
+    CLOG("[ms] legacy MSFindSymbol(%s) -> %p", name, p);
     return p;
 }
-__attribute__((visibility("hidden"))) void* MSGetImageByName(const char* path) { return dlopen(path, RTLD_NOW); }
+__attribute__((visibility("default"))) void* KGHookGetImageByName(const char* path) {
+    if (!path) return NULL;
+    if (g_ek_MSGetImageByName) {
+        @try { return g_ek_MSGetImageByName(path); }
+        @catch (NSException *e) { CLOG("[hook] MSGetImageByName exception: %s", e.reason.UTF8String); }
+    }
+    return dlopen(path, RTLD_NOW);
+}
+
+
+// Public Substrate entry points. The CydiaSubstrate shim in Fonts/ calls the KGHook*
+// variants so every tweak hook is visible to the guard/logger regardless of how the
+// tweak linked substrate.
+__attribute__((visibility("default"))) void MSHookFunction(void* symbol, void* hook, void** old) {
+    KGHookFunction(symbol, hook, old);
+}
+__attribute__((visibility("default"))) void MSHookMessageEx(Class klass, SEL selector, void* hook, void** old) {
+    KGHookMessageEx(klass, selector, hook, old);
+}
+__attribute__((visibility("default"))) void* MSFindSymbol(void* image, const char* name) {
+    return KGHookFindSymbol(image, name);
+}
+__attribute__((visibility("default"))) void* MSGetImageByName(const char* path) {
+    return KGHookGetImageByName(path);
+}
+
 
 // ---- KGEllekit + SpringBoard compatibility ------------------------------------------------
+typedef struct { unsigned short columns; unsigned short rows; } KGGridSize;
 static id g_sbh_icon_manager;
 static id g_sbh_rfc;
 static id g_sbh_model;
 static BOOL sbh_editing_now(void);
 static int g_tweaks_loaded = 0;
+static BOOL g_tweak_bundle_spoof = NO;
+static BOOL g_springboard_notified = NO;
+static NSBundle *g_main_bundle = nil;
+static NSString *(*g_orig_bundleIdentifier)(id, SEL) = NULL;
+
+static Class sbh_compat_class(const char *name, Class superclass) {
+    Class cls = NSClassFromString([NSString stringWithUTF8String:name]);
+    if (cls) return cls;
+    cls = objc_allocateClassPair(superclass ?: NSObject.class, name, 0);
+    if (cls) { objc_registerClassPair(cls); CLOG("[compat] created class %s", name); }
+    return cls;
+}
+static void sbh_add_instance_method(Class cls, SEL sel, id block, const char *types) {
+    if (cls && sel && block && !class_getInstanceMethod(cls, sel))
+        class_addMethod(cls, sel, imp_implementationWithBlock(block), types);
+}
+static void sbh_add_class_method(Class cls, SEL sel, id block, const char *types) {
+    if (cls && sel && block && !class_getClassMethod(cls, sel))
+        class_addMethod(object_getClass(cls), sel, imp_implementationWithBlock(block), types);
+}
+static NSString *sbh_bundleIdentifier(id self, SEL _cmd) {
+    if (g_tweak_bundle_spoof && self == g_main_bundle) return @"com.apple.springboard";
+    return g_orig_bundleIdentifier ? g_orig_bundleIdentifier(self, _cmd) : nil;
+}
+static void sbh_install_bundle_identity_spoof(void) {
+    if (g_orig_bundleIdentifier) return;
+    g_main_bundle = [NSBundle mainBundle];
+    Method method = class_getInstanceMethod(NSBundle.class, sel_registerName("bundleIdentifier"));
+    if (method) {
+        g_orig_bundleIdentifier = (NSString *(*)(id, SEL))method_getImplementation(method);
+        method_setImplementation(method, (IMP)sbh_bundleIdentifier);
+        CLOG("[compat] tweak bundle identity spoof installed");
+    }
+}
+static void sbh_notify_springboard_class(void) {
+    if (g_springboard_notified) return;
+    g_springboard_notified = YES;
+    Class cls = NSClassFromString(@"SpringBoard");
+    if (!cls) { CLOG("[compat] SpringBoard class absent"); return; }
+    id target = nil;
+    CLOG("[compat] SpringBoard class=%s super=%s", class_getName(cls), class_getName(class_getSuperclass(cls)));
+    target = class_createInstance(cls, 0);
+    CLOG("[compat] SpringBoard instance=%p class=%s responds=%d", target,
+         target ? class_getName([target class]) : "-",
+         target ? (int)[target respondsToSelector:sel_registerName("applicationDidFinishLaunching:")] : 0);
+    if (!target) {
+        target = [UIApplication sharedApplication];
+        CLOG("[compat] SpringBoard shared=%p class=%s responds=%d", target,
+             target ? class_getName([target class]) : "-",
+             target ? (int)[target respondsToSelector:sel_registerName("applicationDidFinishLaunching:")] : 0);
+    }
+    SEL sel = sel_registerName("applicationDidFinishLaunching:");
+    if (target && [target respondsToSelector:sel]) {
+        @try {
+            ((void(*)(id,SEL,id))objc_msgSend)(target, sel, [UIApplication sharedApplication]);
+            CLOG("[compat] SpringBoard lifecycle delivered to %s", class_getName([target class]));
+        } @catch (NSException *e) { CLOG("[compat] SpringBoard lifecycle exception: %s", e.reason.UTF8String); }
+    } else {
+        IMP imp = class_getMethodImplementation(cls, sel);
+        if (imp) {
+            @try {
+                ((void(*)(id,SEL,id))imp)([UIApplication sharedApplication], sel, [UIApplication sharedApplication]);
+                CLOG("[compat] SpringBoard lifecycle invoked directly (%s)", class_getName(cls));
+            } @catch (NSException *e) { CLOG("[compat] SpringBoard direct lifecycle exception: %s", e.reason.UTF8String); }
+        }
+    }
+}
+static void *sbh_dlopen_tweak(const char *path) {
+    BOOL oldSpoof = g_tweak_bundle_spoof;
+    NSString *oldName = NSProcessInfo.processInfo.processName;
+    g_tweak_bundle_spoof = YES;
+    @try { [NSProcessInfo.processInfo setProcessName:@"SpringBoard"]; } @catch (NSException *e) {}
+    void *handle = dlopen(path, RTLD_NOW | RTLD_GLOBAL);
+    @try { [NSProcessInfo.processInfo setProcessName:oldName]; } @catch (NSException *e) {}
+    g_tweak_bundle_spoof = oldSpoof;
+    return handle;
+}
+static void sbh_clear_tweak_pending(void) {
+    const char *home = getenv("HOME");
+    if (!home) return;
+    NSString *path = [[NSString stringWithUTF8String:home]
+        stringByAppendingPathComponent:@"Documents/tweaks/.kagura_pending"];
+    [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+}
 static void sbh_install_springboard_compat(void) {
+    sbh_install_bundle_identity_spoof();
+    // KAGURA is not SpringBoard's UIApplication, so the real SpringBoard
+    // applicationDidFinishLaunching: cannot run here (it starts system services
+    // and blocks). Replace only its original implementation with a no-op before
+    // tweaks hook it; their %orig then returns and their post-launch code runs.
+    Class springBoardClass = NSClassFromString(@"SpringBoard");
+    if (springBoardClass) {
+        Method launchMethod = class_getInstanceMethod(springBoardClass, sel_registerName("applicationDidFinishLaunching:"));
+        if (launchMethod) {
+            method_setImplementation(launchMethod, imp_implementationWithBlock(^(id self, id application) {}));
+            CLOG("[compat] neutralized SpringBoard applicationDidFinishLaunching:");
+        }
+    }
     Class controller = NSClassFromString(@"SBIconController");
     BOOL created = NO;
     if (!controller) {
@@ -2675,6 +2847,98 @@ static void sbh_install_springboard_compat(void) {
         SEL sel = sel_registerName(folderSelectors[i]);
         CLOG("[compat] SBFolderView %s=%d", folderSelectors[i], class_getInstanceMethod(folderView, sel) != NULL);
     }
+
+    // ---- common SpringBoard class/method shims -------------------------------------------
+    // Empty shims keep a hook installation from turning into an invalid nil-class hook.
+    // Methods that the host actually routes through get real forwarding implementations.
+    Class folderBackground = sbh_compat_class("SBFolderIconBackgroundView", UIView.class);
+    sbh_add_instance_method(folderBackground, sel_registerName("wallpaperRelativeBounds"),
+        ^CGRect(id self) { return ((UIView *)self).bounds; },
+        "{CGRect={CGPoint=dd}{CGSize=dd}}@:");
+    Class pagedScroll = sbh_compat_class("SBPagedScrollView", UIScrollView.class);
+    sbh_add_instance_method(pagedScroll, sel_registerName("currentPageIndex"), ^unsigned long long(id self) { return 0; }, "Q@:");
+    sbh_add_instance_method(pagedScroll, sel_registerName("pageRelativeScrollOffset"), ^double(id self) { return 0; }, "d@:");
+    sbh_add_instance_method(pagedScroll, sel_registerName("_updateCurrentPageForScrollOffset"), ^(id self) {}, "v@:");
+    Class uiController = sbh_compat_class("SBUIController", NSObject.class);
+    sbh_add_class_method(uiController, sel_registerName("sharedInstance"), ^id(id self) {
+        static id shared = nil;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{ shared = [uiController new]; });
+        return shared;
+    }, "@@:");
+    sbh_add_instance_method(uiController, sel_registerName("finishLaunching"), ^(id self) {}, "v@:");
+    Class dbBase = sbh_compat_class("SBDashBoardViewControllerBase", UIViewController.class);
+    Class dbPresentation = sbh_compat_class("SBDashBoardPresentationViewController", dbBase);
+    Class dbPage = sbh_compat_class("SBDashBoardPageViewController", dbPresentation);
+    Class dbToday = sbh_compat_class("SBDashBoardTodayPageViewController", dbPage);
+    Class hsToday = sbh_compat_class("SBHomeScreenTodayViewController", UIViewController.class);
+    sbh_add_instance_method(dbToday, sel_registerName("viewDidLoad"), ^(id self) {
+        struct objc_super sup = { self, class_getSuperclass(object_getClass(self)) };
+        ((void(*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, sel_registerName("viewDidLoad"));
+    }, "v@:");
+    sbh_add_instance_method(hsToday, sel_registerName("viewDidLoad"), ^(id self) {
+        struct objc_super sup = { self, class_getSuperclass(object_getClass(self)) };
+        ((void(*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, sel_registerName("viewDidLoad"));
+    }, "v@:");
+    Class teachable = sbh_compat_class("SBDashBoardTeachableMomentsContainerView", UIView.class);
+    sbh_add_instance_method(teachable, sel_registerName("_layoutControlCenterGrabber"), ^(id self) {}, "v@:");
+    sbh_add_instance_method(teachable, sel_registerName("_layoutControlCenterGlyph"), ^(id self) {}, "v@:");
+    sbh_add_instance_method(teachable, sel_registerName("_layoutCallToActionLabel"), ^(id self) {}, "v@:");
+    Class quickActions = sbh_compat_class("SBDashBoardQuickActionsButton", UIButton.class);
+    sbh_add_instance_method(quickActions, sel_registerName("layoutSubviews"), ^(id self) {
+        struct objc_super sup = { self, class_getSuperclass(object_getClass(self)) };
+        ((void(*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, sel_registerName("layoutSubviews"));
+    }, "v@:");
+    sbh_compat_class("SBFolderIconView", NSClassFromString(@"SBIconView") ?: UIView.class);
+    Class rootList = sbh_compat_class("SBRootIconListView", NSClassFromString(@"SBIconListView") ?: UIView.class);
+    sbh_add_instance_method(rootList, sel_registerName("didMoveToWindow"), ^(id self) {
+        struct objc_super sup = { self, class_getSuperclass(object_getClass(self)) };
+        ((void(*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, sel_registerName("didMoveToWindow"));
+    }, "v@:");
+    sbh_add_instance_method(rootList, sel_registerName("addSubview:"), ^(id self, UIView *view) {
+        struct objc_super sup = { self, class_getSuperclass(object_getClass(self)) };
+        ((void(*)(struct objc_super *, SEL, UIView *))objc_msgSendSuper)(&sup, sel_registerName("addSubview:"), view);
+    }, "v@:@");
+    sbh_add_instance_method(rootList, sel_registerName("gridSize"), ^KGGridSize(id self) { return (KGGridSize){0, 0}; }, "{KGGridSize=SS}@:");
+    Class dockModel = sbh_compat_class("SBDockIconListModel", NSClassFromString(@"SBIconListModel") ?: NSObject.class);
+    sbh_add_instance_method(dockModel, sel_registerName("gridSize"), ^KGGridSize(id self) { return (KGGridSize){4, 1}; }, "{KGGridSize=SS}@:");
+    sbh_add_instance_method(dockModel, sel_registerName("setGridSize:"), ^(id self, KGGridSize grid) {}, "v@:{KGGridSize=SS}");
+    sbh_add_instance_method(dockModel, sel_registerName("changeGridSize:options:"), ^(id self, KGGridSize grid, NSUInteger options) {}, "v@:{KGGridSize=SS}Q");
+    Class dbPageControl = sbh_compat_class("SBDashBoardPageControl", UIPageControl.class);
+    sbh_add_instance_method(dbPageControl, sel_registerName("initWithFrame:"), ^id(id self, CGRect frame) {
+        struct objc_super sup = { self, class_getSuperclass(object_getClass(self)) };
+        return ((id(*)(struct objc_super *, SEL, CGRect))objc_msgSendSuper)(&sup, sel_registerName("initWithFrame:"), frame);
+    }, "@@:{CGRect={CGPoint=dd}{CGSize=dd}}");
+
+    if (listView) {
+        sbh_add_instance_method(listView, sel_registerName("showIconImagesFromColumn:toColumn:totalColumns:visibleIconsJitter:"),
+            ^(id self, int from, int to, int total, BOOL jitter) {}, "v@:iiiB");
+    }
+    if (folderView) {
+        sbh_add_instance_method(folderView, sel_registerName("updateVisibleColumnRangeWithTotalLists:columnsPerList:iconVisibilityHandling:"),
+            ^(id self, unsigned long long lists, unsigned long long columns, long long handling) {}, "v@:QQq");
+    }
+    Class rootFolder = NSClassFromString(@"SBRootFolderView");
+    sbh_add_instance_method(rootFolder, sel_registerName("_trailingCustomPageCount"), ^NSUInteger(id self) { return 0; }, "Q@:");
+    Class wake = NSClassFromString(@"SBScreenWakeAnimationController");
+    sbh_add_instance_method(wake, sel_registerName("backlightFadeDuration"), ^double(id self) { return 0.35; }, "d@:");
+    if (controller) {
+        sbh_add_instance_method(controller, sel_registerName("iconAllowsBadging:"), ^BOOL(id self, id icon) { return YES; }, "B@:@");
+        sbh_add_instance_method(controller, sel_registerName("setIsEditing:"), ^(id self, BOOL editing) {
+            @try {
+                if (g_sbh_icon_manager && [g_sbh_icon_manager respondsToSelector:sel_registerName("setEditing:")])
+                    ((void(*)(id,SEL,BOOL))objc_msgSend)(g_sbh_icon_manager, sel_registerName("setEditing:"), editing);
+            } @catch (NSException *e) {}
+        }, "v@:B");
+        sbh_add_instance_method(controller, sel_registerName("isAppLibraryAllowed"), ^BOOL(id self) { return YES; }, "B@:");
+        sbh_add_instance_method(controller, sel_registerName("maxIconCountForDock"), ^NSUInteger(id self) { return 4; }, "Q@:");
+    }
+    Class flyIn = NSClassFromString(@"SBCoverSheetIconFlyInAnimator");
+    sbh_add_instance_method(flyIn, sel_registerName("_labelAlphaForFraction:"), ^double(id self, double fraction) { return 1.0; }, "d@:d");
+    Class pageControl = NSClassFromString(@"SBIconListPageControl");
+    sbh_add_instance_method(pageControl, sel_registerName("_indicatorViewEnabled:index:"), ^id(id self, BOOL enabled, long long index) { return nil; }, "@@:Bq");
+    sbh_add_instance_method(pageControl, sel_registerName("_transitionIndicator:toEnabled:index:"), ^(id self, id indicator, BOOL enabled, long long index) {}, "v@:@Bq");
+    CLOG("[compat] SpringBoard shims installed");
 }
 
 static BOOL sbh_sign_tweak_if_possible(const char *path) {
@@ -2693,6 +2957,8 @@ static void sbh_install_substrate_compat(void) {
         stringByAppendingPathComponent:@"Documents/bindfs/var/jb/Library/Frameworks/CydiaSubstrate.framework"];
     NSString *substrate = [frameworkDir stringByAppendingPathComponent:@"CydiaSubstrate"];
     NSString *ellekit = [[NSBundle mainBundle] pathForResource:@"KGEllekit" ofType:@"dylib" inDirectory:@"Fonts"];
+    NSString *shim = [[NSBundle mainBundle] pathForResource:@"KGCydiaSubstrate" ofType:@"dylib" inDirectory:@"Fonts"];
+    NSString *bridgeTarget = shim.length ? shim : ellekit;
     NSError *error = nil;
     if (ellekit.length) {
         [fm createDirectoryAtPath:frameworkDir withIntermediateDirectories:YES attributes:nil error:&error];
@@ -2700,11 +2966,11 @@ static void sbh_install_substrate_compat(void) {
         // classes and crashes. A symlink makes dyld reuse the already-loaded image.
         char target[PATH_MAX] = {0};
         ssize_t targetLen = readlink(substrate.fileSystemRepresentation, target, sizeof(target) - 1);
-        BOOL pointsToEllekit = (targetLen > 0 && strcmp(target, ellekit.fileSystemRepresentation) == 0);
-        if (!pointsToEllekit) {
+        BOOL pointsToBridge = (targetLen > 0 && strcmp(target, bridgeTarget.fileSystemRepresentation) == 0);
+        if (!pointsToBridge) {
             [fm removeItemAtPath:substrate error:nil];
-            if (symlink(ellekit.fileSystemRepresentation, substrate.fileSystemRepresentation) == 0) {
-                CLOG("[compat] linked CydiaSubstrate bridge %s -> %s", substrate.UTF8String, ellekit.UTF8String);
+            if (symlink(bridgeTarget.fileSystemRepresentation, substrate.fileSystemRepresentation) == 0) {
+                CLOG("[compat] linked CydiaSubstrate bridge %s -> %s", substrate.UTF8String, bridgeTarget.UTF8String);
             } else {
                 CLOG("[compat] substrate bridge symlink failed: %s", strerror(errno));
             }
@@ -2732,7 +2998,10 @@ static void sbh_install_substrate_compat(void) {
         if (ellekit.length) {
             NSString *bridge = [directory stringByAppendingPathComponent:@".KGEllekit"];
             [fm removeItemAtPath:bridge error:nil];
-            symlink(ellekit.fileSystemRepresentation, bridge.fileSystemRepresentation);
+            symlink(bridgeTarget.fileSystemRepresentation, bridge.fileSystemRepresentation);
+            NSString *substrateBridge = [directory stringByAppendingPathComponent:@".KGCydiaSubstrate"];
+            [fm removeItemAtPath:substrateBridge error:nil];
+            symlink(bridgeTarget.fileSystemRepresentation, substrateBridge.fileSystemRepresentation);
         }
         NSString *libprefsLink = [directory stringByAppendingPathComponent:@"libprefs"];
         if ([fm fileExistsAtPath:libprefsLink]) [fm removeItemAtPath:libprefsLink error:nil];
@@ -2756,7 +3025,11 @@ static void sbh_load_kgellekit(void) {
     void *handle = dlopen(path.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL);
     CLOG("[ellekit] dlopen %s => %p %s", path.UTF8String, handle, handle ? "" : dlerror());
     if (handle) {
-        CLOG("[ellekit] MSHookFunction=%p MSHookMessageEx=%p", dlsym(handle, "MSHookFunction"), dlsym(handle, "MSHookMessageEx"));
+        g_ek_MSHookFunction = dlsym(handle, "MSHookFunction");
+        g_ek_MSHookMessageEx = dlsym(handle, "MSHookMessageEx");
+        g_ek_MSFindSymbol = dlsym(handle, "MSFindSymbol");
+        g_ek_MSGetImageByName = dlsym(handle, "MSGetImageByName");
+        CLOG("[ellekit] MSHookFunction=%p MSHookMessageEx=%p", g_ek_MSHookFunction, g_ek_MSHookMessageEx);
         Class marker = objc_allocateClassPair(NSObject.class, "KGEllekitLoaded", 0);
         if (marker) objc_registerClassPair(marker);
     }
@@ -2785,6 +3058,30 @@ static int sbh_load_tweaks(void) {
     snprintf(dirs[7], sizeof(dirs[7]), "%s/Documents/bindfs/var/jb/Library/PreferenceBundles", home);
     int n = 0;
     NSMutableSet *loadedNames = [NSMutableSet set];
+    // Crash-safe tweak loading: a marker is written before each dylib's constructors run.
+    // If the process dies, the next launch disables that tweak instead of looping forever.
+    NSString *tweakStateDir = [NSString stringWithUTF8String:home];
+    tweakStateDir = [tweakStateDir stringByAppendingPathComponent:@"Documents/tweaks"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:tweakStateDir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *disabledPath = [tweakStateDir stringByAppendingPathComponent:@".kagura_disabled"];
+    NSString *pendingPath = [tweakStateDir stringByAppendingPathComponent:@".kagura_pending"];
+    NSMutableSet *disabledTweaks = [NSMutableSet set];
+    if (KGRGetenv("KAGURA_TWEAKS_RESET")) {
+        [[NSFileManager defaultManager] removeItemAtPath:disabledPath error:nil];
+        [[NSFileManager defaultManager] removeItemAtPath:pendingPath error:nil];
+    }
+    NSString *disabledText = [NSString stringWithContentsOfFile:disabledPath encoding:NSUTF8StringEncoding error:nil];
+    for (NSString *line in [disabledText componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
+        if (line.length) [disabledTweaks addObject:line];
+    }
+    NSString *pending = [NSString stringWithContentsOfFile:pendingPath encoding:NSUTF8StringEncoding error:nil];
+    pending = [pending stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (pending.length) {
+        [disabledTweaks addObject:pending];
+        [[disabledTweaks.allObjects componentsJoinedByString:@"\n"] writeToFile:disabledPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        [[NSFileManager defaultManager] removeItemAtPath:pendingPath error:nil];
+        CLOG("[tw] crash recovery: disabled %s", pending.UTF8String);
+    }
     const char *onlyTweaks = KGRGetenv("KAGURA_TWEAKS_ONLY");
     // Rail's hooks dereference SpringBoard-only state in the hosted process; loading it
     // takes KAGURA down. PreferenceLoader cannot resolve its libprefs dependency yet.
@@ -2810,10 +3107,10 @@ static int sbh_load_tweaks(void) {
             const char* nm = be->d_name; size_t L = strlen(nm);
             if (L < 7 || strcmp(nm + L - 6, ".dylib")) continue;
             char full[1200]; snprintf(full, sizeof(full), "%s/%s", cand, nm);
-            void* h = dlopen(full, RTLD_NOW|RTLD_GLOBAL);
+            void* h = sbh_dlopen_tweak(full);
             if (!h && sbh_sign_tweak_if_possible(full)) {
                 CLOG("[tw] re-signed bundle tweak %s", nm);
-                h = dlopen(full, RTLD_NOW|RTLD_GLOBAL);
+                h = sbh_dlopen_tweak(full);
             }
             CLOG("[tw] dlopen(bundle) %s => %p %s", nm, h, h ? "" : dlerror());
             if (h) n++;
@@ -2837,21 +3134,24 @@ static int sbh_load_tweaks(void) {
             NSString *tweakBase = [@(nm) stringByDeletingPathExtension];
             if (onlyNames && ![onlyNames containsObject:tweakBase]) continue;
             if (skipNames && [skipNames containsObject:tweakBase]) continue;
+            if ([disabledTweaks containsObject:tweakBase]) { CLOG("[tw] skip disabled %s", nm); continue; }
             NSString *loadedName = @(nm);
             if ([loadedNames containsObject:loadedName]) continue;
             [loadedNames addObject:loadedName];
             char full[1024]; snprintf(full, sizeof(full), "%s/%s", dirs[i], nm);
-            void* h = dlopen(full, RTLD_NOW|RTLD_GLOBAL);
+            [tweakBase writeToFile:pendingPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            void* h = sbh_dlopen_tweak(full);
             if (!h && sbh_sign_tweak_if_possible(full)) {
                 CLOG("[tw] re-signed tweak %s", nm);
-                h = dlopen(full, RTLD_NOW|RTLD_GLOBAL);
+                h = sbh_dlopen_tweak(full);
             }
+            if (!h) [[NSFileManager defaultManager] removeItemAtPath:pendingPath error:nil];
             CLOG("[tw] dlopen %s => %p %s", nm, h, h ? "" : dlerror());
             if (h) n++;
         }
         closedir(d);
     }
-    CLOG("[tw] loaded %d tweak(s)", n);
+    CLOG("[tw] loaded %d tweak(s), hooks=%d missing=%d", n, g_tweak_hook_count, g_tweak_hook_missing);
     return n;
 }
 
@@ -5976,6 +6276,14 @@ static void sbh_install_local_ipa(NSString *path) {
     });
 }
 
+static void sbh_reset_tweak_safety(void) {
+    NSString *home = NSHomeDirectory();
+    NSString *dir = [home stringByAppendingPathComponent:@"Documents/tweaks"];
+    [[NSFileManager defaultManager] removeItemAtPath:[dir stringByAppendingPathComponent:@".kagura_disabled"] error:nil];
+    [[NSFileManager defaultManager] removeItemAtPath:[dir stringByAppendingPathComponent:@".kagura_pending"] error:nil];
+    CLOG("[tw] safety state reset");
+    KGIPAAlert(@"Tweak Safe Mode", @"Disabled tweaks were re-enabled. Respring to load them.");
+}
 static BOOL KGHandleIPAURL(NSURL *url) {
     CLOG("[ipa] URL %s", url.absoluteString.UTF8String ?: "-");
     if (![url.scheme.lowercaseString isEqual:@"kagura"]) return NO;
@@ -5991,6 +6299,10 @@ static BOOL KGHandleIPAURL(NSURL *url) {
         }
         if ([action isEqualToString:@"wallpaper-reset"]) {
             sbh_reset_wallpaper();
+            return YES;
+        }
+        if ([action isEqualToString:@"tweaks-reset"]) {
+            sbh_reset_tweak_safety();
             return YES;
         }
         if ([action isEqualToString:@"respring"]) {
@@ -8548,6 +8860,7 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
     [w makeKeyAndVisible];
     CLOG("[show] scene window shown %p", w);
     sbh_load_tweaks();
+    sbh_notify_springboard_class();
     sbh_start_icon_state_monitor();
     if (g_sbh_state_ignored_ids.count) {
         sbh_hide_state_ignored_views(g_sbh_homeView);
@@ -8578,6 +8891,9 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
         extern void KGGuestUIInstallHomeBar(UIWindowScene* scene);
         @try { KGGuestUIInstallHomeBar((UIWindowScene*)scene); CLOG("[show] home bar installed"); }
         @catch (NSException* e) { CLOG("[show] home bar failed: %s", e.reason.UTF8String); }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            sbh_clear_tweak_pending();
+        });
         // App Library is the native trailing page; no bottom shortcut buttons.
         if (KGRGetenv("KAGURA_SWITCHER_TEST")) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{

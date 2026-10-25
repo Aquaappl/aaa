@@ -370,7 +370,7 @@ static BOOL IPASignWithDevelopmentIdentity(NSString *directory, NSError **error)
                 size_t available = command->cmdsize - dylib->dylib.name.offset;
                 const char *replacement = NULL;
                 if (strstr(oldPath, "CydiaSubstrate.framework/CydiaSubstrate") || strstr(oldPath, "libsubstrate.dylib"))
-                    replacement = "@loader_path/.KGEllekit";
+                    replacement = "@loader_path/.KGCydiaSubstrate";
                 else if (strstr(oldPath, "libprefs.dylib"))
                     replacement = "@loader_path/libprefs";
                 if (replacement && strlen(replacement) + 1 <= available) {

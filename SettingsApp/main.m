@@ -488,14 +488,14 @@ static NSArray<NSDictionary *> *KGScanApplications(NSDictionary *config) {
 }
 - (NSArray<NSArray<NSString *> *> *)featureTitles {
     return @[
-        @[@"Preference Loader", @"Wallpaper", @"App List", @"Install IPA", @"Data Transfer", @"Bootloader Mode", @"Respring"],
+        @[@"Preference Loader", @"Wallpaper", @"App List", @"Install IPA", @"Data Transfer", @"Bootloader Mode", @"Respring", @"Tweak Safe Mode"],
         @[@"Firmware", @"Signing identity", @"IPA installation", @"SSH"],
         @[@"Settings version", @"Host version", @"Device", @"iOS"],
     ];
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 5; }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return section == 0 ? 2 : section == 1 ? 7 : section == 2 ? 4 : section == 3 ? 4 : 1;
+    return section == 0 ? 2 : section == 1 ? 8 : section == 2 ? 4 : section == 3 ? 4 : 1;
 }
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     return @[@"Appearance", @"KAGURA", @"Environment", @"About", @"Scope"][section];
@@ -546,9 +546,9 @@ static NSArray<NSDictionary *> *KGScanApplications(NSDictionary *config) {
         NSArray *details = @[@"Browse tweak preference bundles and plists", @"Change the KAGURA home wallpaper",
                              @"Show installed guest applications", @"Sign and install a local IPA",
                              @"Export or import KAGURA data", @"Open the KAGURA bootloader menu",
-                             @"Reload the in-app SpringBoard home"];
+                             @"Reload the in-app SpringBoard home", @"Re-enable tweaks disabled after a crash"];
         NSArray *icons = @[@"slider.horizontal.3", @"photo", @"square.grid.2x2", @"square.and.arrow.down",
-                           @"arrow.up.arrow.down", @"power", @"arrow.clockwise"];
+                           @"arrow.up.arrow.down", @"power", @"arrow.clockwise", @"checkmark.shield"];
         cell.textLabel.text = titles[row];
         cell.detailTextLabel.text = details[row];
         cell.imageView.image = [UIImage systemImageNamed:icons[row]];
@@ -610,11 +610,20 @@ static NSArray<NSDictionary *> *KGScanApplications(NSDictionary *config) {
             [self.navigationController pushViewController:transfer animated:![self reduceMotion]];
         } else if (indexPath.row == 5) {
             [self openHostCommand:@"bootloader"];
-        } else {
+        } else if (indexPath.row == 6) {
             UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Respring" message:@"Reload the in-app SpringBoard home? This does not reboot iOS." preferredStyle:UIAlertControllerStyleAlert];
             [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
             [alert addAction:[UIAlertAction actionWithTitle:@"Reload" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
                 [self openHostCommand:@"respring"];
+            }]];
+            [self presentViewController:alert animated:![self reduceMotion] completion:nil];
+        } else {
+            UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Tweak Safe Mode"
+                message:@"Re-enable tweaks that KAGURA disabled after a startup crash. Respring after resetting."
+                preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+            [alert addAction:[UIAlertAction actionWithTitle:@"Reset" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+                [self openHostCommand:@"tweaks-reset"];
             }]];
             [self presentViewController:alert animated:![self reduceMotion] completion:nil];
         }
