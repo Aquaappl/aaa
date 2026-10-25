@@ -344,6 +344,12 @@ extern void dump_threads_pc(void);
     if (home) userInfo[@"lcHomePath"] = home;
     if (home) userInfo[@"bindfsRoot"] = [home stringByAppendingPathComponent:@"Documents/bindfs"];
     userInfo[@"noExecBridge"] = @(KGRGetenv("KAGURA_APEX_NO_EXEC") != NULL);
+    NSMutableDictionary *guestEnvironment = [NSMutableDictionary dictionary];
+    for (NSString *key in @[@"TS_AUTO_SNOWBOARD", @"TS_AUTO_THEME"]) {
+        const char *value = KGRGetenv(key.UTF8String);
+        if (value && value[0]) guestEnvironment[key] = @(value);
+    }
+    if (guestEnvironment.count) userInfo[@"environment"] = guestEnvironment;
     userInfo[@"execProbe"] = @(KGRGetenv("KAGURA_APEX_EXEC_PROBE") != NULL);
     // Explicit opt-in integration test. Only forward this named input, never the
     // host environment wholesale (the extension has its own sandbox and HOME).
@@ -379,6 +385,9 @@ extern void dump_threads_pc(void);
         }
         settings[@"ipa"] = @"Available from KAGURA host";
         settings[@"ssh"] = [NSUserDefaults.standardUserDefaults boolForKey:@"KAGURA_SSH_ENABLED"] ? @"Enabled" : @"Disabled";
+        settings[@"autoPrefs"] = @(KGRGetenv("KAGURA_SETTINGS_AUTO_PREFS") != NULL);
+        settings[@"autoSnowboard"] = @(KGRGetenv("KAGURA_SETTINGS_AUTO_SNOWBOARD") != NULL);
+        settings[@"autoTheme"] = @(KGRGetenv("KAGURA_SETTINGS_AUTO_THEME") != NULL);
         userInfo[@"settingsConfig"] = settings;
     }
     userInfo[@"bookmarks"] = bookmarks ?: @[];

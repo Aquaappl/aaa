@@ -1,0 +1,14 @@
+Package: com.r333d.cylinder
+Name: Cylinder
+Version: 1.0.0-kagura1
+Architecture: iphoneos-arm64
+Section: Tweaks
+Priority: optional
+Maintainer: KAGURA
+Author: Reed Weichler
+Description: Make your icons dance. Repackaged rootless with unsupported dependency checks removed.
+Depends: firmware (>= 11.0)
+Filename: ./debs/com.r333d.cylinder_1.0.0-kagura1_iphoneos-arm64.deb
+Size: 155692
+SHA256: 6ffe0124ad660394d39515d7b7b79f691fdf116541051b4270336700d302ad7d
+

@@ -59,6 +59,15 @@ targets:
       - path: Resources/SileoPayload
         type: folder
         buildPhase: resources
+      - path: Resources/TweakSettingsPayload
+        type: folder
+        buildPhase: resources
+      - path: Resources/TweakSettingsGuestPayload
+        type: folder
+        buildPhase: resources
+      - path: Resources/KaguraRepo
+        type: folder
+        buildPhase: resources
     dependencies:
       - target: LiveProcess
         embed: true
@@ -135,6 +144,9 @@ targets:
     deploymentTarget: "17.0"
     sources:
       - path: SettingsApp/main.m
+      - path: SettingsApp/KGSettingsStyle.m
+      - path: SettingsApp/KGImageGuard.m
+      - path: Sources/fishhook.c
       - path: SettingsApp/AppIcon60x60@2x.png
         buildPhase: resources
       - path: SettingsApp/AppIcon60x60@3x.png

@@ -338,6 +338,8 @@ void KGGuestUIInstallHomeBar(UIWindowScene *scene) {
     KGInstallGuestSignalObserver();
     if (scene) g_hostScene = scene;
     KGInstallOverlay(scene);
+    extern void KGHomeButtonInstall(UIWindowScene *scene);
+    KGHomeButtonInstall(scene);
     if (g_overlayWindow) g_overlayWindow.hidden = NO;
     KGPreparePlaceholderWindow();
     KGPrepareSwitcherWindow();

@@ -4,6 +4,8 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <dlfcn.h>
+#import "KGSettingsStyle.h"
+#import "KGImageGuard.h"
 
 static NSString *const KGAppearance = @"KAGURASettings.appearance";
 static NSString *const KGReduceMotion = @"KAGURASettings.reduceMotion";
@@ -118,6 +120,7 @@ static NSString *gSnowBoardBundlePath = nil;
 static void KGLoadSnowBoardSupport(NSString *bundlePath) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        KGInstallImageContextGuard();
         gSnowBoardBundlePath = [bundlePath copy];
         NSString *support = [[NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"PreferenceBundles"]
             stringByAppendingPathComponent:@"SnowBoardSupport/SnowboardBase.dylib"];
@@ -589,12 +592,39 @@ static UIViewController *KGPreferenceBundleController(NSString *path) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"Settings";
-    self.tableView.rowHeight = UITableViewAutomaticDimension;
-    self.tableView.estimatedRowHeight = 60;
+    KGStyleSettingsTable(self);
     [self reloadConfiguration];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(refresh:) name:UIApplicationDidBecomeActiveNotification object:nil];
 }
 - (void)dealloc { [[NSNotificationCenter defaultCenter] removeObserver:self]; }
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    static BOOL opened = NO;
+    if (opened || ![self.config[@"autoPrefs"] boolValue]) return;
+    opened = YES;
+    KGPreferenceLoaderController *prefs = [KGPreferenceLoaderController new];
+    prefs.config = self.config;
+    [self.navigationController pushViewController:prefs animated:NO];
+    if ([self.config[@"autoSnowboard"] boolValue]) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            for (NSDictionary *item in prefs.items) {
+                if (![item[@"path"] containsString:@"SnowboardPrefs.bundle"]) continue;
+                UIViewController *controller = KGPreferenceBundleController(item[@"path"]);
+                if (controller) {
+                    controller.title = item[@"name"];
+                    [prefs.navigationController pushViewController:controller animated:NO];
+                    if ([self.config[@"autoTheme"] boolValue]) {
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                            if ([controller respondsToSelector:sel_registerName("showThemeSelector")])
+                                ((void(*)(id,SEL))objc_msgSend)(controller, sel_registerName("showThemeSelector"));
+                        });
+                    }
+                }
+                break;
+            }
+        });
+    }
+}
 - (void)refresh:(NSNotification *)notification { [self reloadConfiguration]; [self.tableView reloadData]; }
 - (void)reloadConfiguration {
     self.config = KGConfiguration();
@@ -641,13 +671,15 @@ static UIViewController *KGPreferenceBundleController(NSString *path) {
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+    cell.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
     [cell.contentView.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
     cell.textLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
     cell.detailTextLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
     cell.textLabel.adjustsFontForContentSizeCategory = YES;
     cell.detailTextLabel.adjustsFontForContentSizeCategory = YES;
     cell.textLabel.numberOfLines = 0;
-    cell.detailTextLabel.numberOfLines = 0;
+    cell.detailTextLabel.numberOfLines = 1;
+    cell.detailTextLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
     NSInteger row = indexPath.row;
     if (indexPath.section == 0 && row == 0) {
@@ -656,7 +688,7 @@ static UIViewController *KGPreferenceBundleController(NSString *path) {
         cell.detailTextLabel.text = [value isEqual:@"light"] ? @"Light" : [value isEqual:@"dark"] ? @"Dark" : @"System";
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-        cell.imageView.image = [UIImage systemImageNamed:@"circle.lefthalf.filled"];
+        cell.imageView.image = KGStockSettingsIcon(@"circle.lefthalf.filled", UIColor.systemBlueColor);
     } else if (indexPath.section == 0) {
         cell.textLabel.text = @"Reduce motion";
         UISwitch *control = [UISwitch new];
@@ -664,7 +696,7 @@ static UIViewController *KGPreferenceBundleController(NSString *path) {
         control.accessibilityLabel = @"Reduce motion in Settings";
         [control addTarget:self action:@selector(motionChanged:) forControlEvents:UIControlEventValueChanged];
         cell.accessoryView = control;
-        cell.imageView.image = [UIImage systemImageNamed:@"figure.walk"];
+        cell.imageView.image = KGStockSettingsIcon(@"figure.walk", UIColor.systemGreenColor);
     } else if (indexPath.section == 1) {
         NSArray *titles = [self featureTitles][0];
         NSArray *details = @[@"Browse tweak preference bundles and plists", @"Change the KAGURA home wallpaper",
@@ -673,15 +705,20 @@ static UIViewController *KGPreferenceBundleController(NSString *path) {
                              @"Reload the in-app SpringBoard home", @"Re-enable tweaks disabled after a crash"];
         NSArray *icons = @[@"slider.horizontal.3", @"photo", @"square.grid.2x2", @"square.and.arrow.down",
                            @"arrow.up.arrow.down", @"power", @"arrow.clockwise", @"checkmark.shield"];
+        NSArray *colors = @[UIColor.systemBlueColor, UIColor.systemTealColor, UIColor.systemIndigoColor,
+                            UIColor.systemGreenColor, UIColor.systemOrangeColor, UIColor.systemGrayColor,
+                            UIColor.systemRedColor, UIColor.systemGreenColor];
         cell.textLabel.text = titles[row];
         cell.detailTextLabel.text = details[row];
-        cell.imageView.image = [UIImage systemImageNamed:icons[row]];
+        cell.imageView.image = KGStockSettingsIcon(icons[row], colors[row]);
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
     } else if (indexPath.section == 2) {
         cell.textLabel.text = @[@"Firmware", @"Signing identity", @"IPA installation", @"SSH"][row];
         cell.detailTextLabel.text = [self diagnostic:@[@"firmware", @"signing", @"ipa", @"ssh"][row]];
-        cell.imageView.image = [UIImage systemImageNamed:@[@"internaldrive", @"signature", @"app.badge", @"terminal"][row]];
+        NSArray *icons = @[@"internaldrive", @"signature", @"app.badge", @"terminal"];
+        NSArray *colors = @[UIColor.systemGrayColor, UIColor.systemBlueColor, UIColor.systemGreenColor, UIColor.systemOrangeColor];
+        cell.imageView.image = KGStockSettingsIcon(icons[row], colors[row]);
         if ([self routeForRow:row]) { cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator; cell.selectionStyle = UITableViewCellSelectionStyleDefault; }
     } else if (indexPath.section == 3) {
         cell.textLabel.text = @[@"Settings version", @"Host version", @"Device", @"iOS"][row];

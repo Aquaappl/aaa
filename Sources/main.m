@@ -49,6 +49,8 @@ char g_last_tweak_name[128] = {0};
 #import "KGBootloader.h"
 #import "KGEnvironmentStore.h"
 #import "KGIPAInstaller.h"
+#import "KGTweakSettings.h"
+#import "KGLocalRepo.h"
 #import "KAGURA-Swift.h"
 #import "KGLinuxRuntime.h"
 #import "KGExecBridge.h"
@@ -4897,12 +4899,13 @@ static void sbh_make_fake_tree(void) {
         return;
     }
     NSString* file = [directory stringByAppendingPathComponent:@"IconState.plist"];
-    NSDictionary* dock = @{@"iconType": @"app", @"displayIdentifier": @"org.coolstar.SileoStore"};
+    NSArray* dock = @[ @{@"iconType": @"app", @"displayIdentifier": @"org.coolstar.SileoStore"},
+                       @{@"iconType": @"app", @"displayIdentifier": @"com.creaturecoding.tweaksettings"} ];
     NSArray* pageApps = @[ @{@"iconType": @"app", @"displayIdentifier": @"com.apple.Preferences"},
                            @{@"iconType": @"app", @"displayIdentifier": @"com.apple.mobilesafari"},
                            @{@"iconType": @"app", @"displayIdentifier": @"com.apple.clock"},
                            @{@"iconType": @"app", @"displayIdentifier": @"com.apple.calculator"} ];
-    NSDictionary* state = @{ @"buttonBar": @[dock], @"iconState": @[ pageApps ] };
+    NSDictionary* state = @{ @"buttonBar": dock, @"iconState": @[ pageApps ] };
     if ([state writeToFile:file atomically:YES])
         CLOG("[fx] wrote Sileo Dock entry to IconState.plist at %s", file.UTF8String);
     else
@@ -5375,6 +5378,7 @@ static void sbh_build_local_apps(void) {
                 ![executable isKindOfClass:NSString.class] || !executable.length ||
                 ![fm fileExistsAtPath:[path stringByAppendingPathComponent:executable]]) continue;
             if (sbh_bundle_is_uninstalled(identifier)) continue;
+            if ([entry isEqualToString:@"TweakSettingsGuest.app"]) continue;
             if (catalog[identifier]) continue;
             NSBundle *bundle = [NSBundle bundleWithPath:path];
             NSString *name = bundle.localizedInfoDictionary[@"CFBundleDisplayName"];
@@ -6636,6 +6640,10 @@ static void sbh_set_guest_target_for_bundle(NSString* bundleId) {
     }
     if ([bundleId isEqualToString:@"jp.amania.kagura.settings"]) {
         KGGuestUISetLaunchTarget("KAGURASettings.app", "KAGURASettingsData", "Settings");
+        return;
+    }
+    if ([bundleId isEqualToString:KGTweakSettingsBundleIdentifier]) {
+        KGGuestUISetLaunchTarget("TweakSettingsGuest.app", "TweakSettingsData", "Tweak Settings");
         return;
     }
     NSDictionary* record = g_sbh_guest_catalog[bundleId];
@@ -7987,6 +7995,8 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
                 id proxy = nil;
                NSURL* sileoBundleURL = sbh_install_sileo_bindfs_bundle();
                sbh_stage_embedded_settings();
+               KGTweakSettingsStage();
+               KGLocalRepoStage();
                SEL supportedTypesSel = sel_registerName("supportedTypes");
                if (lsp && !class_getInstanceMethod(lsp, supportedTypesSel))
                    class_addMethod(lsp, supportedTypesSel, (IMP)sbh_empty_supported_types, "@@:");
@@ -8064,6 +8074,8 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
                  NSMutableArray *identifiers = [NSMutableArray array];
                  if ([g_sbh_guest_catalog objectForKey:g_sbh_sileo_bundle_id])
                      [identifiers addObject:g_sbh_sileo_bundle_id];
+                 if ([g_sbh_guest_catalog objectForKey:KGTweakSettingsBundleIdentifier])
+                     [identifiers addObject:KGTweakSettingsBundleIdentifier];
                  for (NSString *identifier in [g_sbh_guest_catalog.allKeys sortedArrayUsingSelector:@selector(compare:)])
                      if (![identifiers containsObject:identifier]) [identifiers addObject:identifier];
                  NSMutableArray *dock = [NSMutableArray array];
@@ -8079,6 +8091,7 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
                  CLOG("[home-state] seeded dock=%lu page=%lu", (unsigned long)dock.count, (unsigned long)pages.count);
              }
              g_sbh_icon_state_path = statePath;
+             KGTweakSettingsPlaceOnHome(statePath);
              snprintf(iconpath, sizeof(iconpath), "%s", statePath.fileSystemRepresentation);
              CLOG("[home-state] loading %s", iconpath);
          }

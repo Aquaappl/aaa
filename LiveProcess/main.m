@@ -575,6 +575,12 @@ int LiveProcessMain(int argc, char *argv[]) {
             KGGuestLogf("settings: config=%s", path.UTF8String);
         }
     }
+    NSDictionary *guestEnvironment = appInfo[@"environment"];
+    if ([guestEnvironment isKindOfClass:NSDictionary.class]) {
+        [guestEnvironment enumerateKeysAndObjectsUsingBlock:^(NSString *key, NSString *value, BOOL *stop) {
+            if (key.length && value.length) setenv(key.UTF8String, value.UTF8String, 1);
+        }];
+    }
     NSString *appName = appInfo[@"selected"];
     if (appName.length) {
         NSString *appPath = KGInstallGuestPayload(appName);
@@ -622,6 +628,7 @@ int LiveProcessMain(int argc, char *argv[]) {
     // PluginKit container on iOS 27 (the host Documents bookmark still grants access to
     // the real path). Prefer the explicit host path from userInfo.
     NSString *bindfsRoot = appInfo[@"bindfsRoot"] ?: resolvedBindfsRoot;
+    if (bindfsRoot.length) setenv("KAGURA_BINDFS_ROOT", bindfsRoot.fileSystemRepresentation, 1);
     KGGuestLogf("bindfs: resolved=%s fallback=%s chosen=%s",
                 resolvedBindfsRoot.UTF8String ?: "(nil)",
                 [appInfo[@"bindfsRoot"] UTF8String] ?: "(nil)",

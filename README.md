@@ -73,6 +73,15 @@ SnowboardPrefs therefore uses SnowBoard's own `Root.plist`, `IconOptions.plist`
 and theme selector; KAGURA does not add SnowBoard-specific rows or preference
 keys.
 
+KAGURA also ships a TweakSettings guest (`com.creaturecoding.tweaksettings`). It
+lists every PreferenceLoader entry and opens each tweak's own preference bundle.
+The catalog icon is a small carrier app; the real TweakSettings guest and its
+staged preference bundles live beside it, and LiveProcess loads them from the
+guest bundle so the sandbox can `mmap` them. A rootless local APT repository is
+staged under `var/jb/var/local/kagura-repo`; refresh Sileo and install
+`com.r333d.cylinder` from there. Felicity Pro is installed under
+`var/jb/Library/Themes` for SnowBoard theme validation.
+
 ## Requirements
 
 - macOS with Xcode 27 (the iOS 27 SDK) and [XcodeGen](https://github.com/yonaskolb/XcodeGen).
