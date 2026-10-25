@@ -42,6 +42,7 @@ extern CFStringRef SecCopyErrorMessageString(OSStatus status, void *unused);
 #include "fishhook.c"
 
 extern char **environ;
+char g_last_tweak_name[128] = {0};
 #import "GuestHost.h"
 #import "KGStatusBar.h"
 #import "KGHomeCatalogUI.h"
@@ -2027,6 +2028,15 @@ static void sbh_crash_handler(int sig, siginfo_t* info, void* uap) {
     char hdr[256];
     int n1 = snprintf(hdr, sizeof(hdr), "\n=== SIGNAL %d addr=%p ===\n", sig, info ? info->si_addr : NULL);
     if (fd >= 0) write(fd, hdr, n1);
+    if (g_last_tweak_name[0]) {
+        const char *home = getenv("HOME");
+        if (home) {
+            char marker[640];
+            int mn = snprintf(marker, sizeof(marker), "%s/Documents/tweaks/.kagura_pending", home);
+            int mf = open(marker, O_WRONLY|O_CREAT|O_TRUNC, 0644);
+            if (mf >= 0) { write(mf, g_last_tweak_name, strlen(g_last_tweak_name)); close(mf); }
+        }
+    }
     write(2, "[KAGURA] ", 9); write(2, hdr, n1);
     void* frames[80];
     int n = backtrace(frames, 80);
@@ -3140,12 +3150,16 @@ static int sbh_load_tweaks(void) {
             [loadedNames addObject:loadedName];
             char full[1024]; snprintf(full, sizeof(full), "%s/%s", dirs[i], nm);
             [tweakBase writeToFile:pendingPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            snprintf(g_last_tweak_name, sizeof(g_last_tweak_name), "%s", tweakBase.UTF8String);
             void* h = sbh_dlopen_tweak(full);
             if (!h && sbh_sign_tweak_if_possible(full)) {
                 CLOG("[tw] re-signed tweak %s", nm);
                 h = sbh_dlopen_tweak(full);
             }
-            if (!h) [[NSFileManager defaultManager] removeItemAtPath:pendingPath error:nil];
+            if (!h) {
+                [[NSFileManager defaultManager] removeItemAtPath:pendingPath error:nil];
+                g_last_tweak_name[0] = 0;
+            }
             CLOG("[tw] dlopen %s => %p %s", nm, h, h ? "" : dlerror());
             if (h) n++;
         }
