@@ -28,6 +28,7 @@ targets:
         excludes:
           - "mach_excServer.c"
           - "fishhook.c"
+          - "KGCydiaSubstrateShim.m"
           - "LC/Tweaks"
           - "LC/dyld_bypass_validation.m"
       # Firmware is imported separately, never embedded (including Debug).
@@ -90,6 +91,23 @@ targets:
           test -f "$source/KAGURASettings"
           /usr/bin/ditto "$source" "$destination"
           if [ "${CODE_SIGNING_ALLOWED:-NO}" = YES ] && [ -n "${EXPANDED_CODE_SIGN_IDENTITY:-}" ]; then
+            # Sign nested preference-bundle executables before sealing the
+            # Settings guest app. The standard SnowBoard bundle must be inside
+            # an app bundle to be mmap'able by the guest sandbox.
+            for bundle in "$destination/PreferenceBundles"/*.bundle; do
+              [ -d "$bundle" ] || continue
+              executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$bundle/Info.plist" 2>/dev/null || true)
+              if [ -n "$executable" ] && [ -f "$bundle/$executable" ]; then
+                /usr/bin/codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" "$bundle/$executable"
+              fi
+              /usr/bin/codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" "$bundle" 2>/dev/null || true
+            done
+            support="$destination/PreferenceBundles/SnowBoardSupport"
+            if [ -d "$support" ]; then
+              /usr/bin/codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" "$support/CydiaSubstrate.framework/CydiaSubstrate"
+              /usr/bin/codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" "$support/CydiaSubstrate.framework" 2>/dev/null || true
+              /usr/bin/codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" "$support/SnowboardBase.dylib"
+            fi
             /usr/bin/codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" "$destination"
           fi
       - name: Remove obsolete bundled firmware
@@ -120,6 +138,12 @@ targets:
       - path: SettingsApp/AppIcon60x60@2x.png
         buildPhase: resources
       - path: SettingsApp/AppIcon60x60@3x.png
+        buildPhase: resources
+      # The standard SnowBoard preference bundle. It is copied into the
+      # Settings guest's bundle because the guest sandbox denies mmap of
+      # executables in the app data container (Documents/bindfs).
+      - path: SettingsApp/PreferenceBundles
+        type: folder
         buildPhase: resources
     settings:
       base:

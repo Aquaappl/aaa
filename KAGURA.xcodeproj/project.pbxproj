@@ -54,6 +54,7 @@
 		4EB40557D12992EB55361830 /* parser.c in Sources */ = {isa = PBXBuildFile; fileRef = 12937868CA44D9A67CF763B3 /* parser.c */; };
 		500AD8924A438DA8EFAC282D /* redir.c in Sources */ = {isa = PBXBuildFile; fileRef = 50F69A8E6E0F977B635FF2EF /* redir.c */; };
 		52FDF3295F2F2138AECB9058 /* KGExecBridge.m in Sources */ = {isa = PBXBuildFile; fileRef = A1D41F1D3E4FB91DF2D3CD90 /* KGExecBridge.m */; };
+		54605FDC158960AC20988893 /* PreferenceBundles in Resources */ = {isa = PBXBuildFile; fileRef = F66EE60E9FBFC52F11600F80 /* PreferenceBundles */; };
 		54E637EE24143E0A4288EC3D /* KGExecBridge.m in Sources */ = {isa = PBXBuildFile; fileRef = A1D41F1D3E4FB91DF2D3CD90 /* KGExecBridge.m */; };
 		56A83A0DBBECF4E7903ACE01 /* KGElfPackager.m in Sources */ = {isa = PBXBuildFile; fileRef = FF744D2AE37CF6C7825D30AA /* KGElfPackager.m */; };
 		579E28F18F3348057E39FA3A /* arith_yacc.c in Sources */ = {isa = PBXBuildFile; fileRef = A341C42284A35B1386A47AD1 /* arith_yacc.c */; };
@@ -373,6 +374,7 @@
 		F5737E8D3A8D7EADB78C1D8C /* show.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = show.h; sourceTree = "<group>"; };
 		F5B41F9BCEA8B0C5F090BC89 /* ProbeTool.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = ProbeTool.c; sourceTree = "<group>"; };
 		F5C5746D10E3C3F9365D4B8B /* libBusyBox.dylib */ = {isa = PBXFileReference; lastKnownFileType = "compiled.mach-o.dylib"; path = libBusyBox.dylib; sourceTree = "<group>"; };
+		F66EE60E9FBFC52F11600F80 /* PreferenceBundles */ = {isa = PBXFileReference; lastKnownFileType = folder; name = PreferenceBundles; path = SettingsApp/PreferenceBundles; sourceTree = SOURCE_ROOT; };
 		F7756DE705B87C1152C78D8C /* LCSharedUtils.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = LCSharedUtils.h; sourceTree = "<group>"; };
 		F84DB42869718E037693FF35 /* minish.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = minish.c; sourceTree = "<group>"; };
 		F95D105A720C675D6163CF78 /* LinuxBinaries */ = {isa = PBXFileReference; lastKnownFileType = folder; name = LinuxBinaries; path = Resources/LinuxBinaries; sourceTree = SOURCE_ROOT; };
@@ -578,6 +580,7 @@
 				1C4DA43E14C837089F30B16B /* AppIcon60x60@2x.png */,
 				5111EF10314C63BC71F8F638 /* AppIcon60x60@3x.png */,
 				610D0F20396FB07C0CF3A572 /* main.m */,
+				F66EE60E9FBFC52F11600F80 /* PreferenceBundles */,
 			);
 			path = SettingsApp;
 			sourceTree = "<group>";
@@ -963,6 +966,7 @@
 			files = (
 				42DC0E5EDBF3937A0D59358B /* AppIcon60x60@2x.png in Resources */,
 				7AFB049257F1CA8BB07DB3DC /* AppIcon60x60@3x.png in Resources */,
+				54605FDC158960AC20988893 /* PreferenceBundles in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -986,7 +990,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "set -eu\nsource=\"${BUILT_PRODUCTS_DIR}/KAGURASettings.app\"\ndestination=\"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/KAGURASettings.app\"\ntest -f \"$source/KAGURASettings\"\n/usr/bin/ditto \"$source\" \"$destination\"\nif [ \"${CODE_SIGNING_ALLOWED:-NO}\" = YES ] && [ -n \"${EXPANDED_CODE_SIGN_IDENTITY:-}\" ]; then\n  /usr/bin/codesign --force --sign \"$EXPANDED_CODE_SIGN_IDENTITY\" \"$destination\"\nfi\n";
+			shellScript = "set -eu\nsource=\"${BUILT_PRODUCTS_DIR}/KAGURASettings.app\"\ndestination=\"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/KAGURASettings.app\"\ntest -f \"$source/KAGURASettings\"\n/usr/bin/ditto \"$source\" \"$destination\"\nif [ \"${CODE_SIGNING_ALLOWED:-NO}\" = YES ] && [ -n \"${EXPANDED_CODE_SIGN_IDENTITY:-}\" ]; then\n  # Sign nested preference-bundle executables before sealing the\n  # Settings guest app. The standard SnowBoard bundle must be inside\n  # an app bundle to be mmap'able by the guest sandbox.\n  for bundle in \"$destination/PreferenceBundles\"/*.bundle; do\n    [ -d \"$bundle\" ] || continue\n    executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' \"$bundle/Info.plist\" 2>/dev/null || true)\n    if [ -n \"$executable\" ] && [ -f \"$bundle/$executable\" ]; then\n      /usr/bin/codesign --force --sign \"$EXPANDED_CODE_SIGN_IDENTITY\" \"$bundle/$executable\"\n    fi\n    /usr/bin/codesign --force --sign \"$EXPANDED_CODE_SIGN_IDENTITY\" \"$bundle\" 2>/dev/null || true\n  done\n  support=\"$destination/PreferenceBundles/SnowBoardSupport\"\n  if [ -d \"$support\" ]; then\n    /usr/bin/codesign --force --sign \"$EXPANDED_CODE_SIGN_IDENTITY\" \"$support/CydiaSubstrate.framework/CydiaSubstrate\"\n    /usr/bin/codesign --force --sign \"$EXPANDED_CODE_SIGN_IDENTITY\" \"$support/CydiaSubstrate.framework\" 2>/dev/null || true\n    /usr/bin/codesign --force --sign \"$EXPANDED_CODE_SIGN_IDENTITY\" \"$support/SnowboardBase.dylib\"\n  fi\n  /usr/bin/codesign --force --sign \"$EXPANDED_CODE_SIGN_IDENTITY\" \"$destination\"\nfi\n";
 		};
 		AC4CC1DC9122E8CAA7CC0CEC /* Remove obsolete bundled firmware */ = {
 			isa = PBXShellScriptBuildPhase;

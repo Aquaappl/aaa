@@ -65,6 +65,14 @@ SpringBoard-only state that the hosted process does not provide, and
 PreferenceLoader still needs a resolvable `libprefs`. Set
 `KAGURA_TWEAKS_SKIP=""` to opt back in.
 
+The Settings guest has a **Preference Loader** that scans both
+`var/jb/Library/PreferenceBundles` and `Library/PreferenceBundles`. The standard
+SnowBoard preference bundle is staged inside the Settings guest because the
+sandbox denies `mmap` of executables in the app data container. Opening
+SnowboardPrefs therefore uses SnowBoard's own `Root.plist`, `IconOptions.plist`
+and theme selector; KAGURA does not add SnowBoard-specific rows or preference
+keys.
+
 ## Requirements
 
 - macOS with Xcode 27 (the iOS 27 SDK) and [XcodeGen](https://github.com/yonaskolb/XcodeGen).

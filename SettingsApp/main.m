@@ -1,6 +1,9 @@
 #import <UIKit/UIKit.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <PhotosUI/PhotosUI.h>
+#import <objc/runtime.h>
+#import <objc/message.h>
+#import <dlfcn.h>
 
 static NSString *const KGAppearance = @"KAGURASettings.appearance";
 static NSString *const KGReduceMotion = @"KAGURASettings.reduceMotion";
@@ -98,6 +101,108 @@ static NSArray<NSDictionary *> *KGScanApplications(NSDictionary *config) {
 }
 @end
 
+static BOOL KGLoadPreferencesFramework(void) {
+    static void *handle = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        handle = dlopen("/System/Library/PrivateFrameworks/Preferences.framework/Preferences", RTLD_NOW | RTLD_GLOBAL);
+    });
+    return handle != NULL;
+}
+
+// SnowBoardBase is loaded into Settings on a normal jailbroken device. The
+// bundle's theme selector asks it for localised strings, so load the same base
+// library here. Its localisation singleton hard-codes the rootful bundle path;
+// point that lookup at the staged app-bundle copy instead.
+static NSString *gSnowBoardBundlePath = nil;
+static void KGLoadSnowBoardSupport(NSString *bundlePath) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        gSnowBoardBundlePath = [bundlePath copy];
+        NSString *support = [[NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"PreferenceBundles"]
+            stringByAppendingPathComponent:@"SnowBoardSupport/SnowboardBase.dylib"];
+        void *handle = dlopen(support.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL);
+        if (!handle) {
+            NSLog(@"[prefs] SnowBoardBase load failed: %s", dlerror());
+            return;
+        }
+        Class localisation = NSClassFromString(@"SnowBoardLocalisation");
+        Method method = class_getClassMethod(localisation, sel_registerName("localisedString:"));
+        if (method) {
+            IMP implementation = imp_implementationWithBlock(^id(id cls, NSString *key) {
+                return [[NSBundle bundleWithPath:gSnowBoardBundlePath] localizedStringForKey:key value:key table:nil];
+            });
+            method_setImplementation(method, implementation);
+        }
+        Method fullMethod = class_getClassMethod(localisation, sel_registerName("localizedStringForKey:value:table:"));
+        if (fullMethod) {
+            IMP implementation = imp_implementationWithBlock(^id(id cls, NSString *key, NSString *value, NSString *table) {
+                return [[NSBundle bundleWithPath:gSnowBoardBundlePath] localizedStringForKey:key value:value ?: key table:table];
+            });
+            method_setImplementation(fullMethod, implementation);
+        }
+    });
+}
+
+static NSString *KGStagedPreferenceBundle(NSString *installedPath) {
+    NSBundle *installed = [NSBundle bundleWithPath:installedPath];
+    NSString *identifier = installed.bundleIdentifier;
+    NSString *name = installedPath.lastPathComponent;
+    NSString *root = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"PreferenceBundles"];
+    for (NSString *entry in [NSFileManager.defaultManager contentsOfDirectoryAtPath:root error:nil]) {
+        if (![entry.pathExtension.lowercaseString isEqualToString:@"bundle"]) continue;
+        NSString *candidatePath = [root stringByAppendingPathComponent:entry];
+        NSBundle *candidate = [NSBundle bundleWithPath:candidatePath];
+        if ((identifier.length && [candidate.bundleIdentifier isEqualToString:identifier]) ||
+            (!identifier.length && [entry isEqualToString:name]))
+            return candidatePath;
+    }
+    return nil;
+}
+
+static UIViewController *KGPreferenceBundleController(NSString *path) {
+    NSString *stagedPath = KGStagedPreferenceBundle(path);
+    if (stagedPath.length) path = stagedPath;
+    if ([path containsString:@"SnowboardPrefs.bundle"]) KGLoadSnowBoardSupport(path);
+    if (!KGLoadPreferencesFramework()) return nil;
+    NSBundle *bundle = [NSBundle bundleWithPath:path];
+    if (!bundle) return nil;
+    NSError *error = nil;
+    if (![bundle loadAndReturnError:&error]) {
+        NSLog(@"[prefs] bundle load failed: %@", error.localizedDescription ?: @"unknown");
+        return nil;
+    }
+    Class principal = bundle.principalClass;
+    if (!principal) return nil;
+    id controller = nil;
+    @try {
+        if ([principal instancesRespondToSelector:@selector(initWithNibName:bundle:)])
+            controller = [[principal alloc] initWithNibName:nil bundle:bundle];
+        else
+            controller = [[principal alloc] init];
+        if ([controller respondsToSelector:sel_registerName("setBundle:")])
+            ((void(*)(id,SEL,id))objc_msgSend)(controller, sel_registerName("setBundle:"), bundle);
+        // SnowBoard's principal controller is shared by its Root and
+        // IconOptions plists. PSListController needs the root plist name and
+        // bundle explicitly here; otherwise the staged controller can open the
+        // IconOptions page directly.
+        if ([controller respondsToSelector:sel_registerName("setName:")])
+            ((void(*)(id,SEL,id))objc_msgSend)(controller, sel_registerName("setName:"), @"Root");
+        SEL loadSelector = sel_registerName("loadSpecifiersFromPlistName:target:bundle:");
+        if ([controller respondsToSelector:loadSelector]) {
+            id specs = ((id(*)(id,SEL,id,id,id))objc_msgSend)(controller, loadSelector, @"Root", controller, bundle);
+            if (specs && [controller respondsToSelector:sel_registerName("setSpecifiers:")])
+                ((void(*)(id,SEL,id))objc_msgSend)(controller, sel_registerName("setSpecifiers:"), specs);
+        }
+        if ([controller respondsToSelector:sel_registerName("reloadSpecifiers")])
+            ((void(*)(id,SEL))objc_msgSend)(controller, sel_registerName("reloadSpecifiers"));
+    } @catch (NSException *exception) {
+        NSLog(@"[prefs] controller init failed: %@", exception.reason);
+        return nil;
+    }
+    return [controller isKindOfClass:UIViewController.class] ? controller : nil;
+}
+
 @interface KGPreferenceLoaderController : UITableViewController
 @property(nonatomic, copy) NSDictionary *config;
 @property(nonatomic, copy) NSArray<NSDictionary *> *items;
@@ -117,12 +222,23 @@ static NSArray<NSDictionary *> *KGScanApplications(NSDictionary *config) {
     NSMutableArray *directories = [NSMutableArray array];
     NSString *bindfs = KGConfigString(self.config, @"bindfsPath");
     if (bindfs.length) {
+        // Rootless packages live under var/jb; rootful packages live directly
+        // under Library. SnowBoard is a rootless package and was previously
+        // invisible because only the rootful paths were scanned.
+        [directories addObject:[bindfs stringByAppendingPathComponent:@"var/jb/Library/PreferenceBundles"]];
         [directories addObject:[bindfs stringByAppendingPathComponent:@"Library/PreferenceBundles"]];
-        [directories addObject:[bindfs stringByAppendingPathComponent:@"Library/PreferenceLoader/Preferences"]];
-        [directories addObject:[bindfs stringByAppendingPathComponent:@"Library/Preferences"]];
     }
     NSString *hostHome = KGConfigString(self.config, @"hostHome");
     if (hostHome.length) [directories addObject:[hostHome stringByAppendingPathComponent:@"Documents/Tweaks"]];
+    NSMutableArray *uniqueDirectories = [NSMutableArray array];
+    NSMutableSet *seenDirectories = [NSMutableSet set];
+    for (NSString *directory in directories) {
+        NSString *normalized = directory.stringByStandardizingPath;
+        if (!normalized.length || [seenDirectories containsObject:normalized]) continue;
+        [seenDirectories addObject:normalized];
+        [uniqueDirectories addObject:normalized];
+    }
+    directories = uniqueDirectories;
     for (NSString *directory in directories) {
         NSArray *entries = [[fm contentsOfDirectoryAtPath:directory error:nil] sortedArrayUsingSelector:@selector(compare:)];
         for (NSString *entry in entries) {
@@ -150,7 +266,7 @@ static NSArray<NSDictionary *> *KGScanApplications(NSDictionary *config) {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
     if (!self.items.count) {
         cell.textLabel.text = @"No preference bundles found";
-        cell.detailTextLabel.text = @"Place bundles under Library/PreferenceBundles or plists under Library/Preferences.";
+        cell.detailTextLabel.text = @"Place bundles under /var/jb/Library/PreferenceBundles or /Library/PreferenceBundles.";
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
         return cell;
     }
@@ -167,6 +283,14 @@ static NSArray<NSDictionary *> *KGScanApplications(NSDictionary *config) {
     if (!self.items.count) return;
     NSDictionary *item = self.items[indexPath.row];
     NSString *path = item[@"path"];
+    if ([item[@"type"] isEqual:@"bundle"]) {
+        UIViewController *preferenceController = KGPreferenceBundleController(path);
+        if (preferenceController) {
+            preferenceController.title = item[@"name"];
+            [self.navigationController pushViewController:preferenceController animated:YES];
+            return;
+        }
+    }
     NSMutableString *text = [NSMutableString stringWithFormat:@"%@\n\n%@\n\n", item[@"name"], path];
     if ([item[@"type"] isEqual:@"bundle"]) {
         NSBundle *bundle = [NSBundle bundleWithPath:path];
