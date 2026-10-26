@@ -259,6 +259,13 @@ starting point for an AltStore/SideStore source.
 
 ## Signing identity
 
+This source-distribution repository contains unsigned bundled Mach-O payloads,
+including those inside the local package archives. Its published history has
+also been rewritten to remove personal signing information. Re-sign payloads
+with your own development identity before running them; this copy has not been
+device-tested after signature removal. Packaging scripts accept `IDENTITY` or
+`CODESIGN_IDENTITY` instead of a hard-coded developer identity.
+
 KAGURA does not ship a signing key. Guest binaries are re-signed while they are
 staged, so the device needs a development identity that you control:
 
