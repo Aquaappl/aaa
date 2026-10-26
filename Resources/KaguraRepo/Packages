@@ -9,6 +9,6 @@ Author: Reed Weichler
 Description: Make your icons dance. Repackaged rootless with unsupported dependency checks removed.
 Depends: firmware (>= 11.0)
 Filename: ./debs/com.r333d.cylinder_1.0.0-kagura1_iphoneos-arm64.deb
-Size: 154952
-SHA256: 1b718574257d3d9d1288f6a4fc158b82d9fe756eabea60c4e1368ff5825260ea
+Size: 154960
+SHA256: 5eb24fb1aee492357b5edd167bcfe064843a5c8a890fe16342a814332a646396
 
