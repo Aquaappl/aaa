@@ -11,7 +11,7 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 BOOT=${BOOT:-$ROOT/Resources/ProcursusBootstrap}
 SRC=${SILEO_BUILD:-$HOME/Library/Developer/sileo-build}/Build/Products/Release-iphoneos/Sileo.app
 DST=$ROOT/Resources/SileoPayload
-IDENTITY="Apple Development"
+IDENTITY=${IDENTITY:-${CODESIGN_IDENTITY:?Set IDENTITY or CODESIGN_IDENTITY to your signing identity}}
 
 # Build inputs live under ~/Library/Developer on purpose. They used to sit in /tmp, the OS cleared
 # it, and the Sileo source tree together with every local patch went with it.

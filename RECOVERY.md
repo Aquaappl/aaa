@@ -36,7 +36,7 @@ Built:
 - `Sources/GuestHost.{h,m}` — host-side controller (ported from LiveContainer's `MultitaskSupport/AppSceneViewController.m`): spawns the extension via `NSExtension beginExtensionRequestWithInputItems:`, gets the child pid, and attempts to host the guest's UIApplication scene fullscreen via `_UISceneHostingControllerAdvancedConfiguration` + `_UISceneHostingController`. It owns a fullscreen guest `UIWindow`, a home-indicator overlay that calls `returnHome` (hides the guest window, keeps the process alive), and `terminateGuest`.
 - `Sources/main.m` — added a tap gesture on the home view that launches/resumes the guest when the tapped icon is Sileo, plus `KAGURA_GUEST_AUTOLAUNCH` for headless testing; added the `NSExtension`/`SBHGuestHost` wiring.
 
-Provisioning: the host signs with `YOUR_PROVISIONING_PROFILE` (manual, explicit `jp.amania.kagura`). The extension (`jp.amania.kagura.LiveProcess`) is covered by the Xcode-managed wildcard profile `iOS Team Provisioning Profile: *` (`YOUR_TEAM_ID.*`), so the extension target uses `CODE_SIGN_STYLE=Automatic` while the host stays manual; `xcodebuild -allowProvisioningUpdates` is required.
+Provisioning: supply your own development team through `KAGURA_TEAM_ID` and use the signing settings in `project.yml`. Run `xcodebuild -allowProvisioningUpdates` when Xcode needs to manage provisioning profiles. Do not commit personal signing identities or provisioning profiles.
 
 Verified on device (iPhone 16e, iOS 27, build 24A5390f):
 - `LiveProcess.appex` is embedded and signed (wildcard profile, `get-task-allow`).

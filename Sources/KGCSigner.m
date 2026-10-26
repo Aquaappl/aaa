@@ -44,7 +44,7 @@ static const uint32_t CD_VERSION = 0x00020400;
 // Designated-requirement template extracted verbatim (bytes) from an Apple-codesigned
 // platform binary. Encodes: anchor apple generic AND identifier
 // "com.test.sbhost.guestwrappx1" AND cert leaf subject.CN ==
-// "Apple Development". Our CD identifier must equal the
+// "Apple Development: <name> (<certificate ID>)". Our CD identifier must equal the
 // one embedded here ("com.test.sbhost.guestwrappx1").
 static const uint8_t KG_DR_TEMPLATE[] = {
     0xfa, 0xde, 0x0c, 0x01, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x03,

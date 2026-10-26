@@ -7,7 +7,7 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 BOOT=${BOOT:-$ROOT/Resources/ProcursusBootstrap}
 OUT=${OUT:-$ROOT/Resources/BashPayload}
-IDENTITY=${IDENTITY:-"Apple Development"}
+IDENTITY=${IDENTITY:-${CODESIGN_IDENTITY:?Set IDENTITY or CODESIGN_IDENTITY to your signing identity}}
 
 rm -rf "$OUT"
 mkdir -p "$OUT"
