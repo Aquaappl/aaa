@@ -49,6 +49,7 @@ char g_last_tweak_name[128] = {0};
 #import "KGBootloader.h"
 #import "KGEnvironmentStore.h"
 #import "KGIPAInstaller.h"
+#import <notify.h>
 #import "KGTweakSettings.h"
 #import "KGLocalRepo.h"
 #import "KAGURA-Swift.h"
@@ -1086,7 +1087,7 @@ static void sblc_bind(UIWindowScene* ws) {
     if (KGRGetenv("KAGURA_GUEST_AUTOLAUNCH") && sbh_guest_backend_is_apex()) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             NSString* err = nil;
-            BOOL ok = [[KGGuestHost shared] launchOrResumeInWindowScene:ws error:&err];
+            BOOL ok = [[KGGuestHost shared] launchOrResumeSafeInWindowScene:ws error:&err];
             CLOG("[lc] guest autolaunch ok=%d err=%s", ok, err.UTF8String ?: "(nil)");
         });
     }
@@ -1121,7 +1122,7 @@ static void sblc_bind(UIWindowScene* ws) {
             UIWindowScene* ws = nil;
             for (UIScene* s in app.connectedScenes) { if ([s isKindOfClass:[UIWindowScene class]]) { ws = (UIWindowScene*)s; break; } }
             NSString* err = nil;
-            BOOL ok = [[KGGuestHost shared] launchOrResumeInWindowScene:ws error:&err];
+            BOOL ok = [[KGGuestHost shared] launchOrResumeSafeInWindowScene:ws error:&err];
             CLOG("[min] guest autolaunch ok=%d err=%s", ok, err.UTF8String ?: "(nil)");
         });
     }
@@ -2942,7 +2943,7 @@ static void sbh_install_springboard_compat(void) {
                     ((void(*)(id,SEL,BOOL))objc_msgSend)(g_sbh_icon_manager, sel_registerName("setEditing:"), editing);
             } @catch (NSException *e) {}
         }, "v@:B");
-        sbh_add_instance_method(controller, sel_registerName("isAppLibraryAllowed"), ^BOOL(id self) { return YES; }, "B@:");
+        sbh_add_instance_method(controller, sel_registerName("isAppLibraryAllowed"), ^BOOL(id self) { return NO; }, "B@:");
         sbh_add_instance_method(controller, sel_registerName("maxIconCountForDock"), ^NSUInteger(id self) { return 4; }, "Q@:");
     }
     Class flyIn = NSClassFromString(@"SBCoverSheetIconFlyInAnimator");
@@ -3048,12 +3049,373 @@ static void sbh_load_kgellekit(void) {
 }
 
 // ---- tweak loader: dlopen every dylib in Documents/tweaks and run its constructors ------------
+// Snowboard.dylib dlopen()s /usr/lib/SnowBoardBase.dylib, a rootful path that does
+// not exist in a rootless bootstrap. prepareTweakAtPath rewrites that string to
+// @rpath/SnowboardBase.dylib, which resolves through Snowboard.dylib's own
+// @loader_path/.jbroot/usr/lib rpath. Sign the base first and load it explicitly so
+// dyld reuses this image when Snowboard later asks for its install name.
+static void sbh_install_snowboard_prefs_hook(NSString *prefsPath);
+void sbh_register_icon_image_provider(UIImage *(*provider)(id icon));
+
+static NSString *sbh_icon_bundle_id(id icon);
+static NSString *gSnowBoardHostPrefsPath;
+void sbh_register_icon_image_provider(UIImage *(*provider)(id icon));
+
+static UIImage *sbh_snowboard_icon_image(id icon) {
+    NSString *bid = sbh_icon_bundle_id(icon);
+    CLOG("[snowboard] provider called bid=%s", bid.UTF8String ?: "-");
+    if (!bid.length) return nil;
+    NSDictionary *prefs = gSnowBoardHostPrefsPath.length
+        ? [NSDictionary dictionaryWithContentsOfFile:gSnowBoardHostPrefsPath]
+        : nil;
+    CLOG("[snowboard] provider enabled=%s", prefs ? ([prefs[@"Enabled"] boolValue] ? "YES" : "NO") : "unknown");
+    if (prefs && ![prefs[@"Enabled"] boolValue]) return nil;
+    Class loader = NSClassFromString(@"SnowBoardThemeLoader");
+    if (!loader) { CLOG("[snowboard] provider no loader"); return nil; }
+    id shared = ((id(*)(id,SEL))objc_msgSend)(loader, sel_registerName("sharedInstance"));
+    if (!shared) { CLOG("[snowboard] provider no shared"); return nil; }
+    int scale = (int)[UIScreen mainScreen].scale;
+    NSArray *selectors = @[@"imageForBundleIdentifier:withScale:",
+                          @"imagePathForBundleIdentifier:withScale:",
+                          @"imageForBundleIdentifier:withScale:withOverrides:"];
+    for (NSString *name in selectors) {
+        SEL sel = sel_registerName(name.UTF8String);
+        if (![shared respondsToSelector:sel]) { CLOG("[snowboard] %s not supported", name.UTF8String); continue; }
+        Method m = class_getInstanceMethod(loader, sel);
+        CLOG("[snowboard] %s type=%s", name.UTF8String, m ? method_getTypeEncoding(m) : "-");
+        id result = nil;
+        if ([name isEqualToString:@"imageForBundleIdentifier:withScale:withOverrides:"]) {
+            // Runtime encoding: @32@0:8@16i24B28; overrides is BOOL, not an object.
+            result = ((id(*)(id,SEL,NSString*,int,BOOL))objc_msgSend)(shared, sel, bid, scale, YES);
+        } else {
+            result = ((id(*)(id,SEL,NSString*,int))objc_msgSend)(shared, sel, bid, scale);
+        }
+        CLOG("[snowboard] %s result=%p desc=%s", name.UTF8String, result, [result description].UTF8String ?: "-");
+        if ([result isKindOfClass:UIImage.class]) return result;
+        if ([result isKindOfClass:NSString.class]) {
+            NSString *path = (NSString *)result;
+            NSString *loadPath = path;
+            if ([path hasPrefix:@"/var/jb/"]) {
+                NSString *suffix = [path substringFromIndex:7];
+                loadPath = [[[NSString stringWithUTF8String:getenv("HOME")] stringByAppendingPathComponent:@"Documents/bindfs/var/jb"] stringByAppendingString:suffix];
+            } else if ([path hasPrefix:@"/Library/"]) {
+                NSString *suffix = [path substringFromIndex:1];
+                loadPath = [[[NSString stringWithUTF8String:getenv("HOME")] stringByAppendingPathComponent:@"Documents/bindfs"] stringByAppendingPathComponent:suffix];
+            }
+            UIImage *img = [UIImage imageWithContentsOfFile:loadPath];
+            CLOG("[snowboard] path load %s (mapped %s) => %p size=%s", path.UTF8String, loadPath.UTF8String, img, img ? NSStringFromCGSize(img.size).UTF8String : "-");
+            if (img) return img;
+        }
+    }
+    return nil;
+}
+
+static void sbh_stage_snowboard_base(void) {
+    const char *home = getenv("HOME");
+    if (!home) return;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *bootstrap = [[NSString stringWithUTF8String:home]
+        stringByAppendingPathComponent:@"Documents/bindfs/var/jb"];
+    NSString *base = [bootstrap stringByAppendingPathComponent:@"usr/lib/SnowBoardBase.dylib"];
+    if (![fm fileExistsAtPath:base]) {
+        CLOG("[snowboard] SnowBoardBase.dylib missing at %s", base.UTF8String);
+        return;
+    }
+
+    NSString *ellekit = [[NSBundle mainBundle] pathForResource:@"KGEllekit" ofType:@"dylib" inDirectory:@"Fonts"];
+    NSString *shim = [[NSBundle mainBundle] pathForResource:@"KGCydiaSubstrate" ofType:@"dylib" inDirectory:@"Fonts"];
+    NSString *bridge = shim.length ? shim : ellekit;
+    if (bridge.length) {
+        NSString *substrate = [[base stringByDeletingLastPathComponent]
+            stringByAppendingPathComponent:@".KGCydiaSubstrate"];
+        [fm removeItemAtPath:substrate error:nil];
+        if (symlink(bridge.fileSystemRepresentation, substrate.fileSystemRepresentation) == 0)
+            CLOG("[snowboard] base substrate bridge ready");
+        else
+            CLOG("[snowboard] base substrate link failed: %s", strerror(errno));
+    }
+
+    NSError *error = nil;
+    if (![KGIPAInstaller prepareTweakAtPath:base error:&error]) {
+        CLOG("[snowboard] base signing failed: %s", error.localizedDescription.UTF8String ?: "-");
+        return;
+    }
+    void *handle = dlopen(base.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL);
+    CLOG("[snowboard] base dlopen %s => %p %s", base.UTF8String, handle, handle ? "" : dlerror());
+    NSString *bindfs = [[NSString stringWithUTF8String:home]
+        stringByAppendingPathComponent:@"Documents/bindfs"];
+    NSString *prefs = [[bindfs stringByAppendingPathComponent:@"var/mobile/Library/Preferences"]
+        stringByAppendingPathComponent:@"com.spark.snowboardprefs.plist"];
+    sbh_install_snowboard_prefs_hook(prefs);
+    sbh_register_icon_image_provider(sbh_snowboard_icon_image);
+}
+
+// Diagnostics for the SnowBoard runtime. These are intentionally cheap and only
+// read state; they make a failed theme handoff visible in kagura.log.
+static NSString *gSnowBoardHostPrefsPath;
+static id (*gSnowBoardOriginalGetPrefs)(id, SEL);
+static id (*gSnowBoardOriginalGetPref)(id, SEL, id);
+static void (*gSnowBoardOriginalSavePrefs)(id, SEL, id);
+
+static NSMutableDictionary *KGSnowBoardHostPrefs(void) {
+    if (!gSnowBoardHostPrefsPath.length) return [NSMutableDictionary dictionary];
+    NSDictionary *dictionary = [NSDictionary dictionaryWithContentsOfFile:gSnowBoardHostPrefsPath];
+    return dictionary ? [dictionary mutableCopy] : [NSMutableDictionary dictionary];
+}
+
+static void KGSnowBoardHostWrite(NSDictionary *prefs) {
+    if (!gSnowBoardHostPrefsPath.length || ![prefs isKindOfClass:NSDictionary.class]) return;
+    [[NSFileManager defaultManager] createDirectoryAtPath:gSnowBoardHostPrefsPath.stringByDeletingLastPathComponent
+                              withIntermediateDirectories:YES attributes:nil error:nil];
+    [prefs writeToFile:gSnowBoardHostPrefsPath atomically:YES];
+    notify_post("com.spark.snowboard.refresh");
+    notify_post("com.spark.snowboard.refreshNow");
+}
+
+static id KGSnowBoardHostGetPrefs(id self, SEL _cmd) {
+    NSMutableDictionary *merged = [NSMutableDictionary dictionary];
+    if (gSnowBoardOriginalGetPrefs) {
+        id original = gSnowBoardOriginalGetPrefs(self, _cmd);
+        if ([original isKindOfClass:NSDictionary.class]) [merged addEntriesFromDictionary:original];
+    }
+    [merged addEntriesFromDictionary:KGSnowBoardHostPrefs()];
+    CLOG("[snowboard] hooked getPrefs merged=%s", [merged description].UTF8String);
+    return merged;
+}
+
+static id KGSnowBoardHostGetPref(id self, SEL _cmd, id key) {
+    NSDictionary *prefs = KGSnowBoardHostPrefs();
+    if ([key isKindOfClass:NSString.class] && prefs[key]) return prefs[key];
+    return gSnowBoardOriginalGetPref ? gSnowBoardOriginalGetPref(self, _cmd, key) : nil;
+}
+
+static void KGSnowBoardHostSavePrefs(id self, SEL _cmd, id prefs) {
+    if (gSnowBoardOriginalSavePrefs) gSnowBoardOriginalSavePrefs(self, _cmd, prefs);
+    if ([prefs isKindOfClass:NSDictionary.class]) {
+        KGSnowBoardHostWrite(prefs);
+        CLOG("[snowboard] hooked savePrefs=%s", [prefs description].UTF8String);
+    }
+}
+
+static void sbh_install_snowboard_prefs_hook(NSString *prefsPath) {
+    gSnowBoardHostPrefsPath = [prefsPath copy];
+    Class manager = NSClassFromString(@"SnowBoardPreferencesManager");
+    if (!manager) { CLOG("[snowboard] prefs manager absent"); return; }
+    Method method = class_getClassMethod(manager, sel_registerName("getPrefs"));
+    if (method) {
+        gSnowBoardOriginalGetPrefs = (id(*)(id,SEL))method_getImplementation(method);
+        method_setImplementation(method, (IMP)KGSnowBoardHostGetPrefs);
+    }
+    method = class_getClassMethod(manager, sel_registerName("getPrefForKey:"));
+    if (method) {
+        gSnowBoardOriginalGetPref = (id(*)(id,SEL,id))method_getImplementation(method);
+        method_setImplementation(method, (IMP)KGSnowBoardHostGetPref);
+    }
+    method = class_getClassMethod(manager, sel_registerName("savePrefs:"));
+    if (method) {
+        gSnowBoardOriginalSavePrefs = (void(*)(id,SEL,id))method_getImplementation(method);
+        method_setImplementation(method, (IMP)KGSnowBoardHostSavePrefs);
+    }
+    CLOG("[snowboard] prefs hook installed path=%s get=%p save=%p", gSnowBoardHostPrefsPath.UTF8String,
+         gSnowBoardOriginalGetPrefs, gSnowBoardOriginalSavePrefs);
+}
+
+static void sbh_apply_icon_treatment(id iv);
+static id sbh_icv_icon(UIView* icv);
+static UIImage *(*g_sbh_icon_image_provider)(id icon);
+static UIView* g_sbh_homeView; // tentative; defined with the home globals below
+
+// Read-only investigation of the live icon rendering graph: which classes exist
+// on iOS 27, what the icon views really are, and where their displayed image
+// object lives (themed pulls are 220x220, stock renders 60x60 - sizes identify
+// the source without guessing). Gated behind KAGURA_ICON_PROBE.
+static void sbh_probe_icon_rendering(void) {
+    UIView *root = g_sbh_homeView.window ?: UIApplication.sharedApplication.keyWindow;
+    if (!root) { CLOG("[probe] no window"); return; }
+    const char *interesting[] = {"SBIconNode", "SBIconNodeImageView", "SBIconLegacyImageView",
+                                 "SBHIconView", "SBIconImageListView", "SBIconContentImageView",
+                                 "SBUIIconImageView", "SBIconViewMap", NULL};
+    CLOG("[probe] class presence:");
+    for (int i = 0; interesting[i]; i++)
+        CLOG("[probe]   %s = %d", interesting[i], NSClassFromString(@(interesting[i])) != nil);
+    NSMutableArray *stack = [NSMutableArray arrayWithObject:root];
+    int views = 0, detailed = 0;
+    while (stack.count) {
+        UIView *v = stack.lastObject; [stack removeLastObject];
+        [stack addObjectsFromArray:v.subviews];
+        NSString *cls = NSStringFromClass(v.class);
+        if (![cls containsString:@"Icon"]) continue;
+        views++;
+        if (detailed >= 10) continue;
+        detailed++;
+        CLOG("[probe] view[%d] %s frame=%s alpha=%.1f", detailed, cls.UTF8String,
+             NSStringFromCGRect(v.frame).UTF8String, (double)v.alpha);
+        unsigned int ivn = 0; Ivar *ivs = class_copyIvarList(object_getClass(v), &ivn);
+        BOOL layerView = [cls containsString:@"LayerView"];
+        for (unsigned int ii = 0; ii < ivn; ii++) {
+            const char *iname = ivar_getName(ivs[ii]);
+            const char *te = ivar_getTypeEncoding(ivs[ii]);
+            if (!iname || !te || te[0] != '@') continue; // objects only; primitives crash object_getIvar reads
+            if (!layerView && !strstr(iname, "mage") && !strstr(iname, "ode") && !strstr(iname, "ache") && !strstr(iname, "conView")) continue;
+            @try {
+                id val = object_getIvar(v, ivs[ii]);
+                CLOG("[probe]   ivar %s = %s", iname, val ? NSStringFromClass([val class]).UTF8String : "nil");
+            } @catch (NSException *e) { CLOG("[probe]   ivar %s read threw", iname); }
+        }
+        if (ivs) free(ivs);
+        if (layerView) {
+            id contents = ((id(*)(id, SEL))objc_msgSend)(v.layer, sel_registerName("contents"));
+            CLOG("[probe]   layer.contents=%s cg=%d", contents ? NSStringFromClass([contents class]).UTF8String : "nil",
+                 contents && ((id(*)(id, SEL))objc_msgSend)(contents, sel_registerName("CGImage")) ? 1 : 0);
+        }
+        if ([cls isEqualToString:@"SBIconView"]) {
+            const char *cands[] = {"updateImageAnimated:", "setIcon:", "reloadImage", "iconImageDidChange",
+                                   "prepareForReuse", "image", "setImage:", "iconImageView", NULL};
+            for (int i = 0; cands[i]; i++)
+                CLOG("[probe]   SBIconView responds %s = %d", cands[i],
+                     [v respondsToSelector:sel_registerName(cands[i])]);
+        }
+        SEL imageSel = sel_registerName("image");
+        if ([v respondsToSelector:imageSel]) {
+            UIImage *im = ((UIImage *(*)(id, SEL))objc_msgSend)(v, imageSel);
+            CLOG("[probe]   image size=%s cg=%d", im ? NSStringFromCGSize(im.size).UTF8String : "nil",
+                 im && im.CGImage ? 1 : 0);
+        }
+        SEL dispSel = sel_registerName("displayedImage");
+        if ([v respondsToSelector:dispSel]) {
+            UIImage *im = ((UIImage *(*)(id, SEL))objc_msgSend)(v, dispSel);
+            CLOG("[probe]   displayedImage size=%s cg=%d", im ? NSStringFromCGSize(im.size).UTF8String : "nil",
+                 im && im.CGImage ? 1 : 0);
+        }
+    }
+    CLOG("[probe] icon-ish views=%d detailed=%d", views, detailed);
+}
+
+// SnowBoardBase + the theme loader come up after the icon views have already
+// pulled their stock images. updateImageAnimated: alone does not re-query the
+// cache - only a full setIcon: reconfiguration does (entering edit mode proved
+// it), so sweep the icon views and re-set each image view with its icon.
+static void sbh_refresh_icon_images(void) {
+    UIView *rootView = g_sbh_homeView.window ?: UIApplication.sharedApplication.keyWindow;
+    Class iconViewClass = NSClassFromString(@"SBIconView");
+    if (!rootView || !iconViewClass) { CLOG("[snowboard] refresh: no window/class"); return; }
+    NSMutableArray *stack = [NSMutableArray arrayWithObject:rootView];
+    int n = 0;
+    while (stack.count) {
+        UIView *v = stack.lastObject; [stack removeLastObject];
+        [stack addObjectsFromArray:v.subviews];
+        if (![v isKindOfClass:iconViewClass]) continue;
+        @try {
+            // The visible artwork lives in SBHIconLayerView, which only rebuilds
+            // on view-level reconfiguration (what edit mode triggers). Reset the
+            // view and re-set its icon so the layer re-queries the themed cache.
+            // Never prepare a live, model-owned icon view for reuse: doing so
+            // clears more state than setIcon: can safely restore.
+            id icon = sbh_icv_icon(v);
+            SEL setIcon = sel_registerName("setIcon:");
+            if (icon && [v respondsToSelector:setIcon]) ((void (*)(id, SEL, id))objc_msgSend)(v, setIcon, icon);
+            n++;
+        } @catch (NSException *e) { CLOG("[snowboard] refresh threw %s", e.reason.UTF8String); }
+    }
+    CLOG("[snowboard] icon refresh via SBIconView reconfigure: %d views", n);
+}
+
+static void sbh_debug_snowboard_state(void) {
+    Class loader = NSClassFromString(@"SnowBoardThemeLoader");
+    if (!loader) { CLOG("[snowboard] ThemeLoader class absent"); return; }
+    id shared = ((id(*)(id,SEL))objc_msgSend)(loader, sel_registerName("sharedInstance"));
+    CLOG("[snowboard] ThemeLoader=%p shared=%p", loader, shared);
+    if (!shared) return;
+    id loaded = ((id(*)(id,SEL))objc_msgSend)(shared, sel_registerName("loadedThemes"));
+    CLOG("[snowboard] loadedThemes=%s", [loaded description].UTF8String);
+    id active = ((id(*)(id,SEL))objc_msgSend)(shared, sel_registerName("activeThemes"));
+    CLOG("[snowboard] activeThemes=%s", [active description].UTF8String);
+    id sbTheme = ((id(*)(id,SEL))objc_msgSend)(shared, sel_registerName("springboardTheme"));
+    CLOG("[snowboard] springboardTheme=%s", [sbTheme description].UTF8String);
+    Class prefs = NSClassFromString(@"SnowBoardPreferencesManager");
+    if (prefs) {
+        id dict = ((id(*)(id,SEL))objc_msgSend)(prefs, sel_registerName("getPrefs"));
+        CLOG("[snowboard] prefs=%s", [dict description].UTF8String);
+    }
+    const char *home = getenv("HOME");
+    if (home) {
+        NSString *path = [[[[NSString stringWithUTF8String:home]
+            stringByAppendingPathComponent:@"Documents/bindfs/var/mobile/Library/Preferences"]
+            stringByAppendingPathComponent:@"com.spark.snowboardprefs.plist"] copy];
+        NSError *readError = nil;
+        NSData *fileData = [NSData dataWithContentsOfFile:path options:0 error:&readError];
+        NSDictionary *filePrefs = fileData
+            ? [NSPropertyListSerialization propertyListWithData:fileData options:0 format:NULL error:&readError]
+            : nil;
+        NSArray *fileThemes = [filePrefs isKindOfClass:NSDictionary.class] ? filePrefs[@"LoadedThemes"] : nil;
+        CLOG("[snowboard] prefs path=%s exists=%d bytes=%llu error=%s", path.UTF8String,
+             [NSFileManager.defaultManager fileExistsAtPath:path], (unsigned long long)fileData.length,
+             (readError.localizedDescription ?: @"-").UTF8String);
+        CLOG("[snowboard] filePrefs=%s themes=%s", [filePrefs description].UTF8String, [fileThemes description].UTF8String);
+        if (fileThemes.count) {
+            ((void(*)(id,SEL,id))objc_msgSend)(shared, sel_registerName("setLoadedThemes:"), fileThemes);
+            ((void(*)(id,SEL))objc_msgSend)(shared, sel_registerName("reload"));
+            id nowLoaded = ((id(*)(id,SEL))objc_msgSend)(shared, sel_registerName("loadedThemes"));
+            id nowActive = ((id(*)(id,SEL))objc_msgSend)(shared, sel_registerName("activeThemes"));
+            id nowSpring = ((id(*)(id,SEL))objc_msgSend)(shared, sel_registerName("springboardTheme"));
+            CLOG("[snowboard] after reload loadedThemes=%s activeThemes=%s springboardTheme=%s",
+                 [nowLoaded description].UTF8String, [nowActive description].UTF8String, [nowSpring description].UTF8String);
+            if (!nowSpring && [nowLoaded isKindOfClass:NSArray.class] && [nowLoaded count]) {
+                ((void(*)(id,SEL,id))objc_msgSend)(shared, sel_registerName("setSpringboardTheme:"), [nowLoaded firstObject]);
+                nowSpring = ((id(*)(id,SEL))objc_msgSend)(shared, sel_registerName("springboardTheme"));
+                CLOG("[snowboard] forced springboardTheme=%s", [nowSpring description].UTF8String);
+            }
+        }
+    }
+    // Icon refresh + edit-mode toggle are opt-in diagnostics now: they mutate
+    // live icon views and made the home unstable. Set KAGURA_ICON_REFRESH=1 to
+    // exercise them deliberately.
+    if (KGRGetenv("KAGURA_ICON_PROBE")) {
+        for (double d = 5; d <= 35; d += 10) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(d * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                if (g_sbh_icon_image_provider) sbh_probe_icon_rendering();
+            });
+        }
+    }
+    if (!g_sbh_icon_image_provider || !KGRGetenv("KAGURA_ICON_REFRESH")) return;
+    for (double d = 0.6; d <= 2.4; d += 0.9) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(d * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            sbh_refresh_icon_images();
+        });
+    }
+    // Edit-mode toggling is the one reconfiguration path proven to make icon
+    // views re-render on this host. A quick YES/NO cycle at launch forces
+    // SpringBoard's own image pipeline to pick up the themed artwork.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (g_sbh_icon_manager && [g_sbh_icon_manager respondsToSelector:sel_registerName("setEditing:")])
+            ((void(*)(id, SEL, BOOL))objc_msgSend)(g_sbh_icon_manager, sel_registerName("setEditing:"), YES);
+        if (g_sbh_rfc && [g_sbh_rfc respondsToSelector:sel_registerName("setEditing:animated:")])
+            @try { ((void(*)(id, SEL, BOOL, BOOL))objc_msgSend)(g_sbh_rfc, sel_registerName("setEditing:animated:"), YES, NO); } @catch (NSException *e) {}
+        CLOG("[snowboard] edit toggle ON (theme apply)");
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (g_sbh_rfc && [g_sbh_rfc respondsToSelector:sel_registerName("setEditing:animated:")])
+            @try { ((void(*)(id, SEL, BOOL, BOOL))objc_msgSend)(g_sbh_rfc, sel_registerName("setEditing:animated:"), NO, YES); } @catch (NSException *e) {}
+        if (g_sbh_icon_manager && [g_sbh_icon_manager respondsToSelector:sel_registerName("setEditing:")])
+            ((void(*)(id, SEL, BOOL))objc_msgSend)(g_sbh_icon_manager, sel_registerName("setEditing:"), NO);
+        CLOG("[snowboard] edit toggle OFF");
+        sbh_refresh_icon_images();
+    });
+}
+
 static int sbh_load_tweaks(void) {
     if (g_tweaks_loaded) return 0;
     g_tweaks_loaded = 1;
     sbh_install_springboard_compat();
+    // Opt-in diagnostic isolation. Do not touch pending/disabled markers or
+    // sign package files when comparing the host without third-party hooks.
+    if (KGRGetenv("KAGURA_NO_TWEAKS")) {
+        CLOG("[tw] diagnostic mode: all tweak injection disabled");
+        return 0;
+    }
     sbh_load_kgellekit();
     sbh_install_substrate_compat();
+    sbh_stage_snowboard_base();
     const char* home = getenv("HOME");
     if (!home) { CLOG("[tw] no HOME"); return 0; }
     { const char* t = NSTemporaryDirectory().UTF8String;
@@ -5047,6 +5409,7 @@ static id g_sbh_icon_repository = nil;
 static NSArray<NSString*> *g_sbh_state_ignored_ids = nil;
 static NSMutableArray *g_sbh_dragged_icons = nil;
 static UIView *g_sbh_root_folder_view = nil;
+static id g_sbh_page_lists_source = nil; // root folder providing `lists` (live page count)
 static BOOL g_sbh_library_page_presented = NO;
 static NSTimeInterval g_sbh_long_press_end_uptime = 0;
 static id g_sbh_floating_dock = nil;
@@ -5479,16 +5842,21 @@ static NSDictionary* sbh_catalog_entry_for_icon(id icon) {
     if (!bid) @try { bid = ((NSString*(*)(id,SEL))objc_msgSend)(icon, sel_registerName("iconImageCacheIdentifier")); } @catch (NSException* e) {}
     return bid.length ? g_sbh_guest_catalog[bid] : nil;
 }
+static NSMutableDictionary<NSString*, UIImage*>* g_sbh_catalog_icon_cache;
+// KGTweakSettingsStage rewrites the stub app (and its artwork) during home
+// setup; the per-process image cache must not outlive a restage.
+void sbh_catalog_icon_cache_reset(void) {
+    if (!g_sbh_catalog_icon_cache) g_sbh_catalog_icon_cache = [NSMutableDictionary dictionary];
+    [g_sbh_catalog_icon_cache removeAllObjects];
+}
 static UIImage* sbh_catalog_icon_image(NSDictionary* entry) {
-    static NSMutableDictionary<NSString*, UIImage*>* cache;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ cache = [NSMutableDictionary dictionary]; });
+    if (!g_sbh_catalog_icon_cache) g_sbh_catalog_icon_cache = [NSMutableDictionary dictionary];
     NSString* identifier = entry[@"id"];
-    UIImage* cached = cache[identifier];
+    UIImage* cached = g_sbh_catalog_icon_cache[identifier];
     if (cached) return cached;
     NSString* dir = entry[@"path"];
     UIImage* img = nil;
-    for (NSString* n in @[@"AppIcon60x60@3x.png", @"AppIcon76x76@2x~ipad.png", @"AppIcon60x60@2x.png"]) {
+    for (NSString* n in @[@"AppIcon60x60@2x.png", @"AppIcon76x76@2x~ipad.png", @"AppIcon60x60@3x.png"]) {
         img = [UIImage imageWithContentsOfFile:[dir stringByAppendingPathComponent:n]];
         if (img) break;
     }
@@ -5496,7 +5864,7 @@ static UIImage* sbh_catalog_icon_image(NSDictionary* entry) {
         NSData* data = sbh_catalog_icon_data(entry);
         if (data.length) img = [UIImage imageWithData:data];
     }
-    if (img) { cache[identifier] = img; CLOG("[catalog-icon] built %s image %s", identifier.UTF8String, NSStringFromCGSize(img.size).UTF8String); }
+    if (img) { g_sbh_catalog_icon_cache[identifier] = img; CLOG("[catalog-icon] built %s image %s", identifier.UTF8String, NSStringFromCGSize(img.size).UTF8String); }
     return img;
 }
 static IMP g_sbh_avoid_first_page_original;
@@ -5564,9 +5932,17 @@ static IMP sbh_iic_orig_for(SEL c) {
     for (int i = 0; i < g_sbh_iic_n; i++) if (g_sbh_iic_sels[i] == c) return g_sbh_iic_orig[i];
     return NULL;
 }
+static UIImage *(*g_sbh_icon_image_provider)(id icon) = NULL;
+void sbh_register_icon_image_provider(UIImage *(*provider)(id icon)) {
+    g_sbh_icon_image_provider = provider;
+}
 static UIImage* sbh_iic_a(id self, SEL c, id icon) {
-    IMP o = sbh_iic_orig_for(c);
-    UIImage* img = o ? ((UIImage*(*)(id,SEL,id))o)(self,c,icon) : nil;
+    UIImage* img = NULL;
+    if (g_sbh_icon_image_provider) img = g_sbh_icon_image_provider(icon);
+    if (!img) {
+        IMP o = sbh_iic_orig_for(c);
+        img = o ? ((UIImage*(*)(id,SEL,id))o)(self,c,icon) : nil;
+    }
     if (!img) {
         NSDictionary* entry = sbh_catalog_entry_for_icon(icon);
         if (entry) { img = sbh_catalog_icon_image(entry); if (img) CLOG("[icon-image] served %s via %s", [entry[@"id"] UTF8String], sel_getName(c)); }
@@ -5574,8 +5950,12 @@ static UIImage* sbh_iic_a(id self, SEL c, id icon) {
     return img;
 }
 static UIImage* sbh_iic_b(id self, SEL c, id icon, NSUInteger options) {
-    IMP o = sbh_iic_orig_for(c);
-    UIImage* img = o ? ((UIImage*(*)(id,SEL,id,NSUInteger))o)(self,c,icon,options) : nil;
+    UIImage* img = NULL;
+    if (g_sbh_icon_image_provider) img = g_sbh_icon_image_provider(icon);
+    if (!img) {
+        IMP o = sbh_iic_orig_for(c);
+        img = o ? ((UIImage*(*)(id,SEL,id,NSUInteger))o)(self,c,icon,options) : nil;
+    }
     if (!img) {
         NSDictionary* entry = sbh_catalog_entry_for_icon(icon);
         if (entry) { img = sbh_catalog_icon_image(entry); if (img) CLOG("[icon-image] served %s via %s", [entry[@"id"] UTF8String], sel_getName(c)); }
@@ -5583,8 +5963,12 @@ static UIImage* sbh_iic_b(id self, SEL c, id icon, NSUInteger options) {
     return img;
 }
 static UIImage* sbh_iic_c(id self, SEL c, id icon, id a, NSUInteger options) {
-    IMP o = sbh_iic_orig_for(c);
-    UIImage* img = o ? ((UIImage*(*)(id,SEL,id,id,NSUInteger))o)(self,c,icon,a,options) : nil;
+    UIImage* img = NULL;
+    if (g_sbh_icon_image_provider) img = g_sbh_icon_image_provider(icon);
+    if (!img) {
+        IMP o = sbh_iic_orig_for(c);
+        img = o ? ((UIImage*(*)(id,SEL,id,id,NSUInteger))o)(self,c,icon,a,options) : nil;
+    }
     if (!img) {
         NSDictionary* entry = sbh_catalog_entry_for_icon(icon);
         if (entry) { img = sbh_catalog_icon_image(entry); if (img) CLOG("[icon-image] served %s via %s", [entry[@"id"] UTF8String], sel_getName(c)); }
@@ -5695,6 +6079,7 @@ static BOOL sbh_canHandle(id self, SEL c, id listView, id session) {
     CLOG("[drag] folderView canHandleDrop=%d list=%s", (int)r, listView?class_getName([listView class]):"-");
     return r;
 }
+static void sbh_schedule_page_control_refresh(void);
 static IMP g_sbh_orig_performDrop = NULL;
 static void sbh_performDrop(id self, SEL c, id listView, id session) {
     CLOG("[drag] folderView performIconDrop list=%s session=%p", listView ? class_getName([listView class]) : "-", session);
@@ -5714,6 +6099,8 @@ static void sbh_performDrop(id self, SEL c, id listView, id session) {
             ((void(*)(id,SEL,id,id))g_sbh_orig_performDrop)(self,c,listView,session);
             CLOG("[drag] performIconDrop returned");
             sbh_save_home_state();
+            // A drop can create or empty a page; the dots must follow.
+            sbh_schedule_page_control_refresh();
             [g_sbh_dragged_icons removeAllObjects];
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 sbh_log_icon_state("perform-drop");
@@ -5899,7 +6286,10 @@ static void sbh_start_icon_state_monitor(void) {
 }
 static void sbh_log_icon_state(const char *reason) {
     if (!g_sbh_icon_state_path) return;
-    sbh_save_home_state();
+    // Polling/startup diagnostics must not persist a transient layout. Keep
+    // existing explicit mutation paths (drop/remove/restore) saving as before.
+    if (reason && strcmp(reason, "changed") && strcmp(reason, "startup"))
+        sbh_save_home_state();
     NSDictionary *persisted = [NSDictionary dictionaryWithContentsOfFile:g_sbh_icon_state_path];
     CLOG("[icon-state] reason=%s path=%s", reason ?: "-", g_sbh_icon_state_path.UTF8String);
     CLOG("[icon-state] persisted=%s", persisted.description.UTF8String ?: "-");
@@ -6663,7 +7053,7 @@ static void sbh_present_catalog(UIViewController *presenter, BOOL library, UIWin
         if (!bundleID.length) return;
         sbh_set_guest_target_for_bundle(bundleID);
         NSString *error = nil;
-        BOOL ok = [[KGGuestHost shared] launchOrResumeInWindowScene:scene error:&error];
+        BOOL ok = [[KGGuestHost shared] launchOrResumeSafeInWindowScene:scene error:&error];
         CLOG("[catalog] launch %s ok=%d err=%s", bundleID.UTF8String, ok, error.UTF8String ?: "(nil)");
     };
     UIViewController *controller = library ? KGCreateHomeLibraryController(apps, launch)
@@ -6693,6 +7083,30 @@ static void sbh_update_page_control_visibility(UIView *view, BOOL hide) {
         [stack addObjectsFromArray:candidate.subviews];
     }
     CLOG("[sbhome] page-control sweep hidden=%d hide=%d", hidden, (int)hide);
+}
+
+// The page count changes after startup (native drags create/remove pages), so the
+// visibility decision cannot be made once at launch. Re-evaluate on demand.
+static void sbh_refresh_page_control_now(void) {
+    if (!g_sbh_page_lists_source) return;
+    id rootLists = nil;
+    @try { rootLists = ((id(*)(id,SEL))objc_msgSend)(g_sbh_page_lists_source, sel_registerName("lists")); } @catch (NSException *e) {}
+    NSInteger trailingPages = 0;
+    if (g_sbh_root_folder_view && [g_sbh_root_folder_view respondsToSelector:sel_registerName("trailingCustomPageCount")])
+        trailingPages = ((NSInteger(*)(id,SEL))objc_msgSend)(g_sbh_root_folder_view, sel_registerName("trailingCustomPageCount"));
+    NSUInteger count = rootLists ? [rootLists count] : 0;
+    BOOL hide = ((NSInteger)count + trailingPages) < 2;
+    UIView *base = g_sbh_homeView.window ?: (g_sbh_root_folder_view ?: g_sbh_homeView);
+    sbh_update_page_control_visibility(base, hide);
+    CLOG("[sbhome] page control hidden=%d lists=%lu trailing=%ld", (int)hide, count, (long)trailingPages);
+}
+
+static void sbh_schedule_page_control_refresh(void) {
+    for (double d = 0.4; d <= 2.0; d += 0.8) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(d * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            sbh_refresh_page_control_now();
+        });
+    }
 }
 
 static void sbh_set_object(id object, const char *selectorName, id value) {
@@ -7227,7 +7641,10 @@ static BOOL sbh_drag_mode_native(void) {
         // the release time (not the press start) works for any hold duration.
         g_sbh_long_press_end_uptime = NSProcessInfo.processInfo.systemUptime;
     }
-    if (KGRGetenv("KAGURA_SBHOME") && sbh_drag_mode_native()) {
+    BOOL nativeDrag = sbh_drag_mode_native();
+    if (g.state == UIGestureRecognizerStateBegan)
+        CLOG("[drag] lp began sbhome=%s native=%d", KGRGetenv("KAGURA_SBHOME") ?: "(null)", (int)nativeDrag);
+    if (nativeDrag) {
         if (g.state == UIGestureRecognizerStateBegan) {
             if (class_getInstanceMethod(object_getClass(g_sbh_icon_manager), sel_registerName("setEditing:")))
                 ((void(*)(id,SEL,BOOL))objc_msgSend)(g_sbh_icon_manager, sel_registerName("setEditing:"), YES);
@@ -7315,7 +7732,7 @@ static BOOL sbh_drag_mode_native(void) {
         NSString *displayName = g_sbh_guest_catalog[bundleId][@"name"] ?: bundleId ?: @"App";
         sbh_show_launch_wait(displayName);
         NSString* error = nil;
-        BOOL ok = [[KGGuestHost shared] launchOrResumeInWindowScene:icv.window.windowScene error:&error];
+        BOOL ok = [[KGGuestHost shared] launchOrResumeSafeInWindowScene:icv.window.windowScene error:&error];
         if (!ok) sbh_hide_launch_wait();
         CLOG("[guest] apex icon launch ok=%d err=%s", ok, error.UTF8String ?: "(nil)");
         return;
@@ -7940,7 +8357,7 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
     if (KGRGetenv("KAGURA_MINIMAL") && KGRGetenv("KAGURA_GUEST_AUTOLAUNCH") && sbh_guest_backend_is_apex()) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             NSString* err = nil;
-            BOOL ok = [[KGGuestHost shared] launchOrResumeInWindowScene:(UIWindowScene*)scene error:&err];
+            BOOL ok = [[KGGuestHost shared] launchOrResumeSafeInWindowScene:(UIWindowScene*)scene error:&err];
             CLOG("[show] minimal guest autolaunch ok=%d err=%s", ok, err.UTF8String ?: "(nil)");
         });
     }
@@ -7996,6 +8413,7 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
                NSURL* sileoBundleURL = sbh_install_sileo_bindfs_bundle();
                sbh_stage_embedded_settings();
                KGTweakSettingsStage();
+               sbh_catalog_icon_cache_reset();
                KGLocalRepoStage();
                SEL supportedTypesSel = sel_registerName("supportedTypes");
                if (lsp && !class_getInstanceMethod(lsp, supportedTypesSel))
@@ -8456,7 +8874,8 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
                 @try { layoutProv = ((id(*)(id,SEL))objc_msgSend)([pc alloc], sel_registerName("init")); } @catch (NSException* e) {}
             }
             CLOG("[sbhome] layoutProv=%p (%s)", layoutProv, layoutProv?class_getName([layoutProv class]):"-");
-            if (!KGRGetenv("KAGURA_DISABLE_NATIVE_LIBRARY") && mdl && nativeIconManager && !g_sbh_native_library) {
+            // Temporarily disabled: do not construct or register a trailing Library page.
+            if (NO && !KGRGetenv("KAGURA_DISABLE_NATIVE_LIBRARY") && mdl && nativeIconManager && !g_sbh_native_library) {
                 sbh_create_native_library(mdl, nativeIconManager, layoutProv, g_sbh_icon_image_cache);
             }
             Class cfgC = NSClassFromString(@"SBRootFolderControllerConfiguration");
@@ -8529,7 +8948,7 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
                 }
             } }
         CLOG("[sbhome] rfc=%p", rfc);
-        if (!KGRGetenv("KAGURA_DISABLE_NATIVE_LIBRARY") && mdl && nativeIconManager && rfc) {
+        if (NO && !KGRGetenv("KAGURA_DISABLE_NATIVE_LIBRARY") && mdl && nativeIconManager && rfc) {
             id library = g_sbh_native_library ?: sbh_create_native_library(mdl, nativeIconManager, layoutProv, g_sbh_icon_image_cache);
             if (library) {
                 Class presenterClass = NSClassFromString(@"SBHModalLibraryPresenter");
@@ -8691,7 +9110,7 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
                 if (KGRGetenv("KAGURA_GUEST_AUTOLAUNCH") && sbh_guest_backend_is_apex()) {
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                         NSString* err = nil;
-                        BOOL ok = [[KGGuestHost shared] launchOrResumeInWindowScene:hv.window.windowScene error:&err];
+                        BOOL ok = [[KGGuestHost shared] launchOrResumeSafeInWindowScene:hv.window.windowScene error:&err];
                         CLOG("[guest] autolaunch ok=%d err=%s", ok, err.UTF8String ?: "(nil)");
                     });
                 }
@@ -8830,16 +9249,12 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
                 }
             } @catch (NSException* e) { CLOG("[sbhome] page list wiring threw %s", e.reason.UTF8String); }
         }
+        // Live page count source for later refreshes (page 2+ can appear via
+        // native drags long after startup).
+        g_sbh_page_lists_source = rf;
         for (double delay = 1.0; delay <= 3.0; delay += 1.0) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                id rootLists = nil;
-                @try { rootLists = ((id(*)(id,SEL))objc_msgSend)(rf, sel_registerName("lists")); } @catch (NSException *e) {}
-                NSInteger trailingPages = 0;
-                if (g_sbh_root_folder_view && [g_sbh_root_folder_view respondsToSelector:sel_registerName("trailingCustomPageCount")])
-                    trailingPages = ((NSInteger(*)(id,SEL))objc_msgSend)(g_sbh_root_folder_view, sel_registerName("trailingCustomPageCount"));
-                BOOL hide = (([rootLists count] + (NSUInteger)trailingPages) < 2);
-                sbh_update_page_control_visibility(root.view, hide);
-                CLOG("[sbhome] page control hidden=%d lists=%lu trailing=%ld", (int)hide, (unsigned long)[rootLists count], (long)trailingPages);
+                sbh_refresh_page_control_now();
             });
         }
         // Inspect and, if needed, repair the drag/drop delegation chain (list -> folder view ->
@@ -8965,8 +9380,11 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
     w.rootViewController = root;
     self.window = w;
     [w makeKeyAndVisible];
-    CLOG("[show] scene window shown %p", w);
+    CLOG("[show] scene window shown %p scene=%lu sceneWindows=%lu", w,
+         (unsigned long)w.windowScene.hash,
+         (unsigned long)w.windowScene.windows.count);
     sbh_load_tweaks();
+    sbh_debug_snowboard_state();
     sbh_notify_springboard_class();
     sbh_repair_dpkg_state();
     sbh_start_icon_state_monitor();
@@ -8999,6 +9417,12 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
         extern void KGGuestUIInstallHomeBar(UIWindowScene* scene);
         @try { KGGuestUIInstallHomeBar((UIWindowScene*)scene); CLOG("[show] home bar installed"); }
         @catch (NSException* e) { CLOG("[show] home bar failed: %s", e.reason.UTF8String); }
+        // Floating home button: hosted inside the home window. A standalone
+        // UIWindow receives sendEvent: but its UIControl targets never fire in
+        // this host, so the known-good home-window pipeline carries the button.
+        extern void KGHomeButtonInstallInView(UIView* container);
+        @try { KGHomeButtonInstallInView(root.view.window ?: root.view); CLOG("[show] floating home button hosted in home window"); }
+        @catch (NSException* e) { CLOG("[show] floating home button failed: %s", e.reason.UTF8String); }
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             sbh_clear_tweak_pending();
         });
@@ -9162,7 +9586,7 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
             CLOG("[show] apex guest autolaunch (window=%p)", w);
             sbh_set_guest_target_from_env();
             NSString* error = nil;
-            BOOL ok = [[KGGuestHost shared] launchOrResumeInWindowScene:(UIWindowScene*)scene error:&error];
+            BOOL ok = [[KGGuestHost shared] launchOrResumeSafeInWindowScene:(UIWindowScene*)scene error:&error];
             CLOG("[show] apex guest autolaunch ok=%d err=%s", ok, error.UTF8String ?: "(nil)");
         });
     }
@@ -9180,7 +9604,7 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
                         sbh_set_guest_target_for_bundle(bundle);
                         if (sbh_guest_backend_is_apex()) {
                             NSString* error = nil;
-                            BOOL ok = [[KGGuestHost shared] launchOrResumeInWindowScene:v.window.windowScene error:&error];
+                            BOOL ok = [[KGGuestHost shared] launchOrResumeSafeInWindowScene:v.window.windowScene error:&error];
                             CLOG("[tap-bundle] apex ok=%d err=%s", ok, error.UTF8String ?: "(nil)");
                         } else {
                             extern void KGGuestInProcLaunchOrResume(UIWindowScene*, UIWindow*, UIView*);

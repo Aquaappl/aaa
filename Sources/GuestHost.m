@@ -251,6 +251,19 @@ extern void dump_threads_pc(void);
     return [self launchTarget:targetString inWindowScene:windowScene error:errorMessage];
 }
 
+- (BOOL)launchOrResumeSafeInWindowScene:(UIWindowScene *)windowScene error:(NSString **)errorMessage {
+    // A thrown NSException here used to abort the whole host (SIGABRT in
+    // objc_exception_throw under the startHomeInScene autolaunch block).
+    @try {
+        return [self launchOrResumeInWindowScene:windowScene error:errorMessage];
+    } @catch (NSException *exception) {
+        KGHostLogf(@"launchOrResume threw %@: %@\n%@", exception.name, exception.reason, exception.callStackSymbols);
+        if (errorMessage) *errorMessage = exception.reason ?: exception.name;
+        self.launching = NO;
+        return NO;
+    }
+}
+
 - (BOOL)launchApp:(NSString *)wantedApp container:(NSString *)wantedContainer name:(NSString *)name scene:(UIWindowScene *)windowScene error:(NSString **)errorMessage {
     if (!windowScene) {
         if (errorMessage) *errorMessage = @"No window scene to host the guest in";
@@ -678,6 +691,13 @@ extern void dump_threads_pc(void);
 }
 
 - (void)tearDownGuestWindow {
+    if (!NSThread.isMainThread) {
+        // FrontBoard scene teardown must run on the main thread. Calling
+        // _UISceneHostingController invalidate off-main raised SIGTRAP inside
+        // FrontBoard and killed the host.
+        dispatch_async(dispatch_get_main_queue(), ^{ [self tearDownGuestWindow]; });
+        return;
+    }
     self.launching = NO;
     self.presenterStarted = NO;
     self.stageReadyReceived = NO;
@@ -708,7 +728,7 @@ extern void dump_threads_pc(void);
 @end
 
 BOOL KGGuestHostLaunchCurrentTarget(UIWindowScene *windowScene, NSString **errorMessage) {
-    return [[KGGuestHost shared] launchOrResumeInWindowScene:windowScene error:errorMessage];
+    return [[KGGuestHost shared] launchOrResumeSafeInWindowScene:windowScene error:errorMessage];
 }
 
 void KGGuestHostReturnHome(void) {

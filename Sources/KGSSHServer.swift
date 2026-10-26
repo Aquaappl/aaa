@@ -284,6 +284,10 @@ private final class KGSSHSessionHandler: ChannelDuplexHandler {
     }
 
     private func startShell(context: ChannelHandlerContext) {
+        // ChannelHandlerContext is event-loop confined. Capture thread-safe
+        // channel/eventLoop references before dispatching shell cleanup.
+        let channel = context.channel
+        let eventLoop = context.eventLoop
         var inFd: Int32 = -1
         var outFd: Int32 = -1
         var errFd: Int32 = -1
@@ -306,8 +310,10 @@ private final class KGSSHSessionHandler: ChannelDuplexHandler {
         DispatchQueue.global(qos: .userInitiated).async {
             group.wait()
             KGExecBridgeShellClose(pid)
-            context.channel.triggerUserOutboundEvent(SSHChannelRequestEvent.ExitStatus(exitStatus: 0))
-                .whenComplete { _ in context.channel.close(promise: nil) }
+            eventLoop.execute {
+                channel.triggerUserOutboundEvent(SSHChannelRequestEvent.ExitStatus(exitStatus: 0))
+                    .whenComplete { _ in channel.close(promise: nil) }
+            }
         }
         prompt(context: context)
     }
@@ -420,8 +426,10 @@ private final class KGSSHSessionHandler: ChannelDuplexHandler {
             Darwin.close(errPipe[1])
             group.wait()
             if closeWhenDone {
-                channel.triggerUserOutboundEvent(SSHChannelRequestEvent.ExitStatus(exitStatus: Int(status)))
-                    .whenComplete { _ in channel.close(promise: nil) }
+                channel.eventLoop.execute {
+                    channel.triggerUserOutboundEvent(SSHChannelRequestEvent.ExitStatus(exitStatus: Int(status)))
+                        .whenComplete { _ in channel.close(promise: nil) }
+                }
             } else {
                 channel.eventLoop.execute { completion?() }
             }

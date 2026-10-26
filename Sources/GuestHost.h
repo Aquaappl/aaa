@@ -31,6 +31,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// Launch the guest, or bring its window back if it is already running. Returns NO (with an error
 /// message) if the extension could not be spawned.
 - (BOOL)launchOrResumeInWindowScene:(UIWindowScene *)windowScene error:(NSString *_Nullable *_Nullable)errorMessage;
+/// Same as above, but converts NSExceptions raised inside the launch path into a
+/// NO return + error message instead of aborting the host process.
+- (BOOL)launchOrResumeSafeInWindowScene:(UIWindowScene *)windowScene error:(NSString *_Nullable *_Nullable)errorMessage;
 
 /// Hide the guest window and return to the existing home, keeping the guest process alive.
 - (void)returnHome;

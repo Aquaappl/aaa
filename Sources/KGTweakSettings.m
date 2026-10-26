@@ -113,13 +113,31 @@ void KGTweakSettingsStage(void) {
         if (sourceInfo[@"CFBundleIcons"]) info[@"CFBundleIcons"] = sourceInfo[@"CFBundleIcons"];
         if (sourceInfo[@"CFBundleIcons~ipad"]) info[@"CFBundleIcons~ipad"] = sourceInfo[@"CFBundleIcons~ipad"];
         [info writeToFile:[stubPath stringByAppendingPathComponent:@"Info.plist"] atomically:YES];
+        // copyItemAtPath does not overwrite: the stub already carries KAGURASettings'
+        // assets from the copy above, so remove each destination first or the
+        // TweakSettings artwork never lands and the icon stays the host app's.
+        [fm removeItemAtPath:[stubPath stringByAppendingPathComponent:@"Assets.car"] error:nil];
         [fm copyItemAtPath:[source stringByAppendingPathComponent:@"Assets.car"]
-                    toPath:[stubPath stringByAppendingPathComponent:@"Assets.car"] error:nil];
+                     toPath:[stubPath stringByAppendingPathComponent:@"Assets.car"] error:nil];
         for (NSString *icon in @[@"AppIcon60x60@3x.png", @"AppIcon60x60@2x.png",
-                                 @"AppIcon29x29@3x.png", @"AppIcon40x40@3x.png"]) {
+                                 @"AppIcon76x76@2x~ipad.png", @"AppIcon29x29@3x.png",
+                                 @"AppIcon40x40@3x.png"]) {
             NSString *from = [source stringByAppendingPathComponent:icon];
-            if ([fm fileExistsAtPath:from])
-                [fm copyItemAtPath:from toPath:[stubPath stringByAppendingPathComponent:icon] error:nil];
+            if (![fm fileExistsAtPath:from]) continue;
+            NSString *to = [stubPath stringByAppendingPathComponent:icon];
+            [fm removeItemAtPath:to error:nil];
+            [fm copyItemAtPath:from toPath:to error:nil];
+        }
+        // Remove carrier icons the payload does not provide (e.g. a stale @3x
+        // cog from KAGURASettings) or the icon seam keeps serving host artwork.
+        NSMutableSet *payloadIcons = [NSMutableSet set];
+        for (NSString *obj in [fm contentsOfDirectoryAtPath:source error:nil])
+            if ([obj hasPrefix:@"AppIcon"]) [payloadIcons addObject:obj];
+        for (NSString *entry in [fm contentsOfDirectoryAtPath:stubPath error:nil]) {
+            if (![entry hasPrefix:@"AppIcon"] || ![entry.pathExtension.lowercaseString isEqualToString:@"png"]) continue;
+            if ([payloadIcons containsObject:entry]) continue;
+            [fm removeItemAtPath:[stubPath stringByAppendingPathComponent:entry] error:nil];
+            NSLog(@"[tweaksettings] removed stale carrier icon %@", entry);
         }
     }
 
