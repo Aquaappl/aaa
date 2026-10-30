@@ -430,7 +430,15 @@ static BOOL IPASignWithDevelopmentIdentity(NSString *directory, NSError **error)
     NSString *password = nil;
     if ([KGEnvironmentStore hasImportedIdentity]) {
         // signGuestAt uses the imported identity and preserves the current path.
-        return [KGEnvironmentStore signGuestAt:path error:error];
+        if (![KGEnvironmentStore signGuestAt:path error:error]) return NO;
+        // Verify the output actually matches its signature and re-sign once if
+        // anything raced or drifted; the guest runtime only reports a bare
+        // "code signature invalid" for a mismatch, which is hard to trace.
+        NSError *verifyError = nil;
+        if ([KGCSigner verifyFileAt:path error:&verifyError]) return YES;
+        if (![KGEnvironmentStore signGuestAt:path error:error]) return NO;
+        if ([KGCSigner verifyFileAt:path error:&verifyError]) return YES;
+        return IPAError(error, verifyError.localizedDescription ?: @"signature verification failed");
     }
     NSString *p12Path = [[[NSBundle mainBundle] bundlePath] stringByAppendingPathComponent:@"P12/devidentity.p12"];
     p12 = [NSData dataWithContentsOfFile:p12Path];

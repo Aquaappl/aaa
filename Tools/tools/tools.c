@@ -11,10 +11,25 @@
 //
 
 #include <string.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <fcntl.h>
+
+/* Early-exit breadcrumb: this framework is load-linked into the host app, so
+ * its initializers run before the app's own; a silent exit(0) during them is
+ * otherwise untraceable (no crash report, no kagura.log). */
+__attribute__((constructor(101)))
+static void kg_tools_ctor_mark(void) {
+    const char* t = getenv("TMPDIR"); if (!t) t = "/tmp";
+    char p[512]; snprintf(p, sizeof(p), "%s/kagura-early.log", t);
+    int fd = open(p, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) return;
+    write(fd, "ctor KGTools\n", 13);
+    close(fd);
+}
 
 /* In-process bridge API from the host binary (hostapp links Contacts
  * the bridge; these resolve at dlopen time against the app's exports). */

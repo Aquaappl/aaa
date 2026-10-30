@@ -69,6 +69,7 @@ static NSDictionary *retrievedAppInfo;
 @end
 
 extern int LiveContainerMain(int argc, char *argv[]);
+extern void KGSetGuestSigningCredentials(NSData *p12, NSString *pass);
 static char **_envp, **_apple = NULL;
 
 static BOOL gPayloadReused = NO;
@@ -912,6 +913,10 @@ int LiveProcessMain(int argc, char *argv[]) {
     }
 
     KGGuestLogf("liveprocess: appInfo=%@", appInfo);
+    {
+        void (*setSigning)(NSData *, NSString *) = (void (*)(NSData *, NSString *))KGSetGuestSigningCredentials;
+        setSigning(appInfo[@"signingP12"], appInfo[@"signingPass"]);
+    }
     NSString *stageReadyNotification = appInfo[@"stageReadyNotification"];
     if ([stageReadyNotification isKindOfClass:NSString.class] && stageReadyNotification.length)
         gStageReadyNotification = [stageReadyNotification copy];

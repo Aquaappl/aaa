@@ -305,6 +305,8 @@ static UIFont *KGBootFont(CGFloat size, BOOL light, UIFontTextStyle style) {
     } else [self detail:@"No imported identity" in:stack];
     __weak typeof(self) weakSelf = self;
     [self action:@"Import p12" in:stack handler:^{ [weakSelf pickFirmware:NO]; }];
+    [self action:@"Import from SideStore" in:stack handler:^{ [weakSelf importIdentityFromStoreScheme:@"sidestore"]; }];
+    [self action:@"Import from AltStore" in:stack handler:^{ [weakSelf importIdentityFromStoreScheme:@"altstore-classic"]; }];
     if (info) [self action:@"Remove Identity" in:stack handler:^{
         UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Remove signing identity?" message:nil preferredStyle:UIAlertControllerStyleAlert];
         [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
@@ -316,6 +318,20 @@ static UIFont *KGBootFont(CGFloat size, BOOL light, UIFontTextStyle style) {
         [weakSelf presentViewController:alert animated:YES completion:nil];
     }];
     UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, nil);
+}
+// AltStore (2.2.1+) / SideStore (0.6.2+) certificate share: open the store's
+// certificate route with a callback template; the store substitutes its current
+// signing certificate and password and opens kagura://certificate, which the
+// host URL router imports. Same flow LiveContainer uses.
+- (void)importIdentityFromStoreScheme:(NSString *)scheme {
+    NSString *template = @"kagura%3A%2F%2Fcertificate%3Fcert%3D%24%28BASE64_CERT%29%26password%3D%24%28PASSWORD%29";
+    NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"%@://certificate?callback_template=%@", scheme, template]];
+    __weak typeof(self) weakSelf = self;
+    [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:^(BOOL success) {
+        if (!success) dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf showError:[NSString stringWithFormat:@"Could not open %@. Install the store app and try again.", scheme]];
+        });
+    }];
 }
 - (void)pickIPA {
     if (self.importing) return;

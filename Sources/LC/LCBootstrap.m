@@ -1003,6 +1003,18 @@ int KGRunGuestAppUI(const char *appName, const char *containerUUID, int argc, ch
 char g_sbhHostHome[1024] = {0};
 char g_sbhHostAppBundle[1024] = {0};
 
+// Signing identity handed over by the host in the launch request. The appex
+// patches guest binaries in place and must re-sign them with the same team the
+// extension itself is signed by; the keychain item is not visible here.
+NSData *g_sbhGuestSigningP12 = nil;
+NSString *g_sbhGuestSigningPass = nil;
+void KGSetGuestSigningCredentials(NSData *p12, NSString *pass) {
+    if ([p12 isKindOfClass:NSData.class] && p12.length && p12.length <= 4 * 1024 * 1024) {
+        g_sbhGuestSigningP12 = p12;
+        g_sbhGuestSigningPass = [pass isKindOfClass:NSString.class] ? pass : @"";
+    }
+}
+
 // Also capture at constructor time: LiveProcess.appex links this file but has no main.m,
 // and LC hooks only run later (inside invokeAppMain), so a constructor is early enough
 // for both binaries.
@@ -1080,17 +1092,23 @@ static int KGRunGuestAppInternal(const char *appName, const char *containerUUID,
                             if (perr) {
                                 KG_LOG("patch failed: %@", perr);
                             } else {
-                                NSString *p12Path = [lcMainBundle.bundlePath stringByAppendingPathComponent:@"P12/devidentity.p12"];
-                                NSData *p12 = [NSData dataWithContentsOfFile:p12Path];
-                                // dynamic lookup: KGCSigner is compiled into the KAGURA app only
-                                // (the LiveProcess.appex target does not link it).
+                                NSData *p12 = g_sbhGuestSigningP12;
+                                NSString *p12Pass = g_sbhGuestSigningPass ?: @"7216";
+                                if (!p12) {
+                                    NSString *p12Path = [lcMainBundle.bundlePath stringByAppendingPathComponent:@"P12/devidentity.p12"];
+                                    p12 = [NSData dataWithContentsOfFile:p12Path];
+                                    p12Pass = @"7216";
+                                }
+                                // KGCSigner is linked into this appex target; the
+                                // identity comes from the launch request (imported)
+                                // with the bundled development identity as fallback.
                                 Class signerCls = NSClassFromString(@"KGCSigner");
                                 SEL signSel = NSSelectorFromString(@"signFileAt:p12:pass:error:");
                                 NSDictionary *signLog = nil;
                                 NSError *serr = nil;
                                 if (signerCls && p12 && [signerCls respondsToSelector:signSel]) {
                                     signLog = ((id (*)(id, SEL, id, id, id, NSError **))objc_msgSend)
-                                        (signerCls, signSel, stagedExe, p12, @"7216", &serr);
+                                        (signerCls, signSel, stagedExe, p12, p12Pass, &serr);
                                 }
                                 if (!signLog) {
                                     KG_LOG("staged re-sign failed: %@ (p12=%@ signer=%@)",

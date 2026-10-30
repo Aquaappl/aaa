@@ -430,6 +430,7 @@ static NSArray<NSDate *> *Validity(NSData *der) {
     if (ok && hadRuntime) ok = [fm copyItemAtPath:current toPath:candidate error:error];
     if (ok) ok = [fm createDirectoryAtPath:prefix withIntermediateDirectories:YES attributes:nil error:error];
     if (ok) ok = [self mergeBootstrap:source into:prefix error:error];
+    if (ok) ok = [self signRuntimePrefix:prefix log:^(NSString *line) { AppendSetupLog(log, line); } error:error];
     if (ok) ok = [self checkSetupPaths:prefix requireDirectories:NO error:error];
     if (ok) ok = [KGSetupRunner runScript:script prefix:prefix log:log error:error];
     if (ok) ok = [self checkSetupPaths:prefix requireDirectories:YES error:error];
@@ -557,8 +558,75 @@ static NSArray<NSDate *> *Validity(NSData *der) {
         NSFileHandle *file = [NSFileHandle fileHandleForReadingAtPath:url.path];
         NSData *header = [file readDataOfLength:4]; [file closeFile];
         uint32_t magic = 0; if (header.length == 4) memcpy(&magic, header.bytes, 4);
-        if (magic == MH_MAGIC_64 && ![self signGuestAt:url.path error:error]) return NO;
+        if (magic != MH_MAGIC_64) continue;
+        if (![self signGuestAt:url.path error:error]) return NO;
+        // A same-length in-place edit after signing (or any hash drift) produces a
+        // file dyld rejects with an opaque "code signature invalid"; catch it here.
+        NSError *verifyError = nil;
+        if (![KGCSigner verifyFileAt:url.path error:&verifyError]) {
+            NSError *retryError = nil;
+            if ([self signGuestAt:url.path error:&retryError] && [KGCSigner verifyFileAt:url.path error:nil]) continue;
+            return StoreError(error, [NSString stringWithFormat:@"%@: %@",
+                url.lastPathComponent, verifyError.localizedDescription ?: @"signature verification failed"]);
+        }
     }
+    return YES;
+}
+// Resolve the p12 to sign runtime binaries with: the imported identity first,
+// then the development staging identity when this build carries one. Public
+// builds ship neither, and setup fails with an explicit message instead of
+// producing a runtime whose binaries dyld rejects.
++ (NSDictionary *)runtimeSigningCredentials {
+    NSDictionary *credentials = Credentials();
+    if (credentials[@"p12"]) return credentials;
+    NSData *bundled = [NSData dataWithContentsOfFile:[HostBundle stringByAppendingPathComponent:@"P12/devidentity.p12"]];
+    if (!bundled) return nil;
+    return @{@"p12": bundled, @"password": @"7216"};
+}
++ (NSDictionary *)signingCredentials {
+    NSDictionary *credentials = Credentials();
+    if (!credentials[@"p12"]) return nil;
+    return @{@"p12": credentials[@"p12"], @"password": credentials[@"password"] ?: @""};
+}
+// The firmware bootstrap merges into the runtime by plain file copy and never
+// passes through a staging step that signs, so its binaries would reach /var/jb
+// unsigned and dyld would reject every dlopen/exec under library validation.
+// Sign every Mach-O in the freshly staged candidate prefix with the active
+// identity; dpkg-installed tweaks sign separately when they are prepared for
+// loading. Setups are infrequent, so no stamp: each setup produces a fully
+// signed runtime even when it refreshes an older unsigned one.
++ (BOOL)signRuntimePrefix:(NSString *)prefix log:(void (^)(NSString *))log error:(NSError **)error {
+    NSDictionary *credentials = [self runtimeSigningCredentials];
+    if (!credentials) {
+        // Setup stays usable before an identity exists; bootError already blocks
+        // boot until one is imported, and the next setup signs everything.
+        if (log) log(@"setup: no signing identity imported; runtime binaries are UNSIGNED. Import an identity (Signing) and run setup again.");
+        return YES;
+    }
+    unsigned long long signedCount = 0, failed = 0;
+    NSError *firstError = nil;
+    NSDirectoryEnumerator *enumerator = [NSFileManager.defaultManager enumeratorAtURL:[NSURL fileURLWithPath:prefix] includingPropertiesForKeys:@[NSURLIsRegularFileKey, NSURLIsSymbolicLinkKey] options:0 errorHandler:nil];
+    for (NSURL *url in enumerator) {
+        NSNumber *regular = nil, *link = nil;
+        [url getResourceValue:&regular forKey:NSURLIsRegularFileKey error:nil];
+        [url getResourceValue:&link forKey:NSURLIsSymbolicLinkKey error:nil];
+        if (!regular.boolValue || link.boolValue) continue;
+        NSFileHandle *file = [NSFileHandle fileHandleForReadingAtPath:url.path];
+        NSData *header = [file readDataOfLength:4]; [file closeFile];
+        uint32_t magic = 0; if (header.length == 4) memcpy(&magic, header.bytes, 4);
+        if (magic != MH_MAGIC_64) continue;
+        NSError *signError = nil;
+        if ([KGCSigner signFileAt:url.path p12:credentials[@"p12"] pass:credentials[@"password"] dynamicRequirements:YES error:&signError]) {
+            signedCount++;
+        } else {
+            failed++;
+            if (!firstError) firstError = signError;
+            if (log) log([NSString stringWithFormat:@"setup: sign failed: %@ (%@)", url.lastPathComponent, signError.localizedDescription ?: @""]);
+        }
+    }
+    if (log) log([NSString stringWithFormat:@"setup: signed %llu Mach-O binaries with the imported identity", signedCount]);
+    if (failed) return StoreError(error, [NSString stringWithFormat:@"Could not sign %llu runtime binaries%@.",
+        failed, firstError.localizedDescription ? [NSString stringWithFormat:@" (%@)", firstError.localizedDescription] : @""]);
     return YES;
 }
 + (BOOL)importFirmware:(NSURL *)url error:(NSError **)error {

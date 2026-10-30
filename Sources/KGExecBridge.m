@@ -113,6 +113,10 @@ static void EBLOG(NSString *fmt, ...) {
         const char *q = KGBindfsMapPath(eblogPath, mp, sizeof(mp), 1);
         int fd = open(q, O_WRONLY | O_CREAT | O_APPEND, 0666);
         if (fd >= 0) {
+            // Keep the trace small enough to pull off-device: a full install is
+            // otherwise pushed past the transfer limit by periodic samples.
+            struct stat est;
+            if (fstat(fd, &est) == 0 && est.st_size > 4 * 1024 * 1024) ftruncate(fd, 0);
             const char *line = s.UTF8String;
             ssize_t ign1 = write(fd, line, strlen(line));
             ssize_t ign2 = write(fd, "\n", 1);
@@ -695,6 +699,87 @@ static void KGEnsureGawkPostinstNoop(void) {
     EBLOG(@"patched gawk.postinst to skip unavailable update-alternatives");
 }
 
+// A tweak's maintainer script usually restarts SpringBoard when it finishes
+// (`killall -9 SpringBoard`, `sbreload`, ...). KAGURA hosts SpringBoard in its
+// own process, so those commands either fail or kill the host. Neutralise just
+// those lines and mirror the script's stderr to a log so a failing postinst can
+// be diagnosed without the GUI error dialog.
+static void KGNeutralizeSpringBoardRestartScripts(void) {
+    char dirMap[2048];
+    const char *dir = KGBindfsMapPath("/var/jb/var/lib/dpkg/info", dirMap, sizeof(dirMap), 0);
+    if (!dir) return;
+    DIR *info = opendir(dir);
+    if (!info) return;
+    const char *suffixes[] = { ".postinst", ".preinst", ".prerm", ".postrm", NULL };
+    struct dirent *entry = NULL;
+    int patched = 0;
+    while ((entry = readdir(info)) != NULL) {
+        const char *name = entry->d_name;
+        bool matches = false;
+        for (int i = 0; suffixes[i]; i++) {
+            size_t n = strlen(suffixes[i]);
+            if (strlen(name) > n && !strcmp(name + strlen(name) - n, suffixes[i])) { matches = true; break; }
+        }
+        if (!matches) continue;
+        char path[3072];
+        snprintf(path, sizeof(path), "%s/%s", dir, name);
+        struct stat st;
+        if (stat(path, &st) != 0 || st.st_size <= 0 || st.st_size > 512 * 1024) continue;
+        FILE *file = fopen(path, "r");
+        if (!file) continue;
+        char *text = malloc((size_t)st.st_size + 1);
+        if (!text) { fclose(file); continue; }
+        size_t got = fread(text, 1, (size_t)st.st_size, file);
+        fclose(file);
+        text[got] = 0;
+        if (!strstr(text, "SpringBoard") && !strstr(text, "sbreload") && !strstr(text, "respring")) {
+            free(text);
+            continue;
+        }
+        NSMutableString *rewritten = [NSMutableString string];
+        if (!strstr(text, "kagura-postinst.log"))
+            [rewritten appendString:@"exec 2>>/var/jb/var/log/kagura-postinst.log\n"];
+        bool changed = false;
+        char *cursor = text;
+        while (cursor && *cursor) {
+            char *newline = strchr(cursor, '\n');
+            size_t length = newline ? (size_t)(newline - cursor) : strlen(cursor);
+            char *line = strndup(cursor, length);
+            if (line) {
+                if ((strstr(line, "killall") && (strstr(line, "SpringBoard") || strstr(line, "backboardd"))) ||
+                    strstr(line, "sbreload") || strstr(line, "respring")) {
+                    [rewritten appendString:@"true  # kagura: SpringBoard restart is handled by the host\n"];
+                    changed = true;
+                } else {
+                    [rewritten appendString:@(line)];
+                    [rewritten appendString:@"\n"];
+                }
+                free(line);
+            }
+            cursor = newline ? newline + 1 : NULL;
+        }
+        if (changed) {
+            NSData *data = [rewritten dataUsingEncoding:NSUTF8StringEncoding];
+            FILE *out = fopen(path, "w");
+            if (out) {
+                fwrite(data.bytes, 1, data.length, out);
+                fclose(out);
+                chmod(path, 0755);
+                patched++;
+                EBLOG(@"neutralised SpringBoard restart in %@", @(name));
+            }
+        }
+        free(text);
+    }
+    closedir(info);
+    if (patched) {
+        char logDir[2048];
+        const char *logPath = KGBindfsMapPath("/var/jb/var/log", logDir, sizeof(logDir), 1);
+        if (logPath) mkdir(logPath, 0755);
+        EBLOG(@"patched %d maintainer script(s) for SpringBoard restarts", patched);
+    }
+}
+
 // A rewrite belongs to one bridgeSpawn invocation, including while a recursive
 // spawn borrows it. Preserve errno because cleanup also runs on error returns.
 static void ebFreeSpawnArgv(char ***owned) {
@@ -711,6 +796,7 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
     char **ownedArgv __attribute__((cleanup(ebFreeSpawnArgv))) = NULL;
     if (path && strstr(path, "dpkg")) {
         KGEnsureGawkPostinstNoop();
+        KGNeutralizeSpringBoardRestartScripts();
         ebRepairIdenticalDpkgDuplicates();
     }
     if (bridgeIsAptKeyVerify(path, argv)) {
@@ -901,6 +987,10 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
     // sequential runs and corrupt them (observed: 'X1...' fsys nodes + status
     // "multiple non-coinstallable instances" on the 2nd dpkg -i in one process).
     NSString *isolatedSym = g_isolated ? [g_isolated objectForKey:key] : nil;
+    // Diagnostic/rollback switch: the isolated epoch copies receive their fs GOT
+    // rebinds late, so packages with symlinks can miss the path mapping. Running
+    // the tool in the host image uses the hooks that are already installed.
+    if (isolatedSym && KGRGetenv("KAGURA_NO_ISOLATED_TOOLS")) isolatedSym = nil;
     // dpkg-query is read-only and Sileo uses its output for the installed list.
     // Run it from the main KGTools image, whose bindfs GOT rebinds are installed;
     // the fresh epoch copy otherwise reads the unmapped /var/jb status path and
@@ -2785,6 +2875,14 @@ void KGExecBridgeRebindGuestImage(void *anyAddrInGuest) {
     // the process-control hooks here so exit/abort do not take the host down and wait/getenv
     // see the virtual process. h_dispatch_source_create above is the one that matters for
     // Sileo: it waits on a DISPATCH_SOURCE_TYPE_PROC semaphore for its dpkg child.
+    {
+        // Only the host executable defines this (the appex links this bridge
+        // without main.m), so look it up at runtime.
+        static void (*rebindImage)(void *);
+        static int lookedUp = 0;
+        if (!lookedUp) { lookedUp = 1; rebindImage = dlsym(RTLD_DEFAULT, "KGBindfsRebindImageNow"); }
+        if (rebindImage) rebindImage((void *)mh);
+    }
     litehook_rebind_symbol((const mach_header_u *)mh, (void *)exit, (void *)h_exit, NULL);
     litehook_rebind_symbol((const mach_header_u *)mh, (void *)_exit, (void *)h__exit, NULL);
     litehook_rebind_symbol((const mach_header_u *)mh, (void *)abort, (void *)h_abort, NULL);

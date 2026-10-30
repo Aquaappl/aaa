@@ -158,6 +158,27 @@ class HostPolicy(unittest.TestCase):
         self.assertIn('isEqualToString:@"browser"', settings)
         self.assertIn("KGURLRouterPresentBrowserSettings()", settings)
 
+    def test_store_certificate_callback_imports_through_the_validated_path(self):
+        settings = block(HOST, "static BOOL KGHandleIPAURL", "NSString *remote = nil;")
+        self.assertIn('isEqualToString:@"certificate"', settings)
+        # The import must go through KGEnvironmentStore, never straight to the
+        # signer, so team/validity/key checks stay in one place.
+        self.assertIn("importIdentity:", settings)
+        # '+' can arrive as a form-encoded space from the store's substitution.
+        self.assertIn('stringByReplacingOccurrencesOfString:@" " withString:@"+"', settings)
+        bootloader = (ROOT / "Sources/KGBootloader.m").read_text()
+        bootloader = (ROOT / "Sources/KGBootloader.m").read_text()
+        self.assertIn("callback_template=", bootloader)
+        # Both store schemes are offered; the URL is built from the scheme argument.
+        self.assertIn('importIdentityFromStoreScheme:@"sidestore"', bootloader)
+        self.assertIn('importIdentityFromStoreScheme:@"altstore-classic"', bootloader)
+        self.assertIn('%@://certificate?callback_template=%@', bootloader)
+        # The callback template must target the kagura scheme that AppInfo.plist
+        # registers, or the store cannot hand the certificate back.
+        self.assertIn("kagura%3A%2F%2Fcertificate", bootloader)
+        info = (ROOT / "AppInfo.plist").read_text()
+        self.assertIn("<string>kagura</string>", info)
+
     def test_large_or_malformed_requests_are_discarded(self):
         drain = block(HOST, "static void KGURLRouterDrainRequests", "static void KGURLRouterStart")
         self.assertIn("info.st_size > 16384", drain)

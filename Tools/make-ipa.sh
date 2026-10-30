@@ -7,7 +7,9 @@
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-CONFIG=Release
+# KAGURA_IPA_CONFIG=Debug ./Tools/make-ipa.sh builds the debug configuration
+# (useful while a release-configuration defect is under investigation).
+CONFIG="${KAGURA_IPA_CONFIG:-Release}"
 DERIVED="$ROOT/build"
 OUT="$ROOT/dist"
 
@@ -31,26 +33,41 @@ APP="$DERIVED/Build/Products/$CONFIG-iphoneos/KAGURA.app"
 
 # Debug-only pieces, plus the bootstrap: redistributing a Procursus bootstrap
 # means redistributing every package inside it, and the app-side import flow is
-# where a user supplies their own.
-rm -rf "$APP/PlugIns" "$APP/P12" "$APP/ProcursusBootstrap"
-rm -rf "$APP/Frameworks/KGProbeTool.framework"
+# where a user supplies their own. PlugIns (LiveProcess.appex) STAYS: the apex
+# backend runs every guest in that extension, and KGProbeTool.framework STAYS:
+# the diagnostics probes dlopen it by path.
+rm -rf "$APP/P12" "$APP/ProcursusBootstrap"
 rm -f "$APP/embedded.mobileprovision"
 
 # Stale signatures must not survive into an unsigned IPA.
 find "$APP" -type d \( -name _CodeSignature -o -name SC_Info \) -prune -exec rm -rf {} +
 
-for forbidden in PlugIns P12 ProcursusBootstrap Frameworks/KGProbeTool.framework embedded.mobileprovision; do
+for forbidden in P12 ProcursusBootstrap embedded.mobileprovision; do
     if [ -e "$APP/$forbidden" ]; then
         echo "release payload still contains $forbidden" >&2
         exit 1
     fi
 done
 
-for required in Frameworks/KGTools.framework/KGTools SileoPayload SileoPayload/Sileo; do
+for required in Frameworks/KGTools.framework/KGTools SileoPayload SileoPayload/Sileo PlugIns/LiveProcess.appex/LiveProcess Frameworks/KGProbeTool.framework/KGProbeTool; do
     if [ ! -e "$APP/$required" ]; then
         echo "release payload is missing $required" >&2
         exit 1
     fi
+done
+
+# A stale load-time link on a stripped framework kills the app in dyld before
+# main; the release payload must not reference anything it does not carry.
+# libswiftCompatibility* resolves from the OS at /usr/lib/swift, not the bundle.
+for dylib in $(otool -L "$APP/KAGURA" | awk '$1 ~ /^@rpath\// {print $1}'); do
+    case "${dylib#@rpath/}" in
+        libswift*) continue ;;
+    esac
+    name=${dylib#@rpath/}
+    [ -e "$APP/Frameworks/${name%%.framework/*}.framework/${name##*/}" ] || {
+        echo "release binary links $dylib but Frameworks/ does not carry it" >&2
+        exit 1
+    }
 done
 
 VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist")

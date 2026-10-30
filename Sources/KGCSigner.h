@@ -24,6 +24,9 @@ NS_ASSUME_NONNULL_BEGIN
                                  error:(NSError * _Nullable * _Nullable)err;
 + (nullable NSDictionary *)signFileAt:(NSString *)path p12:(NSData *)p12 pass:(NSString *)pass
                    dynamicRequirements:(BOOL)dynamicRequirements error:(NSError * _Nullable * _Nullable)err;
+// Recomputes the code directory's page hashes from the current file bytes.
+// NO when the signature is stale relative to the content (in-place edits).
++ (BOOL)verifyFileAt:(NSString *)path error:(NSError * _Nullable * _Nullable)error;
 
 // pieces (for probing/pairs)
 + (nullable NSDictionary *)identityInfoForP12:(NSData *)p12 pass:(NSString *)pass error:(NSError * _Nullable * _Nullable)err;

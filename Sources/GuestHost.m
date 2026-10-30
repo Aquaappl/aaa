@@ -597,6 +597,22 @@ extern void dump_threads_pc(void);
         settings[@"autoTheme"] = @(KGRGetenv("KAGURA_SETTINGS_AUTO_THEME") != NULL);
         userInfo[@"settingsConfig"] = settings;
     }
+    // The appex patches guest binaries in place (exec→dylib) and must re-sign
+    // them with the SAME team the extension itself is signed by. It cannot read
+    // this process's keychain item, so hand over the imported identity.
+    {
+        Class environment = NSClassFromString(@"KGEnvironmentStore");
+        NSDictionary *signing = nil;
+        if (environment) {
+            NSDictionary *creds = ((NSDictionary *(*)(id, SEL))objc_msgSend)
+                (environment, sel_registerName("signingCredentials"));
+            if ([creds isKindOfClass:NSDictionary.class]) signing = creds;
+        }
+        if (signing) {
+            userInfo[@"signingP12"] = signing[@"p12"];
+            userInfo[@"signingPass"] = signing[@"password"];
+        }
+    }
     userInfo[@"bookmarks"] = bookmarks ?: @[];
     if (self.stageReadyNotification) userInfo[@"stageReadyNotification"] = self.stageReadyNotification;
     if (self.exitNotification) userInfo[@"exitNotification"] = self.exitNotification;

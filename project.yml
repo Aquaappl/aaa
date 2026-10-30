@@ -28,6 +28,8 @@ targets:
         excludes:
           - "mach_excServer.c"
           - "fishhook.c"
+          - "KGPosterCAML.m"
+          - "KGPosterCAML.h"
           - "KGCydiaSubstrateShim.m"
           - "LC/Tweaks"
           - "LC/dyld_bypass_validation.m"
@@ -46,6 +48,10 @@ targets:
       - path: Resources/libBusyBox.dylib
         buildPhase: resources
       - path: Resources/Fonts
+        type: folder
+        buildPhase: resources
+      # Manifest-driven compatibility libraries (e.g. Cephei), bridged into /var/jb.
+      - path: Resources/CompatLibraries
         type: folder
         buildPhase: resources
       - path: Resources/Setup
@@ -74,9 +80,13 @@ targets:
       - target: LiveProcess
         embed: true
         codeSign: true
+      # dlopen-only diagnostics tool: must be embedded for the on-demand probes
+      # but NOT linked — a load-time link makes dyld abort the whole app when
+      # the framework is absent (unsigned release IPAs crashed before main).
       - target: KGProbeTool
         embed: true
         codeSign: true
+        link: false
       - target: KGTools
         embed: true
         codeSign: true
@@ -207,6 +217,9 @@ targets:
       - path: Sources/KGAPTPayload.m
       - path: Sources/KGAPTMethods.m
       - path: Sources/KGGpgvVerify.c
+      # In-app signer: the appex re-signs guest binaries after its own
+      # exec→dylib patching, using the identity passed in the launch request.
+      - path: Sources/KGCSigner.m
       - path: Sources/litehook/src
       - path: Resources/APTPayload
         type: folder

@@ -1154,4 +1154,68 @@ static void der_indef(DERBuf *d, uint8_t tag, const void *body, size_t len) {
               @"cdSize": @(cd.length), @"cmsSize": @(cms.length) };
 }
 
+// Integrity check for a file this signer produced: locate the LC_CODE_SIGNATURE
+// blob, parse its code directory and recompute every page hash from the CURRENT
+// file bytes. Catches stale signatures and same-length in-place edits, neither
+// of which shows up in size/mtime stamps.
++ (BOOL)verifyFileAt:(NSString *)path error:(NSError **)err {
+    NSData *file = [NSData dataWithContentsOfFile:path];
+    if (!file || file.length < 64) {
+        if (err) *err = [NSError errorWithDomain:@"KGCSigner" code:10 userInfo:@{NSLocalizedDescriptionKey: @"unreadable file"}];
+        return NO;
+    }
+    struct mach_header_64 mh; memcpy(&mh, file.bytes, sizeof(mh));
+    if (mh.magic != MH_MAGIC_64) {
+        if (err) *err = [NSError errorWithDomain:@"KGCSigner" code:10 userInfo:@{NSLocalizedDescriptionKey: @"not arm64 Mach-O"}];
+        return NO;
+    }
+    uint32_t coff = 0;
+    { uint8_t *ptr = (uint8_t *)file.bytes + sizeof(mh);
+      for (uint32_t i = 0; i < mh.ncmds; i++) {
+          struct linkedit_data_command *led = (struct linkedit_data_command *)ptr;
+          if (led->cmd == LC_CODE_SIGNATURE) { coff = led->dataoff; break; }
+          ptr += led->cmdsize;
+      } }
+    const char *what = NULL;
+    do {
+        if (!coff || coff + 12 > file.length) { what = "no signature blob"; break; }
+        const uint8_t *blob = (const uint8_t *)file.bytes + coff;
+        if (be32(*(const uint32_t *)blob) != 0xfade0b01) { what = "bad superblob magic"; break; }
+        uint32_t count = be32(*(const uint32_t *)(blob + 8));
+        const uint8_t *cdBytes = NULL;
+        for (uint32_t i = 0; i < count && !cdBytes; i++) {
+            const uint8_t *entry = blob + 12 + 8 * i;
+            if (be32(*(const uint32_t *)entry) == 0) cdBytes = blob + be32(*(const uint32_t *)(entry + 4));
+        }
+        if (!cdBytes || be32(*(const uint32_t *)cdBytes) < sizeof(struct KG_CodeDirectory)) { what = "no code directory"; break; }
+        struct KG_CodeDirectory cd; memcpy(&cd, cdBytes, sizeof(cd));
+        uint32_t pageSize = be32(cd.pageSize) ?: 4096;
+        uint32_t hashSize = be32(cd.hashSize), nCodeSlots = be32(cd.nCodeSlots);
+        uint32_t codeLimit = be32(cd.codeLimit), hashOffset = be32(cd.hashOffset);
+        if (be32(cd.hashType) != 2 || hashSize != CC_SHA256_DIGEST_LENGTH || !pageSize || codeLimit > file.length) {
+            what = "unsupported code directory"; break;
+        }
+        uint32_t pagePow = 0; while ((1u << pagePow) < pageSize) pagePow++;
+        const uint8_t *hashBase = cdBytes + hashOffset;
+        unsigned char sha[CC_SHA256_DIGEST_LENGTH];
+        for (uint32_t slot = 0; slot < nCodeSlots; slot++) {
+            uint32_t start = slot << pagePow;
+            if (start >= codeLimit) break;
+            uint32_t len = MIN(pageSize, codeLimit - start);
+            CC_SHA256((const uint8_t *)file.bytes + start, len, sha);
+            if (memcmp(sha, hashBase + (size_t)slot * hashSize, hashSize) != 0) {
+                if (err) *err = [NSError errorWithDomain:@"KGCSigner" code:11 userInfo:
+                    @{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"page hash mismatch at slot %u", slot]}];
+                return NO;
+            }
+        }
+    } while (0);
+    if (what) {
+        if (err) *err = [NSError errorWithDomain:@"KGCSigner" code:10
+            userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"verify failed: %s", what]}];
+        return NO;
+    }
+    return YES;
+}
+
 @end

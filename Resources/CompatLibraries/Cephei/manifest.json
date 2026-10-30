@@ -1,0 +1,8 @@
+{
+  "name": "Cephei",
+  "binary": "Cephei.dylib",
+  "frameworks": ["Cephei"],
+  "libraries": ["libCephei.dylib"],
+  "frameworkIdentifier": "ws.hbang.common",
+  "frameworkVersion": "2.0"
+}

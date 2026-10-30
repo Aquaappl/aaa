@@ -2198,7 +2198,9 @@ static void install_crash_handler(void) {
 }
 @end
 
+static void KGEarlyMark(const char* tag);
 static void sbh_a1_run(int argc, char** argv) {
+    KGEarlyMark("a1: calling UIApplicationMain");
     WW("[a1] UIApplicationMain with KGA1AppDelegate\n");
     UIApplicationMain(argc, argv, nil, @"KGA1AppDelegate");
 }
@@ -3109,6 +3111,64 @@ static void sbh_install_substrate_compat(void) {
         if (!KGRefreshHostLink(substrate, bridgeTarget, &error))
             CLOG("[compat] substrate bridge unavailable: %s", error.localizedDescription.UTF8String);
     }
+
+    // Generic compatibility libraries: every folder under Resources/CompatLibraries
+    // carries a manifest.json describing the dylib and the virtual paths tweaks
+    // expect. Adding a new support library is just another folder.
+    NSString *compatRoot = [[NSBundle mainBundle] pathForResource:@"CompatLibraries" ofType:nil];
+    NSString *homePathForCompat = [NSString stringWithUTF8String:home];
+    NSArray<NSString *> *compatRoots = @[
+        [homePathForCompat stringByAppendingPathComponent:@"Documents/bindfs/var/jb"],
+        [homePathForCompat stringByAppendingPathComponent:@"Documents/bindfs"],
+    ];
+    NSMutableArray<NSDictionary *> *compatBridges = [NSMutableArray array];
+    for (NSString *libraryFolder in [fm contentsOfDirectoryAtPath:compatRoot error:nil]) {
+        NSString *folder = [compatRoot stringByAppendingPathComponent:libraryFolder];
+        NSData *manifestData = [NSData dataWithContentsOfFile:
+            [folder stringByAppendingPathComponent:@"manifest.json"]];
+        NSDictionary *manifest = manifestData ? [NSJSONSerialization JSONObjectWithData:manifestData
+                                                                                options:0 error:nil] : nil;
+        if (![manifest isKindOfClass:NSDictionary.class]) continue;
+        NSString *binaryName = manifest[@"binary"];
+        if (![binaryName isKindOfClass:NSString.class] || !binaryName.length) continue;
+        NSString *binaryPath = [folder stringByAppendingPathComponent:binaryName];
+        if (![fm fileExistsAtPath:binaryPath]) continue;
+        for (NSString *root in compatRoots) {
+            for (NSString *library in manifest[@"libraries"] ?: @[]) {
+                if (![library isKindOfClass:NSString.class]) continue;
+                NSString *directory = [root stringByAppendingPathComponent:@"usr/lib"];
+                [fm createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:nil];
+                if (!KGRefreshHostLink([directory stringByAppendingPathComponent:library], binaryPath, &error))
+                    CLOG("[compat] %s/%s bridge unavailable: %s", libraryFolder.UTF8String,
+                         library.UTF8String, error.localizedDescription.UTF8String);
+            }
+            for (NSString *name in manifest[@"frameworks"] ?: @[]) {
+                if (![name isKindOfClass:NSString.class]) continue;
+                NSString *directory = [root stringByAppendingPathComponent:
+                    [NSString pathWithComponents:@[@"Library", @"Frameworks",
+                        [name stringByAppendingPathExtension:@"framework"]]]];
+                [fm createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:nil];
+                if (!KGRefreshHostLink([directory stringByAppendingPathComponent:name], binaryPath, &error))
+                    CLOG("[compat] %s.framework bridge unavailable: %s", name.UTF8String,
+                         error.localizedDescription.UTF8String);
+                NSString *plist = [directory stringByAppendingPathComponent:@"Info.plist"];
+                if (![fm fileExistsAtPath:plist]) {
+                    NSMutableDictionary *info = [@{
+                        @"CFBundleName": name,
+                        @"CFBundleExecutable": name,
+                        @"CFBundlePackageType": @"FMWK",
+                        @"CFBundleVersion": manifest[@"frameworkVersion"] ?: @"1.0",
+                        @"CFBundleShortVersionString": manifest[@"frameworkVersion"] ?: @"1.0",
+                    } mutableCopy];
+                    if (manifest[@"frameworkIdentifier"])
+                        info[@"CFBundleIdentifier"] = manifest[@"frameworkIdentifier"];
+                    [info writeToFile:plist atomically:YES];
+                }
+            }
+        }
+        [compatBridges addObject:@{ @"name": libraryFolder, @"binary": binaryPath }];
+        CLOG("[compat] %s bridged (%s)", libraryFolder.UTF8String, binaryName.UTF8String);
+    }
     NSArray *tweakDirs = @[
         [[NSString stringWithUTF8String:home] stringByAppendingPathComponent:@"Documents/bindfs/var/jb/Library/MobileSubstrate/DynamicLibraries"],
         [[NSString stringWithUTF8String:home] stringByAppendingPathComponent:@"Documents/bindfs/var/jb/Library/TweakInject"],
@@ -3134,6 +3194,13 @@ static void sbh_install_substrate_compat(void) {
             NSString *substrateBridge = [directory stringByAppendingPathComponent:@".KGCydiaSubstrate"];
             if (!KGRefreshHostLink(substrateBridge, bridgeTarget, &error))
                 CLOG("[compat] substrate bridge unavailable: %s", error.localizedDescription.UTF8String);
+            for (NSDictionary *compat in compatBridges) {
+                NSString *bridgeName = [@"." stringByAppendingFormat:@"KG%@", compat[@"name"]];
+                NSString *bridgePath = [directory stringByAppendingPathComponent:bridgeName];
+                if (!KGRefreshHostLink(bridgePath, compat[@"binary"], &error))
+                    CLOG("[compat] %s bridge unavailable: %s", bridgeName.UTF8String,
+                         error.localizedDescription.UTF8String);
+            }
         }
         NSString *libprefsLink = [directory stringByAppendingPathComponent:@"libprefs"];
         NSString *libprefsTarget = [[NSString stringWithUTF8String:home] stringByAppendingPathComponent:@"Documents/bindfs/var/jb/usr/lib/libprefs.dylib"];
@@ -3685,6 +3752,33 @@ static int sbh_load_tweaks(void) {
         ^BOOL(NSString *binary, NSError **error) {
             return [KGIPAInstaller prepareTweakAtPath:binary error:error];
         }, ^(NSString *message) { CLOG("[installed-tweaks] %s", message.UTF8String); });
+    // Guest apps staged under a previous (or absent) signing identity keep that
+    // team's signature; the appex then rejects them with "different Team IDs"
+    // under library validation. Re-sign every staged app once per identity
+    // change, keyed the same way as the tweak reconcile above. Staging stamps
+    // key on payload bytes only, so they never notice an identity switch.
+    {
+        NSString *fingerprint = [KGEnvironmentStore signingInfo][@"fingerprint"];
+        NSString *markerPath = [documents stringByAppendingPathComponent:@"Library/KAGURA/.signed-apps-fingerprint"];
+        NSString *have = [NSString stringWithContentsOfFile:markerPath encoding:NSUTF8StringEncoding error:nil];
+        if (fingerprint.length && ![fingerprint isEqualToString:have]) {
+            NSError *sweepError = nil;
+            BOOL swept = YES;
+            NSString *appsRoot = [documents stringByAppendingPathComponent:@"Applications"];
+            for (NSString *entry in [NSFileManager.defaultManager contentsOfDirectoryAtPath:appsRoot error:nil]) {
+                if (![entry.pathExtension isEqualToString:@"app"]) continue;
+                swept = swept && [KGEnvironmentStore signMachOFilesAt:
+                    [appsRoot stringByAppendingPathComponent:entry] error:&sweepError];
+            }
+            if (swept) {
+                [fingerprint writeToFile:markerPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                CLOG("[guest-sign] staged apps re-signed for %s", fingerprint.UTF8String);
+            } else {
+                CLOG("[guest-sign] re-sign sweep failed: %s",
+                     sweepError.localizedDescription.UTF8String ?: "-");
+            }
+        }
+    }
     NSMutableArray *loadPaths = [installed[@"paths"] mutableCopy];
     NSSet *managedNames = installed[@"managedNames"];
     for (NSString *path in KGDiscoverTweakPaths(directories))
@@ -3871,6 +3965,10 @@ static const char* sbh_bind(const char* path, char* buf, size_t n) {
             int probe = -1;
             if (g_bindfs_real_stat) probe = g_bindfs_real_stat(buf, &st);
             else if (r_fstatat) probe = r_fstatat(AT_FDCWD, buf, &st, 0);
+            // stat follows symlinks. A dangling link is still an existing directory
+            // entry, and lstat/readlink/rename must operate on the mapped link rather
+            // than accidentally falling back to the real /var/jb path.
+            if (probe != 0 && r_fstatat) probe = r_fstatat(AT_FDCWD, buf, &st, AT_SYMLINK_NOFOLLOW);
             if (probe == 0) {
                 if (strstr(path, "jb") || strstr(path, "procursus") || strstr(path, "dopamine")) {
                     static int nlog = 0;
@@ -4188,6 +4286,30 @@ static const char* sbh_bind_w(const char* path, char* buf, size_t n) {
     return path;
 }
 
+// Small dedicated trace: the full host log is too large to pull off-device, and
+// these lines are what identify a path-mapping failure during an install.
+// The guest hooks run with a hooked getenv(), so HOME inside a guest is not the
+// host container. Capture the log path once, at installation time.
+static char g_kgfslog_path[768];
+static int g_kgfslog_count;
+
+static void KGFSLog(const char* format, ...) {
+    if (!g_kgfslog_path[0] || g_kgfslog_count > 400) return;
+    g_kgfslog_count++;
+    const char* path = g_kgfslog_path;
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0666);
+    if (fd < 0) return;
+    struct stat fst;
+    if (fstat(fd, &fst) == 0 && fst.st_size > 1024 * 1024) ftruncate(fd, 0);
+    char buffer[1200];
+    va_list args; va_start(args, format);
+    int n = vsnprintf(buffer, sizeof(buffer), format, args);
+    va_end(args);
+    write(fd, "[fsx] ", 6);
+    if (n > 0) { size_t len = (size_t)n < sizeof(buffer) ? (size_t)n : sizeof(buffer) - 1; write(fd, buffer, len); write(fd, "\n", 1); }
+    close(fd);
+}
+
 static void sbh_dbg_fs(const char* hook, const char* p, const char* q) {
     // Focus on bindfs paths so PATH-search noise does not hide the interesting calls.
     if (!p || !strstr(p, "var/jb")) {
@@ -4259,6 +4381,8 @@ static int h_open(const char* p, int flags, ...) {
     mode_t m = 0; if (flags & O_CREAT) { va_list a; va_start(a, flags); m = va_arg(a, int); va_end(a); }
     char b[1024]; const char* q = sbh_bind(p, b, sizeof(b));
     sbh_dbg_fs("h_open", p, q);
+    if (strstr(p, "dpkg-new") || strstr(p, "AltList"))
+        KGFSLog("open flags=%d %s -> %s", flags, p, q);
     { static int n = 0; if (n++ < 40) {
         Dl_info di = {0}; const char* f = "?";
         if (dladdr(__builtin_return_address(0), &di) && di.dli_fname) {
@@ -4278,6 +4402,8 @@ static int h_openat(int fd, const char* p, int flags, ...) {
     char b[1024]; const char* q = sbh_bind(p, b, sizeof(b));
     sbh_dbg_fs("h_openat", p, q);
     if (fd == AT_FDCWD && q != p && (flags & O_CREAT)) sbh_ensure_parent(q);
+    if (strstr(p, "dpkg-new") || strstr(p, "AltList"))
+        KGFSLog("openat fd=%d flags=%d %s -> %s", fd, flags, p, q);
     if (q == p && (flags & O_CREAT)) {
         for (int i = 0; i < g_bindfs_n; i++) {
             if (!sbh_prefixof(p, g_bindfs_prefixes[i])) continue;
@@ -4407,9 +4533,98 @@ static int h_select(int nfds, fd_set *r, fd_set *w, fd_set *e, struct timeval *t
 }
 static int h_mkstemp(char* tmpl) { return sbh_mkstemp_common(tmpl, 0); }
 static int h_mkstemps(char* tmpl, int suffixlen) { return sbh_mkstemp_common(tmpl, suffixlen); }
-static int h_utimes(const char* p, const struct timeval tv[2]) {
+static int (*o_symlink)(const char*, const char*);
+static int (*o_link)(const char*, const char*);
+
+// dpkg extracts symlinks with symlink(2), which the C path shim never mapped:
+// the link was created at the real /var/jb (absent) or left dangling, and the
+// following utimensat then failed with ENOENT. Map both sides and store targets
+// under /var/jb as relative paths so the kernel's own resolution stays inside
+// the container (a physical absolute target would break on reinstall).
+static const char* sbh_relative_virtual_target(const char* linkPath, const char* target,
+                                               char* buffer, size_t size) {
+    if (!linkPath || !target || strncmp(target, "/var/jb/", 8) != 0) return target;
+    const char* linkRel = linkPath;
+    if (!strncmp(linkRel, "/var/jb/", 8)) linkRel += 8;
+    int depth = 0;
+    for (const char* c = linkRel; *c; c++) if (*c == '/') depth++;
+    NSMutableString* relative = [NSMutableString string];
+    for (int i = 0; i < depth; i++) [relative appendString:@"../"];
+    [relative appendString:@(target + 8)];
+    if (relative.length >= size) return target;
+    strlcpy(buffer, relative.UTF8String, size);
+    return buffer;
+}
+
+static int h_symlink(const char* target, const char* p) {
+    if (!o_symlink) { errno = ENOSYS; return -1; }
     char b[1024]; const char* q = sbh_bind_w(p, b, sizeof(b));
-    return o_utimes ? o_utimes(q, tv) : (errno = ENOSYS, -1);
+    char tb[1024];
+    const char* t = sbh_relative_virtual_target(p, target, tb, sizeof(tb));
+    int rc = o_symlink(t, q);
+    KGFSLog("symlink %s -> %s (target %s) rc=%d errno=%d", p, q, t, rc, rc < 0 ? errno : 0);
+    return rc;
+}
+
+static int h_link(const char* from, const char* to) {
+    if (!o_link) { errno = ENOSYS; return -1; }
+    char b1[1024], b2[1024];
+    const char* q1 = sbh_bind(from, b1, sizeof(b1));
+    const char* q2 = sbh_bind_w(to, b2, sizeof(b2));
+    return o_link(q1, q2);
+}
+
+static int (*o_lutimes)(const char*, const struct timeval[2]);
+
+// dpkg sets symlink timestamps with lutimes(); it never calls utimensat. Without
+// the path map the link under /var/jb is invisible and unpack aborts with
+// "error setting timestamps".
+static int h_lutimes(const char* p, const struct timeval tv[2]) {
+    if (!o_lutimes) { errno = ENOSYS; return -1; }
+    char b[1024]; const char* q = sbh_bind_w(p, b, sizeof(b));
+    int rc = o_lutimes(q, tv);
+    if (rc < 0 && errno == ENOENT && q != p) {
+        int e = errno;
+        rc = o_lutimes(p, tv);
+        KGFSLog("lutimes %s -> %s rc=%d errno=%d", p, q, rc, rc < 0 ? e : 0);
+    } else {
+        KGFSLog("lutimes %s -> %s rc=%d", p, q, rc);
+    }
+    return rc;
+}
+
+static int h_utimes(const char* p, const struct timeval tv[2]) {
+    if (!o_utimes) { errno = ENOSYS; return -1; }
+    char b[1024]; const char* q = sbh_bind_w(p, b, sizeof(b));
+    int rc = o_utimes(q, tv);
+    if (rc < 0 && errno == ENOENT && q != p) {
+        int mappedErrno = errno;
+        rc = o_utimes(p, tv);
+        struct stat st1, st2;
+        int e1 = stat(p, &st1), e2 = stat(q, &st2);
+        if (rc == 0) KGFSLog("utimes fallback ok %s", p);
+        else KGFSLog("utimes ENOENT %s(e=%d) -> %s(e=%d) errno=%d", p, e1, q, e2, mappedErrno);
+    }
+    return rc;
+}
+static int (*o_utimensat)(int, const char*, const struct timespec[2], int);
+static int (*o_utimensat_extsn)(int, const char*, const struct timespec[2], int);
+// dpkg restores archive timestamps with utimensat(); without the path map it
+// looks at the real /var/jb and fails with ENOENT after a successful unpack.
+static int h_utimensat(int dirfd, const char* p, const struct timespec ts[2], int flags) {
+    if (!o_utimensat) { errno = ENOSYS; return -1; }
+    if (dirfd != AT_FDCWD || !p) return o_utimensat(dirfd, p, ts, flags);
+    char b[1024]; const char* q = sbh_bind_w(p, b, sizeof(b));
+    int rc = o_utimensat(dirfd, q, ts, flags);
+    if (rc < 0 && errno == ENOENT && q != p) {
+        int mappedErrno = errno;
+        rc = o_utimensat(dirfd, p, ts, flags);
+        struct stat st1, st2;
+        int e1 = stat(p, &st1), e2 = stat(q, &st2);
+        if (rc == 0) KGFSLog("utimens fallback ok %s", p);
+        else KGFSLog("utimens ENOENT %s(e=%d) -> %s(e=%d) errno=%d", p, e1, q, e2, mappedErrno);
+    }
+    return rc;
 }
 static int h_fchmod(int fd, mode_t m) {
     return o_fchmod ? o_fchmod(fd, m) : (errno = ENOSYS, -1);
@@ -4523,7 +4738,14 @@ static void sbh_bindfs_rebind_c(void) {
     // libapt-pkg binds the Darwin extension variant, so rebinding plain "realpath" alone
     // leaves flAbsPath() unmapped and apt cannot find /var/jb/var/lib/dpkg/status.
     o_realpath_extsn = sbh_real_fn("realpath$DARWIN_EXTSN");
+    o_lutimes = sbh_real_fn("lutimes");
+    o_symlink = sbh_real_fn("symlink");
+    o_link = sbh_real_fn("link");
     o_utimes = sbh_real_fn("utimes");
+    o_utimensat = sbh_real_fn("utimensat");
+    // libapt-pkg/dpkg bind the Darwin extension spelling for several syscalls
+    // (realpath already needed this), so hook that variant as well.
+    o_utimensat_extsn = sbh_real_fn("utimensat$DARWIN_EXTSN");
     o_mkstemp = sbh_real_fn("mkstemp");
     o_mkstemps = sbh_real_fn("mkstemps");
     o_select = sbh_real_fn("select");
@@ -4559,13 +4781,26 @@ static void sbh_bindfs_rebind_c(void) {
     litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_realpath, (void *)h_realpath, NULL);
     if (o_realpath_extsn && o_realpath_extsn != o_realpath)
         litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_realpath_extsn, (void *)h_realpath, NULL);
+    if (o_lutimes) litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_lutimes, (void *)h_lutimes, NULL);
+    KGFSLog("resolve symlink=%p lutimes=%p utimes=%p link=%p", o_symlink, o_lutimes, o_utimes, o_link);
+    if (o_symlink) litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_symlink, (void *)h_symlink, NULL);
+    if (o_link) litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_link, (void *)h_link, NULL);
     litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_utimes, (void *)h_utimes, NULL);
+    if (o_utimensat) litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_utimensat, (void *)h_utimensat, NULL);
+    if (o_utimensat_extsn && o_utimensat_extsn != o_utimensat)
+        litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_utimensat_extsn, (void *)h_utimensat, NULL);
     litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_mkstemp, (void *)h_mkstemp, NULL);
     litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_mkstemps, (void *)h_mkstemps, NULL);
     litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_select, (void *)h_select, NULL);
     litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_chmod, (void *)h_chmod, NULL);
     litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_fchmod, (void *)h_fchmod, NULL);
     litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_rename, (void *)h_rename, NULL);
+    if (!g_kgfslog_path[0]) {
+        const char* hostHome = getenv("HOME");
+        if (hostHome) snprintf(g_kgfslog_path, sizeof(g_kgfslog_path),
+                               "%s/tmp/kagura-fs.log", hostHome);
+        KGFSLog("hooks installed (symlink/lutimes tracing on)");
+    }
     CLOG("[fs] C rebinds installed (stat=%p access=%p fopen=%p open=%p opendir=%p fstatat=%p faccessat=%p statfs=%p)",
          o_stat, o_access, o_fopen, o_open, o_opendir, o_fstatat, o_faccessat, o_statfs);
     {
@@ -4841,6 +5076,47 @@ void KGBindfsRebindCGuests(void) {
 void KGBindfsRebindCNow(void) {
     if (!g_bindfs_n) return;
     sbh_bindfs_rebind_c();
+}
+
+// litehook's GLOBAL pass does not reach every late dlopen'd tool image on this
+// OS. Patch one image explicitly (used for the dpkg/apt guest copies). Without
+// this, open/stat happened to work through the add-image callback while the
+// less common entries (symlink, lutimes) stayed bound to libc and packages with
+// symlinks failed to unpack.
+static void* sbh_real_symbol(const char* lib, const char* sym);
+
+void KGBindfsRebindImageNow(void *header) {
+    if (!header || !g_bindfs_n) return;
+    const mach_header_u *mh = (const mach_header_u *)header;
+    struct { void *from, *to; } pairs[] = {
+        { (void *)o_open, (void *)h_open }, { (void *)o_openat, (void *)h_openat },
+        { (void *)o_stat, (void *)h_stat }, { (void *)o_lstat, (void *)h_lstat },
+        { (void *)o_access, (void *)h_access }, { (void *)o_fopen, (void *)h_fopen },
+        { (void *)o_mkdir, (void *)h_mkdir }, { (void *)o_mkdirat, (void *)h_mkdirat },
+        { (void *)o_unlink, (void *)h_unlink }, { (void *)o_rename, (void *)h_rename },
+        { (void *)o_chmod, (void *)h_chmod }, { (void *)o_readlink, (void *)h_readlink },
+        { (void *)o_symlink, (void *)h_symlink }, { (void *)o_link, (void *)h_link },
+        { (void *)o_lutimes, (void *)h_lutimes }, { (void *)o_utimes, (void *)h_utimes },
+        { (void *)o_utimensat, (void *)h_utimensat },
+    };
+    // libSystem.B re-exports these from libsystem_kernel; the guest image may
+    // bind the kernel implementation directly, which is a different address.
+    // Patch that spelling too or the call never reaches the hook.
+    struct { const char *name; void *to; } kernelPairs[] = {
+        { "symlink", (void *)h_symlink }, { "link", (void *)h_link },
+        { "lutimes", (void *)h_lutimes }, { "utimes", (void *)h_utimes },
+        { "utimensat", (void *)h_utimensat },
+    };
+    for (size_t i = 0; i < sizeof(pairs) / sizeof(pairs[0]); i++) {
+        if (!pairs[i].from || !pairs[i].to || pairs[i].from == pairs[i].to) continue;
+        litehook_rebind_symbol(mh, pairs[i].from, pairs[i].to, NULL);
+    }
+    for (size_t i = 0; i < sizeof(kernelPairs) / sizeof(kernelPairs[0]); i++) {
+        void *from = sbh_real_symbol("libsystem_kernel.dylib", kernelPairs[i].name);
+        if (!from || from == kernelPairs[i].to) continue;
+        litehook_rebind_symbol(mh, from, kernelPairs[i].to, NULL);
+    }
+    KGFSLog("image rebind applied to %p", header);
 }
 
 // ============ resolve the ORIGINAL address of a symbol (interpose gives no other way) =========
@@ -8358,6 +8634,42 @@ static BOOL KGHandleIPAURL(NSURL *url) {
         KGIPAAlert(@"Settings", @"Unknown KAGURA settings command.");
         return YES;
     }
+    // AltStore/SideStore certificate share: the host app fills the callback
+    // template we passed it (kagura://certificate?cert=$(BASE64_CERT)&password=
+    // $(PASSWORD)) and opens it. Import through the same validated path as the
+    // manual p12 picker so team/validity/RSA checks still apply. Base64 may
+    // arrive with literal spaces when the producer treats '+' as form-encoding.
+    if ([routeHost isEqualToString:@"certificate"]) {
+        NSString *certBase64 = nil, *password = nil;
+        for (NSURLQueryItem *item in components.queryItems) {
+            if ([item.name isEqualToString:@"cert"]) certBase64 = item.value;
+            else if ([item.name isEqualToString:@"password"]) password = item.value;
+        }
+        NSData *p12 = nil;
+        if (certBase64.length) {
+            NSString *tolerant = [certBase64 stringByReplacingOccurrencesOfString:@" " withString:@"+"];
+            NSData *decoded = [[NSData alloc] initWithBase64EncodedString:tolerant
+                                                                  options:NSDataBase64DecodingIgnoreUnknownCharacters];
+            if (decoded.length && decoded.length <= 4 * 1024 * 1024) p12 = decoded;
+        }
+        if (!p12) {
+            KGIPAAlert(@"Import Identity", @"The certificate callback did not include a usable p12.");
+            return YES;
+        }
+        NSError *error = nil;
+        if ([KGEnvironmentStore importIdentity:p12 password:password ?: @"" error:&error]) {
+            NSDictionary *info = [KGEnvironmentStore signingInfo];
+            NSDateFormatter *format = [[NSDateFormatter alloc] init];
+            format.locale = [NSLocale localeWithLocaleIdentifier:@"en_US"];
+            format.dateStyle = NSDateFormatterMediumStyle;
+            KGIPAAlert(@"Identity Imported", [NSString stringWithFormat:@"%@\nExpires %@\nRestart KAGURA to re-sign staged guests.",
+                info[@"name"] ?: @"Certificate", info[@"expires"] ? [format stringFromDate:info[@"expires"]] : @""]);
+            CLOG("[ipa] certificate imported from store callback");
+        } else {
+            KGIPAAlert(@"Import Identity", error.localizedDescription ?: @"Could not import the certificate.");
+        }
+        return YES;
+    }
     NSString *remote = nil;
     NSString *source = nil;
     for (NSURLQueryItem *item in components.queryItems)
@@ -8697,6 +9009,83 @@ static BOOL sbh_guest_backend_is_apex(void) {
 // block/crash while it tries to run `dpkg --configure -a` inside the guest.
 // Keep a backup of status and discard only the stale update journal; the
 // unpacked package files remain in place.
+// Split the dpkg status into stanzas and drop the ones for packages whose unpack
+// never completed. A stanza left in "unpacked"/"half-installed" makes apt treat
+// the package as installed while its files are missing, which then deadlocks
+// dependency resolution.
+static NSString *KGDpkgStatusRemovingBrokenPackages(NSString *status,
+                                                    NSMutableArray<NSString *> *removed) {
+    if (!status.length) return status;
+    NSMutableArray<NSString *> *kept = [NSMutableArray array];
+    for (NSString *block in [status componentsSeparatedByString:@"\n\n"]) {
+        if (!block.length) continue;
+        BOOL broken = NO;
+        NSString *package = nil;
+        for (NSString *line in [block componentsSeparatedByString:@"\n"]) {
+            if ([line hasPrefix:@"Status:"] &&
+                ([line containsString:@" unpacked"] || [line containsString:@" half-installed"]))
+                broken = YES;
+            if ([line hasPrefix:@"Package:"])
+                package = [[line substringFromIndex:8]
+                    stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        }
+        if (broken) {
+            if (package.length) [removed addObject:package];
+            continue;
+        }
+        [kept addObject:block];
+    }
+    NSString *result = [kept componentsJoinedByString:@"\n\n"];
+    if ([status hasSuffix:@"\n"] && ![result hasSuffix:@"\n"]) result = [result stringByAppendingString:@"\n"];
+    return result;
+}
+
+// Some support libraries ship inside KAGURA (Cephei). apt only knows the dpkg
+// package, so without a stanza it keeps trying to install a package whose files
+// we already provide, and tweak dependencies stay unsatisfied. Declare the
+// bundled copy as installed so dependency resolution can finish.
+static NSString *KGDpkgStatusDeclaringBundledLibraries(NSString *status) {
+    NSString *compatRoot = [[NSBundle mainBundle] pathForResource:@"CompatLibraries" ofType:nil];
+    for (NSString *folder in [NSFileManager.defaultManager contentsOfDirectoryAtPath:compatRoot error:nil]) {
+        NSData *data = [NSData dataWithContentsOfFile:[[compatRoot stringByAppendingPathComponent:folder]
+            stringByAppendingPathComponent:@"manifest.json"]];
+        NSDictionary *manifest = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        NSString *identifier = manifest[@"frameworkIdentifier"];
+        NSString *version = manifest[@"frameworkVersion"] ?: @"1.0";
+        if (![identifier isKindOfClass:NSString.class] || !identifier.length) continue;
+        if ([status containsString:[NSString stringWithFormat:@"Package: %@\n", identifier]]) {
+            NSMutableArray<NSString *> *blocks = [[status componentsSeparatedByString:@"\n\n"] mutableCopy];
+            for (NSUInteger i = 0; i < blocks.count; i++) {
+                if (![blocks[i] hasPrefix:[NSString stringWithFormat:@"Package: %@\n", identifier]]) continue;
+                NSMutableArray<NSString *> *lines = [[blocks[i] componentsSeparatedByString:@"\n"] mutableCopy];
+                BOOL hasVersion = NO, hasStatus = NO;
+                for (NSUInteger j = 0; j < lines.count; j++) {
+                    if ([lines[j] hasPrefix:@"Status:"]) {
+                        lines[j] = @"Status: install ok installed";
+                        hasStatus = YES;
+                    } else if ([lines[j] hasPrefix:@"Version:"]) {
+                        lines[j] = [NSString stringWithFormat:@"Version: %@", version];
+                        hasVersion = YES;
+                    }
+                }
+                if (!hasStatus) [lines addObject:@"Status: install ok installed"];
+                if (!hasVersion) [lines addObject:[NSString stringWithFormat:@"Version: %@", version]];
+                blocks[i] = [lines componentsJoinedByString:@"\n"];
+                status = [blocks componentsJoinedByString:@"\n\n"];
+            }
+            continue;
+        }
+        NSString *stanza = [NSString stringWithFormat:
+            @"Package: %@\nStatus: install ok installed\nPriority: optional\n"
+             "Section: Development\nMaintainer: KAGURA <noreply@localhost>\n"
+             "Architecture: iphoneos-arm64\nVersion: %@\n"
+             "Description: Bundled compatibility library (%@)\n",
+            identifier, version, folder];
+        status = [status stringByAppendingFormat:@"\n%@", stanza];
+    }
+    return status;
+}
+
 static void sbh_repair_dpkg_state(void) {
     if (KGRGetenv("KAGURA_DPKG_REPAIR_SKIP")) return;
     NSString *home = NSHomeDirectory();
@@ -8706,6 +9095,10 @@ static void sbh_repair_dpkg_state(void) {
     NSString *statusPath = [dpkg stringByAppendingPathComponent:@"status"];
     NSString *status = [NSString stringWithContentsOfFile:statusPath encoding:NSUTF8StringEncoding error:nil];
     if (!status.length) return;
+    NSMutableArray<NSString *> *brokenPackages = [NSMutableArray array];
+    NSString *repaired = KGDpkgStatusRemovingBrokenPackages(status, brokenPackages);
+    repaired = KGDpkgStatusDeclaringBundledLibraries(repaired);
+    BOOL statusPatched = ![repaired isEqualToString:status];
     NSArray *entries = [fm contentsOfDirectoryAtPath:updates error:nil] ?: @[];
     BOOL hasJournal = NO;
     for (NSString *entry in entries) {
@@ -8714,8 +9107,8 @@ static void sbh_repair_dpkg_state(void) {
             break;
         }
     }
-    BOOL halfConfigured = [status containsString:@"Status: install ok half-configured"];
-    if (!hasJournal && !halfConfigured) return;
+    BOOL halfConfigured = [repaired containsString:@"Status: install ok half-configured"];
+    if (!hasJournal && !halfConfigured && !statusPatched) return;
     NSString *stamp = [NSString stringWithFormat:@"status.kagura-repair-%lld", (long long)NSDate.date.timeIntervalSince1970];
     [status writeToFile:[dpkg stringByAppendingPathComponent:stamp] atomically:YES encoding:NSUTF8StringEncoding error:nil];
     if (entries.count) {
@@ -8727,10 +9120,24 @@ static void sbh_repair_dpkg_state(void) {
         }
     }
     if (halfConfigured) {
-        status = [status stringByReplacingOccurrencesOfString:@"Status: install ok half-configured"
-                                                   withString:@"Status: install ok installed"];
-        [status writeToFile:statusPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
-        [status writeToFile:[dpkg stringByAppendingPathComponent:@"status-old"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        repaired = [repaired stringByReplacingOccurrencesOfString:@"Status: install ok half-configured"
+                                                        withString:@"Status: install ok installed"];
+        statusPatched = YES;
+    }
+    if (statusPatched) {
+        [repaired writeToFile:statusPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        [repaired writeToFile:[dpkg stringByAppendingPathComponent:@"status-old"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        // A removed stanza must not leave maintainer scripts or file lists behind.
+        for (NSString *package in brokenPackages) {
+            for (NSString *suffix in @[@"list", @"md5sums", @"preinst", @"postinst",
+                                       @"prerm", @"postrm", @"conffiles", @"triggers"]) {
+                [fm removeItemAtPath:[dpkg stringByAppendingPathComponent:
+                    [NSString stringWithFormat:@"info/%@.%@", package, suffix]] error:nil];
+            }
+        }
+        if (brokenPackages.count)
+            CLOG("[dpkg-repair] removed broken stanzas: %s",
+                 [[brokenPackages componentsJoinedByString:@","] UTF8String]);
     }
     // The SnowBoard postinst only creates these; do it here instead of waiting
     // for a maintainer script that may not return through the exec bridge.
@@ -8741,7 +9148,8 @@ static void sbh_repair_dpkg_state(void) {
     CLOG("[dpkg-repair] cleared journal=%d halfConfigured=%d", (int)hasJournal, (int)halfConfigured);
 }
 static void sbh_set_guest_target_for_bundle(NSString* bundleId) {
-    if ([bundleId isEqualToString:@"org.coolstar.SileoStore"]) sbh_repair_dpkg_state();
+    // Never silently rewrite dpkg's journal, status or package file lists on
+    // launch. In particular, unpacked does not mean an unpack failed.
     if (bundleId.length) KGSBHSetCatalogVisible(0);
     if (!bundleId) return;
     extern void KGGuestUISetLaunchTarget(const char* appName, const char* containerUUID, const char* displayName);
@@ -11767,7 +12175,6 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
     // Hooks were installed before home construction. Deliver lifecycle only
     // once the real model/controller graph is available to their callbacks.
     sbh_notify_springboard_class();
-    sbh_repair_dpkg_state();
     sbh_start_icon_state_monitor();
     if (g_sbh_state_ignored_ids.count) {
         sbh_hide_state_ignored_views(g_sbh_homeView);
@@ -12166,6 +12573,87 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
             NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"kagura-tendies.txt"];
             [report writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
             CLOG("[tendies] probe %lu chars", (unsigned long)report.length);
+        });
+    }
+    if (KGRGetenv("KAGURA_COPY_OUT")) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSString *source = @(KGRGetenv("KAGURA_COPY_OUT"));
+            if (!source.isAbsolutePath)
+                source = [NSHomeDirectory() stringByAppendingPathComponent:source];
+            NSString *destination = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                source.lastPathComponent];
+            NSError *error = nil;
+            NSFileManager *fm = NSFileManager.defaultManager;
+            BOOL ok = YES;
+            if (![source isEqualToString:destination]) {
+                [fm removeItemAtPath:destination error:nil];
+                ok = [fm copyItemAtPath:source toPath:destination error:&error];
+            }
+            CLOG("[copyout] %s -> %s ok=%d err=%s", source.UTF8String, destination.UTF8String,
+                 ok, error.localizedDescription.UTF8String ?: "-");
+        });
+    }
+    if (KGRGetenv("KAGURA_TAIL_OUT")) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSString *source = @(KGRGetenv("KAGURA_TAIL_OUT"));
+            if (!source.isAbsolutePath)
+                source = [NSHomeDirectory() stringByAppendingPathComponent:source];
+            NSFileHandle *handle = [NSFileHandle fileHandleForReadingAtPath:source];
+            if (!handle) { CLOG("[tailout] missing %s", source.UTF8String); return; }
+            unsigned long long size = [handle seekToEndOfFile];
+            unsigned long long want = MIN(size, (unsigned long long)600 * 1024);
+            [handle seekToFileOffset:size - want];
+            NSData *data = [handle readDataToEndOfFile];
+            [handle closeFile];
+            NSString *destination = [NSTemporaryDirectory() stringByAppendingPathComponent:@"kagura-tail.txt"];
+            [data writeToFile:destination atomically:YES];
+            CLOG("[tailout] %s size=%llu wrote=%lu", source.UTF8String, size, (unsigned long)data.length);
+        });
+    }
+    if (KGRGetenv("KAGURA_CEPHI_PROBE") || KGRGetenv("KAGURA_CEPHEI_PROBE")) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSMutableString *report = [NSMutableString string];
+            const char *probeHome = getenv("HOME");
+            NSString *bridge = [NSString stringWithFormat:
+                @"%s/Documents/bindfs/var/jb/usr/lib/libCephei.dylib", probeHome ?: ""];
+            NSString *framework = [NSString stringWithFormat:
+                @"%s/Documents/bindfs/var/jb/Library/Frameworks/Cephei.framework/Cephei", probeHome ?: ""];
+            void *handle = dlopen(framework.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL);
+            [report appendFormat:@"framework=%@\nhandle=%p error=%s\n", framework, handle,
+                handle ? "-" : (dlerror() ?: "unknown")];
+            [report appendFormat:@"implementation=%@\n",
+                NSClassFromString(@"HBPreferencesCore") ? @"upstream" : @"shim"];
+            Class prefsClass = NSClassFromString(@"HBPreferences");
+            [report appendFormat:@"HBPreferences=%@\n", prefsClass ? @"available" : @"missing"];
+            if (prefsClass) {
+                id prefs = ((id (*)(id, SEL, id))objc_msgSend)(prefsClass,
+                    NSSelectorFromString(@"preferencesForIdentifier:"), @"jp.amania.kagura.cephei.test");
+                BOOL flag = NO;
+                ((void (*)(id, SEL, BOOL *, BOOL, id))objc_msgSend)(prefs,
+                    NSSelectorFromString(@"registerBool:default:forKey:"), &flag, YES, @"Enabled");
+                [report appendFormat:@"registerDefault=%d\n", flag];
+                ((void (*)(id, SEL, id, id))objc_msgSend)(prefs,
+                    NSSelectorFromString(@"setObject:forKey:"), @NO, @"Enabled");
+                id stored = ((id (*)(id, SEL, id))objc_msgSend)(prefs,
+                    NSSelectorFromString(@"objectForKey:"), @"Enabled");
+                [report appendFormat:@"afterWrite pointer=%d stored=%@\n", flag, stored];
+                ((void (*)(id, SEL, id, id))objc_msgSend)(prefs,
+                    NSSelectorFromString(@"setObject:forKey:"), @YES, @"Enabled");
+                [report appendFormat:@"restored pointer=%d\n", flag];
+            }
+            NSString *libraryBridge = [NSString stringWithFormat:
+                @"%s/Documents/bindfs/var/jb/usr/lib/libCephei.dylib", probeHome ?: ""];
+            NSString *linkTarget = [NSString stringWithContentsOfFile:libraryBridge
+                encoding:NSUTF8StringEncoding error:nil];
+            [report appendFormat:@"libBridge=%@ exists=%d target=%@\n", libraryBridge,
+                [[NSFileManager defaultManager] fileExistsAtPath:libraryBridge], linkTarget ?: @"-"];
+            [report appendFormat:@"bundleCompat=%@\ntweaksDirBridge=%d\n",
+                [[NSBundle mainBundle] pathForResource:@"CompatLibraries" ofType:nil],
+                [[NSFileManager defaultManager] fileExistsAtPath:[NSString stringWithFormat:
+                    @"%s/Documents/tweaks/.KGEllekit", probeHome ?: ""]]];
+            [report writeToFile:[NSTemporaryDirectory() stringByAppendingPathComponent:@"kagura-cephei.txt"]
+                     atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            CLOG("[cephei] probe written");
         });
     }
     if (KGRGetenv("KAGURA_COVERSHEET_PROBE")) {
@@ -12793,7 +13281,22 @@ extern char g_sbhHostHome[1024];
 extern char g_sbhHostAppBundle[1024];
 
 
+// Early-exit breadcrumbs: raw write() to a dedicated file so they survive even
+// when kagura.log, stderr and progress.txt have not been reached yet. A silent
+// exit(0) before main leaves no other trace (no crash report, no console).
+static void KGEarlyMark(const char* tag) {
+    const char* t = getenv("TMPDIR"); if (!t) t = "/tmp";
+    char p[512]; snprintf(p, sizeof(p), "%s/kagura-early.log", t);
+    int fd = open(p, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) return;
+    write(fd, tag, strlen(tag)); write(fd, "\n", 1);
+    close(fd);
+}
+__attribute__((constructor(101))) static void sbh_ctor_early(void) { KGEarlyMark("ctor main.m begin"); }
+__attribute__((constructor(65535))) static void sbh_ctor_late(void) { KGEarlyMark("ctor main.m end"); }
+
 int main(int argc, char** argv, char** envp) {
+    KGEarlyMark("main enter");
     // Touch routing diagnostics must span the WHOLE app lifetime (home screen AND guest UI),
     // so install before anything else runs.
     { extern void KGInstallTouchDebugHook(void); KGInstallTouchDebugHook(); }

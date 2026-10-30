@@ -13,6 +13,11 @@ NS_ASSUME_NONNULL_BEGIN
 + (BOOL)uninstallFirmware:(NSError * _Nullable * _Nullable)error;
 + (BOOL)signGuestAt:(NSString *)path error:(NSError * _Nullable * _Nullable)error;
 + (BOOL)signMachOFilesAt:(NSString *)directory error:(NSError * _Nullable * _Nullable)error;
+// The imported identity's raw material (@{p12: NSData, password: NSString}) for
+// passing to the guest extension, whose process cannot read this keychain item
+// by itself. Returns nil when no identity is imported. Never contains the
+// bundled development identity.
++ (nullable NSDictionary *)signingCredentials;
 + (nullable NSString *)bootError;
 + (BOOL)seedDefaultRepositories:(NSError * _Nullable * _Nullable)error;
 + (BOOL)runSetup:(NSError * _Nullable * _Nullable)error;
