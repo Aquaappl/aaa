@@ -8,6 +8,7 @@
 //  _UISceneHostingController API.
 //
 #import "GuestHost.h"
+#import "KGIPAInstaller.h"
 #import "KGRuntime.h"
 #import <dlfcn.h>
 #import <objc/runtime.h>
@@ -15,6 +16,38 @@
 #import <os/log.h>
 #import <mach/mach.h>
 #import <notify.h>
+
+// The icon the launch was triggered from (home-window coordinates). Noted by the
+// host at tap time, consumed once by the guest window's entrance zoom. The same
+// rect is kept so returning home can zoom back into that icon.
+static CGRect g_zoomSourceRect = { {0, 0}, {0, 0} };
+static BOOL g_zoomSourceValid = NO;
+static CGRect g_returnIconRect = { {0, 0}, {0, 0} };
+static BOOL g_returnIconValid = NO;
+static UIView *g_loadingOverlay = nil;
+static UIView *g_launchPlaceholder = nil;
+static UIImage *g_iconSnapshot = nil;
+
+static UIImage *KGIconSnapshotImage(UIView *view) {
+    if (!view || view.bounds.size.width < 2 || view.bounds.size.height < 2) return nil;
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:view.bounds.size];
+    return [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+        [view drawViewHierarchyInRect:view.bounds afterScreenUpdates:NO];
+    }];
+}
+void KGGuestZoomNoteSourceIcon(UIView *iconView) {
+    g_zoomSourceValid = NO;
+    if (!iconView || !iconView.window) return;
+    CGRect frame = [iconView convertRect:iconView.bounds toView:iconView.window];
+    if (frame.size.width < 2 || frame.size.height < 2) return;
+    g_zoomSourceRect = frame;
+    g_returnIconRect = frame;
+    g_zoomSourceValid = YES;
+    g_returnIconValid = YES;
+    // Snapshot the icon so the entrance zoom has real artwork to grow from even
+    // though the guest app has not drawn anything yet.
+    g_iconSnapshot = KGIconSnapshotImage(iconView);
+}
 extern void KGGuestLogf(const char *format, ...) NS_FORMAT_FUNCTION(1, 2);
 extern void KGSBHSetCatalogVisible(int visible);
 
@@ -170,9 +203,17 @@ static void KGHostLogf(NSString *format, ...) {
 @property (nonatomic) NSUInteger generation;
 @property (nonatomic) BOOL wantsVisible;
 @property (nonatomic, copy) NSString *stageReadyNotification;
+@property (nonatomic, copy) NSString *exitNotification;
+@property (nonatomic, copy) NSString *urlNotification;
+@property (nonatomic, copy) NSString *urlDeliveryDirectory;
+@property (nonatomic, strong) NSURL *pendingURL;
 @property (nonatomic) int stageReadyToken;
 @property (nonatomic) BOOL stageReadyReceived;
 @property (nonatomic) BOOL presenterStarted;
+// The singleton coordinates independent per-app host instances. Each child
+// owns its own extension request, process, window, and callback generation.
+@property (nonatomic, strong) NSMutableDictionary<NSString *, KGGuestHost *> *guestSessions;
+@property (nonatomic, strong) KGGuestHost *activeSession;
 @end
 
 // Set once the hosted scene is on screen; the watchdog below only dumps threads when it is not.
@@ -192,11 +233,17 @@ extern void dump_threads_pc(void);
 }
 
 - (BOOL)guestRunning {
+    if (self == [KGGuestHost shared]) return self.activeSession.guestRunning;
     return self.guestPid > 0 && getpgid(self.guestPid) > 0;
 }
 
 - (BOOL)guestVisible {
+    if (self == [KGGuestHost shared]) return self.activeSession.guestVisible;
     return self.guestWindow != nil && !self.guestWindow.hidden;
+}
+- (UIViewController *)guestPresentationController {
+    if (self == [KGGuestHost shared]) return self.activeSession.guestPresentationController;
+    return self.guestVisible ? self.hostContainer : nil;
 }
 - (void)cancelStageReadyObserver {
     if (self.stageReadyToken) {
@@ -207,6 +254,18 @@ extern void dump_threads_pc(void);
 }
 
 - (NSArray<NSDictionary *> *)sessions {
+    if (self == [KGGuestHost shared]) {
+        NSMutableArray *result = [NSMutableArray array];
+        for (NSDictionary *entry in self.recents) {
+            NSMutableDictionary *row = [entry mutableCopy];
+            NSString *key = [NSString stringWithFormat:@"%@:%@", row[@"app"], row[@"container"]];
+            KGGuestHost *session = self.guestSessions[key];
+            row[@"state"] = session.launching ? @"launching" : (session.guestRunning ? @"running" : @"stopped");
+            row[@"visible"] = @(session == self.activeSession && session.guestVisible);
+            [result addObject:row];
+        }
+        return result;
+    }
     NSMutableArray *result = [NSMutableArray array];
     for (NSDictionary *entry in self.recents) {
         NSMutableDictionary *row = [entry mutableCopy];
@@ -219,20 +278,122 @@ extern void dump_threads_pc(void);
 }
 
 - (BOOL)launchTarget:(NSString *)target inWindowScene:(UIWindowScene *)scene error:(NSString **)errorMessage {
+    return [self launchTarget:target inWindowScene:scene pendingURL:nil error:errorMessage];
+}
+
+- (BOOL)launchTarget:(NSString *)target inWindowScene:(UIWindowScene *)scene pendingURL:(NSURL *)url error:(NSString **)errorMessage {
     NSArray *parts = [target componentsSeparatedByString:@":"];
     if (parts.count < 2 || ![parts[0] length] || ![parts[1] length]) {
         if (errorMessage) *errorMessage = @"Invalid app target";
         return NO;
     }
-    return [self launchApp:parts[0] container:parts[1] name:parts.count > 2 ? parts[2] : [parts[0] stringByDeletingPathExtension] scene:scene error:errorMessage];
+    if (self != [KGGuestHost shared])
+        return [self launchApp:parts[0] container:parts[1] name:parts.count > 2 ? parts[2] : [parts[0] stringByDeletingPathExtension] scene:scene error:errorMessage];
+    NSString *key = [NSString stringWithFormat:@"%@:%@", parts[0], parts[1]];
+    if (!self.guestSessions) self.guestSessions = [NSMutableDictionary dictionary];
+    KGGuestHost *next = self.guestSessions[key];
+    if (!next) { next = [KGGuestHost new]; self.guestSessions[key] = next; }
+    if (!self.recents) self.recents = [NSMutableArray array];
+    // Children update the same recents list; snapshot selection uses identity.
+    next.recents = self.recents;
+    KGGuestHost *previous = self.activeSession;
+    if (next.guestRunning && next.hostingController) {
+        // The target is already hosted: bring it forward and hand the URL to the
+        // live process instead of restarting it.
+        if (previous != next) {
+            [previous captureGuestSnapshot];
+            [previous returnHome];
+            self.activeSession = next;
+        }
+        [next showGuestWindow];
+        if (url) [next deliverURL:url];
+        return YES;
+    }
+    if (previous != next) {
+        [previous captureGuestSnapshot];
+        [previous returnHome];
+        self.activeSession = next;
+    }
+    if (url) next.pendingURL = url;
+    BOOL ok = [next launchApp:parts[0] container:parts[1] name:parts.count > 2 ? parts[2] : [parts[0] stringByDeletingPathExtension] scene:scene error:errorMessage];
+    // launchApp tears down the previous request, which also clears pendingURL.
+    // Restore the URL that this launch was asked to deliver.
+    if (ok && url && !next.pendingURL) next.pendingURL = url;
+    if (!ok && previous != next) {
+        self.activeSession = previous;
+        if (previous.guestRunning && previous.hostingController) [previous showGuestWindow];
+    }
+    return ok;
 }
 
-- (void)terminateTarget:(NSString *)target {
+- (BOOL)deliverURL:(NSURL *)url {
+    if (!url || !self.guestRunning || !self.urlDeliveryDirectory.length || !self.urlNotification.length) {
+        KGHostLogf(@"url: cannot deliver running=%d dir=%d note=%d",
+                   (int)self.guestRunning, (int)(self.urlDeliveryDirectory.length > 0),
+                   (int)(self.urlNotification.length > 0));
+        return NO;
+    }
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (![fm createDirectoryAtPath:self.urlDeliveryDirectory withIntermediateDirectories:YES attributes:nil error:nil]) return NO;
+    // The guest sandbox cannot delete files here, so unconsumed deliveries would
+    // be replayed on every later notification. Drop leftovers before writing the
+    // next one; the guest also keeps its own consumed-name set.
+    for (NSString *name in [fm contentsOfDirectoryAtPath:self.urlDeliveryDirectory error:nil]) {
+        NSString *stale = [self.urlDeliveryDirectory stringByAppendingPathComponent:name];
+        NSDate *modified = [[fm attributesOfItemAtPath:stale error:nil] objectForKey:NSFileModificationDate];
+        if (modified && -modified.timeIntervalSinceNow > 10.0) [fm removeItemAtPath:stale error:nil];
+    }
+    NSDictionary *payload = @{@"url": url.absoluteString ?: @"",
+                              @"source": NSBundle.mainBundle.bundleIdentifier ?: @"host"};
+    NSData *data = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+    if (!data.length) return NO;
+    NSString *path = [self.urlDeliveryDirectory stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"%@.json", NSUUID.UUID.UUIDString]];
+    if (![data writeToFile:path atomically:YES]) {
+        KGHostLogf(@"url: delivery write failed %@", path);
+        return NO;
+    }
+    uint32_t status = notify_post(self.urlNotification.UTF8String);
+    KGHostLogf(@"url: delivered %@ status=%u", url.absoluteString, status);
+    return status == NOTIFY_STATUS_OK;
+}
+
+- (void)terminateTarget:(NSString *)target completion:(void (^)(BOOL, NSString *))completion {
     NSArray *parts = [target componentsSeparatedByString:@":"];
-    if (parts.count >= 2 && [parts[0] isEqual:self.selectedApp] && [parts[1] isEqual:self.selectedContainer]) [self terminateGuest];
+    if (self != [KGGuestHost shared] || parts.count < 2) { completion(NO, @"無効なアプリです。"); return; }
+    NSString *key = [NSString stringWithFormat:@"%@:%@", parts[0], parts[1]];
+    KGGuestHost *session = self.guestSessions[key];
+    if (session.launching) { completion(NO, @"起動中です。しばらくしてからお試しください。"); return; }
+    if (session.guestRunning) {
+        if (!session.exitNotification || notify_post(session.exitNotification.UTF8String) != NOTIFY_STATUS_OK) {
+            completion(NO, @"終了要求を送信できませんでした。"); return;
+        }
+    }
+    [self checkTerminationOfSession:session key:key parts:parts remaining:25 completion:completion];
+}
+
+- (void)checkTerminationOfSession:(KGGuestHost *)session key:(NSString *)key parts:(NSArray *)parts
+                         remaining:(NSUInteger)remaining completion:(void (^)(BOOL, NSString *))completion {
+    if (session.guestRunning) {
+        if (!remaining) { completion(NO, @"アプリの終了を確認できませんでした。"); return; }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 5), dispatch_get_main_queue(), ^{
+            [self checkTerminationOfSession:session key:key parts:parts remaining:remaining - 1 completion:completion];
+        });
+        return;
+    }
+    if (self.guestSessions[key] == session) {
+        [session tearDownGuestWindow];
+        if (session == self.activeSession) self.activeSession = nil;
+        [self.guestSessions removeObjectForKey:key];
+        for (NSDictionary *row in [self.recents copy]) {
+            if ([row[@"app"] isEqual:parts[0]] && [row[@"container"] isEqual:parts[1]]) [self.recents removeObject:row];
+        }
+    }
+    completion(YES, nil);
 }
 
 - (void)captureGuestSnapshot {
+    if (self == [KGGuestHost shared]) { [self.activeSession captureGuestSnapshot]; return; }
     if (!self.guestVisible || !self.hostingController) return;
     UIView *surface = self.hostingController.sceneViewController.view;
     if (CGRectIsEmpty(surface.bounds)) return;
@@ -242,7 +403,12 @@ extern void dump_threads_pc(void);
     UIImage *image = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
         captured = [surface drawViewHierarchyInRect:surface.bounds afterScreenUpdates:NO];
     }];
-    if (captured && self.recents.count) self.recents.firstObject[@"snapshot"] = image;
+    if (captured) for (NSMutableDictionary *row in self.recents) {
+        if ([row[@"app"] isEqual:self.selectedApp] && [row[@"container"] isEqual:self.selectedContainer]) {
+            row[@"snapshot"] = image;
+            break;
+        }
+    }
 }
 
 - (BOOL)launchOrResumeInWindowScene:(UIWindowScene *)windowScene error:(NSString **)errorMessage {
@@ -273,7 +439,17 @@ extern void dump_threads_pc(void);
     self.wantsVisible = YES;
     BOOL same = [self.selectedApp isEqual:wantedApp] && [self.selectedContainer isEqual:wantedContainer];
     if (same && self.launching) return YES;
-    if (same && self.guestRunning && self.hostingController) { [self showGuestWindow]; return YES; }
+    if (same && self.guestRunning && self.hostingController) {
+        for (NSMutableDictionary *row in [self.recents copy]) {
+            if ([row[@"app"] isEqual:wantedApp] && [row[@"container"] isEqual:wantedContainer]) {
+                [self.recents removeObject:row];
+                [self.recents insertObject:row atIndex:0];
+                break;
+            }
+        }
+        [self showGuestWindow];
+        return YES;
+    }
     [self captureGuestSnapshot];
     [self terminateGuest];
     self.wantsVisible = YES;
@@ -288,6 +464,12 @@ extern void dump_threads_pc(void);
     else recent = [@{@"app": wantedApp, @"container": wantedContainer, @"name": name} mutableCopy];
     NSString *bundlePath = [NSHomeDirectory() stringByAppendingPathComponent:
         [NSString stringWithFormat:@"Documents/Applications/%@", wantedApp]];
+    NSError *prepareError = nil;
+    if ([NSFileManager.defaultManager fileExistsAtPath:[bundlePath stringByAppendingPathComponent:@"LCAppInfo.plist"]] &&
+        ![KGIPAInstaller prepareInstalledAppAtPath:bundlePath error:&prepareError]) {
+        if (errorMessage) *errorMessage = prepareError.localizedDescription;
+        return NO;
+    }
     NSDictionary *bundleInfo = [NSDictionary dictionaryWithContentsOfFile:
         [bundlePath stringByAppendingPathComponent:@"Info.plist"]];
     if (bundleInfo[@"CFBundleIdentifier"]) recent[@"bundle"] = bundleInfo[@"CFBundleIdentifier"];
@@ -300,6 +482,10 @@ extern void dump_threads_pc(void);
     self.stageReadyReceived = NO;
     self.presenterStarted = NO;
     self.stageReadyNotification = [NSString stringWithFormat:@"jp.amania.kagura.guest.stageReady.%@", NSUUID.UUID.UUIDString];
+    self.exitNotification = [NSString stringWithFormat:@"jp.amania.kagura.guest.exit.%@", NSUUID.UUID.UUIDString];
+    self.urlNotification = [NSString stringWithFormat:@"jp.amania.kagura.guest.url.%@", NSUUID.UUID.UUIDString];
+    self.urlDeliveryDirectory = [[NSHomeDirectory() stringByAppendingPathComponent:@"Documents/Library/KAGURA/URLDelivery"]
+        stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
     __weak typeof(self) weakSelf = self;
     int stageToken = 0;
     notify_register_dispatch(self.stageReadyNotification.UTF8String, &stageToken, dispatch_get_main_queue(), ^(int token) {
@@ -372,6 +558,14 @@ extern void dump_threads_pc(void);
         if (!probePath.isAbsolutePath) probePath = [home stringByAppendingPathComponent:probePath];
         userInfo[@"sileoInstallDeb"] = probePath;
     }
+    const char *urlProbe = KGRGetenv("KAGURA_GUEST_URL_SELFTEST");
+    if (urlProbe && urlProbe[0]) {
+        // The extension does not inherit the host environment, so an explicit URL
+        // hook test has to travel with the request.
+        userInfo[@"urlSelftest"] = @(urlProbe);
+        const char *at = KGRGetenv("KAGURA_GUEST_URL_SELFTEST_AT");
+        if (at && at[0]) userInfo[@"urlSelftestAt"] = @(at);
+    }
     {
         NSMutableDictionary *settings = [NSMutableDictionary dictionary];
         settings[@"hostVersion"] = NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"] ?: @"KAGURA";
@@ -405,23 +599,32 @@ extern void dump_threads_pc(void);
     }
     userInfo[@"bookmarks"] = bookmarks ?: @[];
     if (self.stageReadyNotification) userInfo[@"stageReadyNotification"] = self.stageReadyNotification;
+    if (self.exitNotification) userInfo[@"exitNotification"] = self.exitNotification;
+    if (self.urlNotification) userInfo[@"urlNotification"] = self.urlNotification;
+    if (self.urlDeliveryDirectory) userInfo[@"urlDeliveryDirectory"] = self.urlDeliveryDirectory;
+    uint16_t urlBridgePort = KGHostURLBridgePort();
+    if (urlBridgePort > 0) userInfo[@"urlBridgePort"] = @(urlBridgePort);
     item.userInfo = userInfo;
     KGHostLogf(@"apex userInfo keys=%@ selected=%@ container=%@ home=%@",
                userInfo.allKeys, self.selectedApp, self.selectedContainer, home);
 
     [extension setRequestCancellationBlock:^(NSUUID *uuid, NSError *error) {
         KGHostLogf(@"extension request cancelled: %@", error);
-        dispatch_async(dispatch_get_main_queue(), ^{ if (weakSelf.generation == generation) [weakSelf tearDownGuestWindow]; });
+        dispatch_async(dispatch_get_main_queue(), ^{ if (weakSelf.generation == generation && [weakSelf.requestIdentifier isEqual:uuid]) [weakSelf tearDownGuestWindow]; });
     }];
     [extension setRequestInterruptionBlock:^(NSUUID *uuid) {
         KGHostLogf(@"extension request interrupted");
-        dispatch_async(dispatch_get_main_queue(), ^{ if (weakSelf.generation == generation) [weakSelf tearDownGuestWindow]; });
+        dispatch_async(dispatch_get_main_queue(), ^{ if (weakSelf.generation == generation && [weakSelf.requestIdentifier isEqual:uuid]) [weakSelf tearDownGuestWindow]; });
     }];
 
     [extension beginExtensionRequestWithInputItems:@[item] completion:^(NSUUID *identifier) {
         dispatch_async(dispatch_get_main_queue(), ^{
         __strong typeof(self) self = weakSelf;
-        if (!self || self.generation != generation) return;
+        if (!self || self.generation != generation) {
+            pid_t pid = identifier ? [extension pidForRequestIdentifier:identifier] : 0;
+            if (pid > 0) kill(pid, SIGKILL);
+            return;
+        }
         self.launching = NO;
         if (!identifier) {
             KGHostLogf(@"beginExtensionRequest failed (nil identifier)");
@@ -461,7 +664,9 @@ extern void dump_threads_pc(void);
     // Using the scene coordinate space made appex guests render ~3% too wide and
     // clipped on both sides. Size the guest window to the actual screen.
     window.frame = UIScreen.mainScreen.bounds;
-    window.windowLevel = UIWindowLevelNormal + 1;
+    // A higher level makes the guest scene stop rendering under this host — the
+    // home button overlay lives in the home window and is raised per-launch below.
+    window.windowLevel = UIWindowLevelNormal;
     UIViewController *container = [UIViewController new];
     container.view.backgroundColor = [UIColor blackColor];
     window.rootViewController = container;
@@ -469,12 +674,295 @@ extern void dump_threads_pc(void);
     self.guestWindow = window;
 }
 
+static UIView *g_launchZoomOverlay = nil;
+static UIView *g_launchZoomBackdrop = nil;
+static BOOL g_launchZoomActive = NO;
+static NSUInteger g_launchZoomGeneration = 0;
+static void KGGuestStartLaunchScreen(UIView *host, CGRect from, NSUInteger generation);
+void KGGuestEndLaunchZoom(void);
+
+// The launch transition starts on the HOME window, at tap time, with the tapped
+// icon growing out of its slot. The guest window cannot show anything yet, so
+// without this the first visible thing was the spinner.
+void KGGuestBeginLaunchZoom(UIView *iconView) {
+    if (!iconView || !iconView.window) return;
+    UIView *host = iconView.window;
+    CGRect from = [iconView convertRect:iconView.bounds toView:host];
+    if (from.size.width < 2 || from.size.height < 2) return;
+
+    // Delay the black launch screen slightly. A resume shows the guest window
+    // almost immediately and calls KGGuestEndLaunchZoom first, cancelling this —
+    // so a resume keeps its own content zoom and never flashes black.
+    NSUInteger generation = ++g_launchZoomGeneration;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.10 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (generation != g_launchZoomGeneration) return;
+        KGGuestStartLaunchScreen(host, from, generation);
+    });
+}
+
+static void KGGuestStartLaunchScreen(UIView *host, CGRect from, NSUInteger generation) {
+
+    // Pitch-black launch screen: the home disappears immediately.
+    [g_launchZoomBackdrop removeFromSuperview];
+    UIView *backdrop = [[UIView alloc] initWithFrame:host.bounds];
+    backdrop.backgroundColor = UIColor.blackColor;
+    backdrop.alpha = 0;
+    backdrop.userInteractionEnabled = NO;
+    [host addSubview:backdrop];
+    [host bringSubviewToFront:backdrop];
+    g_launchZoomBackdrop = backdrop;
+    g_launchZoomActive = YES;
+    [UIView animateWithDuration:0.18 animations:^{ backdrop.alpha = 1; }];
+
+    // The icon grows as an icon — a rounded square moving toward the middle —
+    // never stretched into a full-screen background, then dissolves into black.
+    UIImage *art = g_iconSnapshot;
+    if (art) {
+        UIImageView *image = [[UIImageView alloc] initWithImage:art];
+        image.contentMode = UIViewContentModeScaleAspectFill;
+        image.frame = from;
+        image.layer.cornerRadius = 22.0;
+        image.layer.cornerCurve = kCACornerCurveContinuous;
+        image.clipsToBounds = YES;
+        image.userInteractionEnabled = NO;
+        [host addSubview:image];
+        [host bringSubviewToFront:image];
+        CGSize screen = host.bounds.size;
+        CGFloat grow = MIN(screen.width, screen.height) * 0.62;
+        [UIView animateWithDuration:0.5 delay:0 usingSpringWithDamping:0.9 initialSpringVelocity:0.4
+                            options:UIViewAnimationOptionCurveEaseOut animations:^{
+            image.frame = CGRectMake((screen.width - grow) / 2.0, (screen.height - grow) / 2.0, grow, grow);
+            image.layer.cornerRadius = grow * 0.22;
+        } completion:^(BOOL finished) {
+            [UIView animateWithDuration:0.22 animations:^{ image.alpha = 0; }
+                             completion:^(BOOL done) { [image removeFromSuperview]; }];
+        }];
+    }
+
+    // Spinner springs in once the icon has settled away.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (!g_launchZoomActive || g_launchZoomBackdrop != backdrop) return;
+        UIVisualEffectView *card = [[UIVisualEffectView alloc] initWithEffect:
+            [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThickMaterialDark]];
+        card.frame = CGRectMake((backdrop.bounds.size.width - 84.0) / 2.0,
+                                (backdrop.bounds.size.height - 84.0) / 2.0, 84.0, 84.0);
+        card.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin |
+                                UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin;
+        card.layer.cornerRadius = 20.0;
+        card.layer.cornerCurve = kCACornerCurveContinuous;
+        card.clipsToBounds = YES;
+        UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc]
+            initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleLarge];
+        spinner.color = UIColor.whiteColor;
+        spinner.translatesAutoresizingMaskIntoConstraints = NO;
+        [card.contentView addSubview:spinner];
+        [NSLayoutConstraint activateConstraints:@[
+            [spinner.centerXAnchor constraintEqualToAnchor:card.contentView.centerXAnchor],
+            [spinner.centerYAnchor constraintEqualToAnchor:card.contentView.centerYAnchor],
+        ]];
+        [spinner startAnimating];
+        card.alpha = 0;
+        card.transform = CGAffineTransformMakeScale(0.7, 0.7);
+        [backdrop addSubview:card];
+        [UIView animateWithDuration:0.4 delay:0 usingSpringWithDamping:0.7 initialSpringVelocity:0.4
+                            options:0 animations:^{
+            card.alpha = 1;
+            card.transform = CGAffineTransformIdentity;
+        } completion:nil];
+    });
+
+    // Never leave the black cover stuck if the launch fails or stalls.
+    __weak UIView *weakBackdrop = backdrop;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (g_launchZoomBackdrop == weakBackdrop && generation == g_launchZoomGeneration) {
+            KGGuestEndLaunchZoom();
+        }
+    });
+}
+
+void KGGuestEndLaunchZoom(void) {
+    g_launchZoomGeneration++;
+    g_launchZoomActive = NO;
+    UIView *overlay = g_launchZoomOverlay;
+    UIView *backdrop = g_launchZoomBackdrop;
+    g_launchZoomOverlay = nil;
+    g_launchZoomBackdrop = nil;
+    if (backdrop) {
+        [UIView animateWithDuration:0.2 animations:^{ backdrop.alpha = 0; }
+                         completion:^(BOOL finished) { [backdrop removeFromSuperview]; }];
+    }
+    if (!overlay) return;
+    [UIView animateWithDuration:0.2 animations:^{ overlay.alpha = 0; }
+                     completion:^(BOOL finished) { [overlay removeFromSuperview]; }];
+}
+
+BOOL KGGuestLaunchZoomActive(void) {
+    return g_launchZoomActive;
+}
+
+static void KGHideLaunchPlaceholder(void) {
+    UIView *holder = g_launchPlaceholder;
+    g_launchPlaceholder = nil;
+    if (!holder) return;
+    [UIView animateWithDuration:0.25 animations:^{ holder.alpha = 0; }
+                     completion:^(BOOL finished) { [holder removeFromSuperview]; }];
+}
+
+static void KGHideLoadingOverlay(void) {
+    UIView *overlay = g_loadingOverlay;
+    if (!overlay || overlay.hidden) return;
+    [UIView animateWithDuration:0.2 animations:^{
+        overlay.alpha = 0;
+        overlay.transform = CGAffineTransformMakeScale(0.85, 0.85);
+    } completion:^(BOOL finished) {
+        overlay.hidden = YES;
+        overlay.transform = CGAffineTransformIdentity;
+        [overlay removeFromSuperview];
+    }];
+}
+
 - (void)showGuestWindow {
     if (!self.guestWindow) return;
     self.wantsVisible = YES;
-    self.guestWindow.hidden = NO;
-    [self.guestWindow makeKeyAndVisible];
-    KGHostLogf(@"guest window shown");
+    UIWindow *guest = self.guestWindow;
+    guest.hidden = NO;
+    [guest makeKeyAndVisible];
+    KGHostLogf(@"guest window shown level=%.1f key=%d", guest.windowLevel, guest.isKeyWindow);
+
+    // Always discard the launch screen (and any pending delayed start) the moment
+    // the guest window is up; otherwise a resume could leave the black cover with
+    // its spinner sitting on the home window.
+    BOOL hadLaunchScreen = KGGuestLaunchZoomActive();
+    KGGuestEndLaunchZoom();
+
+    if (g_guestScenePresented) {
+        // Resume: the guest already has content, so grow the window itself out
+        // of the icon. No launch screen, no spinner.
+        [self playLaunchZoomFromNotedIcon];
+        return;
+    }
+    if (hadLaunchScreen) {
+        // First launch: the black screen + spinner already covered the wait.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ [self showLoadingOverlay]; });
+        return;
+    }
+    UIView *content = guest.rootViewController.view;
+    if (g_zoomSourceValid && content) [self installLaunchPlaceholderInContent:content];
+    if (g_zoomSourceValid) {
+        [self playLaunchZoomFromNotedIcon];
+    } else {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ [self showLoadingOverlay]; });
+    }
+}
+
+// While the guest scene has not painted anything, the window would be an empty
+// black rectangle; the zoom then looks like nothing happened. Cover it with the
+// tapped icon's artwork so the growth reads as an app opening.
+- (void)installLaunchPlaceholderInContent:(UIView *)content {
+    [g_launchPlaceholder removeFromSuperview];
+    UIView *holder = [[UIView alloc] initWithFrame:content.bounds];
+    holder.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    holder.backgroundColor = UIColor.blackColor;
+    if (g_iconSnapshot) {
+        UIImageView *art = [[UIImageView alloc] initWithImage:g_iconSnapshot];
+        art.contentMode = UIViewContentModeScaleAspectFill;
+        art.frame = holder.bounds;
+        art.autoresizingMask = holder.autoresizingMask;
+        [holder addSubview:art];
+    }
+    holder.userInteractionEnabled = NO;
+    [content addSubview:holder];
+    g_launchPlaceholder = holder;
+}
+
+- (void)showLoadingOverlay {
+    if (g_guestScenePresented) return;
+    UIView *content = self.guestWindow.rootViewController.view;
+    if (!content) return;
+    if (!g_loadingOverlay) {
+        UIVisualEffectView *backdrop = [[UIVisualEffectView alloc] initWithEffect:
+            [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThickMaterialDark]];
+        backdrop.frame = CGRectMake(0, 0, 96, 96);
+        backdrop.layer.cornerRadius = 22.0;
+        backdrop.layer.cornerCurve = kCACornerCurveContinuous;
+        backdrop.clipsToBounds = YES;
+        UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc]
+            initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleLarge];
+        spinner.color = UIColor.whiteColor;
+        spinner.translatesAutoresizingMaskIntoConstraints = NO;
+        [backdrop.contentView addSubview:spinner];
+        [NSLayoutConstraint activateConstraints:@[
+            [spinner.centerXAnchor constraintEqualToAnchor:backdrop.contentView.centerXAnchor],
+            [spinner.centerYAnchor constraintEqualToAnchor:backdrop.contentView.centerYAnchor],
+        ]];
+        [spinner startAnimating];
+        g_loadingOverlay = backdrop;
+    }
+    if (g_loadingOverlay.superview != content) {
+        [g_loadingOverlay removeFromSuperview];
+        g_loadingOverlay.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin |
+            UIViewAutoresizingFlexibleRightMargin | UIViewAutoresizingFlexibleTopMargin |
+            UIViewAutoresizingFlexibleBottomMargin;
+        g_loadingOverlay.center = CGPointMake(CGRectGetMidX(content.bounds), CGRectGetMidY(content.bounds));
+        [content addSubview:g_loadingOverlay];
+    }
+    UIView *overlay = g_loadingOverlay;
+    overlay.hidden = NO;
+    overlay.alpha = 0;
+    overlay.transform = CGAffineTransformMakeScale(0.7, 0.7);
+    [UIView animateWithDuration:0.45 delay:0 usingSpringWithDamping:0.7 initialSpringVelocity:0.4
+                        options:0 animations:^{
+        overlay.alpha = 1;
+        overlay.transform = CGAffineTransformIdentity;
+    } completion:nil];
+    KGHostLogf(@"loading overlay shown");
+}
+
+// Launch/resume zoom: grow the guest content out of the icon that was tapped,
+// the same motion the in-process guest path plays. The window itself is never
+// transformed (that corrupts its bounds); only the hosting content view moves.
+- (void)playLaunchZoomFromNotedIcon {
+    UIView *content = self.guestWindow.rootViewController.view;
+    if (!content || !g_zoomSourceValid) return;
+    g_zoomSourceValid = NO;
+    CGSize screen = [UIScreen mainScreen].bounds.size;
+    if (screen.width < 2 || screen.height < 2) return;
+    @try {
+        CGFloat scaleX = MAX(0.06, g_zoomSourceRect.size.width / screen.width);
+        CGFloat scaleY = MAX(0.06, g_zoomSourceRect.size.height / screen.height);
+        CGPoint startCenter = CGPointMake(CGRectGetMidX(g_zoomSourceRect), CGRectGetMidY(g_zoomSourceRect));
+        CGPoint endCenter = CGPointMake(screen.width / 2.0, screen.height / 2.0);
+        content.layer.masksToBounds = YES;
+        content.layer.cornerCurve = kCACornerCurveContinuous;
+        content.layer.cornerRadius = 22.0;
+        content.transform = CGAffineTransformMakeScale(scaleX, scaleY);
+        content.center = startCenter;
+        [UIView animateWithDuration:0.5 delay:0 usingSpringWithDamping:0.86 initialSpringVelocity:0.35
+                            options:UIViewAnimationOptionCurveEaseOut animations:^{
+            content.transform = CGAffineTransformIdentity;
+            content.center = endCenter;
+            content.layer.cornerRadius = 0;
+        } completion:^(BOOL finished) {
+            content.layer.masksToBounds = NO;
+            content.layer.cornerRadius = 0;
+            content.transform = CGAffineTransformIdentity;
+            content.center = endCenter;
+            [self showLoadingOverlay];
+        }];
+        KGHostLogf(@"launch zoom from %.0f,%.0f scale %.2fx%.2f",
+                   startCenter.x, startCenter.y, scaleX, scaleY);
+    } @catch (NSException *exception) {
+        KGHostLogf(@"launch zoom threw %@: %@", exception.name, exception.reason);
+        content.transform = CGAffineTransformIdentity;
+        content.center = CGPointMake(screen.width / 2.0, screen.height / 2.0);
+        content.layer.masksToBounds = NO;
+        content.layer.cornerRadius = 0;
+    }
 }
 
 - (void)setUpAppPresenter {
@@ -654,7 +1142,16 @@ extern void dump_threads_pc(void);
     [self installHomeOverlay];
     KGGuestLogf("apex presenter after install wantsVisible=%d", (int)self.wantsVisible);
     if (self.wantsVisible) [self showGuestWindow];
+    KGHideLoadingOverlay();
+    KGHideLaunchPlaceholder();
     g_guestScenePresented = YES;
+    if (self.pendingURL) {
+        NSURL *url = self.pendingURL;
+        self.pendingURL = nil;
+        // The remote app has a window at this point but may still be finishing
+        // its delegate callbacks; deliver after the current run loop turn.
+        dispatch_async(dispatch_get_main_queue(), ^{ [self deliverURL:url]; });
+    }
     KGHostLogf(@"guest scene hosted fullscreen");
 }
 
@@ -682,11 +1179,64 @@ extern void dump_threads_pc(void);
 }
 
 - (void)returnHome {
+    if (self == [KGGuestHost shared]) { [self.activeSession returnHome]; return; }
     KGSBHSetCatalogVisible(1);
     self.wantsVisible = NO;
     [self captureGuestSnapshot];
     if (!self.guestWindow) return;
+    KGHideLoadingOverlay();
+    KGHideLaunchPlaceholder();
+    KGGuestEndLaunchZoom();
+
+    // Zoom the app back into the icon it was launched from, then reveal the home
+    // with a small icon bounce — the reverse of the launch zoom.
+    UIView *content = self.guestWindow.rootViewController.view;
+    if (content && g_returnIconValid) {
+        CGSize screen = [UIScreen mainScreen].bounds.size;
+        CGFloat scaleX = MAX(0.05, g_returnIconRect.size.width / MAX(1.0, screen.width));
+        CGFloat scaleY = MAX(0.05, g_returnIconRect.size.height / MAX(1.0, screen.height));
+        CGPoint iconCenter = CGPointMake(CGRectGetMidX(g_returnIconRect), CGRectGetMidY(g_returnIconRect));
+        content.layer.masksToBounds = YES;
+        content.layer.cornerCurve = kCACornerCurveContinuous;
+        KGHostLogf(@"close zoom to %.0f,%.0f scale %.2fx%.2f", iconCenter.x, iconCenter.y, scaleX, scaleY);
+        [UIView animateWithDuration:0.32 delay:0 options:UIViewAnimationOptionCurveEaseInOut animations:^{
+            content.transform = CGAffineTransformMakeScale(scaleX, scaleY);
+            content.center = iconCenter;
+            content.layer.cornerRadius = 22.0;
+        } completion:^(BOOL finished) {
+            [self finishReturnHomeBouncingIcon:YES];
+        }];
+        return;
+    }
+    [self finishReturnHomeBouncingIcon:NO];
+}
+
+- (void)finishReturnHomeBouncingIcon:(BOOL)bounceIcon {
+    if (!self.guestWindow) return;
+    UIView *content = self.guestWindow.rootViewController.view;
+    if (content) {
+        CGSize screen = [UIScreen mainScreen].bounds.size;
+        content.transform = CGAffineTransformIdentity;
+        content.center = CGPointMake(screen.width / 2.0, screen.height / 2.0);
+        content.layer.masksToBounds = NO;
+        content.layer.cornerRadius = 0;
+    }
     self.guestWindow.hidden = YES;
+    // Hand key status back to the home window so the floating home button
+    // receives touches again after the guest scene goes away.
+    for (UIWindow *window in self.guestWindow.windowScene.windows) {
+        if (![window isKindOfClass:UIWindow.class] || window == self.guestWindow || window.hidden) continue;
+        [window makeKeyAndVisible];
+        break;
+    }
+    if (bounceIcon && g_returnIconValid) {
+        CGRect iconRect = g_returnIconRect;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.02 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            extern void KGHomeBounceIconAtRect(CGRect rect);
+            KGHomeBounceIconAtRect(iconRect);
+        });
+    }
     KGHostLogf(@"returned home; guest pid=%d still alive=%d", self.guestPid, self.guestRunning);
 }
 
@@ -713,13 +1263,15 @@ extern void dump_threads_pc(void);
     self.hostContainer = nil;
     self.guestPid = 0;
     self.requestIdentifier = nil;
+    self.pendingURL = nil;
 }
 
 - (void)terminateGuest {
+    if (self == [KGGuestHost shared]) { [self.activeSession terminateGuest]; return; }
     ++self.generation;
-    // Kill before reusing the sole extension identity. Never schedule a delayed kill
-    // against self.extension: it may refer to a newly launched app by then.
-    if (self.extension) [self.extension _kill:SIGKILL];
+    // An extension object can represent multiple requests. Terminate only this
+    // session's process; a pending request is handled by its completion block.
+    if (self.guestPid > 0 && self.guestRunning) kill(self.guestPid, SIGKILL);
     [self tearDownGuestWindow];
     self.extension = nil;
     KGHostLogf(@"guest terminated");

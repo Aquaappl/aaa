@@ -43,6 +43,10 @@ for dylib in "$APP/Fonts/KGEllekit.dylib" "$APP/Fonts/KGCydiaSubstrate.dylib"; d
     fi
 done
 
+# Arbitrary resource subdirectories are not recursively signed by codesign.
+# Seal their executable dependencies before sealing the enclosing host app.
+/bin/bash "$(dirname "$0")/sign-guest-support.sh" "$APP" "$IDENT"
+
 ENT=$(mktemp -t sbh-ent)
 codesign -d --entitlements :"$ENT" "$APP/KAGURA" 2>/dev/null
 codesign --force --sign "$IDENT" --entitlements "$ENT" "$APP" 2>/dev/null

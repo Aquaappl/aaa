@@ -605,15 +605,16 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
     } else {
         dlopenBlock();
     }
-    KGGuestLogf("lc: dlopen returned handle=%p", appHandle);
-
     appExecutableHandle = appHandle;
     const char *dlerr = dlerror();
-    KGGuestLogf("lc: dlopen error=%s", dlerr ? dlerr : "(none)");
+    // Logging resolves symbols itself and can replace dyld's thread-local error.
+    // Own the message before any diagnostic call.
+    NSString *loadError = dlerr ? @(dlerr) : nil;
+    KGGuestLogf("lc: dlopen returned handle=%p error=%s", appHandle, loadError.UTF8String ?: "(none)");
     
     if (!appHandle || (uint64_t)appHandle > 0xf00000000000) {
-        if (dlerr) {
-            appError = @(dlerr);
+        if (loadError) {
+            appError = loadError;
         } else {
             appError = @"dlopen: an unknown error occurred";
         }

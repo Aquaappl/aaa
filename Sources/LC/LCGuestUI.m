@@ -3112,7 +3112,7 @@ static void KGHideLaunchPlaceholder(void) {
 void KGGuestInProcLaunchOrResume(UIWindowScene *scene, UIWindow *homeWindow, UIView *iconView);
 
 // A sheet with a list of installed apps (the user asked for a list, not cards).
-@interface KGAppListViewController : UIViewController <UITableViewDataSource, UITableViewDelegate>
+@interface KGAppListViewController : UIViewController <UITableViewDataSource, UITableViewDelegate, UIAdaptivePresentationControllerDelegate>
 @property (nonatomic, strong) NSArray<NSDictionary *> *apps;
 @end
 
@@ -3166,7 +3166,7 @@ void KGGuestInProcLaunchOrResume(UIWindowScene *scene, UIWindow *homeWindow, UIV
     const char *backend = getenv("KAGURA_GUEST_BACKEND");
     BOOL apex = !backend || (strcmp(backend, "inproc") != 0 && strcmp(backend, "legacy-inproc") != 0);
     NSArray *sessions = apex ? [[KGGuestHost shared] sessions] : nil;
-    self.apps = sessions.count ? sessions : [self loadApps];
+    self.apps = apex ? (sessions ?: @[]) : [self loadApps];
     self.view.backgroundColor = [UIColor systemBackgroundColor];
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
                                                                                            target:self action:@selector(done)];
@@ -3177,7 +3177,13 @@ void KGGuestInProcLaunchOrResume(UIWindowScene *scene, UIWindow *homeWindow, UIV
     tv.rowHeight = 68.0;
     [self.view addSubview:tv];
 }
-- (void)done { [self dismissViewControllerAnimated:YES completion:nil]; }
+- (void)done { KGHideAppSwitcher(); }
+- (void)presentationControllerDidDismiss:(UIPresentationController *)presentationController {
+    if (presentationController.presentedViewController == self.navigationController) {
+        g_switcherWindow.hidden = YES;
+        GUI_LOG("switcher: interactively dismissed");
+    }
+}
 
 - (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)section {
     return self.apps.count;
@@ -3227,12 +3233,25 @@ void KGGuestInProcLaunchOrResume(UIWindowScene *scene, UIWindow *homeWindow, UIV
                                                                         title:@"終了"
                                                                       handler:^(UIContextualAction *action, UIView *src, void (^completion)(BOOL)) {
         NSString *target = [NSString stringWithFormat:@"%@:%@", app[@"app"], app[@"container"]];
-        if (app[@"state"]) [[KGGuestHost shared] terminateTarget:target];
-        NSMutableArray *remaining = [self.apps mutableCopy];
-        [remaining removeObjectAtIndex:indexPath.row];
-        self.apps = remaining;
-        [tv deleteRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationAutomatic];
-        completion(YES);
+        void (^finish)(BOOL, NSString *) = ^(BOOL success, NSString *error) {
+            if (!success) {
+                completion(NO);
+                UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"アプリを終了できません" message:error ?: @"もう一度お試しください。" preferredStyle:UIAlertControllerStyleAlert];
+                [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+                [self presentViewController:alert animated:YES completion:nil];
+                return;
+            }
+            NSUInteger index = [self.apps indexOfObjectIdenticalTo:app];
+            if (index != NSNotFound) {
+                NSMutableArray *remaining = [self.apps mutableCopy];
+                [remaining removeObjectAtIndex:index];
+                self.apps = remaining;
+                [tv deleteRowsAtIndexPaths:@[[NSIndexPath indexPathForRow:index inSection:0]] withRowAnimation:UITableViewRowAnimationAutomatic];
+            }
+            completion(YES);
+        };
+        if (app[@"state"]) [[KGGuestHost shared] terminateTarget:target completion:finish];
+        else finish(YES, nil);
     }];
     return [UISwipeActionsConfiguration configurationWithActions:@[close]];
 }
@@ -3253,6 +3272,7 @@ static void KGGuestUIShowAppSwitcher(void) {
     KGAppListViewController *list = [KGAppListViewController new];
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:list];
     nav.modalPresentationStyle = UIModalPresentationPageSheet;
+    nav.presentationController.delegate = list;
     if (@available(iOS 15.0, *)) {
         UISheetPresentationController *sheet = nav.sheetPresentationController;
         if (sheet) {

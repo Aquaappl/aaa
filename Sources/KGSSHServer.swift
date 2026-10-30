@@ -408,6 +408,7 @@ private final class KGSSHSessionHandler: ChannelDuplexHandler {
         let errOK = errPipe.withUnsafeMutableBufferPointer { pipe($0.baseAddress!) == 0 }
         guard outOK, errOK else {
             if outOK { Darwin.close(outPipe[0]); Darwin.close(outPipe[1]) }
+            if errOK { Darwin.close(errPipe[0]); Darwin.close(errPipe[1]) }
             sendError("Unable to create pipes.\r\n", context: context)
             if closeWhenDone { channel.close(promise: nil) }
             return
@@ -420,8 +421,23 @@ private final class KGSSHSessionHandler: ChannelDuplexHandler {
         pump(errPipe[0], context: context, type: .stdErr) { group.leave() }
 
         let fullCommand = "cd \(shellQuote(currentDirectory)) && \(command)"
+        var status: Int32 = -1
         commandQueue.async {
-            let status = KGSSHRunShellCommand(fullCommand, outPipe[1], errPipe[1])
+            // The captured run serializes on a process-wide lock and its "child"
+            // is a thread, so a wedged command cannot be killed safely. Bound the
+            // wait instead: report the timeout to the client and free the channel;
+            // the captured thread finishes (or the app restart clears it) on its own.
+            let timeout = Double(ProcessInfo.processInfo.environment["KAGURA_SSH_TIMEOUT"] ?? "")
+                ?? 45.0
+            let work = DispatchWorkItem {
+                status = KGSSHRunShellCommand(fullCommand, outPipe[1], errPipe[1])
+            }
+            DispatchQueue.global(qos: .utility).async(execute: work)
+            if work.wait(timeout: .now() + timeout) == .timedOut {
+                self.sendError("kagura: command timed out after \(Int(timeout))s and was abandoned; "
+                    + "the server may stay busy until it finishes\r\n", context: context)
+                status = 124
+            }
             Darwin.close(outPipe[1])
             Darwin.close(errPipe[1])
             group.wait()

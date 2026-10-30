@@ -19,7 +19,30 @@ kern_return_t builtin_vm_protect(vm_map_t target, vm_address_t address, vm_size_
 // Guest-side tweak hooks (normally loaded into the guest via TweakLoader.dylib).
 void NUDGuestHooksInit(void) {}
 void SecItemGuestHooksInit(void) {}
-void NSFMGuestHooksInit(void) {}
+// An extension cannot obtain another application's entitled group container.
+// Fall back only for syntactically valid group identifiers, in this guest's
+// own data directory. Never hand out another guest's or the host's container.
+static IMP g_originalGroupContainer;
+static NSURL *KGGuestGroupContainer(NSFileManager *manager, SEL command, NSString *group) {
+    NSURL *native = g_originalGroupContainer ? ((id(*)(id,SEL,id))g_originalGroupContainer)(manager, command, group) : nil;
+    if (native) return native;
+    if (![group isKindOfClass:NSString.class] || ![group hasPrefix:@"group."] || group.length > 255 || group.length <= 6) return nil;
+    NSCharacterSet *invalid = [[NSCharacterSet characterSetWithCharactersInString:@"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_"] invertedSet];
+    if ([group rangeOfCharacterFromSet:invalid].location != NSNotFound || [group containsString:@".."] || [group hasSuffix:@"."]) return nil;
+    const char *home = getenv("HOME");
+    if (!home || !home[0]) return nil;
+    NSString *path = [[@(home) stringByAppendingPathComponent:@"Library/KAGURAAppGroups"] stringByAppendingPathComponent:group];
+    NSError *error = nil;
+    if (![manager createDirectoryAtPath:path withIntermediateDirectories:YES attributes:nil error:&error]) return nil;
+    return [NSURL fileURLWithPath:path isDirectory:YES];
+}
+void NSFMGuestHooksInit(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Method method = class_getInstanceMethod(NSFileManager.class, @selector(containerURLForSecurityApplicationGroupIdentifier:));
+        if (method) g_originalGroupContainer = method_setImplementation(method, (IMP)KGGuestGroupContainer);
+    });
+}
 void NSURLSCGuestHooksInit(void) {}
 void initDead10ccFix(void) {}
 void IDFVHookInit(NSUUID* uuid) {}

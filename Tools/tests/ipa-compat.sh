@@ -10,7 +10,7 @@
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-DEVICE=${DEVICE:-00008140-000118CE1483801C}
+: "${DEVICE:?Set DEVICE to the target device UDID}"
 BUNDLE_ID=${BUNDLE_ID:-jp.amania.kagura}
 IPA=${1:?usage: ipa-compat.sh /path/to/App.ipa}
 IPA=$(cd "$(dirname "$IPA")" && pwd)/$(basename "$IPA")

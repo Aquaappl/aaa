@@ -60,6 +60,22 @@ static BOOL IPARewriteExecutableRPaths(NSString *path, NSError **error) {
                 found = YES;
             }
         }
+        if ((command->cmd == LC_LOAD_DYLIB || command->cmd == LC_LOAD_WEAK_DYLIB ||
+             command->cmd == LC_REEXPORT_DYLIB || command->cmd == LC_LOAD_UPWARD_DYLIB) &&
+            command->cmdsize >= sizeof(struct dylib_command)) {
+            struct dylib_command *dependency = (void *)command;
+            uint32_t offset = dependency->dylib.name.offset;
+            if (offset >= sizeof(*dependency) && offset < command->cmdsize) {
+                char *value = (char *)command + offset;
+                size_t available = command->cmdsize - offset;
+                if (memchr(value, 0, available) && !strncmp(value, "@executable_path/", 17)) {
+                    NSString *replacement = [@"@loader_path/" stringByAppendingString:@(value + 17)];
+                    memset(value, 0, available);
+                    strlcpy(value, replacement.UTF8String, available);
+                    found = YES;
+                }
+            }
+        }
         cursor += command->cmdsize;
     }
     if (!found) return YES;
@@ -241,7 +257,35 @@ static BOOL IPASignWithDevelopmentIdentity(NSString *directory, NSError **error)
 }
 
 @implementation KGIPAInstaller
++ (BOOL)prepareInstalledAppAtPath:(NSString *)appPath error:(NSError **)error {
+    NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[appPath stringByAppendingPathComponent:@"Info.plist"]];
+    NSString *name = info[@"CFBundleExecutable"];
+    if (![name isKindOfClass:NSString.class] || !name.length || ![name.lastPathComponent isEqualToString:name])
+        return IPAError(error, @"Invalid app executable name.");
+    NSString *executable = [appPath stringByAppendingPathComponent:name];
+    NSData *original = [NSData dataWithContentsOfFile:executable options:0 error:error];
+    if (!original) return NO;
+    NSString *temporary = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    if (![original writeToFile:temporary options:NSDataWritingAtomic error:error]) return NO;
+    BOOL ok = IPARewriteExecutableRPaths(temporary, error);
+    NSData *updated = ok ? [NSData dataWithContentsOfFile:temporary] : nil;
+    if (ok && ![original isEqualToData:updated]) {
+        NSString *backup = [executable stringByAppendingString:@".kagura-before-dependency-repair"];
+        NSFileManager *fm = NSFileManager.defaultManager;
+        if (![fm fileExistsAtPath:backup]) ok = [fm copyItemAtPath:executable toPath:backup error:error];
+        if (ok) ok = [self prepareTweakAtPath:temporary error:error];
+        if (ok) ok = [[NSData dataWithContentsOfFile:temporary] writeToFile:executable options:NSDataWritingAtomic error:error];
+    }
+    [NSFileManager.defaultManager removeItemAtPath:temporary error:nil];
+    return ok;
+}
 + (BOOL)installIPAAtURL:(NSURL *)url error:(NSError **)error {
+    return [self installIPAAtURL:url progress:nil installedBundleIdentifier:NULL error:error];
+}
++ (BOOL)installIPAAtURL:(NSURL *)url progress:(void (^)(double))progress
+    installedBundleIdentifier:(NSString **)bundleIdentifier error:(NSError **)error {
+    void (^report)(double) = ^(double fraction) { if (progress) progress(fraction); };
+    report(0.02);
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *stage = [NSTemporaryDirectory() stringByAppendingPathComponent:
         [@"kagura-ipa-" stringByAppendingString:NSUUID.UUID.UUIDString]];
@@ -250,6 +294,7 @@ static BOOL IPASignWithDevelopmentIdentity(NSString *directory, NSError **error)
         [fm removeItemAtPath:stage error:nil];
         return NO;
     }
+    report(0.25);
     NSString *payload = [stage stringByAppendingPathComponent:@"Payload"];
     NSArray *entries = [fm contentsOfDirectoryAtPath:payload error:error];
     NSString *appName = nil;
@@ -264,6 +309,7 @@ static BOOL IPASignWithDevelopmentIdentity(NSString *directory, NSError **error)
         [fm removeItemAtPath:stage error:nil];
         return IPAError(error, @"The IPA has an invalid Info.plist.");
     }
+    report(0.30);
     NSString *executablePath = [source stringByAppendingPathComponent:executable];
     struct mach_header_64 header;
     int fd = open(executablePath.fileSystemRepresentation, O_RDONLY);
@@ -277,6 +323,7 @@ static BOOL IPASignWithDevelopmentIdentity(NSString *directory, NSError **error)
         [fm removeItemAtPath:stage error:nil];
         return NO;
     }
+    report(0.38);
 
     BOOL segMismatch = NO;
     if (!IPAPatchMainExecutable(executablePath, &segMismatch, error)) {
@@ -290,6 +337,7 @@ static BOOL IPASignWithDevelopmentIdentity(NSString *directory, NSError **error)
         [fm removeItemAtPath:stage error:nil];
         return NO;
     }
+    report(0.45);
 
     if ([KGEnvironmentStore hasImportedIdentity]) {
         if (![KGEnvironmentStore signMachOFilesAt:source error:error]) {
@@ -298,39 +346,81 @@ static BOOL IPASignWithDevelopmentIdentity(NSString *directory, NSError **error)
     } else if (!IPASignWithDevelopmentIdentity(source, error)) {
         [fm removeItemAtPath:stage error:nil]; return NO;
     }
+    report(0.85);
 
     NSString *apps = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/Applications"];
     if (![fm createDirectoryAtPath:apps withIntermediateDirectories:YES attributes:nil error:error]) {
         [fm removeItemAtPath:stage error:nil]; return NO;
     }
-    // Remove an earlier installation with the same bundle identifier.
+    // Match by bundle identifier, not by the name supplied by the archive. Keep
+    // the old path and metadata: both are used by launch and guest containers.
+    NSString *existing = nil;
     for (NSString *entry in [fm contentsOfDirectoryAtPath:apps error:nil]) {
         if (![entry.pathExtension.lowercaseString isEqual:@"app"]) continue;
         NSString *candidate = [apps stringByAppendingPathComponent:entry];
         NSDictionary *candidateInfo = [NSDictionary dictionaryWithContentsOfFile:[candidate stringByAppendingPathComponent:@"Info.plist"]];
-        if ([candidateInfo[@"CFBundleIdentifier"] isEqual:bundleID]) [fm removeItemAtPath:candidate error:nil];
+        if ([candidateInfo[@"CFBundleIdentifier"] isEqual:bundleID]) {
+            if (existing) { [fm removeItemAtPath:stage error:nil]; return IPAError(error, @"Multiple installed apps have this bundle identifier; update cancelled."); }
+            existing = candidate;
+        }
     }
-    NSString *destination = [apps stringByAppendingPathComponent:appName];
-    if ([fm fileExistsAtPath:destination] && ![fm removeItemAtPath:destination error:error]) {
-        [fm removeItemAtPath:stage error:nil]; return NO;
+    NSString *destination = existing ?: [apps stringByAppendingPathComponent:appName];
+    if (!existing && [fm fileExistsAtPath:destination]) {
+        [fm removeItemAtPath:stage error:nil];
+        return IPAError(error, @"An unrelated app already uses this app bundle name.");
     }
-    if (![fm copyItemAtPath:source toPath:destination error:error]) {
-        [fm removeItemAtPath:stage error:nil]; return NO;
+    NSDictionary *previousInfo = existing ? [NSDictionary dictionaryWithContentsOfFile:
+        [existing stringByAppendingPathComponent:@"LCAppInfo.plist"]] : nil;
+    if (existing && !previousInfo) {
+        [fm removeItemAtPath:stage error:nil];
+        return IPAError(error, @"The installed app has no readable data-container metadata; update cancelled.");
     }
-    NSString *uuid = NSUUID.UUID.UUIDString;
-    NSMutableDictionary *appInfo = [@{@"LCDataUUID": uuid,
-                                     @"LCOrignalBundleIdentifier": bundleID} mutableCopy];
+    NSString *uuid = previousInfo[@"LCDataUUID"];
+    if (existing && (![uuid isKindOfClass:NSString.class] || !uuid.length || ![uuid.lastPathComponent isEqualToString:uuid])) {
+        [fm removeItemAtPath:stage error:nil];
+        return IPAError(error, @"The installed app has invalid data-container metadata; update cancelled.");
+    }
+    if (!uuid) uuid = NSUUID.UUID.UUIDString;
+    NSMutableDictionary *appInfo = previousInfo ? [previousInfo mutableCopy] : [NSMutableDictionary dictionary];
+    appInfo[@"LCDataUUID"] = uuid;
+    appInfo[@"LCOrignalBundleIdentifier"] = bundleID;
     if (segMismatch) appInfo[@"segCountMismatch"] = @YES;
+    else [appInfo removeObjectForKey:@"segCountMismatch"];
     uint32_t sdk = IPASDKVersion(executablePath);
     if (sdk) appInfo[@"spoofSDKVersion"] = @(sdk);
-    [appInfo writeToFile:[destination stringByAppendingPathComponent:@"LCAppInfo.plist"] atomically:YES];
+    else [appInfo removeObjectForKey:@"spoofSDKVersion"];
+    if (![appInfo writeToFile:[source stringByAppendingPathComponent:@"LCAppInfo.plist"] atomically:YES]) {
+        [fm removeItemAtPath:stage error:nil]; return NO;
+    }
     NSString *container = [[NSHomeDirectory() stringByAppendingPathComponent:@"Documents/Data/Application"]
         stringByAppendingPathComponent:uuid];
-    [fm createDirectoryAtPath:[container stringByAppendingPathComponent:@"Library/Preferences"]
-        withIntermediateDirectories:YES attributes:nil error:nil];
-    [fm createDirectoryAtPath:[container stringByAppendingPathComponent:@"Documents"]
-        withIntermediateDirectories:YES attributes:nil error:nil];
+    if (![fm createDirectoryAtPath:[container stringByAppendingPathComponent:@"Library/Preferences"]
+        withIntermediateDirectories:YES attributes:nil error:error] ||
+        ![fm createDirectoryAtPath:[container stringByAppendingPathComponent:@"Documents"]
+        withIntermediateDirectories:YES attributes:nil error:error]) {
+        [fm removeItemAtPath:stage error:nil]; return NO;
+    }
+    // Stage on the same volume and swap only after all preparation succeeds.
+    NSString *incoming = [apps stringByAppendingPathComponent:[@".kagura-update-" stringByAppendingString:NSUUID.UUID.UUIDString]];
+    if (![fm copyItemAtPath:source toPath:incoming error:error]) {
+        [fm removeItemAtPath:incoming error:nil]; [fm removeItemAtPath:stage error:nil]; return NO;
+    }
+    BOOL installed = NO;
+    if (existing) {
+        NSURL *result = nil;
+        NSString *backupName = [@".kagura-backup-" stringByAppendingString:NSUUID.UUID.UUIDString];
+        installed = [fm replaceItemAtURL:[NSURL fileURLWithPath:destination] withItemAtURL:[NSURL fileURLWithPath:incoming]
+            backupItemName:backupName options:NSFileManagerItemReplacementWithoutDeletingBackupItem resultingItemURL:&result error:error];
+    } else {
+        installed = [fm moveItemAtPath:incoming toPath:destination error:error];
+    }
+    if (!installed) {
+        [fm removeItemAtPath:incoming error:nil]; [fm removeItemAtPath:stage error:nil]; return NO;
+    }
+    report(0.95);
     [fm removeItemAtPath:stage error:nil];
+    if (bundleIdentifier) *bundleIdentifier = bundleID;
+    report(1.0);
     return YES;
 }
 + (BOOL)prepareTweakAtPath:(NSString *)path error:(NSError **)error {

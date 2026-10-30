@@ -338,3 +338,63 @@ re-show stable. The InProc path stays the default until P5.
 here: the keyboard show request wedges the main thread for every window), Apex promotion until the
 hosting-controller blocker is solved (needs an entitlement-valid FB client or a different hosting
 API), and the remaining §4.4 niceties (selection handling, secure-field audit).
+
+## Session 72 — native icon input
+
+- Icon tap, long-press editing, drag and folders now use SpringBoardHome's own
+  `SBIconTapGestureRecognizer`, `_editingModeGestureRecognizer` and drag
+  interactions. The host no longer adds icon recognizers or a home-view
+  long-press when the native route is available (`KAGURA_LEGACY_ICON_INPUT=1`
+  keeps the old recognizers for comparison).
+- The only guest boundary is `SBHIconManager`'s final
+  `iconManager:launchIconForIconView:withActions:modifierFlags:` request. A
+  forwarding delegate is installed after ABI validation; every other selector
+  is forwarded to the original delegate unchanged, and unknown bundles return
+  `NO` so native launch behavior stays intact.
+- The remaining home-view tap recognizes only the host's bottom catalog
+  controls; its delegate rejects icon touches and empty-home touches.
+- Verified on device with SnowBoard + Cylinder + icon bridge loaded:
+  `SBIconTapGestureRecognizer`/drag/long-press recognizers present,
+  `host-gesture=0`, native `performTap` reaches the delegate and shows the
+  guest (Tweak Settings). Physical tap/drag still require user verification.
+# Native editing verification (2026-10-28)
+
+The embedding host now handles `iconManagerEditingDidChange:` by applying the
+manager's state to its existing root folder controller through ABI-checked native
+APIs. No custom long-press recognizer or tweak-specific input policy was added.
+Device diagnostics with the legacy image bridge and two selected tweaks verified
+editing entry (`view=1 manager=1`) and exit (`view=0 manager=0`). This exercises
+the native handler with a diagnostic recognizer reporting Began, not physical
+touch injection. Physical long-press behavior is not independently verified.
+
+Missing folder-background accessors have per-instance compatibility storage.
+The previous backgroundView startup exception did not recur in these launches.
+The unmasked icon image API exceptions and guest preference-cell crash remain
+separate unresolved issues; this checkpoint does not claim full stability.
+
+Host tests: 110 assertions pass. Device tweak dylib hashes (11 files) and
+`.kagura_disabled` match the pre-stability backup. No theme/tweak package changes.
+Local diagnostic logs and patch backup are outside the repository in the
+approved temporary directory (`edit-final-test.log`, `edit-compat-checkpoint.patch`).
+# Package-manager tweak lifecycle (2026-10-28)
+
+`KGInstalledTweaks` reconciles rootful/rootless injection directories on home
+startup. Installed package files take precedence over stale manually imported
+copies with the same filename. Preparation runs the existing installer on a
+separate generation, preserving package originals and preceding generations.
+Source/filter/signing-context changes invalidate the receipt. Removed or failed
+managed entries cannot silently fall back to an old imported copy. Disabled
+state and injection filters still apply; this does not hot-load new hooks into
+an already-running home process. Restart KAGURA after package operations.
+
+The exec bridge backs up dpkg status before removing only field-identical
+duplicate stanzas; conflicting versions/fields are never merged. Existing
+duplicate registrations had prevented dpkg from parsing status. No capability
+registrations were created by this repair.
+
+Device validation: APT/dpkg installed Reborn 1.2.0 from Chariz, then reinstalled
+the same version; both real transactions returned status 0. On restart the host
+selected the prepared installed-package copy and dlopen succeeded. Semantic
+status comparison showed only Reborn changed version; preferences and disabled
+state matched their backups. This was the underlying APT/dpkg path, not an
+automated Sileo GUI interaction. Arbitrary tweak compatibility is not implied.

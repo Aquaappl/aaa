@@ -2,6 +2,12 @@
 // main.m - KAGURA: launch the REAL SpringBoard as an app (iOS 27 simulator port)
 #import <UIKit/UIKit.h>
 #import "KGRuntime.h"
+#import "KGSharedPreferencesPath.h"
+#import "KGSharedPreferenceDomains.h"
+#import "KGInstalledTweaks.h"
+#import "KGHomeGridPolicy.h"
+#import "KGHomeBackgroundPolicy.h"
+#import "KGCoverSheetHost.h"
 #import <Foundation/Foundation.h>
 
 // SecStaticCode APIs exist on iOS but aren't in the SDK headers
@@ -37,6 +43,9 @@ extern CFStringRef SecCopyErrorMessageString(OSStatus status, void *unused);
 #include <errno.h>
 #include <sys/wait.h>
 #include <sys/syscall.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 #include <spawn.h>
 #import <os/log.h>
 #include "fishhook.c"
@@ -49,8 +58,30 @@ char g_last_tweak_name[128] = {0};
 #import "KGBootloader.h"
 #import "KGEnvironmentStore.h"
 #import "KGIPAInstaller.h"
+#import "KGTendiesImporter.h"
+#import "KGPosterRenderer.h"
+
+/// Store entries that are real descriptor directories (skips .DS_Store and any
+/// stray files left by file managers).
+static NSArray<NSString *> *KGTendiesValidDescriptorNames(NSURL *store) {
+    NSArray *entries = [NSFileManager.defaultManager contentsOfDirectoryAtURL:store
+        includingPropertiesForKeys:@[NSURLIsDirectoryKey] options:0 error:nil];
+    NSMutableArray *names = [NSMutableArray array];
+    for (NSURL *entry in entries) {
+        NSNumber *isDir = nil;
+        if (![entry getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:nil] || !isDir.boolValue) continue;
+        if ([entry.lastPathComponent hasPrefix:@"."]) continue;
+        [names addObject:entry.lastPathComponent];
+    }
+    return names;
+}
+#import "KGTweakPolicy.h"
+#import "KGObjCHook.h"
+#import "KGHostPaths.h"
 #import <notify.h>
 #import "KGTweakSettings.h"
+#import "KGImagePaths.h"
+#import "KGNativeIconInput.h"
 #import "KGLocalRepo.h"
 #import "KAGURA-Swift.h"
 #import "KGLinuxRuntime.h"
@@ -421,9 +452,8 @@ static Method findMethodAnywhere(Class cls, const char* selname) {
 }
 static void swizzleAny(Class cls, const char* sel, IMP imp, IMP* out) {
     if (!cls) { CLOG("[swa] no class for %s", sel); return; }
-    Method m = findMethodAnywhere(cls, sel);
-    if (m) { if (out) *out = method_getImplementation(m); method_setImplementation(m, imp); CLOG("[swa] %s ok", sel); }
-    else CLOG("[swa] STILL NO method %s", sel);
+    if (KGReplaceInstanceMethod(cls, sel_registerName(sel), imp, out, NULL)) CLOG("[swa] %s ok", sel);
+    else CLOG("[swa] skipped missing/already-installed instance method %s", sel);
 }
 static void sbh_dump_methods(Class cls, const char* label) {
     if (!cls) { CLOG("[dm] %s NULL", label); return; }
@@ -1111,7 +1141,18 @@ static void sblc_bind(UIWindowScene* ws) {
 // ---------- control experiment: SB-free minimal app ----------
 @interface KGAppDelegate : UIResponder <UIApplicationDelegate> @end
 @implementation KGAppDelegate
+// Development convenience: pin the SSH password from the environment so the Mac
+// side can script the connection (production keeps the generated one). Must run
+// before the SSH server starts in any scene callback, or a server started early
+// keeps the old generated password.
+static void sbh_pin_ssh_password_from_env(void) {
+    const char *sshPassword = KGRGetenv("KAGURA_SSH_PASSWORD");
+    if (sshPassword && strlen(sshPassword) >= 8)
+        [NSUserDefaults.standardUserDefaults setObject:@(sshPassword) forKey:@"KAGURA_SSH_PASSWORD"];
+}
+
 - (BOOL)application:(UIApplication*)app didFinishLaunchingWithOptions:(NSDictionary*)opts {
+    sbh_pin_ssh_password_from_env();
     CLOG("[min] didFinishLaunching; scenes=%lu windows=%lu", (unsigned long)app.connectedScenes.count, (unsigned long)app.windows.count);
     return YES;
 }
@@ -1507,13 +1548,26 @@ kern_return_t catch_mach_exception_raise_state(mach_port_t p, exception_type_t e
             static int s_brk_logs = 0;
             if (s_brk_logs < 60) {
                 s_brk_logs++;
-                char b[320];
+                char img[160];
+                sbh_img_of((uintptr_t)pc, img, sizeof(img));
+                // The trap site is usually an assert helper: x0 carries the reason string.
+                char reason[192] = {0};
+                mach_vm_size_t got = 0;
+                if (old->__x[0] > 0x1000) {
+                    vm_read_overwrite(mach_task_self(), (vm_address_t)old->__x[0],
+                        sizeof(reason) - 1, (vm_address_t)reason, &got);
+                }
+                for (mach_vm_size_t i = 0; i < got; i++) {
+                    unsigned char ch = (unsigned char)reason[i];
+                    if (ch < 0x20 || ch > 0x7e) { reason[i] = 0; break; }
+                }
+                char b[640];
                 int m = snprintf(b, sizeof(b),
-                    "[exc] BRK pc=%llx lr=%llx x0=%llx x1=%llx x2=%llx x3=%llx x8=%llx\n",
+                    "[exc] BRK pc=%llx lr=%llx x0=%llx x1=%llx x2=%llx x3=%llx x8=%llx img=%s msg=%s\n",
                     (unsigned long long)pc, (unsigned long long)arm_thread_state64_get_lr(*old),
                     (unsigned long long)old->__x[0], (unsigned long long)old->__x[1],
                     (unsigned long long)old->__x[2], (unsigned long long)old->__x[3],
-                    (unsigned long long)old->__x[8]);
+                    (unsigned long long)old->__x[8], img, got ? reason : "-");
                 write(2, b, m);
             }
             *neu = *old;
@@ -2601,6 +2655,8 @@ static void* (*g_ek_MSFindSymbol)(void*, const char*);
 static void* (*g_ek_MSGetImageByName)(const char*);
 static int g_tweak_hook_count = 0;
 static int g_tweak_hook_missing = 0;
+static Class g_legacy_icon_image_target;
+static _Thread_local BOOL g_legacy_icon_image_request;
 
 static void sbh_legacy_MSHookFunction(void* symbol, void* hook, void** old) {
     CLOG("[ms] legacy MSHookFunction(%p, %p)", symbol, hook);
@@ -2632,6 +2688,24 @@ __attribute__((visibility("default"))) void KGHookMessageEx(Class klass, SEL sel
         CLOG("[hook] invalid MSHookMessageEx class=%p sel=%s hook=%p", klass, selector ? sel_getName(selector) : "?", hook);
         if (old) *old = NULL;
         return;
+    }
+    // iOS 27 retains a legacy application-icon class that is no longer used by
+    // the home model. Redirect only the ABI-compatible image API to its live
+    // counterpart. This is an OS API adapter, independent of the calling tweak.
+    const char *iconBridge = KGRGetenv("KAGURA_ICON_API_BRIDGE");
+    if ((!iconBridge || strcmp(iconBridge, "0") != 0) &&
+        !strcmp(class_getName(klass), "SBApplicationIcon") &&
+        (selector == sel_registerName("iconImageWithInfo:") ||
+         selector == sel_registerName("genericIconImageWithInfo:"))) {
+        Class modern = NSClassFromString(@"SBHApplicationIcon");
+        Method legacyMethod = class_getInstanceMethod(klass, selector);
+        Method modernMethod = class_getInstanceMethod(modern, selector);
+        if (legacyMethod && modernMethod && KGMethodSignaturesMatch(
+            method_getTypeEncoding(legacyMethod), method_getTypeEncoding(modernMethod))) {
+            CLOG("[icon-api] redirect %s %s -> %s", class_getName(klass), sel_getName(selector), class_getName(modern));
+            klass = modern;
+            if (selector == sel_registerName("iconImageWithInfo:")) g_legacy_icon_image_target = modern;
+        }
     }
     Method method = class_getInstanceMethod(klass, selector);
     if (!method) method = class_getClassMethod(klass, selector);
@@ -2689,7 +2763,6 @@ __attribute__((visibility("default"))) void* MSGetImageByName(const char* path) 
 
 
 // ---- KGEllekit + SpringBoard compatibility ------------------------------------------------
-typedef struct { unsigned short columns; unsigned short rows; } KGGridSize;
 static id g_sbh_icon_manager;
 static id g_sbh_rfc;
 static id g_sbh_model;
@@ -2699,6 +2772,9 @@ static BOOL g_tweak_bundle_spoof = NO;
 static BOOL g_springboard_notified = NO;
 static NSBundle *g_main_bundle = nil;
 static NSString *(*g_orig_bundleIdentifier)(id, SEL) = NULL;
+static NSString *g_tweak_process_name = nil;
+static NSString *(*g_orig_processName)(id, SEL) = NULL;
+static NSArray *(*g_orig_processArguments)(id, SEL) = NULL;
 
 static Class sbh_compat_class(const char *name, Class superclass) {
     Class cls = NSClassFromString([NSString stringWithUTF8String:name]);
@@ -2728,6 +2804,45 @@ static void sbh_install_bundle_identity_spoof(void) {
         method_setImplementation(method, (IMP)sbh_bundleIdentifier);
         CLOG("[compat] tweak bundle identity spoof installed");
     }
+}
+static NSString *sbh_process_name(id self, SEL _cmd) {
+    // Tweak libraries choose their hook set from the live process identity at
+    // constructor time. setProcessName: alone is not reliable on iOS 27 because
+    // NSProcessInfo is backed by _NSSwiftProcessInfo, so present the emulated
+    // identity through the accessors callers actually use.
+    if (g_tweak_process_name) return g_tweak_process_name;
+    return g_orig_processName ? g_orig_processName(self, _cmd) : nil;
+}
+static NSArray *sbh_process_arguments(id self, SEL _cmd) {
+    NSArray *original = g_orig_processArguments ? g_orig_processArguments(self, _cmd) : nil;
+    if (!g_tweak_process_name) return original;
+    NSMutableArray *arguments = original ? [original mutableCopy] : [NSMutableArray array];
+    // Some libraries derive the executable identity from arguments[0].
+    // lastPathComponent instead of processName. Present the executable path the
+    // emulated process would have while leaving every other argument untouched.
+    NSString *path = @"/System/Library/CoreServices/SpringBoard.app/SpringBoard";
+    if (arguments.count) arguments[0] = path;
+    else [arguments addObject:path];
+    return arguments;
+}
+static void sbh_install_process_identity_spoof(void) {
+    if (g_orig_processName) return;
+    NSString *current = NSProcessInfo.processInfo.processName;
+    NSArray *arguments = NSProcessInfo.processInfo.arguments;
+    NSString *executable = arguments.count ? [arguments[0] lastPathComponent] : nil;
+    Class concrete = object_getClass(NSProcessInfo.processInfo);
+    if (!KGReplaceInstanceMethod(concrete, sel_registerName("processName"),
+                                 (IMP)sbh_process_name, (void **)&g_orig_processName, "@@:")) {
+        CLOG("[compat] process identity provider unavailable on %s", class_getName(concrete));
+        return;
+    }
+    if (!KGReplaceInstanceMethod(concrete, sel_registerName("arguments"),
+                                 (IMP)sbh_process_arguments, (void **)&g_orig_processArguments, "@@:")) {
+        CLOG("[compat] process arguments provider unavailable on %s", class_getName(concrete));
+    }
+    g_tweak_process_name = @"SpringBoard";
+    CLOG("[compat] process identity %s/%s -> SpringBoard on %s",
+         current.UTF8String ?: "-", executable.UTF8String ?: "-", class_getName(concrete));
 }
 static void sbh_notify_springboard_class(void) {
     if (g_springboard_notified) return;
@@ -2764,13 +2879,12 @@ static void sbh_notify_springboard_class(void) {
 }
 static void *sbh_dlopen_tweak(const char *path) {
     BOOL oldSpoof = g_tweak_bundle_spoof;
-    NSString *oldName = NSProcessInfo.processInfo.processName;
     g_tweak_bundle_spoof = YES;
-    @try { [NSProcessInfo.processInfo setProcessName:@"SpringBoard"]; } @catch (NSException *e) {}
-    void *handle = dlopen(path, RTLD_NOW | RTLD_GLOBAL);
-    @try { [NSProcessInfo.processInfo setProcessName:oldName]; } @catch (NSException *e) {}
-    g_tweak_bundle_spoof = oldSpoof;
-    return handle;
+    @try {
+        return dlopen(path, RTLD_NOW | RTLD_GLOBAL);
+    } @finally {
+        g_tweak_bundle_spoof = oldSpoof;
+    }
 }
 static void sbh_clear_tweak_pending(void) {
     const char *home = getenv("HOME");
@@ -2781,6 +2895,7 @@ static void sbh_clear_tweak_pending(void) {
 }
 static void sbh_install_springboard_compat(void) {
     sbh_install_bundle_identity_spoof();
+    sbh_install_process_identity_spoof();
     // KAGURA is not SpringBoard's UIApplication, so the real SpringBoard
     // applicationDidFinishLaunching: cannot run here (it starts system services
     // and blocks). Replace only its original implementation with a no-op before
@@ -2868,6 +2983,28 @@ static void sbh_install_springboard_compat(void) {
     sbh_add_instance_method(folderBackground, sel_registerName("wallpaperRelativeBounds"),
         ^CGRect(id self) { return ((UIView *)self).bounds; },
         "{CGRect={CGPoint=dd}{CGSize=dd}}@:");
+    sbh_add_instance_method(folderBackground, sel_registerName("initWithDefaultSize"), ^id(id self) {
+        return ((id(*)(id,SEL,CGRect))objc_msgSend)(self, sel_registerName("initWithFrame:"), CGRectZero);
+    }, "@@:");
+    // iOS 27 removed the folder-icon background accessors. Legacy icon layers
+    // still retrieve/install one; keep per-instance storage so the accessor is
+    // stable instead of raising an unrecognized-selector exception.
+    Class folderImageView = NSClassFromString(@"SBFolderIconImageView");
+    if (folderImageView) {
+        static char folderBackgroundKey;
+        sbh_add_instance_method(folderImageView, sel_registerName("backgroundView"), ^id(id self) {
+            return objc_getAssociatedObject(self, &folderBackgroundKey);
+        }, "@@:");
+        sbh_add_instance_method(folderImageView, sel_registerName("setBackgroundView:"), ^(id self, id view) {
+            objc_setAssociatedObject(self, &folderBackgroundKey, view, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }, "v@:@");
+        sbh_add_instance_method(folderImageView, sel_registerName("iconBackgroundView"), ^id(id self) {
+            return objc_getAssociatedObject(self, &folderBackgroundKey);
+        }, "@@:");
+        sbh_add_instance_method(folderImageView, sel_registerName("setIconBackgroundView:"), ^(id self, id view) {
+            objc_setAssociatedObject(self, &folderBackgroundKey, view, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }, "v@:@");
+    }
     Class pagedScroll = sbh_compat_class("SBPagedScrollView", UIScrollView.class);
     sbh_add_instance_method(pagedScroll, sel_registerName("currentPageIndex"), ^unsigned long long(id self) { return 0; }, "Q@:");
     sbh_add_instance_method(pagedScroll, sel_registerName("pageRelativeScrollOffset"), ^double(id self) { return 0; }, "d@:");
@@ -2954,14 +3091,6 @@ static void sbh_install_springboard_compat(void) {
     CLOG("[compat] SpringBoard shims installed");
 }
 
-static BOOL sbh_sign_tweak_if_possible(const char *path) {
-    if (!path) return NO;
-    NSError *error = nil;
-    BOOL signedOK = NO;
-    signedOK = [KGIPAInstaller prepareTweakAtPath:@(path) error:&error];
-    CLOG("[tw] sign %s ok=%d err=%s", path, signedOK, error.localizedDescription.UTF8String ?: "-");
-    return signedOK;
-}
 static void sbh_install_substrate_compat(void) {
     const char *home = getenv("HOME");
     if (!home) return;
@@ -2977,23 +3106,18 @@ static void sbh_install_substrate_compat(void) {
         [fm createDirectoryAtPath:frameworkDir withIntermediateDirectories:YES attributes:nil error:&error];
         // Do not copy KGEllekit here: loading a second copy registers duplicate Swift
         // classes and crashes. A symlink makes dyld reuse the already-loaded image.
-        char target[PATH_MAX] = {0};
-        ssize_t targetLen = readlink(substrate.fileSystemRepresentation, target, sizeof(target) - 1);
-        BOOL pointsToBridge = (targetLen > 0 && strcmp(target, bridgeTarget.fileSystemRepresentation) == 0);
-        if (!pointsToBridge) {
-            [fm removeItemAtPath:substrate error:nil];
-            if (symlink(bridgeTarget.fileSystemRepresentation, substrate.fileSystemRepresentation) == 0) {
-                CLOG("[compat] linked CydiaSubstrate bridge %s -> %s", substrate.UTF8String, bridgeTarget.UTF8String);
-            } else {
-                CLOG("[compat] substrate bridge symlink failed: %s", strerror(errno));
-            }
-        }
+        if (!KGRefreshHostLink(substrate, bridgeTarget, &error))
+            CLOG("[compat] substrate bridge unavailable: %s", error.localizedDescription.UTF8String);
     }
     NSArray *tweakDirs = @[
         [[NSString stringWithUTF8String:home] stringByAppendingPathComponent:@"Documents/bindfs/var/jb/Library/MobileSubstrate/DynamicLibraries"],
         [[NSString stringWithUTF8String:home] stringByAppendingPathComponent:@"Documents/bindfs/var/jb/Library/TweakInject"],
         [[NSString stringWithUTF8String:home] stringByAppendingPathComponent:@"Documents/tweaks"],
         [[NSString stringWithUTF8String:home] stringByAppendingPathComponent:@"Documents/Tweaks"],
+        // Support libraries have the same @loader_path bridge dependencies as
+        // injected dylibs. Refresh links after every app-bundle relocation.
+        [[NSString stringWithUTF8String:home] stringByAppendingPathComponent:@"Documents/bindfs/var/jb/usr/lib"],
+        [[NSString stringWithUTF8String:home] stringByAppendingPathComponent:@"Documents/bindfs/usr/lib"],
         [NSString stringWithUTF8String:home],
     ];
     for (NSString *directory in tweakDirs) {
@@ -3001,35 +3125,23 @@ static void sbh_install_substrate_compat(void) {
         NSString *jbroot = [directory stringByAppendingPathComponent:@".jbroot"];
         NSString *jbrootTarget = [[NSString stringWithUTF8String:home]
             stringByAppendingPathComponent:@"Documents/bindfs/var/jb"];
-        char currentTarget[PATH_MAX] = {0};
-        ssize_t currentLen = readlink(jbroot.fileSystemRepresentation, currentTarget, sizeof(currentTarget) - 1);
-        if (currentLen <= 0 || strcmp(currentTarget, jbrootTarget.fileSystemRepresentation) != 0) {
-            [fm removeItemAtPath:jbroot error:nil];
-            if (symlink(jbrootTarget.fileSystemRepresentation, jbroot.fileSystemRepresentation) == 0)
-                CLOG("[compat] created .jbroot link at %s", jbroot.UTF8String);
-        }
+        if (!KGRefreshHostLink(jbroot, jbrootTarget, &error))
+            CLOG("[compat] root bridge unavailable: %s", error.localizedDescription.UTF8String);
         if (ellekit.length) {
             NSString *bridge = [directory stringByAppendingPathComponent:@".KGEllekit"];
-            [fm removeItemAtPath:bridge error:nil];
-            symlink(bridgeTarget.fileSystemRepresentation, bridge.fileSystemRepresentation);
+            if (!KGRefreshHostLink(bridge, bridgeTarget, &error))
+                CLOG("[compat] hook bridge unavailable: %s", error.localizedDescription.UTF8String);
             NSString *substrateBridge = [directory stringByAppendingPathComponent:@".KGCydiaSubstrate"];
-            [fm removeItemAtPath:substrateBridge error:nil];
-            symlink(bridgeTarget.fileSystemRepresentation, substrateBridge.fileSystemRepresentation);
+            if (!KGRefreshHostLink(substrateBridge, bridgeTarget, &error))
+                CLOG("[compat] substrate bridge unavailable: %s", error.localizedDescription.UTF8String);
         }
         NSString *libprefsLink = [directory stringByAppendingPathComponent:@"libprefs"];
-        if ([fm fileExistsAtPath:libprefsLink]) [fm removeItemAtPath:libprefsLink error:nil];
         NSString *libprefsTarget = [[NSString stringWithUTF8String:home] stringByAppendingPathComponent:@"Documents/bindfs/var/jb/usr/lib/libprefs.dylib"];
-        if ([fm fileExistsAtPath:libprefsTarget]) symlink(libprefsTarget.fileSystemRepresentation, libprefsLink.fileSystemRepresentation);
+        if ([fm fileExistsAtPath:libprefsTarget] && !KGRefreshHostLink(libprefsLink, libprefsTarget, &error))
+            CLOG("[compat] preferences bridge unavailable: %s", error.localizedDescription.UTF8String);
     }
-    NSString *libprefs = [[NSString stringWithUTF8String:home]
-        stringByAppendingPathComponent:@"Documents/bindfs/var/jb/usr/lib/libprefs.dylib"];
-    if ([fm fileExistsAtPath:libprefs]) {
-        NSError *signError = nil;
-        if ([KGIPAInstaller prepareTweakAtPath:libprefs error:&signError])
-            CLOG("[compat] signed libprefs");
-        else
-            CLOG("[compat] libprefs signing failed: %s", signError.localizedDescription.UTF8String ?: "-");
-    }
+    // Library code/signatures are immutable during startup. Installation owns
+    // signing; the runtime owns only host compatibility links.
 }
 static void sbh_load_kgellekit(void) {
     if (NSClassFromString(@"KGEllekitLoaded")) return;
@@ -3055,6 +3167,11 @@ static void sbh_load_kgellekit(void) {
 // @loader_path/.jbroot/usr/lib rpath. Sign the base first and load it explicitly so
 // dyld reuses this image when Snowboard later asks for its install name.
 static void sbh_install_snowboard_prefs_hook(NSString *prefsPath);
+static void sbh_log_snowboard_state(void);
+static void sbh_theme_state_diagnostic(CFNotificationCenterRef center, void *observer,
+                                     CFStringRef name, const void *object, CFDictionaryRef userInfo) {
+    dispatch_async(dispatch_get_main_queue(), ^{ sbh_log_snowboard_state(); });
+}
 void sbh_register_icon_image_provider(UIImage *(*provider)(id icon));
 
 static NSString *sbh_icon_bundle_id(id icon);
@@ -3122,32 +3239,54 @@ static void sbh_stage_snowboard_base(void) {
         return;
     }
 
-    NSString *ellekit = [[NSBundle mainBundle] pathForResource:@"KGEllekit" ofType:@"dylib" inDirectory:@"Fonts"];
-    NSString *shim = [[NSBundle mainBundle] pathForResource:@"KGCydiaSubstrate" ofType:@"dylib" inDirectory:@"Fonts"];
-    NSString *bridge = shim.length ? shim : ellekit;
-    if (bridge.length) {
-        NSString *substrate = [[base stringByDeletingLastPathComponent]
-            stringByAppendingPathComponent:@".KGCydiaSubstrate"];
-        [fm removeItemAtPath:substrate error:nil];
-        if (symlink(bridge.fileSystemRepresentation, substrate.fileSystemRepresentation) == 0)
-            CLOG("[snowboard] base substrate bridge ready");
-        else
-            CLOG("[snowboard] base substrate link failed: %s", strerror(errno));
-    }
-
-    NSError *error = nil;
-    if (![KGIPAInstaller prepareTweakAtPath:base error:&error]) {
-        CLOG("[snowboard] base signing failed: %s", error.localizedDescription.UTF8String ?: "-");
-        return;
-    }
-    void *handle = dlopen(base.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL);
+    // Dependency adapter only: never patch or re-sign installed tweak binaries.
+    // The installer must supply a loadable dependency; failures remain explicit.
+    // Support-library constructors must see the same process identity as their
+    // parent tweak. Loading here with plain dlopen selects non-home hook groups
+    // before the launcher can establish the SpringBoard identity.
+    void *handle = sbh_dlopen_tweak(base.fileSystemRepresentation);
     CLOG("[snowboard] base dlopen %s => %p %s", base.UTF8String, handle, handle ? "" : dlerror());
     NSString *bindfs = [[NSString stringWithUTF8String:home]
         stringByAppendingPathComponent:@"Documents/bindfs"];
     NSString *prefs = [[bindfs stringByAppendingPathComponent:@"var/mobile/Library/Preferences"]
         stringByAppendingPathComponent:@"com.spark.snowboardprefs.plist"];
-    sbh_install_snowboard_prefs_hook(prefs);
-    sbh_register_icon_image_provider(sbh_snowboard_icon_image);
+    // Legacy experiments are not part of normal startup. Let the unmodified
+    // tweak own preferences and image hooks instead of bypassing its pipeline.
+    if (KGRGetenv("KAGURA_LEGACY_THEME_PROVIDER")) {
+        sbh_install_snowboard_prefs_hook(prefs);
+        sbh_register_icon_image_provider(sbh_snowboard_icon_image);
+    }
+    if (KGRGetenv("KAGURA_SB_STATE")) {
+        static dispatch_once_t diagnosticOnce;
+        dispatch_once(&diagnosticOnce, ^{
+            CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL,
+                sbh_theme_state_diagnostic, CFSTR("com.spark.snowboard.refreshComplete"), NULL,
+                CFNotificationSuspensionBehaviorDeliverImmediately);
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ sbh_log_snowboard_state(); });
+    }
+}
+
+// Read-only theme diagnostics. Never mutates preferences, themes or live icon
+// views; used to distinguish "theme not loaded" from "hook not consulted".
+static void sbh_log_snowboard_state(void) {
+    Class loader = NSClassFromString(@"SnowBoardThemeLoader");
+    if (!loader) { CLOG("[sb] ThemeLoader absent"); return; }
+    id shared = ((id(*)(id,SEL))objc_msgSend)(loader, sel_registerName("sharedInstance"));
+    CLOG("[sb] shared=%p", shared);
+    if (!shared) return;
+    id loaded = ((id(*)(id,SEL))objc_msgSend)(shared, sel_registerName("loadedThemes"));
+    id active = ((id(*)(id,SEL))objc_msgSend)(shared, sel_registerName("activeThemes"));
+    id spring = ((id(*)(id,SEL))objc_msgSend)(shared, sel_registerName("springboardTheme"));
+    CLOG("[sb] loaded=%s", [loaded description].UTF8String ?: "-");
+    CLOG("[sb] active=%s", [active description].UTF8String ?: "-");
+    CLOG("[sb] springboard=%s", [spring description].UTF8String ?: "-");
+    Class prefs = NSClassFromString(@"SnowBoardPreferencesManager");
+    if (prefs && [prefs respondsToSelector:sel_registerName("getPrefs")]) {
+        id dict = ((id(*)(id,SEL))objc_msgSend)(prefs, sel_registerName("getPrefs"));
+        CLOG("[sb] prefs=%s", [dict description].UTF8String ?: "-");
+    }
 }
 
 // Diagnostics for the SnowBoard runtime. These are intentionally cheap and only
@@ -3403,134 +3542,205 @@ static void sbh_debug_snowboard_state(void) {
     });
 }
 
+// Common injection lifecycle for bundled and installed tweaks. Load before the
+// first icon view is constructed; no live-view resets or periodic refreshes.
+static NSSet *g_shared_preference_domains;
+static NSString *g_shared_preference_container;
+static IMP g_original_preference_source_init;
+static id sbh_shared_preference_source(id self, SEL command, CFStringRef domain,
+                                      CFStringRef user, BOOL byHost, CFStringRef container, id preferences) {
+    if (domain && [g_shared_preference_domains containsObject:(__bridge NSString *)domain]) {
+        user = kCFPreferencesCurrentUser;
+        container = (__bridge CFStringRef)g_shared_preference_container;
+        CLOG("[preferences] shared domain=%s", [(__bridge NSString *)domain UTF8String]);
+    }
+    return ((id(*)(id,SEL,CFStringRef,CFStringRef,BOOL,CFStringRef,id))g_original_preference_source_init)
+        (self, command, domain, user, byHost, container, preferences);
+}
+static void sbh_share_installed_preference_domains(void) {
+    NSString *root = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/bindfs"];
+    g_shared_preference_domains = KGInstalledPreferenceDomains(root);
+    g_shared_preference_container = [root stringByAppendingPathComponent:@"var/mobile"];
+    [NSFileManager.defaultManager createDirectoryAtPath:
+        [g_shared_preference_container stringByAppendingPathComponent:@"Library/Preferences"]
+        withIntermediateDirectories:YES attributes:nil error:nil];
+    Class cls = NSClassFromString(@"CFPrefsPlistSource");
+    SEL selector = sel_registerName("initWithDomain:user:byHost:containerPath:containingPreferences:");
+    Method method = class_getInstanceMethod(cls, selector);
+    if (!method || method_getNumberOfArguments(method) != 7) return;
+    // CFString pointers and Objective-C objects share the pointer ABI. Reject
+    // changed runtime signatures instead of installing an incompatible hook.
+    char type[32];
+    method_getReturnType(method, type, sizeof(type));
+    if (type[0] != '@') return;
+    for (unsigned i = 2; i < 7; i++) {
+        method_getArgumentType(method, i, type, sizeof(type));
+        if (i == 4 ? (type[0] != 'B' && type[0] != 'c') : (type[0] != '@' && type[0] != '^')) return;
+    }
+    if (!g_original_preference_source_init && KGReplaceInstanceMethod(cls, selector,
+        (IMP)sbh_shared_preference_source, &g_original_preference_source_init, method_getTypeEncoding(method))) {
+        CLOG("[preferences] sharing %lu installed domains", (unsigned long)g_shared_preference_domains.count);
+        for (NSString *domain in g_shared_preference_domains) {
+            NSString *path = [[g_shared_preference_container stringByAppendingPathComponent:@"Library/Preferences"]
+                stringByAppendingPathComponent:[domain stringByAppendingString:@".plist"]];
+            NSDictionary *saved = [NSDictionary dictionaryWithContentsOfFile:path];
+            if (![saved isKindOfClass:NSDictionary.class] || !saved.count) continue;
+            NSUserDefaults *defaults = [[NSUserDefaults alloc] initWithSuiteName:domain];
+            BOOL matches = YES;
+            for (NSString *key in saved) {
+                if (![[defaults objectForKey:key] isEqual:saved[key]]) { matches = NO; break; }
+            }
+            CLOG("[preferences] shared readback domain=%s matches=%d keys=%lu", domain.UTF8String,
+                matches, (unsigned long)saved.count);
+        }
+    }
+}
 static int sbh_load_tweaks(void) {
     if (g_tweaks_loaded) return 0;
     g_tweaks_loaded = 1;
     sbh_install_springboard_compat();
-    // Opt-in diagnostic isolation. Do not touch pending/disabled markers or
-    // sign package files when comparing the host without third-party hooks.
     if (KGRGetenv("KAGURA_NO_TWEAKS")) {
         CLOG("[tw] diagnostic mode: all tweak injection disabled");
         return 0;
     }
     sbh_load_kgellekit();
     sbh_install_substrate_compat();
-    sbh_stage_snowboard_base();
-    const char* home = getenv("HOME");
-    if (!home) { CLOG("[tw] no HOME"); return 0; }
-    { const char* t = NSTemporaryDirectory().UTF8String;
-      char f[600]; snprintf(f, sizeof(f), "%s/sbhprobe", t);
-      FILE* fp = fopen(f, "w"); CLOG("[tw] probe write %s => %p errno=%d", f, fp, errno); if (fp) fclose(fp); }
-    char dirs[8][512];
-    snprintf(dirs[0], sizeof(dirs[0]), "%s/Documents", home);
-    snprintf(dirs[1], sizeof(dirs[1]), "%s/Documents/tweaks", home);
-    snprintf(dirs[2], sizeof(dirs[2]), "%s/Documents/bindfs/var/jb/Library/MobileSubstrate/DynamicLibraries", home);
-    snprintf(dirs[3], sizeof(dirs[3]), "%s/Documents/bindfs/Library/MobileSubstrate/DynamicLibraries", home);
-    snprintf(dirs[4], sizeof(dirs[4]), "%s/Documents/bindfs/var/jb/Library/TweakInject", home);
-    snprintf(dirs[5], sizeof(dirs[5]), "%s/Documents/bindfs/Library/TweakInject", home);
-    snprintf(dirs[6], sizeof(dirs[6]), "%s/Documents/Tweaks", home);
-    snprintf(dirs[7], sizeof(dirs[7]), "%s/Documents/bindfs/var/jb/Library/PreferenceBundles", home);
-    int n = 0;
-    NSMutableSet *loadedNames = [NSMutableSet set];
-    // Crash-safe tweak loading: a marker is written before each dylib's constructors run.
-    // If the process dies, the next launch disables that tweak instead of looping forever.
-    NSString *tweakStateDir = [NSString stringWithUTF8String:home];
-    tweakStateDir = [tweakStateDir stringByAppendingPathComponent:@"Documents/tweaks"];
-    [[NSFileManager defaultManager] createDirectoryAtPath:tweakStateDir withIntermediateDirectories:YES attributes:nil error:nil];
-    NSString *disabledPath = [tweakStateDir stringByAppendingPathComponent:@".kagura_disabled"];
-    NSString *pendingPath = [tweakStateDir stringByAppendingPathComponent:@".kagura_pending"];
-    NSMutableSet *disabledTweaks = [NSMutableSet set];
-    if (KGRGetenv("KAGURA_TWEAKS_RESET")) {
-        [[NSFileManager defaultManager] removeItemAtPath:disabledPath error:nil];
-        [[NSFileManager defaultManager] removeItemAtPath:pendingPath error:nil];
+    sbh_share_installed_preference_domains();
+    NSString *home = NSHomeDirectory();
+    NSString *documents = [home stringByAppendingPathComponent:@"Documents"];
+    // Explicit preparation diagnostic for imported copies only. Use the same
+    // architecture/dependency/signing pipeline as preference-plugin installs;
+    // never rewrite an installed package or enable a tweak from this path.
+    const char *prepareName = KGRGetenv("KAGURA_PREPARE_TWEAK");
+    if (prepareName && prepareName[0]) {
+        NSString *name = @(prepareName);
+        NSString *staging = [documents stringByAppendingPathComponent:@"Library/KAGURA/PreparedTweaks"];
+        NSString *path = [staging stringByAppendingPathComponent:name];
+        NSString *resolved = path.stringByResolvingSymlinksInPath;
+        NSError *error = nil;
+        BOOL valid = [name isEqualToString:name.lastPathComponent] && ![name hasPrefix:@"."] &&
+            [name.pathExtension isEqualToString:@"dylib"] &&
+            [resolved.stringByDeletingLastPathComponent isEqualToString:staging.stringByResolvingSymlinksInPath];
+        BOOL ok = valid && [KGIPAInstaller prepareTweakAtPath:path error:&error];
+        CLOG("[tweak-prepare] file=%s success=%d error=%s", name.UTF8String, ok,
+            error.localizedDescription.UTF8String ?: (valid ? "-" : "invalid staging filename"));
+    }
+    NSString *state = [documents stringByAppendingPathComponent:@"tweaks"];
+    NSString *pending = [state stringByAppendingPathComponent:@".kagura_pending"];
+    NSString *disabledPath = [state stringByAppendingPathComponent:@".kagura_disabled"];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    [fm createDirectoryAtPath:state withIntermediateDirectories:YES attributes:nil error:nil];
+    // A legacy pending marker is ambiguous: preserve it for recovery rather
+    // than blaming whichever tweak happened to load last in another build.
+    NSString *priorMarker = [NSString stringWithContentsOfFile:pending encoding:NSUTF8StringEncoding error:nil];
+    NSString *failedConstructor = KGTweakNameFromCrashMarker(priorMarker);
+    if ([fm fileExistsAtPath:pending]) {
+        NSString *backup = [state stringByAppendingPathComponent:
+            [@".kagura_pending.previous-" stringByAppendingString:NSUUID.UUID.UUIDString]];
+        [fm moveItemAtPath:pending toPath:backup error:nil];
+        CLOG("[tw] preserved prior pending marker; no automatic attribution");
     }
     NSString *disabledText = [NSString stringWithContentsOfFile:disabledPath encoding:NSUTF8StringEncoding error:nil];
+    NSMutableSet *disabled = [NSMutableSet set];
     for (NSString *line in [disabledText componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
-        if (line.length) [disabledTweaks addObject:line];
+        NSString *name = [line stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (name.length) [disabled addObject:name];
     }
-    NSString *pending = [NSString stringWithContentsOfFile:pendingPath encoding:NSUTF8StringEncoding error:nil];
-    pending = [pending stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    if (pending.length) {
-        [disabledTweaks addObject:pending];
-        [[disabledTweaks.allObjects componentsJoinedByString:@"\n"] writeToFile:disabledPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
-        [[NSFileManager defaultManager] removeItemAtPath:pendingPath error:nil];
-        CLOG("[tw] crash recovery: disabled %s", pending.UTF8String);
+    if (failedConstructor) {
+        [disabled addObject:failedConstructor];
+        [[[disabled.allObjects sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@"\n"]
+            writeToFile:disabledPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        CLOG("[tw] disabled failed constructor: %s", failedConstructor.UTF8String);
     }
-    const char *onlyTweaks = KGRGetenv("KAGURA_TWEAKS_ONLY");
-    // Rail's hooks dereference SpringBoard-only state in the hosted process; loading it
-    // takes KAGURA down. PreferenceLoader cannot resolve its libprefs dependency yet.
-    // Set KAGURA_TWEAKS_SKIP="" to opt back in after those tweaks are ported.
-    const char *skipTweaks = KGRGetenv("KAGURA_TWEAKS_SKIP");
-    NSArray *onlyNames = (onlyTweaks && onlyTweaks[0]) ? [@(onlyTweaks) componentsSeparatedByString:@","] : nil;
-    NSArray *skipNames;
-    if (skipTweaks) {
-        skipNames = skipTweaks[0] ? [@(skipTweaks) componentsSeparatedByString:@","] : @[];
-    } else {
-        skipNames = @[@"Rail", @"PreferenceLoader"];
+    if (KGRGetenv("KAGURA_TWEAKS_RESET")) {
+        [disabled removeAllObjects];
+        [fm removeItemAtPath:disabledPath error:nil];
     }
-    // also load dylibs shipped inside the app bundle (Tweaks/)
-    NSString* bt = [[NSBundle mainBundle] builtInPlugInsPath];
-    NSString* res = [[NSBundle mainBundle] resourcePath];
-    char cand[1024]; snprintf(cand, sizeof(cand), "%s/Tweaks", res ? res.UTF8String : "");
-    errno = 0;
-    DIR* bd = opendir(cand);
-    CLOG("[tw] bundle opendir %s => %p errno=%d", cand, bd, errno);
-    if (bd) {
-        struct dirent* be;
-        while ((be = readdir(bd))) {
-            const char* nm = be->d_name; size_t L = strlen(nm);
-            if (L < 7 || strcmp(nm + L - 6, ".dylib")) continue;
-            char full[1200]; snprintf(full, sizeof(full), "%s/%s", cand, nm);
-            void* h = sbh_dlopen_tweak(full);
-            if (!h && sbh_sign_tweak_if_possible(full)) {
-                CLOG("[tw] re-signed bundle tweak %s", nm);
-                h = sbh_dlopen_tweak(full);
-            }
-            CLOG("[tw] dlopen(bundle) %s => %p %s", nm, h, h ? "" : dlerror());
-            if (h) n++;
+    const char *onlyValue = KGRGetenv("KAGURA_TWEAKS_ONLY");
+    NSArray *only = onlyValue ? KGParseTweakNames(onlyValue) : nil;
+    // Explicit, process-local retry for isolated diagnostics. Never clears the
+    // user's persisted disabled set and cannot enable an unselected tweak.
+    for (NSString *name in KGParseTweakNames(KGRGetenv("KAGURA_TWEAKS_RETRY"))) {
+        if (only && [only containsObject:name]) {
+            [disabled removeObject:name];
+            CLOG("[tw] session-only constructor retry: %s", name.UTF8String);
         }
-        closedir(bd);
     }
-    (void)bt;
-    for (int i = 0; i < 8; i++) {
-        errno = 0;
-        DIR* d = opendir(dirs[i]);
-        CLOG("[tw] opendir %s => %p errno=%d", dirs[i], d, errno);
-        if (!d && errno == ENOENT) { mkdir(dirs[i], 0755); errno = 0; d = opendir(dirs[i]);
-            CLOG("[tw]   after mkdir => %p errno=%d", d, errno); }
-        if (!d) continue;
-        struct dirent* e;
-        while ((e = readdir(d))) {
-            const char* nm = e->d_name;
-            size_t L = strlen(nm);
-            if (L < 7 || strcmp(nm + L - 6, ".dylib")) continue;
-            if (strstr(nm, ".disabled") || strstr(nm, "KGProbeTweak")) continue;
-            NSString *tweakBase = [@(nm) stringByDeletingPathExtension];
-            if (onlyNames && ![onlyNames containsObject:tweakBase]) continue;
-            if (skipNames && [skipNames containsObject:tweakBase]) continue;
-            if ([disabledTweaks containsObject:tweakBase]) { CLOG("[tw] skip disabled %s", nm); continue; }
-            NSString *loadedName = @(nm);
-            if ([loadedNames containsObject:loadedName]) continue;
-            [loadedNames addObject:loadedName];
-            char full[1024]; snprintf(full, sizeof(full), "%s/%s", dirs[i], nm);
-            [tweakBase writeToFile:pendingPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
-            snprintf(g_last_tweak_name, sizeof(g_last_tweak_name), "%s", tweakBase.UTF8String);
-            void* h = sbh_dlopen_tweak(full);
-            if (!h && sbh_sign_tweak_if_possible(full)) {
-                CLOG("[tw] re-signed tweak %s", nm);
-                h = sbh_dlopen_tweak(full);
-            }
-            if (!h) {
-                [[NSFileManager defaultManager] removeItemAtPath:pendingPath error:nil];
-                g_last_tweak_name[0] = 0;
-            }
-            CLOG("[tw] dlopen %s => %p %s", nm, h, h ? "" : dlerror());
-            if (h) n++;
+    const char *skipValue = KGRGetenv("KAGURA_TWEAKS_SKIP");
+    NSArray *skip = skipValue ? KGParseTweakNames(skipValue) : @[@"Rail", @"PreferenceLoader"];
+    NSMutableArray *directories = [NSMutableArray arrayWithObject:
+        [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"Tweaks"]];
+    for (NSString *relative in @[@"", @"tweaks", @"bindfs/var/jb/Library/MobileSubstrate/DynamicLibraries",
+         @"bindfs/Library/MobileSubstrate/DynamicLibraries", @"bindfs/var/jb/Library/TweakInject",
+         @"bindfs/Library/TweakInject", @"Tweaks"])
+        [directories addObject:[documents stringByAppendingPathComponent:relative]];
+    NSArray *installedRoots = @[
+        [documents stringByAppendingPathComponent:@"bindfs/var/jb/Library/MobileSubstrate/DynamicLibraries"],
+        [documents stringByAppendingPathComponent:@"bindfs/var/jb/Library/TweakInject"],
+        [documents stringByAppendingPathComponent:@"bindfs/Library/MobileSubstrate/DynamicLibraries"],
+        [documents stringByAppendingPathComponent:@"bindfs/Library/TweakInject"]];
+    NSDictionary *installed = KGReconcileInstalledTweaks(installedRoots,
+        [documents stringByAppendingPathComponent:@"Library/KAGURA/InstalledTweaks"],
+        [KGEnvironmentStore signingInfo][@"fingerprint"] ?: @"bundled-identity",
+        ^BOOL(NSString *binary, NSError **error) {
+            return [KGIPAInstaller prepareTweakAtPath:binary error:error];
+        }, ^(NSString *message) { CLOG("[installed-tweaks] %s", message.UTF8String); });
+    NSMutableArray *loadPaths = [installed[@"paths"] mutableCopy];
+    NSSet *managedNames = installed[@"managedNames"];
+    for (NSString *path in KGDiscoverTweakPaths(directories))
+        if (![managedNames containsObject:path.lastPathComponent]) [loadPaths addObject:path];
+    // Refresh generation-local adapters after app relocation, including cache hits.
+    NSString *shim = [NSBundle.mainBundle pathForResource:@"KGCydiaSubstrate" ofType:@"dylib" inDirectory:@"Fonts"];
+    for (NSString *binary in installed[@"paths"]) {
+        CLOG("[installed-tweaks] selected prepared copy=%s", binary.UTF8String);
+        NSString *directory = binary.stringByDeletingLastPathComponent;
+        if (shim) KGRefreshHostLink([directory stringByAppendingPathComponent:@".KGCydiaSubstrate"], shim, nil);
+        KGRefreshHostLink([directory stringByAppendingPathComponent:@".jbroot"],
+            [documents stringByAppendingPathComponent:@"bindfs/var/jb"], nil);
+        KGRefreshHostLink([directory stringByAppendingPathComponent:@"libprefs"],
+            [documents stringByAppendingPathComponent:@"bindfs/var/jb/usr/lib/libprefs.dylib"], nil);
+    }
+    // PreferenceBundles are UI plugins, not injection directories.
+    int loaded = 0;
+    for (NSString *path in loadPaths) {
+        NSString *name = path.lastPathComponent.stringByDeletingPathExtension;
+        if ((!only || [only containsObject:name]) && [disabled containsObject:name])
+            CLOG("[tw] skip disabled: %s", name.UTF8String);
+        if ([name containsString:@"KGProbeTweak"] || !KGTweakNameIsEnabled(name, only, skip, disabled)) continue;
+        NSString *plistPath = [path.stringByDeletingPathExtension stringByAppendingPathExtension:@"plist"];
+        id filter = [fm fileExistsAtPath:plistPath] ? [NSDictionary dictionaryWithContentsOfFile:plistPath] : nil;
+        if ([fm fileExistsAtPath:plistPath] && !filter) {
+            CLOG("[tw] malformed injection filter: %s", name.UTF8String);
+            continue;
         }
-        closedir(d);
+        NSSet *bundles = [NSSet setWithArray:@[@"com.apple.springboard", NSBundle.mainBundle.bundleIdentifier ?: @""]];
+        NSSet *executables = [NSSet setWithArray:@[@"SpringBoard", NSProcessInfo.processInfo.processName]];
+        if (!KGTweakFilterMatches(filter, bundles, executables, ^BOOL(NSString *cls) {
+            return NSClassFromString(cls) != Nil;
+        }, kCFCoreFoundationVersionNumber)) {
+            CLOG("[tw] injection filter does not match host: %s", name.UTF8String);
+            continue;
+        }
+        NSString *marker = [@"constructor-v2:" stringByAppendingString:name];
+        [marker writeToFile:pending atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        snprintf(g_last_tweak_name, sizeof(g_last_tweak_name), "%s", marker.UTF8String);
+        @try {
+            // Legacy package dependency adapter; no theme selection, image
+            // replacement, binary rewriting or preference mutation here.
+            if ([name caseInsensitiveCompare:@"Snowboard"] == NSOrderedSame) sbh_stage_snowboard_base();
+            void *handle = sbh_dlopen_tweak(path.fileSystemRepresentation);
+            if (handle) loaded++;
+            const char *error = handle ? "" : dlerror();
+            CLOG("[tw] dlopen %s => %p %s", path.lastPathComponent.UTF8String, handle, error ?: "unknown loader error");
+        } @catch (NSException *exception) {
+            CLOG("[tw] constructor exception %s: %s", name.UTF8String, exception.reason.UTF8String);
+        } @finally {
+            g_last_tweak_name[0] = 0;
+            [fm removeItemAtPath:pending error:nil];
+        }
     }
-    CLOG("[tw] loaded %d tweak(s), hooks=%d missing=%d", n, g_tweak_hook_count, g_tweak_hook_missing);
-    return n;
+    CLOG("[tw] loaded %d tweak(s), hooks=%d missing=%d", loaded, g_tweak_hook_count, g_tweak_hook_missing);
+    return loaded;
 }
 
 
@@ -3646,6 +3856,8 @@ static int sbh_hidden(const char* p) {
 
 static const char* sbh_bind(const char* path, char* buf, size_t n) {
     if (!g_bindfs_n || !path) return path;
+    const char *preferences = KGMapSharedPreferencesPath(path, g_bindfs_root, buf, n);
+    if (preferences) return preferences;
     // NOTE: sbh_bind_data writes into the buffer it is given and returns that same pointer;
     // it must be the CALLER's buffer, otherwise we return a pointer into a dead stack frame
     // and the subsequent syscall sees garbage (the data-container paths are exactly the ones
@@ -5342,59 +5554,82 @@ static id sbh_home_object(id object, const char *name) {
     return ((id(*)(id,SEL))objc_msgSend)(object, selector);
 }
 
+static id sbh_root_folder_for_home(void);
+
+// exportState: is nil on the hosted model, so keep a small chain of native
+// exporters. Only a dictionary that actually describes a layout is accepted.
+static NSDictionary *sbh_home_state_from(id target, const char *name) {
+    SEL selector = sel_registerName(name);
+    if (!target || ![target respondsToSelector:selector]) return nil;
+    NSMethodSignature *signature = [target methodSignatureForSelector:selector];
+    if (!signature || signature.numberOfArguments != 2 || signature.methodReturnType[0] != '@') return nil;
+    id value = nil;
+    @try { value = ((id(*)(id,SEL))objc_msgSend)(target, selector); }
+    @catch (NSException *e) {
+        CLOG("[home-state] %s threw %s", name, e.reason.UTF8String);
+        return nil;
+    }
+    if (![value isKindOfClass:NSDictionary.class] || ![value count]) {
+        CLOG("[home-state] %s -> %s count=%lu", name, value ? class_getName([value class]) : "nil",
+             (unsigned long)[value count]);
+        return nil;
+    }
+    BOOL layout = [value objectForKey:@"iconLists"] != nil || [value objectForKey:@"iconState"] != nil;
+    CLOG("[home-state] %s -> %lu keys layout=%d", name, (unsigned long)[value count], (int)layout);
+    return layout ? value : nil;
+}
+
+static BOOL sbh_home_state_is_layout(id value) {
+    if (![value isKindOfClass:NSDictionary.class] || ![value count]) return NO;
+    return [value objectForKey:@"iconLists"] != nil || [value objectForKey:@"iconState"] != nil;
+}
+
 static BOOL sbh_save_home_state(void) {
     if (!g_sbh_model || !g_sbh_icon_state_path) return NO;
     SEL selector = sel_registerName("exportState:");
     Method method = class_getInstanceMethod(object_getClass(g_sbh_model), selector);
     NSMethodSignature *signature = method ? [g_sbh_model methodSignatureForSelector:selector] : nil;
-    CLOG("[home-state] export signature=%s", method ? method_getTypeEncoding(method) : "missing");
-    if (signature && signature.numberOfArguments == 3 && signature.methodReturnType[0] == '@') {
-        const char *argType = [signature getArgumentTypeAtIndex:2];
-        if (strchr("BcCsSiIlLqQ", argType[0])) {
-            NSInvocation *call = [NSInvocation invocationWithMethodSignature:signature];
-            BOOL includeMissing = YES;
-            call.target = g_sbh_model;
-            call.selector = selector;
-            [call setArgument:&includeMissing atIndex:2];
-            @try {
+    if (signature && signature.numberOfArguments == 3) {
+        const char *argumentType = [signature getArgumentTypeAtIndex:2];
+        id state = nil;
+        @try {
+            if (signature.methodReturnType[0] == '@' && strchr("BcCsSiIlLqQ^", argumentType[0])) {
+                NSInvocation *call = [NSInvocation invocationWithMethodSignature:signature];
+                uint64_t includeMissing = 1;
+                call.target = g_sbh_model; call.selector = selector;
+                [call setArgument:&includeMissing atIndex:2];
                 [call invoke];
-                __unsafe_unretained id state = nil;
-                [call getReturnValue:&state];
-                if ([state isKindOfClass:NSDictionary.class] && [state count]) {
-                    BOOL saved = [state writeToFile:g_sbh_icon_state_path atomically:YES];
-                    CLOG("[home-state] exported object saved=%d bytes=%lu", saved, (unsigned long)[state count]);
-                    return saved;
-                }
-            } @catch (NSException *e) { CLOG("[home-state] export object failed %s", e.reason.UTF8String); }
-            return NO;
+                __unsafe_unretained id value = nil;
+                [call getReturnValue:&value];
+                state = value;
+            } else if (signature.methodReturnType[0] == 'v' && argumentType[0] == '@') {
+                NSMutableDictionary *value = [NSMutableDictionary dictionary];
+                ((void(*)(id,SEL,id))objc_msgSend)(g_sbh_model, selector, value);
+                state = value;
+            }
+        } @catch (NSException *e) { CLOG("[home-state] exportState threw %s", e.reason.UTF8String); }
+        if (sbh_home_state_is_layout(state)) {
+            BOOL saved = [state writeToFile:g_sbh_icon_state_path atomically:YES];
+            CLOG("[home-state] exportState saved=%d keys=%lu", saved, (unsigned long)[state count]);
+            if (saved) return YES;
+        } else {
+            CLOG("[home-state] exportState produced %s", state ? class_getName([state class]) : "nil");
         }
     }
-    if (signature && signature.numberOfArguments == 3 && signature.methodReturnType[0] == 'v' &&
-        [signature getArgumentTypeAtIndex:2][0] == '@') {
-        NSMutableDictionary *state = [NSMutableDictionary dictionary];
-        @try {
-            ((void(*)(id,SEL,id))objc_msgSend)(g_sbh_model, selector, state);
-            if (!state.count) return NO;
-            BOOL saved = [state writeToFile:g_sbh_icon_state_path atomically:YES];
-            CLOG("[home-state] exported dictionary saved=%d", saved);
-            return saved;
-        } @catch (NSException *e) { CLOG("[home-state] dictionary export failed %s", e.reason.UTF8String); return NO; }
+    // exportState: is nil on the hosted model, so try the native archivists.
+    NSArray *sources = @[g_sbh_model ?: NSNull.null, sbh_root_folder_for_home() ?: NSNull.null];
+    NSArray *names = @[@"archivableIconState", @"iconState"];
+    for (id source in sources) {
+        if (source == NSNull.null) continue;
+        for (NSString *name in names) {
+            NSDictionary *layout = sbh_home_state_from(source, name.UTF8String);
+            if (!layout) continue;
+            BOOL saved = [layout writeToFile:g_sbh_icon_state_path atomically:YES];
+            CLOG("[home-state] %s saved=%d path=%s", name.UTF8String, saved, g_sbh_icon_state_path.UTF8String);
+            if (saved) return YES;
+        }
     }
-    if (!signature || signature.numberOfArguments != 3 || signature.methodReturnType[0] != '@') return NO;
-    const char *argumentType = [signature getArgumentTypeAtIndex:2];
-    if (!strchr("BcCsSiIlLqQ^", argumentType[0])) return NO;
-    NSInvocation *call = [NSInvocation invocationWithMethodSignature:signature];
-    uint64_t options = 0;
-    call.target = g_sbh_model; call.selector = selector;
-    [call setArgument:&options atIndex:2];
-    @try {
-        [call invoke];
-        __unsafe_unretained id result = nil; [call getReturnValue:&result];
-        if (![result isKindOfClass:NSDictionary.class]) return NO;
-        BOOL saved = [result writeToFile:g_sbh_icon_state_path atomically:YES];
-        CLOG("[home-state] saved=%d path=%s", saved, g_sbh_icon_state_path.UTF8String);
-        return saved;
-    } @catch (NSException *e) { CLOG("[home-state] save failed %s", e.reason.UTF8String); }
+    CLOG("[home-state] no exporter produced a layout");
     return NO;
 }
 static NSArray *g_sbh_local_apps;
@@ -5715,6 +5950,7 @@ static void sbh_prepare_catalog_proxy(id proxy, NSDictionary *record) {
 }
 
 static BOOL sbh_bundle_is_uninstalled(NSString *identifier);
+static void sbh_unmark_bundle_uninstalled(NSString *identifier);
 static void sbh_refresh_native_library(id model);
 static void sbh_log_icon_state(const char *reason);
 static void sbh_add_icon_to_ignored_list(id icon);
@@ -5740,7 +5976,16 @@ static void sbh_build_local_apps(void) {
             if (![identifier isKindOfClass:NSString.class] || !identifier.length ||
                 ![executable isKindOfClass:NSString.class] || !executable.length ||
                 ![fm fileExistsAtPath:[path stringByAppendingPathComponent:executable]]) continue;
-            if (sbh_bundle_is_uninstalled(identifier)) continue;
+            if (sbh_bundle_is_uninstalled(identifier)) {
+                // Recover an IPA that was successfully reinstalled by an older
+                // version but remained hidden by its old uninstall marker.
+                NSDictionary *receipt = [NSDictionary dictionaryWithContentsOfFile:[path stringByAppendingPathComponent:@"LCAppInfo.plist"]];
+                if ([relative isEqualToString:@"Applications"] &&
+                    [receipt[@"LCOrignalBundleIdentifier"] isEqual:identifier] &&
+                    [receipt[@"LCDataUUID"] isKindOfClass:NSString.class] && [receipt[@"LCDataUUID"] length])
+                    sbh_unmark_bundle_uninstalled(identifier);
+                else continue;
+            }
             if ([entry isEqualToString:@"TweakSettingsGuest.app"]) continue;
             if (catalog[identifier]) continue;
             NSBundle *bundle = [NSBundle bundleWithPath:path];
@@ -5868,6 +6113,17 @@ static UIImage* sbh_catalog_icon_image(NSDictionary* entry) {
     return img;
 }
 static IMP g_sbh_avoid_first_page_original;
+static IMP g_sbh_original_model_grid;
+static KGGridSize sbh_local_model_grid(id self, SEL command, Class folderClass) {
+    KGGridSize native = ((KGGridSize(*)(id,SEL,Class))g_sbh_original_model_grid)(self, command, folderClass);
+    id delegate = sbh_home_object(self, "delegate");
+    BOOL hasDelegate = [delegate respondsToSelector:sel_registerName("iconModel:listGridSizeForFolderClass:")];
+    BOOL root = folderClass == NSClassFromString(@"SBRootFolder");
+    KGGridSize grid = KGHomeRootGridFallback(native, root, hasDelegate);
+    if (root) CLOG("[home-grid] native=%ux%u root=%ux%u delegate=%d", native.columns, native.rows,
+        grid.columns, grid.rows, hasDelegate);
+    return grid;
+}
 static BOOL sbh_local_icon_avoid_first_page(id self, SEL cmd, id icon) {
     // SpringBoard's system-app placement policy is not applicable to app-local
     // bundles. Keep their native model but permit local guests on page zero.
@@ -5885,6 +6141,15 @@ static Class sbh_home_model_class(Class base) {
         if (!local) return base;
         g_sbh_avoid_first_page_original = method_getImplementation(method);
         class_addMethod(local, selector, (IMP)sbh_local_icon_avoid_first_page, method_getTypeEncoding(method));
+        SEL gridSelector = sel_registerName("listGridSizeForFolderClass:");
+        Method gridMethod = class_getInstanceMethod(base, gridSelector);
+        NSMethodSignature *gridSignature = gridMethod ? [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(gridMethod)] : nil;
+        if (gridSignature.numberOfArguments == 3 && gridSignature.methodReturnLength == sizeof(KGGridSize) &&
+            gridSignature.methodReturnType[0] == '{' && strstr(gridSignature.methodReturnType, "=SS}") &&
+            (strcmp([gridSignature getArgumentTypeAtIndex:2], "#") == 0 || strcmp([gridSignature getArgumentTypeAtIndex:2], "@") == 0)) {
+            g_sbh_original_model_grid = method_getImplementation(gridMethod);
+            class_addMethod(local, gridSelector, (IMP)sbh_local_model_grid, method_getTypeEncoding(gridMethod));
+        }
         objc_registerClassPair(local);
     }
     return local;
@@ -5933,11 +6198,91 @@ static IMP sbh_iic_orig_for(SEL c) {
     return NULL;
 }
 static UIImage *(*g_sbh_icon_image_provider)(id icon) = NULL;
+static UIImage *sbh_legacy_icon_api_image(id cache, id icon) {
+    if (!g_legacy_icon_image_target || g_legacy_icon_image_request ||
+        ![icon isKindOfClass:g_legacy_icon_image_target]) return nil;
+    g_legacy_icon_image_request = YES;
+    @try {
+        id image = KGInvokeObjectMethodWithStructGetter(icon, sel_registerName("iconImageWithInfo:"),
+                                                        cache, sel_registerName("iconImageInfo"));
+        static int logged;
+        if (logged++ < 12) CLOG("[icon-api] model=%s image=%s size=%s", class_getName(object_getClass(icon)),
+            image ? class_getName(object_getClass(image)) : "nil",
+            [image isKindOfClass:UIImage.class] ? NSStringFromCGSize([(UIImage *)image size]).UTF8String : "-");
+        if (KGRGetenv("KAGURA_SB_STATE") && logged <= 6) {
+            NSString *identifier = sbh_icon_bundle_id(icon);
+            SEL bundleSelector = sel_registerName("applicationBundleID");
+            id apiID = [icon respondsToSelector:bundleSelector]
+                ? ((id(*)(id,SEL))objc_msgSend)(icon, bundleSelector) : nil;
+            CLOG("[icon-api] catalogID=%s applicationBundleID=%s", identifier.UTF8String ?: "-",
+                [apiID description].UTF8String ?: "-");
+            Class loader = NSClassFromString(@"SnowBoardThemeLoader");
+            if (loader && identifier.length) {
+                id shared = ((id(*)(id,SEL))objc_msgSend)(loader, sel_registerName("sharedInstance"));
+                SEL pathSelector = sel_registerName("imagePathForBundleIdentifier:withScale:");
+                if ([shared respondsToSelector:pathSelector]) {
+                    id path = ((id(*)(id,SEL,id,int))objc_msgSend)(shared, pathSelector, identifier, (int)UIScreen.mainScreen.scale);
+                    CLOG("[icon-api] theme lookup %s -> %s", identifier.UTF8String, [path description].UTF8String ?: "-");
+                    if ([path isKindOfClass:NSString.class]) {
+                        char mappedBuffer[PATH_MAX];
+                        const char *mappedName = KGBindfsMapPath([path fileSystemRepresentation], mappedBuffer, sizeof(mappedBuffer), 0);
+                        NSString *mappedPath = mappedName ? @(mappedName) : path;
+                        NSError *readError = nil;
+                        NSData *fileData = [NSData dataWithContentsOfFile:mappedPath options:0 error:&readError];
+                        CLOG("[icon-api] file=%s bytes=%lu error=%s", mappedPath.UTF8String,
+                            (unsigned long)fileData.length, readError.localizedDescription.UTF8String ?: "-");
+                        UIImage *fromData = fileData ? [UIImage imageWithData:fileData] : nil;
+                        CLOG("[icon-api] dataDecode=%s", fromData ? NSStringFromCGSize(fromData.size).UTF8String : "nil");
+                        UIImage *decoded = [UIImage imageWithContentsOfFile:path];
+                        id themed = nil;
+                        SEL imageSelector = sel_registerName("imageForBundleIdentifier:withScale:");
+                        if ([shared respondsToSelector:imageSelector])
+                            themed = ((id(*)(id,SEL,id,int))objc_msgSend)(shared, imageSelector, identifier, (int)UIScreen.mainScreen.scale);
+                        CLOG("[icon-api] decoded=%s themeImage=%s",
+                            decoded ? NSStringFromCGSize(decoded.size).UTF8String : "nil",
+                            [themed isKindOfClass:UIImage.class] ? NSStringFromCGSize([(UIImage *)themed size]).UTF8String : "nil");
+                        if (KGRGetenv("KAGURA_ICON_CAPTURE")) {
+                            NSString *suffix = [identifier stringByReplacingOccurrencesOfString:@"/" withString:@"_"];
+                            if (decoded) [UIImagePNGRepresentation(decoded) writeToFile:
+                                [NSTemporaryDirectory() stringByAppendingPathComponent:
+                                    [NSString stringWithFormat:@"icon-decoded-%@.png", suffix]] atomically:YES];
+                            if ([themed isKindOfClass:UIImage.class]) [UIImagePNGRepresentation(themed) writeToFile:
+                                [NSTemporaryDirectory() stringByAppendingPathComponent:
+                                    [NSString stringWithFormat:@"icon-theme-%@.png", suffix]] atomically:YES];
+                        }
+                    }
+                }
+            }
+        }
+        if (KGRGetenv("KAGURA_ICON_CAPTURE") && [image isKindOfClass:UIImage.class] && logged <= 16) {
+            NSString *identifier = sbh_icon_bundle_id(icon);
+            NSCharacterSet *allowed = [NSCharacterSet characterSetWithCharactersInString:
+                @"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_"];
+            if (identifier.length && [identifier rangeOfCharacterFromSet:allowed.invertedSet].location == NSNotFound) {
+                NSData *rendered = UIImagePNGRepresentation(image);
+                NSDictionary *entry = sbh_catalog_entry_for_icon(icon);
+                UIImage *stock = entry ? sbh_catalog_icon_image(entry) : nil;
+                NSData *original = stock ? UIImagePNGRepresentation(stock) : nil;
+                NSString *directory = NSTemporaryDirectory();
+                [rendered writeToFile:[directory stringByAppendingPathComponent:
+                    [NSString stringWithFormat:@"icon-render-%@.png", identifier]] atomically:YES];
+                if (original) [original writeToFile:[directory stringByAppendingPathComponent:
+                    [NSString stringWithFormat:@"icon-stock-%@.png", identifier]] atomically:YES];
+                CLOG("[icon-api] captured %s identicalToStock=%d", identifier.UTF8String,
+                    original && [rendered isEqualToData:original]);
+            }
+        }
+        return [image isKindOfClass:UIImage.class] ? image : nil;
+    } @catch (NSException *exception) {
+        CLOG("[icon-api] image accessor failed: %s", exception.reason.UTF8String);
+        return nil;
+    } @finally { g_legacy_icon_image_request = NO; }
+}
 void sbh_register_icon_image_provider(UIImage *(*provider)(id icon)) {
     g_sbh_icon_image_provider = provider;
 }
 static UIImage* sbh_iic_a(id self, SEL c, id icon) {
-    UIImage* img = NULL;
+    UIImage* img = sbh_legacy_icon_api_image(self, icon);
     if (g_sbh_icon_image_provider) img = g_sbh_icon_image_provider(icon);
     if (!img) {
         IMP o = sbh_iic_orig_for(c);
@@ -5950,7 +6295,7 @@ static UIImage* sbh_iic_a(id self, SEL c, id icon) {
     return img;
 }
 static UIImage* sbh_iic_b(id self, SEL c, id icon, NSUInteger options) {
-    UIImage* img = NULL;
+    UIImage* img = sbh_legacy_icon_api_image(self, icon);
     if (g_sbh_icon_image_provider) img = g_sbh_icon_image_provider(icon);
     if (!img) {
         IMP o = sbh_iic_orig_for(c);
@@ -5963,7 +6308,7 @@ static UIImage* sbh_iic_b(id self, SEL c, id icon, NSUInteger options) {
     return img;
 }
 static UIImage* sbh_iic_c(id self, SEL c, id icon, id a, NSUInteger options) {
-    UIImage* img = NULL;
+    UIImage* img = sbh_legacy_icon_api_image(self, icon);
     if (g_sbh_icon_image_provider) img = g_sbh_icon_image_provider(icon);
     if (!img) {
         IMP o = sbh_iic_orig_for(c);
@@ -5977,10 +6322,15 @@ static UIImage* sbh_iic_c(id self, SEL c, id icon, id a, NSUInteger options) {
 }
 static void sbh_iic_install(Class c, const char* name, IMP imp) {
     SEL s = sel_registerName(name);
-    Method m = class_getInstanceMethod(c, s);
-    if (!m) return;
-    if (g_sbh_iic_n < 12) { g_sbh_iic_sels[g_sbh_iic_n] = s; g_sbh_iic_orig[g_sbh_iic_n] = method_getImplementation(m); g_sbh_iic_n++; }
-    method_setImplementation(m, imp);
+    if (g_sbh_iic_n >= 12) return;
+    const char *types = imp == (IMP)sbh_iic_a ? "@@:@" : imp == (IMP)sbh_iic_b ? "@@:@Q" : "@@:@@Q";
+    IMP original = NULL;
+    if (!KGReplaceInstanceMethod(c, s, imp, &original, types)) {
+        CLOG("[icon-image] skipped missing/incompatible cache accessor %s", name);
+        return;
+    }
+    g_sbh_iic_sels[g_sbh_iic_n] = s;
+    g_sbh_iic_orig[g_sbh_iic_n++] = original;
 }
 static void sbh_install_icon_image_seam(void) {
     static int done = 0; if (done) return; done = 1;
@@ -6014,6 +6364,29 @@ static void sbh_apply_icon_treatment(id iv) {
     if (owner && [owner respondsToSelector:sic]) @try { ((void(*)(id,SEL,id))objc_msgSend)(owner, sic, g_sbh_icon_image_cache); } @catch (NSException* e) {}
     if (!g_sbh_icon_treat_logged) { g_sbh_icon_treat_logged = 1; CLOG("[icon-image] applied icon image cache at view configuration time"); }
 }
+// Read-only bridge to SnowBoard's icon corner-radius preference. SnowBoard sets
+// the icon shape on the icon image view, but this host re-applies its own
+// squircle right after every image update, which used to erase that shape for
+// every icon a theme does not provide artwork for. Mirroring the preference here
+// keeps the user's chosen shape on all icons; nothing is ever written back.
+static CGFloat sbh_snowboard_custom_corner_radius(void) {
+    Class prefsClass = NSClassFromString(@"SnowBoardPreferencesManager");
+    if (prefsClass && [prefsClass respondsToSelector:sel_registerName("getPrefs")]) {
+        id prefs = ((id(*)(id,SEL))objc_msgSend)(prefsClass, sel_registerName("getPrefs"));
+        if ([prefs isKindOfClass:NSDictionary.class]) {
+            if (![prefs[@"CustomCornerRadiusEnabled"] boolValue]) return 0;
+            return (CGFloat)[prefs[@"CustomCornerRadius"] doubleValue];
+        }
+    }
+    NSDictionary *file = gSnowBoardHostPrefsPath.length
+        ? [NSDictionary dictionaryWithContentsOfFile:gSnowBoardHostPrefsPath] : nil;
+    if ([file isKindOfClass:NSDictionary.class]) {
+        if (![file[@"CustomCornerRadiusEnabled"] boolValue]) return 0;
+        return (CGFloat)[file[@"CustomCornerRadius"] doubleValue];
+    }
+    return 0;
+}
+
 static void sbh_iciv_apply_squircle(id self) {
     if (KGRGetenv("KAGURA_NOMASK")) return;
     @try {
@@ -6021,7 +6394,18 @@ static void sbh_iciv_apply_squircle(id self) {
         III2 ii2; memset(&ii2, 0, sizeof(ii2));
         if ([self respondsToSelector:sel_registerName("iconImageInfo")]) ii2 = ((III2(*)(id,SEL))objc_msgSend)(self, sel_registerName("iconImageInfo"));
         UIView* v = (UIView*)self;
-        if (ii2.cr > 0.5) { v.layer.cornerRadius = (CGFloat)ii2.cr; v.layer.cornerCurve = kCACornerCurveContinuous; v.layer.masksToBounds = YES; }
+        CGFloat radius = sbh_snowboard_custom_corner_radius();
+        static int shapeLogged = 0;
+        if (radius > 0.5) {
+            v.layer.cornerRadius = radius;
+            v.layer.cornerCurve = kCACornerCurveContinuous;
+            v.layer.masksToBounds = YES;
+            if (!shapeLogged) { shapeLogged = 1; CLOG("[icon-image] snowboard corner radius %.1f applied (stock cr=%.1f)", radius, ii2.cr); }
+        } else if (ii2.cr > 0.5) {
+            v.layer.cornerRadius = (CGFloat)ii2.cr;
+            v.layer.cornerCurve = kCACornerCurveContinuous;
+            v.layer.masksToBounds = YES;
+        }
     } @catch (NSException* e) {}
 }
 static void sbh_iciv_seticon(id self, SEL c, id icon, id loc, BOOL animated) {
@@ -6128,6 +6512,14 @@ static void sbh_mark_bundle_uninstalled(NSString *identifier) {
     NSMutableArray *ids = [[NSUserDefaults.standardUserDefaults arrayForKey:@"KAGURAUninstalledBundleIDs"] mutableCopy] ?: [NSMutableArray array];
     if (![ids containsObject:identifier]) [ids addObject:identifier];
     [NSUserDefaults.standardUserDefaults setObject:ids forKey:@"KAGURAUninstalledBundleIDs"];
+}
+static void sbh_unmark_bundle_uninstalled(NSString *identifier) {
+    if (!identifier.length) return;
+    NSMutableArray *ids = [[NSUserDefaults.standardUserDefaults arrayForKey:@"KAGURAUninstalledBundleIDs"] mutableCopy];
+    if (![ids containsObject:identifier]) return;
+    [ids removeObject:identifier];
+    [NSUserDefaults.standardUserDefaults setObject:ids forKey:@"KAGURAUninstalledBundleIDs"];
+    CLOG("[ipa] cleared uninstall marker for %s", identifier.UTF8String);
 }
 static void sbh_add_icon_to_ignored_list(id icon) {
     if (!icon || !g_sbh_icon_manager) { CLOG("[home-remove] ignored skipped icon=%p manager=%p", icon, g_sbh_icon_manager); return; }
@@ -6592,11 +6984,300 @@ static void KGIPAAlert(NSString *title, NSString *message) {
     });
 }
 
-static void sbh_apply_wallpaper_to_view(UIView *host) {
+static CALayer *g_sbh_poster_layer = nil;
+
+void KGPosterApplyState(NSString *stateName) {
+    if (!g_sbh_poster_layer || !stateName.length) return;
+    NSArray<CALayer *> *parts = [g_sbh_poster_layer.sublayers copy];
+    BOOL locked = [stateName isEqualToString:@"Locked"];
+    for (NSUInteger index = 0; index < parts.count; index++) {
+        CALayer *part = parts[index];
+        [KGPosterRenderer applyState:stateName toLayer:part];
+        // The authored Unlock transition moves the character layers off-screen;
+        // when that does not fully clear them, fade the foreground/floating parts
+        // so the unlocked home really shows the background only.
+        if (index > 0) {
+            [CATransaction begin];
+            [CATransaction setAnimationDuration:0.4];
+            [CATransaction setAnimationTimingFunction:
+                [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut]];
+            part.opacity = locked ? 1.0f : 0.0f;
+            [CATransaction commit];
+        }
+    }
+    CLOG("[poster] state %s requested for %lu parts", stateName.UTF8String,
+         (unsigned long)parts.count);
+}
+
+// A composite that renders essentially black would leave the home unreadable;
+// sample a small render of the layer stack before trusting it.
+static BOOL sbh_poster_looks_rendered(CALayer *poster) {
+    if (!poster || poster.bounds.size.width < 4 || poster.bounds.size.height < 4) return NO;
+    CGSize size = CGSizeMake(96, 96);
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:size];
+    UIImage *image = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+        CGContextRef cg = context.CGContext;
+        CGContextScaleCTM(cg, size.width / poster.bounds.size.width,
+                          size.height / poster.bounds.size.height);
+        [poster renderInContext:cg];
+    }];
+    CGImageRef cgImage = image.CGImage;
+    if (!cgImage) return NO;
+    CFDataRef data = CGDataProviderCopyData(CGImageGetDataProvider(cgImage));
+    if (!data) return NO;
+    const UInt8 *bytes = CFDataGetBytePtr(data);
+    size_t length = CFDataGetLength(data);
+    long sum = 0;
+    size_t pixels = length / 4;
+    for (size_t i = 0; i + 3 < length; i += 4)
+        sum += bytes[i] + bytes[i + 1] + bytes[i + 2];
+    CFRelease(data);
+    CGFloat average = pixels ? (CGFloat)sum / (CGFloat)pixels / 3.0 : 0;
+    CLOG("[poster] guard average=%.1f", average);
+    return average > 8.0;   // anything near black falls back to the still wallpaper
+}
+
+static void sbh_poster_dump_animations(CALayer *layer, int depth, NSMutableString *out) {
+    if (!layer || depth > 8) return;
+    NSArray<NSString *> *keys = layer.animationKeys;
+    if (keys.count) {
+        for (int i = 0; i < depth; i++) [out appendString:@"  "];
+        [out appendFormat:@"%@ name=%@ keys=%@\n", NSStringFromClass(layer.class),
+            layer.name ?: @"-", keys];
+    }
+    for (CALayer *child in layer.sublayers) sbh_poster_dump_animations(child, depth + 1, out);
+}
+
+static CALayer *KGTendiesPosterScreenLayer(CALayer *root) {
+    // LayeredAnimation documents place a screen-sized frame (usually named
+    // "Overall Scale") inside the artboard; aligning that frame to the display is
+    // what puts the composition where the author intended.
+    NSMutableArray<CALayer *> *stack = [NSMutableArray arrayWithObject:root];
+    CALayer *fallback = nil;
+    while (stack.count) {
+        CALayer *layer = stack.lastObject;
+        [stack removeLastObject];
+        if ([layer.name isEqualToString:@"Overall Scale"]) return layer;
+        CGSize size = layer.bounds.size;
+        if (!fallback && fabs(size.width - 390) < 2 && fabs(size.height - 844) < 2) fallback = layer;
+        [stack addObjectsFromArray:layer.sublayers];
+    }
+    return fallback;
+}
+
+static CALayer *KGTendiesPosterCompositeLayer(NSURL *descriptorURL, CGSize canvas);
+
+static void sbh_poster_dump_layer(CALayer *layer, int depth, NSMutableString *out) {
+    if (!layer || depth > 6) return;
+    for (int i = 0; i < depth; i++) [out appendString:@"  "];
+    [out appendFormat:@"%@ frame=%@ hidden=%d contents=%d anims=%@\n",
+        NSStringFromClass(layer.class), NSStringFromCGRect(layer.frame),
+        (int)layer.hidden, layer.contents != nil,
+        layer.animationKeys ?: @[]];
+    for (CALayer *child in layer.sublayers) sbh_poster_dump_layer(child, depth + 1, out);
+}static void sbh_apply_wallpaper_to_view(UIView *host) {
     if (!host) return;
     [[host viewWithTag:0x57414C4C] removeFromSuperview];
     for (CALayer *layer in [host.layer.sublayers copy]) {
-        if ([layer.name isEqualToString:@"KAGURAWallpaper"]) [layer removeFromSuperlayer];
+        if ([layer.name isEqualToString:@"KAGURAWallpaper"] ||
+            [layer.name isEqualToString:@"KAGURAPoster"]) [layer removeFromSuperlayer];
+    }
+    g_sbh_poster_layer = nil;
+    // Layered poster composite takes precedence: it is built from the imported
+    // .tendies and falls back to the still image only when it cannot be built.
+    NSURL *storeURL = [KGTendiesImporter posterStoreDirectory];
+    NSArray *descriptors = KGTendiesValidDescriptorNames(storeURL);
+    CALayer *poster = nil;
+    // Native poster hosting is experimental. Never replace the working home
+    // background automatically merely because an archive was imported.
+    // PosterBoard hosting is sealed by default: the code path stays in the tree
+    // for future work, but the home screen keeps the still wallpaper/gradient
+    // unless KAGURA_ENABLE_EXPERIMENTAL_POSTER is set explicitly.
+    if (descriptors.count && KGRGetenv("KAGURA_ENABLE_EXPERIMENTAL_POSTER")) {
+        for (NSString *name in [descriptors sortedArrayUsingSelector:@selector(compare:)]) {
+            NSString *path = [storeURL.path stringByAppendingPathComponent:name];
+            poster = KGTendiesPosterCompositeLayer([NSURL fileURLWithPath:path], host.bounds.size);
+            if (poster && sbh_poster_looks_rendered(poster)) break;
+            poster = nil;
+        }
+        if (poster) {
+            // Align the document's screen frame to the display centre, keep the
+            // authored point size (the composition supplies its own over-scale)
+            // and never clip: the layers bleed past the artboard on purpose.
+            CALayer *screenLayer = KGTendiesPosterScreenLayer(poster);
+            if (screenLayer) {
+                CGPoint screenCenter = [screenLayer convertPoint:
+                    CGPointMake(CGRectGetMidX(screenLayer.bounds), CGRectGetMidY(screenLayer.bounds))
+                    toLayer:poster];
+                poster.position = CGPointMake(
+                    CGRectGetMidX(host.bounds) + CGRectGetMidX(poster.bounds) - screenCenter.x,
+                    CGRectGetMidY(host.bounds) + CGRectGetMidY(poster.bounds) - screenCenter.y);
+            } else {
+                poster.position = CGPointMake(CGRectGetMidX(host.bounds), CGRectGetMidY(poster.bounds));
+            }
+            poster.masksToBounds = NO;
+            [host.layer insertSublayer:poster atIndex:0];
+            g_sbh_poster_layer = poster;
+            for (CALayer *part in poster.sublayers) [KGPosterRenderer activatePosterLayer:part];
+            CLOG("[wallpaper] applied poster composite (%lu descriptors)",
+                 (unsigned long)descriptors.count);
+            // Small on-device report so the layer stack can be verified without
+            // pulling the multi-megabyte host log.
+            {
+                NSMutableString *report = [NSMutableString string];
+                [report appendFormat:@"canvas=%@\nposter=%@ transform=%@ sublayers=%lu\n",
+                    NSStringFromCGSize(host.bounds.size), NSStringFromCGRect(poster.bounds),
+                    [NSValue valueWithCATransform3D:poster.transform],
+                    (unsigned long)poster.sublayers.count];
+                for (CALayer *child in poster.sublayers) sbh_poster_dump_layer(child, 0, report);
+                [report appendFormat:@"CAStateController=%@\n",
+                    NSClassFromString(@"CAStateController") ? @"yes" : @"no"];
+                Class stateControllerClass = NSClassFromString(@"CAStateController");
+                if (stateControllerClass) {
+                    unsigned int methodCount = 0;
+                    Method *methods = class_copyMethodList(stateControllerClass, &methodCount);
+                    for (unsigned int i = 0; i < methodCount && i < 40; i++) {
+                        [report appendFormat:@"  CAStateController -%s %s\n",
+                            sel_getName(method_getName(methods[i])),
+                            method_getTypeEncoding(methods[i])];
+                    }
+                    free(methods);
+                }
+                for (NSString *className in @[@"CAStateControllerTransition", @"CAStateSetValue",
+                                              @"CAStateTransition", @"CAStateTransitionElement",
+                                              @"CAState"]) {
+                    Class cls = NSClassFromString(className);
+                    if (!cls) { [report appendFormat:@"%@ = nil\n", className]; continue; }
+                    [report appendFormat:@"%@ methods:\n", className];
+                    unsigned int count = 0;
+                    Method *methods = class_copyMethodList(cls, &count);
+                    for (unsigned int i = 0; i < count && i < 30; i++) {
+                        [report appendFormat:@"  -%s %s\n",
+                            sel_getName(method_getName(methods[i])),
+                            method_getTypeEncoding(methods[i])];
+                    }
+                    free(methods);
+                }
+                for (CALayer *part in poster.sublayers) {
+                    SEL statesSel = NSSelectorFromString(@"states");
+                    id states = [part respondsToSelector:statesSel]
+                        ? ((id(*)(id, SEL))objc_msgSend)(part, statesSel) : nil;
+                    NSMutableArray *names = [NSMutableArray array];
+                    for (id state in states) {
+                        SEL nameSel = NSSelectorFromString(@"name");
+                        if ([state respondsToSelector:nameSel])
+                            [names addObject:((id(*)(id, SEL))objc_msgSend)(state, nameSel) ?: @"?"];
+                    }
+                    [report appendFormat:@"part=%@ states=%lu %@\n", part.name,
+                        (unsigned long)[states count], [names componentsJoinedByString:@","]];
+                    SEL transitionsSel = NSSelectorFromString(@"stateTransitions");
+                    id transitions = [part respondsToSelector:transitionsSel]
+                        ? ((id(*)(id, SEL))objc_msgSend)(part, transitionsSel) : nil;
+                    [report appendFormat:@"part=%@ stateTransitions=%@ (%lu)\n", part.name,
+                        transitions ? NSStringFromClass([transitions class]) : @"nil",
+                        (unsigned long)[transitions count]];
+                    SEL elementsSel = NSSelectorFromString(@"elements");
+                    id firstState = [states firstObject];
+                    id firstTransition = [transitions firstObject];
+                    NSUInteger stateElements = (firstState && [firstState respondsToSelector:elementsSel])
+                        ? [((id(*)(id, SEL))objc_msgSend)(firstState, elementsSel) count] : 0;
+                    NSUInteger transitionElements = (firstTransition && [firstTransition respondsToSelector:elementsSel])
+                        ? [((id(*)(id, SEL))objc_msgSend)(firstTransition, elementsSel) count] : 0;
+                    [report appendFormat:@"  stateElements=%lu transitionElements=%lu\n",
+                        (unsigned long)stateElements, (unsigned long)transitionElements];
+                }                [report writeToFile:[NSTemporaryDirectory() stringByAppendingPathComponent:@"kagura-poster.txt"]
+                         atomically:YES encoding:NSUTF8StringEncoding error:nil];
+
+                // Capture the transition actually running (the poster only animates
+                // on state changes, so sample shortly after the startup Unlock).
+                CALayer *posterRef = poster;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    NSMutableString *anim = [NSMutableString string];
+                    sbh_poster_dump_animations(posterRef, 0, anim);
+                    if (!anim.length) [anim appendString:@"(no active animations)\n"];
+                    [anim writeToFile:[NSTemporaryDirectory() stringByAppendingPathComponent:
+                        @"kagura-poster-anim.txt"]
+                           atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                });
+
+                // Verify the committed state sticks on the layers that are on screen.
+                UIView *hostRef = host;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    NSMutableString *out = [NSMutableString string];
+                    CALayer *live = g_sbh_poster_layer;
+                    [out appendFormat:@"poster=%@ attached=%d hostSublayers=%lu\n",
+                        live, live.superlayer != nil,
+                        (unsigned long)hostRef.layer.sublayers.count];
+                    [out appendFormat:@"hidden=%d position=%@ transform m11=%.2f m22=%.2f m41=%.2f m42=%.2f\n",
+                        live.hidden, NSStringFromCGPoint(live.position),
+                        live.transform.m11, live.transform.m22,
+                        live.transform.m41, live.transform.m42];
+                    void (^dump)(CALayer *, int) = NULL;
+                    __block void (^dumpRef)(CALayer *, int) = nil;
+                    dumpRef = ^(CALayer *layer, int depth) {
+                        if (!layer || depth > 5) return;
+                        [out appendFormat:@"%@ %@ pos=%@ m11=%.2f m22=%.2f m41=%.2f m42=%.2f hidden=%d\n",
+                            [@"" stringByPaddingToLength:(NSUInteger)(depth * 2) withString:@" " startingAtIndex:0],
+                            layer.name ?: @"-", NSStringFromCGPoint(layer.position),
+                            layer.transform.m11, layer.transform.m22,
+                            layer.transform.m41, layer.transform.m42, layer.hidden];
+                        for (CALayer *child in layer.sublayers) dumpRef(child, depth + 1);
+                    };
+                    dumpRef(live, 0);
+                    (void)dump;
+                    // Render the current state so the visual result can be checked
+                    // without a device screenshot service.
+                    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc]
+                        initWithSize:hostRef.bounds.size];
+                    UIImage *image = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+                        CGContextRef cg = context.CGContext;
+                        CGContextSetFillColorWithColor(cg, UIColor.blackColor.CGColor);
+                        CGContextFillRect(cg, CGRectMake(0, 0, hostRef.bounds.size.width, hostRef.bounds.size.height));
+                        [live renderInContext:cg];
+                    }];
+                    [[UIImagePNGRepresentation(image) copy] writeToFile:
+                        [NSTemporaryDirectory() stringByAppendingPathComponent:@"kagura-poster-live.png"]
+                        atomically:YES];
+                    // Render each part on its own to see which layer holds what.
+                    for (NSUInteger index = 0; index < live.sublayers.count; index++) {
+                        CALayer *part = live.sublayers[index];
+                        BOOL hidden = part.hidden;
+                        CGFloat opacity = part.opacity;
+                        part.hidden = NO;
+                        part.opacity = 1.0f;
+                        UIImage *partImage = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+                            CGContextRef cg = context.CGContext;
+                            CGContextSetFillColorWithColor(cg, UIColor.blackColor.CGColor);
+                            CGContextFillRect(cg, CGRectMake(0, 0, hostRef.bounds.size.width, hostRef.bounds.size.height));
+                            [part renderInContext:cg];
+                        }];
+                        part.hidden = hidden;
+                        part.opacity = opacity;
+                        [[UIImagePNGRepresentation(partImage) copy] writeToFile:
+                            [NSTemporaryDirectory() stringByAppendingPathComponent:
+                                [NSString stringWithFormat:@"kagura-poster-part%lu.png", (unsigned long)index]]
+                            atomically:YES];
+                    }
+                    [out writeToFile:[NSTemporaryDirectory() stringByAppendingPathComponent:
+                        @"kagura-poster-final.txt"]
+                         atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                });
+            }
+            // The home is unlocked: drive the same Unlock state the CoverSheet
+            // dismissal uses so the character layers fade out at launch too.
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                KGPosterApplyState(@"Unlock");
+            });
+        } else if (descriptors.count && KGRGetenv("KAGURA_ENABLE_EXPERIMENTAL_POSTER")) {
+            NSString *note = [NSString stringWithFormat:
+                @"canvas=%@ descriptors=%lu applied=0 (composite missing or guard rejected)\n",
+                NSStringFromCGSize(host.bounds.size), (unsigned long)descriptors.count];
+            [note writeToFile:[NSTemporaryDirectory() stringByAppendingPathComponent:@"kagura-poster.txt"]
+                   atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        }
     }
     NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:
         @"Documents/Library/KAGURA/Settings/wallpaper.jpg"];
@@ -6610,8 +7291,8 @@ static void sbh_apply_wallpaper_to_view(UIView *host) {
     for (CALayer *layer in host.layer.sublayers) {
         if ([layer.name isEqualToString:@"KAGURAGradient"]) { gradient = layer; break; }
     }
-    gradient.hidden = image != nil;
-    if (!image) return;
+    gradient.hidden = image != nil || poster != nil;
+    if (!image || poster) return;
     CALayer *wallpaper = [CALayer layer];
     wallpaper.name = @"KAGURAWallpaper";
     wallpaper.contents = (__bridge id)image.CGImage;
@@ -6620,6 +7301,62 @@ static void sbh_apply_wallpaper_to_view(UIView *host) {
     wallpaper.masksToBounds = YES;
     [host.layer insertSublayer:wallpaper atIndex:0];
     CLOG("[wallpaper] applied image layer %s", path.UTF8String);
+}
+// Layered poster (`.tendies`) wallpapers: composite the descriptor's background
+// and foreground .ca bundles into one live layer tree. State transitions and the
+// floating layer are handled by the caller; this only builds the stack.
+static CALayer *KGTendiesPosterCompositeLayer(NSURL *descriptorURL, CGSize canvas) {
+    NSDictionary *wallpaper = nil;
+    NSURL *wallpaperURL = nil;
+    NSString *versionsPath = [descriptorURL.path stringByAppendingPathComponent:@"versions"];
+    NSString *version = nil;
+    for (NSString *candidate in [NSFileManager.defaultManager contentsOfDirectoryAtPath:versionsPath error:nil]) {
+        if (![candidate hasPrefix:@"."]) { version = candidate; break; }
+    }
+    if (!version.length) return nil;
+    NSURL *contentsURL = [[[NSURL fileURLWithPath:versionsPath]
+        URLByAppendingPathComponent:version]
+        URLByAppendingPathComponent:@"contents"];
+    for (NSURL *entry in [NSFileManager.defaultManager contentsOfDirectoryAtURL:contentsURL
+          includingPropertiesForKeys:@[NSURLIsDirectoryKey] options:0 error:nil]) {
+        if ([entry.pathExtension.lowercaseString isEqualToString:@"wallpaper"]) {
+            wallpaperURL = entry;
+            break;
+        }
+    }
+    if (!wallpaperURL) return nil;
+    wallpaper = [[NSDictionary alloc] initWithContentsOfURL:
+        [wallpaperURL URLByAppendingPathComponent:@"Wallpaper.plist"]];
+    NSDictionary *variants = wallpaper[@"assets"];
+    if (![variants isKindOfClass:NSDictionary.class]) return nil;
+    NSDictionary *variant = variants[@"lockAndHome"] ?: variants.allValues.firstObject ?: @{};
+    NSDictionary *layout = variant[@"default"] ?: variant.allValues.firstObject ?: @{};
+    NSString *backgroundName = layout[@"backgroundAnimationFileName"];
+    NSString *foregroundName = layout[@"foregroundAnimationFileName"];
+    if (![backgroundName length]) return nil;
+    CALayer *background = [KGPosterRenderer loadAnimationBundleNamed:backgroundName inContentsURL:wallpaperURL];
+    if (!background) return nil;
+    CALayer *composite = [CALayer layer];
+    composite.name = @"KAGURAPoster";
+    composite.bounds = background.bounds;
+    composite.backgroundColor = UIColor.blackColor.CGColor;
+    [composite addSublayer:background];
+    if (foregroundName.length) {
+        CALayer *foreground = [KGPosterRenderer loadAnimationBundleNamed:foregroundName inContentsURL:wallpaperURL];
+        if (foreground) [composite addSublayer:foreground];
+    }
+    NSString *floatingName = layout[@"floatingAnimationFileNameKey"];
+    if ([floatingName isKindOfClass:NSString.class] && floatingName.length) {
+        CALayer *floating = [KGPosterRenderer loadAnimationBundleNamed:floatingName inContentsURL:wallpaperURL];
+        if (floating) [composite addSublayer:floating];
+    }
+    // The authored document (e.g. 414x736 for 414w-736h@3x) already bleeds past
+    // its canvas on every side, so it is mapped at 1:1 points, centred
+    // horizontally and anchored to the top — not aspect-filled, which used to
+    // magnify both the composition and the animation offsets.
+    composite.bounds = background.bounds;
+    composite.transform = CATransform3DIdentity;
+    return composite;
 }
 static void sbh_reload_wallpaper(void) {
     [[KGGuestHost shared] returnHome];
@@ -6634,6 +7371,438 @@ static void sbh_reset_wallpaper(void) {
     sbh_reload_wallpaper();
     CLOG("[wallpaper] reset to gradient");
 }
+// Diagnostic only: exercise the native SpringBoardHome placeholder path so we can
+// confirm whether an install-progress ring renders on a real icon view. Gated
+// behind KAGURA_PLACEHOLDER_PROBE; the normal install flow never uses this.
+static id g_sbh_probe_placeholder;
+static id g_sbh_probe_icon;
+static id g_sbh_probe_icon_view;
+static NSTimer *g_sbh_probe_timer;
+static NSString *g_sbh_probe_state_path;
+
+static CGFloat sbh_probe_progress(id placeholder) {
+    SEL selector = sel_registerName("progress");
+    Method method = placeholder ? class_getInstanceMethod(object_getClass(placeholder), selector) : NULL;
+    if (!method) return -1;
+    const char *types = method_getTypeEncoding(method);
+    if (types && types[0] == 'f') return ((float(*)(id,SEL))objc_msgSend)(placeholder, selector);
+    if (types && types[0] == 'd') return ((double(*)(id,SEL))objc_msgSend)(placeholder, selector);
+    return -1;
+}
+
+static void sbh_probe_set_progress(id placeholder, double value) {
+    SEL selector = sel_registerName("setProgress:");
+    Method method = placeholder ? class_getInstanceMethod(object_getClass(placeholder), selector) : NULL;
+    if (!method) return;
+    const char *types = method_getTypeEncoding(method);
+    // arm64 passes float in s0 and double in d0, so the encoding decides the call.
+    if (types && strchr(types, 'f')) ((void(*)(id,SEL,float))objc_msgSend)(placeholder, selector, (float)value);
+    else ((void(*)(id,SEL,double))objc_msgSend)(placeholder, selector, value);
+}
+
+static id sbh_probe_icon_view_for(id icon) {
+    if (!icon) return nil;
+    SEL selector = sel_registerName("firstIconViewForIcon:");
+    if (g_sbh_icon_manager && [g_sbh_icon_manager respondsToSelector:selector]) {
+        @try { return ((id(*)(id,SEL,id))objc_msgSend)(g_sbh_icon_manager, selector, icon); }
+        @catch (NSException *e) { CLOG("[ph-probe] icon view lookup threw %s", e.reason.UTF8String); }
+    }
+    return nil;
+}
+
+static void sbh_probe_dump_view(const char *phase) {
+    id view = g_sbh_probe_icon_view;
+    NSInteger state = -1;
+    if (view && [view respondsToSelector:sel_registerName("progressState")])
+        state = ((NSInteger(*)(id,SEL))objc_msgSend)(view, sel_registerName("progressState"));
+    BOOL ring = NO;
+    CGFloat fraction = -1, displayed = -1;
+    NSInteger displayedState = -1;
+    Class ringClass = NSClassFromString(@"SBIconProgressView");
+    NSMutableArray *stack = [NSMutableArray array];
+    if (view) [stack addObject:view];
+    while (stack.count) {
+        UIView *candidate = stack.lastObject; [stack removeLastObject];
+        if (ringClass && [candidate isKindOfClass:ringClass]) {
+            ring = YES;
+            Method fractionMethod = class_getInstanceMethod(object_getClass(candidate), sel_registerName("displayedFraction"));
+            Method stateMethod = class_getInstanceMethod(object_getClass(candidate), sel_registerName("displayedState"));
+            if (fractionMethod) fraction = ((CGFloat(*)(id,SEL))objc_msgSend)(candidate, sel_registerName("displayedFraction"));
+            if (stateMethod) displayedState = ((NSInteger(*)(id,SEL))objc_msgSend)(candidate, sel_registerName("displayedState"));
+            if (fractionMethod) displayed = fraction;
+            break;
+        }
+        [stack addObjectsFromArray:candidate.subviews];
+    }
+    CLOG("[ph-probe] %s view=%p state=%ld ring=%d progress=%.2f displayed=%.2f displayedState=%ld", phase, view,
+         (long)state, (int)ring, sbh_probe_progress(g_sbh_probe_placeholder), displayed, (long)displayedState);
+}
+
+static void sbh_home_place_icon_on_first_page(id icon) {
+    if (!icon || !g_sbh_rfc) return;
+    id folder = sbh_home_object(g_sbh_rfc, "folder") ?: sbh_home_object(g_sbh_model, "rootFolder");
+    id lists = nil;
+    @try { lists = folder ? ((id(*)(id,SEL))objc_msgSend)(folder, sel_registerName("lists")) : nil; }
+    @catch (NSException *e) { CLOG("[ph-probe] lists threw %s", e.reason.UTF8String); }
+    if (![lists count]) { CLOG("[ph-probe] no root lists"); return; }
+    id target = lists[0], source = nil;
+    for (id list in lists) {
+        id icons = nil;
+        @try { icons = ((id(*)(id,SEL))objc_msgSend)(list, sel_registerName("icons")); } @catch (NSException *e) {}
+        if ([icons containsObject:icon]) { source = list; break; }
+    }
+    if (source == target) { CLOG("[ph-probe] already on first list"); return; }
+    @try {
+        if (!source) {
+            if ([target respondsToSelector:sel_registerName("addIcon:")])
+                ((void(*)(id,SEL,id))objc_msgSend)(target, sel_registerName("addIcon:"), icon);
+            CLOG("[ph-probe] added icon to first list (no source)");
+        } else {
+            if ([target respondsToSelector:sel_registerName("addIcon:")])
+                ((void(*)(id,SEL,id))objc_msgSend)(target, sel_registerName("addIcon:"), icon);
+            if ([source respondsToSelector:sel_registerName("removeIcon:")])
+                ((void(*)(id,SEL,id))objc_msgSend)(source, sel_registerName("removeIcon:"), icon);
+            CLOG("[ph-probe] moved icon to first list");
+        }
+    } @catch (NSException *e) { CLOG("[ph-probe] move threw %s", e.reason.UTF8String); }
+    @try {
+        if ([g_sbh_rfc respondsToSelector:sel_registerName("setCurrentPageIndex:")])
+            ((void(*)(id,SEL,NSUInteger))objc_msgSend)(g_sbh_rfc, sel_registerName("setCurrentPageIndex:"), (NSUInteger)0);
+        if ([g_sbh_rfc respondsToSelector:sel_registerName("reloadData")])
+            ((void(*)(id,SEL))objc_msgSend)(g_sbh_rfc, sel_registerName("reloadData"));
+    } @catch (NSException *e) { CLOG("[ph-probe] reload threw %s", e.reason.UTF8String); }
+}
+
+static void sbh_probe_finish(void) {
+    [g_sbh_probe_timer invalidate];
+    g_sbh_probe_timer = nil;
+    id icon = g_sbh_probe_icon;
+    if (icon && [g_sbh_model respondsToSelector:sel_registerName("removeApplicationPlaceholder:")])
+        @try { ((void(*)(id,SEL,id))objc_msgSend)(g_sbh_model, sel_registerName("removeApplicationPlaceholder:"), g_sbh_probe_placeholder); }
+        @catch (NSException *e) { CLOG("[ph-probe] model removal threw %s", e.reason.UTF8String); }
+    if (g_sbh_icon_repository && [g_sbh_icon_repository respondsToSelector:sel_registerName("removeApplicationIconForApplicationPlaceholder:")])
+        @try { ((void(*)(id,SEL,id))objc_msgSend)(g_sbh_icon_repository, sel_registerName("removeApplicationIconForApplicationPlaceholder:"), g_sbh_probe_placeholder); }
+        @catch (NSException *e) { CLOG("[ph-probe] repo removal threw %s", e.reason.UTF8String); }
+    sbh_probe_dump_view("before-cleanup");
+    g_sbh_probe_placeholder = nil;
+    g_sbh_probe_icon = nil;
+    g_sbh_probe_icon_view = nil;
+    if (g_sbh_probe_state_path) {
+        // The probe never saved while this was nil, so the user layout is untouched.
+        g_sbh_icon_state_path = g_sbh_probe_state_path;
+        g_sbh_probe_state_path = nil;
+    }
+    CLOG("[ph-probe] cleanup done (layout was not saved)");
+}
+
+static void sbh_run_placeholder_probe(void) {
+    Class fake = NSClassFromString(@"SBHFakeApplicationPlaceholder");
+    CLOG("[ph-probe] class=%p repo=%p model=%p manager=%p rfc=%p", fake,
+         g_sbh_icon_repository, g_sbh_model, g_sbh_icon_manager, g_sbh_rfc);
+    if (!fake || !g_sbh_icon_repository || !g_sbh_model) return;
+    id placeholder = [[fake alloc] init];
+    SEL setIdentifier = sel_registerName("setApplicationBundleIdentifier:");
+    SEL setDisplayName = sel_registerName("setApplicationDisplayName:");
+    SEL setProgress = sel_registerName("setProgress:");
+    CLOG("[ph-probe] responds identifier=%d name=%d progress=%d",
+         [placeholder respondsToSelector:setIdentifier], [placeholder respondsToSelector:setDisplayName],
+         [placeholder respondsToSelector:setProgress]);
+    Method progressMethod = class_getInstanceMethod(object_getClass(placeholder), sel_registerName("progress"));
+    Method setProgressMethod = class_getInstanceMethod(object_getClass(placeholder), sel_registerName("setProgress:"));
+    CLOG("[ph-probe] progress types=%s set=%s",
+         progressMethod ? method_getTypeEncoding(progressMethod) : "-",
+         setProgressMethod ? method_getTypeEncoding(setProgressMethod) : "-");
+    if (![placeholder respondsToSelector:setIdentifier] || ![placeholder respondsToSelector:setProgress]) return;
+    ((void(*)(id,SEL,id))objc_msgSend)(placeholder, setIdentifier, @"jp.amania.kagura.installprobe");
+    if ([placeholder respondsToSelector:setDisplayName])
+        ((void(*)(id,SEL,id))objc_msgSend)(placeholder, setDisplayName, @"Installing");
+    sbh_probe_set_progress(placeholder, 0.05);
+    g_sbh_probe_placeholder = placeholder;
+
+    // A diagnostic icon must never reach the saved home layout.
+    g_sbh_probe_state_path = g_sbh_icon_state_path;
+    g_sbh_icon_state_path = nil;
+    SEL disable = sel_registerName("disableIconStateAutosaveForReason:");
+    if ([g_sbh_model respondsToSelector:disable])
+        @try { ((void(*)(id,SEL,id))objc_msgSend)(g_sbh_model, disable, @"placeholder-probe"); }
+        @catch (NSException *e) { CLOG("[ph-probe] autosave disable threw %s", e.reason.UTF8String); }
+
+    id icon = nil;
+    SEL repoAdd = sel_registerName("addApplicationIconForApplicationPlaceholder:");
+    if ([g_sbh_icon_repository respondsToSelector:repoAdd]) {
+        @try { icon = ((id(*)(id,SEL,id))objc_msgSend)(g_sbh_icon_repository, repoAdd, placeholder); }
+        @catch (NSException *e) { CLOG("[ph-probe] repo add threw %s", e.reason.UTF8String); }
+    }
+    CLOG("[ph-probe] repository icon=%p (%s)", icon, icon ? class_getName([icon class]) : "-");
+    if (!icon) {
+        SEL modelAdd = sel_registerName("addApplicationPlaceholder:");
+        if ([g_sbh_model respondsToSelector:modelAdd])
+            @try { ((void(*)(id,SEL,id))objc_msgSend)(g_sbh_model, modelAdd, placeholder); }
+            @catch (NSException *e) { CLOG("[ph-probe] model placeholder threw %s", e.reason.UTF8String); }
+        SEL iconFor = sel_registerName("applicationIconForBundleIdentifier:");
+        if ([g_sbh_icon_repository respondsToSelector:iconFor])
+            @try { icon = ((id(*)(id,SEL,id))objc_msgSend)(g_sbh_icon_repository, iconFor, @"jp.amania.kagura.installprobe"); }
+            @catch (NSException *e) { CLOG("[ph-probe] icon lookup threw %s", e.reason.UTF8String); }
+        CLOG("[ph-probe] model icon=%p", icon);
+    }
+    if (!icon) { CLOG("[ph-probe] no icon; abort"); sbh_probe_finish(); return; }
+    g_sbh_probe_icon = icon;
+    if ([g_sbh_model respondsToSelector:sel_registerName("addIcon:")]) {
+        @try { ((void(*)(id,SEL,id))objc_msgSend)(g_sbh_model, sel_registerName("addIcon:"), icon); }
+        @catch (NSException *e) { CLOG("[ph-probe] model addIcon threw %s", e.reason.UTF8String); }
+    }
+    sbh_home_place_icon_on_first_page(icon);
+
+    __block double fraction = 0.05;
+    __block unsigned tick = 0;
+    g_sbh_probe_timer = [NSTimer timerWithTimeInterval:0.4 repeats:YES block:^(NSTimer *timer) {
+        fraction += 0.05;
+        if (fraction > 0.98) fraction = 0.05;   // loop so the ring stays visible
+        sbh_probe_set_progress(g_sbh_probe_placeholder, fraction);
+        tick++;
+        id view = sbh_probe_icon_view_for(g_sbh_probe_icon);
+        if (view && view != g_sbh_probe_icon_view) {
+            g_sbh_probe_icon_view = view;
+            if ([view respondsToSelector:sel_registerName("setAllowsProgressState:")])
+                @try { ((void(*)(id,SEL,BOOL))objc_msgSend)(view, sel_registerName("setAllowsProgressState:"), YES); }
+                @catch (NSException *e) { CLOG("[ph-probe] allows progress threw %s", e.reason.UTF8String); }
+            sbh_probe_dump_view("appeared");
+        }
+        if (tick % 5 == 0) sbh_probe_dump_view("tick");
+    }];
+    [NSRunLoop.mainRunLoop addTimer:g_sbh_probe_timer forMode:NSRunLoopCommonModes];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        sbh_probe_dump_view("settled");
+    });
+    // Leave it visible for inspection, then remove without saving.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(45.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        sbh_probe_finish();
+    });
+}
+
+// --- Native install progress for real IPA installs -------------------------
+// The ring is SpringBoardHome's own SBIconProgressView attached to a
+// fake application placeholder, so the home keeps native layout and gestures.
+static id g_sbh_install_placeholder;
+static id g_sbh_install_icon;
+static id g_sbh_install_icon_view;
+static NSTimer *g_sbh_install_creep;
+static double g_sbh_install_shown;
+static double g_sbh_install_target;
+static NSString *g_sbh_install_saved_state_path;
+static CFTimeInterval g_sbh_install_began;
+static BOOL g_sbh_install_running;
+static const NSTimeInterval kSBHInstallMinimumVisible = 1.4;
+
+static void sbh_install_creep_tick(NSTimer *timer) {
+    if (!g_sbh_install_placeholder) return;
+    double target = g_sbh_install_target;
+    double next = g_sbh_install_shown + (target - g_sbh_install_shown) * 0.2;
+    if (next > target) next = target;
+    if (next - g_sbh_install_shown < 0.002) return;
+    g_sbh_install_shown = next;
+    sbh_probe_set_progress(g_sbh_install_placeholder, next);
+}
+
+static void sbh_install_attach_view(void) {
+    if (!g_sbh_install_icon) return;
+    id view = sbh_probe_icon_view_for(g_sbh_install_icon);
+    if (!view) return;
+    g_sbh_install_icon_view = view;
+    if ([view respondsToSelector:sel_registerName("setAllowsProgressState:")])
+        @try { ((void(*)(id,SEL,BOOL))objc_msgSend)(view, sel_registerName("setAllowsProgressState:"), YES); }
+        @catch (NSException *e) { CLOG("[ipa-progress] allows progress threw %s", e.reason.UTF8String); }
+    CLOG("[ipa-progress] icon view attached=%p", view);
+}
+
+static BOOL sbh_install_ui_begin(NSString *displayName) {
+    if (g_sbh_install_placeholder) return YES;
+    Class fake = NSClassFromString(@"SBHFakeApplicationPlaceholder");
+    if (!fake || !g_sbh_model || !g_sbh_icon_repository || !g_sbh_rfc) {
+        CLOG("[ipa-progress] native home unavailable; no icon progress");
+        return NO;
+    }
+    id placeholder = [[fake alloc] init];
+    SEL setIdentifier = sel_registerName("setApplicationBundleIdentifier:");
+    if (![placeholder respondsToSelector:setIdentifier]) return NO;
+    ((void(*)(id,SEL,id))objc_msgSend)(placeholder, setIdentifier, @"jp.amania.kagura.installing");
+    SEL setDisplayName = sel_registerName("setApplicationDisplayName:");
+    if ([placeholder respondsToSelector:setDisplayName])
+        ((void(*)(id,SEL,id))objc_msgSend)(placeholder, setDisplayName, displayName.length ? displayName : @"Installing");
+    sbh_probe_set_progress(placeholder, 0.02);
+    g_sbh_install_placeholder = placeholder;
+    g_sbh_install_shown = 0.02;
+    g_sbh_install_target = 0.06;
+    g_sbh_install_began = CACurrentMediaTime();
+
+    // The placeholder must never reach the saved home layout. Existing icons are
+    // not saved during install either; the final layout is written on completion.
+    g_sbh_install_saved_state_path = g_sbh_icon_state_path;
+    g_sbh_icon_state_path = nil;
+    if ([g_sbh_model respondsToSelector:sel_registerName("disableIconStateAutosaveForReason:")])
+        @try { ((void(*)(id,SEL,id))objc_msgSend)(g_sbh_model, sel_registerName("disableIconStateAutosaveForReason:"), @"ipa-install"); }
+        @catch (NSException *e) { CLOG("[ipa-progress] autosave disable threw %s", e.reason.UTF8String); }
+
+    id icon = nil;
+    SEL repoAdd = sel_registerName("addApplicationIconForApplicationPlaceholder:");
+    if ([g_sbh_icon_repository respondsToSelector:repoAdd])
+        @try { icon = ((id(*)(id,SEL,id))objc_msgSend)(g_sbh_icon_repository, repoAdd, placeholder); }
+        @catch (NSException *e) { CLOG("[ipa-progress] repository add threw %s", e.reason.UTF8String); }
+    if (!icon) {
+        CLOG("[ipa-progress] no placeholder icon");
+        if (g_sbh_install_saved_state_path) {
+            g_sbh_icon_state_path = g_sbh_install_saved_state_path;
+            g_sbh_install_saved_state_path = nil;
+        }
+        g_sbh_install_placeholder = nil;
+        return NO;
+    }
+    g_sbh_install_icon = icon;
+    if ([g_sbh_model respondsToSelector:sel_registerName("addIcon:")])
+        @try { ((void(*)(id,SEL,id))objc_msgSend)(g_sbh_model, sel_registerName("addIcon:"), icon); }
+        @catch (NSException *e) { CLOG("[ipa-progress] model add threw %s", e.reason.UTF8String); }
+    sbh_home_place_icon_on_first_page(icon);
+
+    g_sbh_install_creep = [NSTimer timerWithTimeInterval:0.12 repeats:YES block:^(NSTimer *timer) {
+        sbh_install_creep_tick(timer);
+        if (!g_sbh_install_icon_view) sbh_install_attach_view();
+    }];
+    [NSRunLoop.mainRunLoop addTimer:g_sbh_install_creep forMode:NSRunLoopCommonModes];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        sbh_install_attach_view();
+    });
+    CLOG("[ipa-progress] begin name=%s", (displayName ?: @"Installing").UTF8String);
+    return YES;
+}
+
+static void sbh_install_ui_progress(double target) {
+    if (!g_sbh_install_placeholder) return;
+    if (target > g_sbh_install_target) g_sbh_install_target = target > 0.99 ? 0.99 : target;
+}
+
+static BOOL sbh_home_icon_is_placed(id icon) {
+    if (!icon) return NO;
+    id lists = sbh_home_object(sbh_root_folder_for_home(), "lists");
+    for (id list in lists) {
+        id icons = sbh_home_object(list, "icons");
+        if ([icons containsObject:icon]) return YES;
+    }
+    return NO;
+}
+
+static BOOL sbh_home_install_app_icon(NSString *bundleID) {
+    if (!bundleID.length || !g_sbh_icon_repository || !g_sbh_model) return NO;
+    // Rebuild the launch catalog even when the old icon stays in place: an
+    // update may change the bundle's executable or display metadata.
+    sbh_unmark_bundle_uninstalled(bundleID);
+    sbh_build_local_apps();
+    SEL iconFor = sel_registerName("applicationIconForBundleIdentifier:");
+    id existing = nil;
+    if ([g_sbh_icon_repository respondsToSelector:iconFor])
+        @try { existing = ((id(*)(id,SEL,id))objc_msgSend)(g_sbh_icon_repository, iconFor, bundleID); }
+        @catch (NSException *e) { CLOG("[ipa-progress] icon lookup threw %s", e.reason.UTF8String); }
+    if (existing && sbh_home_icon_is_placed(existing)) {
+        CLOG("[ipa-progress] icon already present for %s", bundleID.UTF8String);
+        if ([g_sbh_rfc respondsToSelector:sel_registerName("reloadData")])
+            @try { ((void(*)(id,SEL))objc_msgSend)(g_sbh_rfc, sel_registerName("reloadData")); } @catch (NSException *e) {}
+        return YES;
+    }
+    if (existing) {
+        // A reinstall can hand back a cached icon that is not on any page yet.
+        sbh_home_place_icon_on_first_page(existing);
+        CLOG("[ipa-progress] placed cached icon for %s", bundleID.UTF8String);
+        return sbh_home_icon_is_placed(existing);
+    }
+    id app = nil;
+    SEL bundleSel = sel_registerName("bundleIdentifier");
+    for (id candidate in g_sbh_local_apps) {
+        if (![candidate respondsToSelector:bundleSel]) continue;
+        NSString *identifier = ((id(*)(id,SEL))objc_msgSend)(candidate, bundleSel);
+        if ([identifier isEqual:bundleID]) { app = candidate; break; }
+    }
+    if (!app) { CLOG("[ipa-progress] app not in catalog %s", bundleID.UTF8String); return NO; }
+    SEL addApp = sel_registerName("addApplicationIconForApplication:");
+    id icon = nil;
+    if ([g_sbh_icon_repository respondsToSelector:addApp])
+        @try { icon = ((id(*)(id,SEL,id))objc_msgSend)(g_sbh_icon_repository, addApp, app); }
+        @catch (NSException *e) { CLOG("[ipa-progress] repository app add threw %s", e.reason.UTF8String); }
+    if (!icon) return NO;
+    if ([g_sbh_model respondsToSelector:sel_registerName("addIcon:")])
+        @try { ((void(*)(id,SEL,id))objc_msgSend)(g_sbh_model, sel_registerName("addIcon:"), icon); }
+        @catch (NSException *e) { CLOG("[ipa-progress] model add threw %s", e.reason.UTF8String); }
+    sbh_home_place_icon_on_first_page(icon);
+    CLOG("[ipa-progress] placed %s on the first page", bundleID.UTF8String);
+    return YES;
+}
+
+// Native removal APIs do not always prune the live folder lists, which left the
+// install placeholder on the first page. Remove the icon from every list as well.
+static void sbh_home_forget_icon(id icon, const char *tag) {
+    if (!icon) return;
+    id root = sbh_root_folder_for_home();
+    id lists = sbh_home_object(root, "lists");
+    NSUInteger removedFromLists = 0;
+    for (id list in lists) {
+        id icons = sbh_home_object(list, "icons");
+        if (![icons containsObject:icon]) continue;
+        if ([list respondsToSelector:sel_registerName("removeIcon:")])
+            @try { ((void(*)(id,SEL,id))objc_msgSend)(list, sel_registerName("removeIcon:"), icon); removedFromLists++; }
+            @catch (NSException *e) { CLOG("[ipa-progress] %s list removal threw %s", tag, e.reason.UTF8String); }
+    }
+    if ([g_sbh_model respondsToSelector:sel_registerName("removeIcon:")])
+        @try { ((void(*)(id,SEL,id))objc_msgSend)(g_sbh_model, sel_registerName("removeIcon:"), icon); }
+        @catch (NSException *e) { CLOG("[ipa-progress] %s model removal threw %s", tag, e.reason.UTF8String); }
+    CLOG("[ipa-progress] %s removed from %lu lists", tag, (unsigned long)removedFromLists);
+}
+
+static BOOL sbh_install_ui_finish_now(NSString *bundleID) {
+    g_sbh_install_running = NO;
+    [g_sbh_install_creep invalidate];
+    g_sbh_install_creep = nil;
+    if (g_sbh_install_icon) {
+        if ([g_sbh_model respondsToSelector:sel_registerName("removeApplicationPlaceholder:")])
+            @try { ((void(*)(id,SEL,id))objc_msgSend)(g_sbh_model, sel_registerName("removeApplicationPlaceholder:"), g_sbh_install_placeholder); }
+            @catch (NSException *e) { CLOG("[ipa-progress] model removal threw %s", e.reason.UTF8String); }
+        if ([g_sbh_icon_repository respondsToSelector:sel_registerName("removeApplicationIconForApplicationPlaceholder:")])
+            @try { ((void(*)(id,SEL,id))objc_msgSend)(g_sbh_icon_repository, sel_registerName("removeApplicationIconForApplicationPlaceholder:"), g_sbh_install_placeholder); }
+            @catch (NSException *e) { CLOG("[ipa-progress] repo removal threw %s", e.reason.UTF8String); }
+        sbh_home_forget_icon(g_sbh_install_icon, "placeholder");
+    }
+    g_sbh_install_placeholder = nil;
+    g_sbh_install_icon = nil;
+    g_sbh_install_icon_view = nil;
+    if (g_sbh_install_saved_state_path) {
+        g_sbh_icon_state_path = g_sbh_install_saved_state_path;
+        g_sbh_install_saved_state_path = nil;
+    }
+    BOOL placed = bundleID.length ? sbh_home_install_app_icon(bundleID) : NO;
+    if (placed) {
+        if ([g_sbh_rfc respondsToSelector:sel_registerName("reloadData")])
+            @try { ((void(*)(id,SEL))objc_msgSend)(g_sbh_rfc, sel_registerName("reloadData")); } @catch (NSException *e) {}
+        sbh_save_home_state();
+    }
+    CLOG("[ipa-progress] finish bundle=%s placed=%d elapsed=%.2f", bundleID.UTF8String ?: "-", (int)placed,
+         CACurrentMediaTime() - g_sbh_install_began);
+    return placed;
+}
+
+// A small IPA can install in milliseconds; keep the native ring on screen long
+// enough to be seen, then swap the placeholder for the real icon.
+static void sbh_install_ui_finish(NSString *bundleID, void (^done)(BOOL placed)) {
+    NSTimeInterval remaining = kSBHInstallMinimumVisible - (CACurrentMediaTime() - g_sbh_install_began);
+    if (g_sbh_install_placeholder && remaining > 0) {
+        sbh_install_ui_progress(0.97);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(remaining * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            BOOL placed = sbh_install_ui_finish_now(bundleID);
+            if (done) done(placed);
+        });
+        return;
+    }
+    BOOL placed = sbh_install_ui_finish_now(bundleID);
+    if (done) done(placed);
+}
+
 static void sbh_soft_respring(void) {
     CLOG("[respring] home reload requested");
     [[KGGuestHost shared] returnHome];
@@ -6664,6 +7833,12 @@ static void sbh_present_bootloader_mode(void) {
     [presenter presentViewController:boot animated:YES completion:nil];
     CLOG("[settings] bootloader menu presented");
 }
+static BOOL g_sbh_importing_ipa;
+static BOOL g_sbh_home_ready_for_import;
+static BOOL g_sbh_remote_confirmation;
+static NSString *g_sbh_import_directory;
+static BOOL sbh_install_ui_busy(void) { return g_sbh_remote_confirmation || g_sbh_importing_ipa || g_sbh_install_running || g_sbh_install_placeholder != nil; }
+
 static void sbh_install_local_ipa(NSString *path) {
     if (!path.length) { KGIPAAlert(@"Install IPA", @"No IPA path was supplied."); return; }
     NSString *standard = [path.stringByStandardizingPath stringByResolvingSymlinksInPath];
@@ -6673,14 +7848,38 @@ static void sbh_install_local_ipa(NSString *path) {
         KGIPAAlert(@"Install IPA", @"The selected IPA could not be found.");
         return;
     }
+    if (sbh_install_ui_busy()) {
+        KGIPAAlert(@"Install IPA", @"Another installation is already running.");
+        return;
+    }
+    g_sbh_install_running = YES;
     [[KGGuestHost shared] returnHome];
-    KGIPAAlert(@"Install IPA", @"Installing…");
+    if (!sbh_install_ui_begin(standard.lastPathComponent))
+        KGIPAAlert(@"Install IPA", @"Installing…");
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSError *error = nil;
-        BOOL ok = [KGIPAInstaller installIPAAtURL:[NSURL fileURLWithPath:standard] error:&error];
-        [[NSFileManager defaultManager] removeItemAtPath:standard error:nil];
-        KGIPAAlert(ok ? @"IPA Installed" : @"Install Failed",
-                   ok ? @"Restart KAGURA to show the new app icon." : (error.localizedDescription ?: @"Unknown error"));
+        NSString *installedBundle = nil;
+        BOOL ok = [KGIPAInstaller installIPAAtURL:[NSURL fileURLWithPath:standard]
+            progress:^(double fraction) {
+                double target = 0.05 + fraction * 0.93;
+                dispatch_async(dispatch_get_main_queue(), ^{ sbh_install_ui_progress(target); });
+            } installedBundleIdentifier:&installedBundle error:&error];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            sbh_install_ui_finish(ok ? installedBundle : nil, ^(BOOL placed) {
+                g_sbh_install_running = NO;
+                if (g_sbh_import_directory &&
+                    [standard.stringByDeletingLastPathComponent isEqualToString:
+                        g_sbh_import_directory.stringByStandardizingPath.stringByResolvingSymlinksInPath]) {
+                    [NSFileManager.defaultManager removeItemAtPath:g_sbh_import_directory error:nil];
+                    g_sbh_import_directory = nil;
+                }
+                if (!ok) {
+                    KGIPAAlert(@"Install Failed", error.localizedDescription ?: @"Unknown error");
+                } else if (!placed) {
+                    KGIPAAlert(@"IPA Installed", @"Restart KAGURA to show the new app icon.");
+                }
+            });
+        });
     });
 }
 
@@ -6715,8 +7914,402 @@ static void sbh_reset_tweak_safety(void) {
     CLOG("[tw] safety state reset");
     KGIPAAlert(@"Tweak Safe Mode", @"Disabled tweaks were re-enabled. Respring to load them.");
 }
+// File-provider URLs are borrowed. Coordinate a private copy while their security
+// scope is open; never pass the original file to the installer or delete it.
+static void KGInstallSharedIPAWhenReady(NSString *path, NSUInteger remaining) {
+    if (g_sbh_home_ready_for_import && g_sbh_model && g_sbh_rfc) {
+        g_sbh_importing_ipa = NO;
+        sbh_install_local_ipa(path);
+        return;
+    }
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        id delegate = scene.delegate;
+        SEL start = sel_registerName("startHomeInScene:");
+        if ([delegate respondsToSelector:start]) {
+            ((void(*)(id,SEL,id))objc_msgSend)(delegate, start, scene);
+            break;
+        }
+    }
+    if (!remaining) {
+        [NSFileManager.defaultManager removeItemAtPath:g_sbh_import_directory error:nil];
+        g_sbh_import_directory = nil;
+        g_sbh_importing_ipa = NO;
+        KGIPAAlert(@"Install Failed", @"The home screen could not be started. Open KAGURA and try sharing the IPA again.");
+        return;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 4), dispatch_get_main_queue(), ^{
+        KGInstallSharedIPAWhenReady(path, remaining - 1);
+    });
+}
+
+static void KGURLRouterAlert(NSString *title, NSString *message);
+
+static BOOL KGHandleSharedIPA(NSURL *url) {
+    NSString *extension = url.pathExtension.lowercaseString;
+    if ([extension isEqualToString:@"tendies"]) {
+        if (sbh_install_ui_busy()) return YES;
+        g_sbh_importing_ipa = YES;
+        // Shared files are security-scoped: stage a copy exactly like the IPA
+        // flow before handing the path to the importer.
+        NSString *directory = [NSTemporaryDirectory() stringByAppendingPathComponent:
+            [@"kagura-shared-" stringByAppendingString:NSUUID.UUID.UUIDString]];
+        NSString *destination = [directory stringByAppendingPathComponent:url.lastPathComponent];
+        BOOL scoped = [url startAccessingSecurityScopedResource];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSFileManager *fm = NSFileManager.defaultManager;
+            __block NSError *copyError = nil;
+            NSError *coordinationError = nil;
+            __block BOOL copied = NO;
+            @try {
+                if ([fm createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:&copyError]) {
+                    NSFileCoordinator *coordinator = [[NSFileCoordinator alloc] initWithFilePresenter:nil];
+                    [coordinator coordinateReadingItemAtURL:url options:0 error:&coordinationError byAccessor:^(NSURL *readURL) {
+                        copied = [fm copyItemAtURL:readURL toURL:[NSURL fileURLWithPath:destination] error:&copyError];
+                    }];
+                }
+            } @finally {
+                if (scoped) [url stopAccessingSecurityScopedResource];
+            }
+            if (!copied) {
+                [fm removeItemAtPath:directory error:nil];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    g_sbh_importing_ipa = NO;
+                    KGURLRouterAlert(@"壁紙の読み込みに失敗",
+                        (copyError ?: coordinationError).localizedDescription ?: @"ファイルを読み取れませんでした。");
+                });
+                return;
+            }
+            [KGTendiesImporter importTendiesAtURL:[NSURL fileURLWithPath:destination]
+                                       completion:^(NSString *summary, NSString *error) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    g_sbh_importing_ipa = NO;
+                    [fm removeItemAtPath:directory error:nil];
+                    if (error) {
+                        KGURLRouterAlert(@"壁紙の読み込みに失敗", error);
+                        return;
+                    }
+                    KGURLRouterAlert(@"ポスターを読み込みました",
+                        [NSString stringWithFormat:@"%@\n\n壁紙としての表示はまだ対応していません。", summary]);
+                });
+            }];
+        });
+        return YES;
+    }
+    if (!url.isFileURL || ![extension isEqualToString:@"ipa"]) return NO;
+    if (sbh_install_ui_busy()) {
+        KGIPAAlert(@"Install IPA", @"Another installation is already running.");
+        return YES;
+    }
+    g_sbh_importing_ipa = YES;
+    NSString *directory = [NSTemporaryDirectory() stringByAppendingPathComponent:
+        [@"kagura-shared-" stringByAppendingString:NSUUID.UUID.UUIDString]];
+    g_sbh_import_directory = directory;
+    NSString *destination = [directory stringByAppendingPathComponent:url.lastPathComponent];
+    // Start access before returning to UIKit, including for cold-launch delivery.
+    BOOL scoped = [url startAccessingSecurityScopedResource];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSFileManager *fm = NSFileManager.defaultManager;
+        __block NSError *copyError = nil;
+        NSError *coordinationError = nil;
+        __block BOOL copied = NO;
+        @try {
+            if ([fm createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:&copyError]) {
+                NSFileCoordinator *coordinator = [[NSFileCoordinator alloc] initWithFilePresenter:nil];
+                [coordinator coordinateReadingItemAtURL:url options:0 error:&coordinationError byAccessor:^(NSURL *readURL) {
+                    NSNumber *regular = nil, *size = nil;
+                    if (![readURL getResourceValue:&regular forKey:NSURLIsRegularFileKey error:&copyError] || !regular.boolValue) return;
+                    if (![readURL getResourceValue:&size forKey:NSURLFileSizeKey error:&copyError] || size.unsignedLongLongValue > 1024ULL * 1024 * 1024) return;
+                    copied = [fm copyItemAtURL:readURL toURL:[NSURL fileURLWithPath:destination] error:&copyError];
+                }];
+            }
+        } @finally {
+            if (scoped) [url stopAccessingSecurityScopedResource];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!copied) {
+                [fm removeItemAtPath:directory error:nil];
+                g_sbh_import_directory = nil;
+                g_sbh_importing_ipa = NO;
+                KGIPAAlert(@"Install Failed", (copyError ?: coordinationError).localizedDescription ?: @"Select a readable IPA file smaller than 1 GB.");
+                return;
+            }
+            CLOG("[ipa-share] copied IPA; waiting for native home");
+            KGInstallSharedIPAWhenReady(destination, 240);
+        });
+    });
+    return YES;
+}
+
+static BOOL KGValidRemoteIPAURL(NSURL *url) {
+    NSURLComponents *parts = url ? [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO] : nil;
+    return [parts.scheme.lowercaseString isEqualToString:@"https"] && parts.host.length > 0 &&
+        !parts.user.length && !parts.password.length && !parts.fragment.length;
+}
+
+@interface KGIPADownloadDelegate : NSObject <NSURLSessionTaskDelegate>
+@end
+@implementation KGIPADownloadDelegate
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
+    willPerformHTTPRedirection:(NSHTTPURLResponse *)response newRequest:(NSURLRequest *)request
+    completionHandler:(void (^)(NSURLRequest *))completionHandler {
+    completionHandler(KGValidRemoteIPAURL(request.URL) ? request : nil);
+}
+@end
+
+static void KGStartRemoteIPADownload(NSURL *ipaURL);
+
+@interface KGIPAConfirmationController : UIViewController <UIAdaptivePresentationControllerDelegate>
+@property (nonatomic, strong) NSURL *downloadURL;
+@property (nonatomic, copy) NSString *sourceName;
+@property (nonatomic, copy) void (^onInstall)(void);
+@property (nonatomic, copy) void (^onCancel)(void);
+@end
+
+@implementation KGIPAConfirmationController {
+    BOOL _didFinish;
+}
+- (UIVisualEffectView *)glassCardWithRadius:(CGFloat)radius {
+    UIVisualEffectView *card = [[UIVisualEffectView alloc] initWithEffect:
+        [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialDark]];
+    card.layer.cornerRadius = radius;
+    card.clipsToBounds = YES;
+    return card;
+}
+- (void)addGlassContent:(UIView *)content toCard:(UIVisualEffectView *)card {
+    content.translatesAutoresizingMaskIntoConstraints = NO;
+    [card.contentView addSubview:content];
+    [NSLayoutConstraint activateConstraints:@[
+        [content.leadingAnchor constraintEqualToAnchor:card.contentView.leadingAnchor],
+        [content.trailingAnchor constraintEqualToAnchor:card.contentView.trailingAnchor],
+        [content.topAnchor constraintEqualToAnchor:card.contentView.topAnchor],
+        [content.bottomAnchor constraintEqualToAnchor:card.contentView.bottomAnchor],
+    ]];
+}
+- (void)loadView {
+    self.view = [UIView new];
+    self.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+    self.view.backgroundColor = UIColor.clearColor;
+    UIScrollView *scroll = [UIScrollView new];
+    scroll.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:scroll];
+    UIStackView *stack = [UIStackView new];
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.spacing = 14;
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [scroll addSubview:stack];
+    UIStackView *header = [UIStackView new];
+    header.axis = UILayoutConstraintAxisHorizontal;
+    header.alignment = UIStackViewAlignmentCenter;
+    UILabel *title = [UILabel new];
+    title.text = @"Install IPA";
+    title.font = [UIFont preferredFontForTextStyle:UIFontTextStyleTitle2];
+    title.adjustsFontForContentSizeCategory = YES;
+    title.numberOfLines = 0;
+    title.accessibilityTraits |= UIAccessibilityTraitHeader;
+    [header addArrangedSubview:title];
+    UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
+    [close setImage:[UIImage systemImageNamed:@"xmark.circle.fill"] forState:UIControlStateNormal];
+    close.tintColor = UIColor.secondaryLabelColor;
+    close.accessibilityLabel = @"Cancel";
+    [close.widthAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
+    [close.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
+    [close addTarget:self action:@selector(cancelTapped) forControlEvents:UIControlEventTouchUpInside];
+    [header addArrangedSubview:close];
+    [stack addArrangedSubview:header];
+    NSString *filename = self.downloadURL.lastPathComponent.length ? self.downloadURL.lastPathComponent : @"IPA Package";
+    UIStackView *package = [UIStackView new];
+    package.axis = UILayoutConstraintAxisHorizontal;
+    package.alignment = UIStackViewAlignmentCenter;
+    package.spacing = 16;
+    package.layoutMargins = UIEdgeInsetsMake(14, 16, 14, 16);
+    package.layoutMarginsRelativeArrangement = YES;
+    UIVisualEffectView *packageCard = [self glassCardWithRadius:20];
+    [self addGlassContent:package toCard:packageCard];
+    UIImageView *icon = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"doc.zipper"]];
+    icon.tintColor = UIColor.systemBlueColor;
+    icon.contentMode = UIViewContentModeScaleAspectFit;
+    icon.isAccessibilityElement = NO;
+    [icon.widthAnchor constraintEqualToConstant:42].active = YES;
+    [icon.heightAnchor constraintEqualToConstant:52].active = YES;
+    [package addArrangedSubview:icon];
+    UIStackView *packageText = [UIStackView new];
+    packageText.axis = UILayoutConstraintAxisVertical;
+    packageText.spacing = 4;
+    UILabel *name = [UILabel new];
+    name.text = filename;
+    name.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
+    name.adjustsFontForContentSizeCategory = YES;
+    name.numberOfLines = 0;
+    [packageText addArrangedSubview:name];
+    UILabel *kind = [UILabel new];
+    kind.text = @"IPA Package";
+    kind.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+    kind.textColor = UIColor.secondaryLabelColor;
+    kind.adjustsFontForContentSizeCategory = YES;
+    [packageText addArrangedSubview:kind];
+    [package addArrangedSubview:packageText];
+    [stack addArrangedSubview:packageCard];
+    UIVisualEffectView *detailsCard = [self glassCardWithRadius:20];
+    UIStackView *details = [UIStackView new];
+    details.axis = UILayoutConstraintAxisVertical;
+    [self addGlassContent:details toCard:detailsCard];
+    NSArray *rows = @[@[@"Source", self.sourceName ?: @"Unknown", @"link"],
+                      @[@"File name", filename, @"doc"]];
+    for (NSArray<NSString *> *row in rows) {
+        if (details.arrangedSubviews.count) {
+            UIView *separator = [UIView new];
+            separator.backgroundColor = [UIColor colorWithWhite:1 alpha:0.12];
+            [separator.heightAnchor constraintEqualToConstant:0.5].active = YES;
+            [details addArrangedSubview:separator];
+        }
+        UIStackView *line = [UIStackView new];
+        line.axis = UILayoutConstraintAxisHorizontal;
+        line.alignment = UIStackViewAlignmentCenter;
+        line.spacing = 12;
+        line.layoutMargins = UIEdgeInsetsMake(12, 14, 12, 14);
+        line.layoutMarginsRelativeArrangement = YES;
+        UIImageView *symbol = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:row[2]]];
+        symbol.tintColor = UIColor.secondaryLabelColor;
+        symbol.contentMode = UIViewContentModeScaleAspectFit;
+        symbol.isAccessibilityElement = NO;
+        [symbol.widthAnchor constraintEqualToConstant:22].active = YES;
+        [line addArrangedSubview:symbol];
+        UILabel *key = [UILabel new];
+        key.text = row[0]; key.textColor = UIColor.secondaryLabelColor;
+        key.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+        key.adjustsFontForContentSizeCategory = YES;
+        key.numberOfLines = 0;
+        [line addArrangedSubview:key];
+        UILabel *value = [UILabel new];
+        value.text = row[1]; value.textAlignment = NSTextAlignmentRight;
+        value.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+        value.adjustsFontForContentSizeCategory = YES;
+        value.numberOfLines = 0;
+        [line addArrangedSubview:value];
+        [details addArrangedSubview:line];
+    }
+    [stack addArrangedSubview:detailsCard];
+    UIButton *install = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButtonConfiguration *config = [UIButtonConfiguration filledButtonConfiguration];
+    config.title = @"Install IPA";
+    config.image = [UIImage systemImageNamed:@"square.and.arrow.down"];
+    config.imagePadding = 8;
+    config.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
+    install.configuration = config;
+    [install.heightAnchor constraintGreaterThanOrEqualToConstant:48].active = YES;
+    [install addTarget:self action:@selector(installTapped) forControlEvents:UIControlEventTouchUpInside];
+    [stack addArrangedSubview:install];
+    UIButton *cancel = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButtonConfiguration *cancelConfig = [UIButtonConfiguration tintedButtonConfiguration];
+    cancelConfig.title = @"Cancel";
+    cancelConfig.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
+    cancel.configuration = cancelConfig;
+    [cancel.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
+    [cancel addTarget:self action:@selector(cancelTapped) forControlEvents:UIControlEventTouchUpInside];
+    [stack addArrangedSubview:cancel];
+    [NSLayoutConstraint activateConstraints:@[
+        [scroll.leadingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.leadingAnchor],
+        [scroll.trailingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor],
+        [scroll.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor],
+        [scroll.bottomAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.bottomAnchor],
+        [stack.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor constant:24],
+        [stack.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor constant:-24],
+        [stack.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor constant:24],
+        [stack.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor constant:-16],
+        [stack.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor constant:-48],
+    ]];
+}
+- (void)installTapped {
+    if (_didFinish) return;
+    _didFinish = YES;
+    void (^action)(void) = self.onInstall;
+    self.onInstall = nil; self.onCancel = nil;
+    [self dismissViewControllerAnimated:YES completion:action];
+}
+- (void)cancelTapped {
+    if (_didFinish) return;
+    _didFinish = YES;
+    void (^action)(void) = self.onCancel;
+    self.onInstall = nil; self.onCancel = nil;
+    [self dismissViewControllerAnimated:YES completion:action];
+}
+- (void)presentationControllerDidDismiss:(UIPresentationController *)presentationController {
+    if (_didFinish) return;
+    _didFinish = YES;
+    if (self.onCancel) self.onCancel();
+    self.onCancel = nil; self.onInstall = nil;
+}
+@end
+
+static void KGPresentRemoteIPAConfirmation(NSURL *url, NSString *source, NSUInteger attempts) {
+    if (!g_sbh_home_ready_for_import) {
+        for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+            id delegate = scene.delegate;
+            SEL start = sel_registerName("startHomeInScene:");
+            if ([delegate respondsToSelector:start]) { ((void(*)(id,SEL,id))objc_msgSend)(delegate, start, scene); break; }
+        }
+    }
+    // Present above the active hosted guest, without hiding or restarting it.
+    // When home is visible, use its own window instead of an arbitrary scene window.
+    KGGuestHost *host = [KGGuestHost shared];
+    UIViewController *presenter = host.guestVisible ? host.guestPresentationController : g_sbh_homeView.window.rootViewController;
+    while (presenter.presentedViewController && !presenter.presentedViewController.isBeingDismissed)
+        presenter = presenter.presentedViewController;
+    if (!g_sbh_home_ready_for_import || !presenter || !presenter.view.window || UIApplication.sharedApplication.applicationState != UIApplicationStateActive) {
+        if (attempts) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), dispatch_get_main_queue(), ^{
+                KGPresentRemoteIPAConfirmation(url, source, attempts - 1);
+            });
+        } else {
+            g_sbh_remote_confirmation = NO;
+            KGIPAAlert(@"Install IPA", @"Unable to show the confirmation. Open KAGURA and try again.");
+        }
+        return;
+    }
+    KGIPAConfirmationController *sheet = [KGIPAConfirmationController new];
+    sheet.downloadURL = url;
+    sheet.sourceName = source;
+    sheet.modalPresentationStyle = UIModalPresentationPageSheet;
+    sheet.sheetPresentationController.detents = @[[UISheetPresentationControllerDetent mediumDetent], [UISheetPresentationControllerDetent largeDetent]];
+    sheet.sheetPresentationController.prefersGrabberVisible = YES;
+    sheet.presentationController.delegate = sheet;
+    sheet.onInstall = ^{
+        g_sbh_remote_confirmation = NO;
+        g_sbh_install_running = YES;
+        // Wait for the native home before creating the progress placeholder.
+        __block void (^waitForHome)(NSUInteger);
+        waitForHome = ^(NSUInteger remaining) {
+            if (g_sbh_home_ready_for_import && g_sbh_model && g_sbh_rfc) {
+                KGStartRemoteIPADownload(url);
+                waitForHome = nil;
+                return;
+            }
+            for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+                id delegate = scene.delegate;
+                SEL start = sel_registerName("startHomeInScene:");
+                if ([delegate respondsToSelector:start]) { ((void(*)(id,SEL,id))objc_msgSend)(delegate, start, scene); break; }
+            }
+            if (!remaining) {
+                waitForHome = nil;
+                g_sbh_install_running = NO;
+                KGIPAAlert(@"Install Failed", @"The home screen could not be started.");
+                return;
+            }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 4), dispatch_get_main_queue(), ^{ if (waitForHome) waitForHome(remaining - 1); });
+        };
+        waitForHome(240);
+    };
+    sheet.onCancel = ^{
+        g_sbh_remote_confirmation = NO;
+    };
+    [presenter presentViewController:sheet animated:YES completion:nil];
+}
+
+static void KGURLRouterPresentBrowserSettings(void);
+
 static BOOL KGHandleIPAURL(NSURL *url) {
-    CLOG("[ipa] URL %s", url.absoluteString.UTF8String ?: "-");
+    if (url.isFileURL) return KGHandleSharedIPA(url);
+    CLOG("[ipa] URL scheme=%s host=%s", url.scheme.UTF8String ?: "-", url.host.UTF8String ?: "-");
     if (![url.scheme.lowercaseString isEqual:@"kagura"]) return NO;
     NSURLComponents *components = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
     NSString *routeHost = components.host;
@@ -6751,6 +8344,10 @@ static BOOL KGHandleIPAURL(NSURL *url) {
             sbh_present_bootloader_mode();
             return YES;
         }
+        if ([action isEqualToString:@"browser"]) {
+            KGURLRouterPresentBrowserSettings();
+            return YES;
+        }
         if ([action isEqualToString:@"install-local"]) {
             NSString *path = nil;
             for (NSURLQueryItem *item in components.queryItems)
@@ -6762,45 +8359,106 @@ static BOOL KGHandleIPAURL(NSURL *url) {
         return YES;
     }
     NSString *remote = nil;
+    NSString *source = nil;
     for (NSURLQueryItem *item in components.queryItems)
         if ([item.name isEqual:@"url"]) remote = item.value;
+        else if ([item.name isEqual:@"source"]) source = item.value;
+    source = [source stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!source.length) source = @"Unknown";
     if (!remote.length && components.path.length > 1)
         remote = [components.path substringFromIndex:1].stringByRemovingPercentEncoding;
-    if (![remote.lowercaseString hasPrefix:@"https://"]) {
-        KGIPAAlert(@"Install IPA", @"Only an https IPA URL is accepted.");
+    if (![routeHost.lowercaseString isEqualToString:@"install"]) return NO;
+    NSURL *ipaURL = remote.length ? [NSURL URLWithString:remote] : nil;
+    if (!KGValidRemoteIPAURL(ipaURL)) {
+        KGIPAAlert(@"Install IPA", @"Enter a valid HTTPS URL without credentials.");
         return YES;
     }
-    NSURL *ipaURL = [NSURL URLWithString:remote];
-    if (!ipaURL) { KGIPAAlert(@"Install IPA", @"The IPA URL is invalid."); return YES; }
-    KGIPAAlert(@"Install IPA", @"Downloading…");
-    NSURLSessionDownloadTask *task = [NSURLSession.sharedSession downloadTaskWithURL:ipaURL
+    if (sbh_install_ui_busy() || g_sbh_remote_confirmation) {
+        KGIPAAlert(@"Install IPA", @"Another installation is already running.");
+        return YES;
+    }
+    g_sbh_remote_confirmation = YES;
+    dispatch_async(dispatch_get_main_queue(), ^{ KGPresentRemoteIPAConfirmation(ipaURL, source, 120); });
+    return YES;
+}
+
+static void KGStartRemoteIPADownload(NSURL *ipaURL) {
+    if (!KGValidRemoteIPAURL(ipaURL)) {
+        g_sbh_install_running = NO;
+        KGIPAAlert(@"Install IPA", @"The download URL is invalid.");
+        return;
+    }
+    CLOG("[ipa-download] start scheme=%s host=%s", ipaURL.scheme.UTF8String ?: "-", ipaURL.host.UTF8String ?: "-");
+    [[KGGuestHost shared] returnHome];
+    NSString *downloadName = ipaURL.lastPathComponent.length ? ipaURL.lastPathComponent : @"Installing";
+    BOOL progressShown = sbh_install_ui_begin(downloadName);
+    if (progressShown) sbh_install_ui_progress(0.30);
+    else KGIPAAlert(@"Install IPA", @"Downloading…");
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:NSURLSessionConfiguration.defaultSessionConfiguration
+        delegate:[KGIPADownloadDelegate new] delegateQueue:nil];
+    NSURLSessionDownloadTask *task = [session downloadTaskWithURL:ipaURL
         completionHandler:^(NSURL *location, NSURLResponse *response, NSError *downloadError) {
-            if (downloadError) { KGIPAAlert(@"Install IPA", downloadError.localizedDescription); return; }
+            [session finishTasksAndInvalidate];
+            if (downloadError) {
+                CLOG("[ipa-download] error domain=%s code=%ld", downloadError.domain.UTF8String ?: "-", (long)downloadError.code);
+                dispatch_async(dispatch_get_main_queue(), ^{ sbh_install_ui_finish(nil, nil); });
+                KGIPAAlert(@"Install IPA", downloadError.localizedDescription); return;
+            }
+            if (!KGValidRemoteIPAURL(response.URL) || ![response isKindOfClass:NSHTTPURLResponse.class]) {
+                dispatch_async(dispatch_get_main_queue(), ^{ sbh_install_ui_finish(nil, nil); });
+                KGIPAAlert(@"Install IPA", @"The download did not return a valid HTTPS response."); return;
+            }
             if ([response isKindOfClass:NSHTTPURLResponse.class] &&
                 ((NSHTTPURLResponse *)response).statusCode / 100 != 2) {
+                dispatch_async(dispatch_get_main_queue(), ^{ sbh_install_ui_finish(nil, nil); });
                 KGIPAAlert(@"Install IPA", [NSString stringWithFormat:@"HTTP %ld", (long)((NSHTTPURLResponse *)response).statusCode]);
                 return;
-            }
-            if (response.expectedContentLength > 1024LL * 1024 * 1024) {
-                KGIPAAlert(@"Install IPA", @"The IPA exceeds 1 GB."); return;
             }
             NSString *copy = [NSTemporaryDirectory() stringByAppendingPathComponent:
                 [@"kagura-download-" stringByAppendingString:NSUUID.UUID.UUIDString]];
             NSError *copyError = nil;
             if (![[NSFileManager defaultManager] copyItemAtURL:location toURL:[NSURL fileURLWithPath:copy] error:&copyError]) {
+                dispatch_async(dispatch_get_main_queue(), ^{ sbh_install_ui_finish(nil, nil); });
                 KGIPAAlert(@"Install IPA", copyError.localizedDescription); return;
             }
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                 NSError *error = nil;
-                BOOL ok = [KGIPAInstaller installIPAAtURL:[NSURL fileURLWithPath:copy] error:&error];
+                NSString *installedBundle = nil;
+                BOOL ok = [KGIPAInstaller installIPAAtURL:[NSURL fileURLWithPath:copy]
+                    progress:^(double fraction) {
+                        double target = 0.32 + fraction * 0.66;
+                        dispatch_async(dispatch_get_main_queue(), ^{ sbh_install_ui_progress(target); });
+                    } installedBundleIdentifier:&installedBundle error:&error];
                 [[NSFileManager defaultManager] removeItemAtPath:copy error:nil];
-                KGIPAAlert(ok ? @"IPA Installed" : @"Install Failed",
-                           ok ? @"Restart KAGURA to show the new app icon." : (error.localizedDescription ?: @"Unknown error"));
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    sbh_install_ui_finish(ok ? installedBundle : nil, ^(BOOL placed) {
+                        if (!ok) {
+                            KGIPAAlert(@"Install Failed", error.localizedDescription ?: @"Unknown error");
+                        } else if (!placed) {
+                            KGIPAAlert(@"IPA Installed", @"Restart KAGURA to show the new app icon.");
+                        }
+                    });
+                });
             });
         }];
     [task resume];
-    return YES;
 }
+
+// CAML authored with Mica uses legacy LayerKit class names. On systems that
+// provide their Core Animation equivalents, let Apple's parser resolve those
+// four known names; all other missing classes remain explicit errors.
+@interface KGCAMLCompatibilityDelegate : NSObject
+@end
+@implementation KGCAMLCompatibilityDelegate
+- (Class)CAMLParser:(id)parser didFailToFindClassWithName:(NSString *)name {
+    NSDictionary *aliases = @{@"LKState": @"CAState",
+                              @"LKStateSetValue": @"CAStateSetValue",
+                              @"LKStateTransition": @"CAStateTransition",
+                              @"LKStateTransitionElement": @"CAStateTransitionElement"};
+    NSString *target = aliases[name];
+    return target ? NSClassFromString(target) : Nil;
+}
+@end
 
 @interface KGShowSceneDelegate : UIResponder <UIWindowSceneDelegate>
 @property (nonatomic, strong) UIWindow* window;
@@ -6825,9 +8483,74 @@ static void sbh_log_window_state(const char *tag) {
          key ? class_getName(key.class) : "nil", desc);
 }
 
+static BOOL g_sbh_native_icon_input;
+static char g_sbh_catalog_input_key;
+static IMP g_orig_edit_fire;
+
+// Diagnostic only: an idle recognizer makes the native handler return before
+// requesting editing. Do not change a live recognizer's state or inject touches.
+@interface KGEditingDiagnosticGesture : UILongPressGestureRecognizer
+@end
+@implementation KGEditingDiagnosticGesture
+- (UIGestureRecognizerState)state { return UIGestureRecognizerStateBegan; }
+@end
+
+static void sbh_log_editing_state(const char *tag, id iconView) {
+    BOOL viewEditing = NO, managerEditing = NO;
+    BOOL allowedManager = NO, allowedView = NO;
+    @try {
+        if (iconView && [iconView respondsToSelector:sel_registerName("isEditing")])
+            viewEditing = ((BOOL(*)(id,SEL))objc_msgSend)(iconView, sel_registerName("isEditing"));
+        if (g_sbh_icon_manager && [g_sbh_icon_manager respondsToSelector:sel_registerName("isEditing")])
+            managerEditing = ((BOOL(*)(id,SEL))objc_msgSend)(g_sbh_icon_manager, sel_registerName("isEditing"));
+        id delegate = sbh_home_object(g_sbh_icon_manager, "delegate");
+        SEL managerGate = sel_registerName("isEditingAllowedForIconManager:");
+        SEL viewGate = sel_registerName("iconManager:isEditingAllowedForIconView:");
+        if (delegate && [delegate respondsToSelector:managerGate])
+            allowedManager = ((BOOL(*)(id,SEL,id))objc_msgSend)(delegate, managerGate, g_sbh_icon_manager);
+        if (delegate && [delegate respondsToSelector:viewGate])
+            allowedView = ((BOOL(*)(id,SEL,id,id))objc_msgSend)(delegate, viewGate, g_sbh_icon_manager, iconView);
+    } @catch (NSException *exception) {}
+    id reasons = sbh_home_object(iconView, "forbidEditingModeReasons");
+    CLOG("[native-edit] %s view=%d manager=%d allowedManager=%d allowedView=%d reasons=%s", tag,
+        viewEditing, managerEditing, allowedManager, allowedView,
+        [[reasons description] UTF8String] ?: "-");
+}
+static void g_edit_fire_trace(id self, SEL _cmd, id recognizer) {
+    sbh_log_editing_state("before", self);
+    if (g_orig_edit_fire) ((void(*)(id,SEL,id))g_orig_edit_fire)(self, _cmd, recognizer);
+    sbh_log_editing_state("after", self);
+}
+
 @interface KGHomeRootVC : KGStatusBarHostVC
 @end
 @implementation KGHomeRootVC
+// With the native CoverSheet host installed, the top edge belongs to the in-app
+// sheet. Deferring the system gesture means the FIRST top-edge swipe reaches the
+// app (our CoverSheet); the system notification sheet then needs a second swipe.
+- (UIRectEdge)preferredScreenEdgesDeferringSystemGestures {
+    return [KGCoverSheetHost isInstalled] ? UIRectEdgeTop : UIRectEdgeNone;
+}
+- (UIViewController *)childForScreenEdgesDeferringSystemGestures {
+    return nil;   // this controller's own preference applies
+}
+- (void)iconManagerEditingDidChange:(id)manager {
+    // The embedding host owns presentation. Native gesture handling updates the
+    // manager, then asks its delegate to apply that state to the visible root.
+    if (manager != g_sbh_icon_manager || !g_sbh_rfc) return;
+    SEL getter = sel_registerName("isEditing");
+    SEL setter = sel_registerName("setEditing:animated:");
+    Method getMethod = class_getInstanceMethod(object_getClass(manager), getter);
+    Method setMethod = class_getInstanceMethod(object_getClass(g_sbh_rfc), setter);
+    if (!getMethod || !setMethod ||
+        !KGMethodSignaturesMatch(method_getTypeEncoding(getMethod), "B@:") ||
+        !KGMethodSignaturesMatch(method_getTypeEncoding(setMethod), "v@:BB")) return;
+    BOOL editing = ((BOOL(*)(id,SEL))objc_msgSend)(manager, getter);
+    ((void(*)(id,SEL,BOOL,BOOL))objc_msgSend)(g_sbh_rfc, setter, editing, YES);
+    CLOG("[native-edit] host applied editing=%d", editing);
+}
+- (BOOL)isEditingAllowedForIconManager:(id)manager { return YES; }
+- (BOOL)iconManager:(id)manager isEditingAllowedForIconView:(id)iconView { return YES; }
 - (BOOL)iconManagerCanBeginIconDrags:(id)manager { return YES; }
 - (BOOL)iconManager:(id)manager canBeginDragForIconView:(id)iconView { return YES; }
 - (UIWindow *)windowForIconDragPreviewsForIconManager:(id)manager {
@@ -7046,6 +8769,536 @@ static void sbh_set_guest_target_for_bundle(NSString* bundleId) {
         KGGuestUISetLaunchTarget("NewTerm.app", "NewTermData", "NewTerm");
     }
 }
+// ---------------------------------------------------------------------------------------------
+// In-KAGURA URL routing
+//
+// Guest apps run in a separate extension process. Their UIApplication.openURL calls are
+// intercepted in the guest and written to Documents/Library/KAGURA/URLRequests. This side
+// owns the policy: KAGURA routes, an in-KAGURA browser, an installed guest that declares the
+// scheme, or an explicit external-open choice. No URL leaves KAGURA automatically.
+// ---------------------------------------------------------------------------------------------
+static NSString *const KGInternalBrowserDefaultsKey = @"KAGURAInternalBrowserBundleID";
+
+// Router diagnostics must reach both kagura.log and the unified log: the guest
+// runs in another process, so the host's syslog is the only shared trace.
+static void URLLOG(const char *fmt, ...) {
+    char line[768];
+    va_list ap; va_start(ap, fmt);
+    int n = vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    if (n < 0) return;
+    if (n >= (int)sizeof(line)) line[sizeof(line) - 1] = 0;
+    CLOG("%s", line);
+    os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT, "[KGURL] %{public}s", line);
+}
+
+static int g_sbh_url_bridge_token;
+static BOOL g_sbh_url_bridge_started;
+static BOOL g_sbh_url_processing;
+static NSMutableArray<NSDictionary *> *g_sbh_url_queue;
+static BOOL g_sbh_url_allow_external = NO;
+static IMP g_sbh_url_open_original = NULL;
+static int g_sbh_url_listen_fd = -1;
+static uint16_t g_sbh_url_port = 0;
+
+uint16_t KGHostURLBridgePort(void) { return g_sbh_url_port; }
+
+static NSArray<NSString *> *KGURLRouterSchemesForRecord(NSDictionary *record) {
+    NSDictionary *info = record[@"info"];
+    NSArray *types = info[@"CFBundleURLTypes"];
+    if (![types isKindOfClass:NSArray.class]) return @[];
+    NSMutableArray *schemes = [NSMutableArray array];
+    for (NSDictionary *type in types) {
+        if (![type isKindOfClass:NSDictionary.class]) continue;
+        NSArray *values = type[@"CFBundleURLSchemes"];
+        if (![values isKindOfClass:NSArray.class]) continue;
+        for (id value in values)
+            if ([value isKindOfClass:NSString.class] && [value length]) [schemes addObject:[(NSString *)value lowercaseString]];
+    }
+    return schemes;
+}
+
+static BOOL KGURLRouterRecordHandlesScheme(NSDictionary *record, NSString *scheme) {
+    if (!scheme.length) return NO;
+    return [KGURLRouterSchemesForRecord(record) containsObject:scheme.lowercaseString];
+}
+
+static NSArray<NSDictionary *> *KGURLRouterAppsForScheme(NSString *scheme) {
+    NSMutableArray *result = [NSMutableArray array];
+    for (NSDictionary *record in g_sbh_guest_catalog.allValues)
+        if (KGURLRouterRecordHandlesScheme(record, scheme)) [result addObject:record];
+    [result sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [a[@"name"] localizedStandardCompare:b[@"name"]];
+    }];
+    return result;
+}
+
+static NSArray<NSDictionary *> *KGURLRouterBrowserApps(void) {
+    NSMutableArray *result = [NSMutableArray array];
+    for (NSDictionary *record in g_sbh_guest_catalog.allValues) {
+        NSArray *schemes = KGURLRouterSchemesForRecord(record);
+        if ([schemes containsObject:@"http"] || [schemes containsObject:@"https"])
+            [result addObject:record];
+    }
+    [result sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [a[@"name"] localizedStandardCompare:b[@"name"]];
+    }];
+    return result;
+}
+
+static UIWindowScene *KGURLRouterWindowScene(void) {
+    UIWindowScene *scene = g_sbh_homeView.window.windowScene;
+    if (scene) return scene;
+    for (UIScene *connected in UIApplication.sharedApplication.connectedScenes)
+        if ([connected isKindOfClass:UIWindowScene.class]) return (UIWindowScene *)connected;
+    return nil;
+}
+
+static UIViewController *KGURLRouterPresenter(void) {
+    KGGuestHost *host = [KGGuestHost shared];
+    UIViewController *presenter = host.guestVisible ? host.guestPresentationController : g_sbh_homeView.window.rootViewController;
+    if (!presenter) presenter = KGPresentingController();
+    while (presenter.presentedViewController && !presenter.presentedViewController.isBeingDismissed)
+        presenter = presenter.presentedViewController;
+    return presenter;
+}
+
+static void KGURLRouterAlert(NSString *title, NSString *message) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIViewController *presenter = KGURLRouterPresenter();
+        if (!presenter) return;
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+        [presenter presentViewController:alert animated:YES completion:nil];
+    });
+}
+
+static void KGURLRouterOpenExternally(NSURL *url, void (^done)(void)) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        g_sbh_url_allow_external = YES;
+        // Never leave interception disabled if the system does not call back.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ g_sbh_url_allow_external = NO; });
+        [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:^(BOOL success) {
+            g_sbh_url_allow_external = NO;
+            if (!success) KGURLRouterAlert(@"リンクを開けません", @"このURLを開けるアプリが見つかりませんでした。");
+            if (done) done();
+        }];
+    });
+}
+
+static BOOL KGURLRouterLaunchRecord(NSDictionary *record, NSURL *url, NSString *source) {
+    if (!record || !url) return NO;
+    UIWindowScene *scene = KGURLRouterWindowScene();
+    if (!scene) { KGURLRouterAlert(@"リンクを開けません", @"表示中のウィンドウがありません。"); return NO; }
+    sbh_set_guest_target_for_bundle(record[@"id"]);
+    NSString *target = [NSString stringWithFormat:@"%@:%@:%@", record[@"app"], record[@"container"], record[@"name"]];
+    // A cold launch takes seconds (extension spawn + scene setup). Show the same
+    // wait card the home-icon path uses, but only when this app is not already
+    // on screen - resuming a visible guest is instant and a spinner would flash.
+    BOOL alreadyVisible = NO;
+    for (NSDictionary *session in [KGGuestHost shared].sessions) {
+        if ([session[@"container"] isEqual:record[@"container"]] && [session[@"visible"] boolValue]) {
+            alreadyVisible = YES;
+            break;
+        }
+    }
+    if (!alreadyVisible) sbh_show_launch_wait(record[@"name"] ?: record[@"id"]);
+    NSString *error = nil;
+    BOOL ok = [[KGGuestHost shared] launchTarget:target inWindowScene:scene pendingURL:url error:&error];
+    URLLOG("[url] route %s -> %s ok=%d err=%s", url.absoluteString.UTF8String,
+         [record[@"id"] UTF8String], ok, error.UTF8String ?: "-");
+    if (!ok) {
+        sbh_hide_launch_wait();
+        KGURLRouterAlert(@"リンクを開けません", error ?: [NSString stringWithFormat:@"%@ を起動できませんでした。", record[@"name"] ?: @"アプリ"]);
+    }
+    return ok;
+}
+
+static void KGURLRouterChoose(NSString *title, NSString *message, NSArray<NSDictionary *> *apps,
+                              NSString *externalTitle, void (^completion)(NSDictionary *record, BOOL external)) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIViewController *presenter = KGURLRouterPresenter();
+        if (!presenter || presenter.presentedViewController) {
+            // Another sheet is already up. Retry rather than stacking two choices.
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                KGURLRouterChoose(title, message, apps, externalTitle, completion);
+            });
+            return;
+        }
+        UIAlertController *sheet = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleActionSheet];
+        for (NSDictionary *record in apps) {
+            NSString *name = record[@"name"] ?: record[@"id"] ?: @"アプリ";
+            [sheet addAction:[UIAlertAction actionWithTitle:name style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+                if (completion) completion(record, NO);
+            }]];
+        }
+        if (externalTitle.length) {
+            [sheet addAction:[UIAlertAction actionWithTitle:externalTitle style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+                URLLOG("[url] external open chosen: %s", title.UTF8String);
+                if (completion) completion(nil, YES);
+            }]];
+        }
+        [sheet addAction:[UIAlertAction actionWithTitle:@"キャンセル" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) {
+            URLLOG("[url] external open cancelled: %s", title.UTF8String);
+            if (completion) completion(nil, NO);
+        }]];
+        if (sheet.popoverPresentationController) {
+            sheet.popoverPresentationController.sourceView = presenter.view;
+            sheet.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(presenter.view.bounds),
+                                                                        CGRectGetMidY(presenter.view.bounds), 1, 1);
+        }
+        [presenter presentViewController:sheet animated:YES completion:nil];
+    });
+}
+
+static void KGURLRouterOpenHTTP(NSURL *url, NSString *source, void (^done)(void)) {
+    NSArray *browsers = KGURLRouterBrowserApps();
+    NSDictionary *selected = nil;
+    NSString *saved = nil;
+    const char *forcedBrowser = KGRGetenv("KAGURA_URL_BROWSER");
+    if (forcedBrowser && forcedBrowser[0]) {
+        // Integration-test override; never persisted.
+        saved = @(forcedBrowser);
+    } else {
+        saved = [NSUserDefaults.standardUserDefaults stringForKey:KGInternalBrowserDefaultsKey];
+    }
+    if (saved.length) {
+        for (NSDictionary *record in browsers)
+            if ([record[@"id"] isEqual:saved]) { selected = record; break; }
+        if (!selected && !(forcedBrowser && forcedBrowser[0]))
+            [NSUserDefaults.standardUserDefaults removeObjectForKey:KGInternalBrowserDefaultsKey];
+    }
+    if (selected) {
+        KGURLRouterLaunchRecord(selected, url, source);
+        if (done) done();
+        return;
+    }
+    NSString *message = [NSString stringWithFormat:@"%@ で開きます。選んだアプリをKAGURA内のブラウザとして記憶します。", source.length ? source : @"リンク"];
+    KGURLRouterChoose(@"リンクを開くアプリ", message, browsers, browsers.count ? @"Safariで開く（外部）" : @"Safariで開く（外部）",
+                      ^(NSDictionary *record, BOOL external) {
+        if (external) KGURLRouterOpenExternally(url, done);
+        else {
+            if (record[@"id"]) [NSUserDefaults.standardUserDefaults setObject:record[@"id"] forKey:KGInternalBrowserDefaultsKey];
+            KGURLRouterLaunchRecord(record, url, source);
+            if (done) done();
+        }
+    });
+}
+
+static void KGURLRouterOpenCustom(NSURL *url, NSString *source, void (^done)(void)) {
+    NSArray *apps = KGURLRouterAppsForScheme(url.scheme);
+    // A callback into the app that opened the link must go back to that same app,
+    // not to whichever app happens to be listed first.
+    for (NSDictionary *record in apps) {
+        if (source.length && ([record[@"id"] isEqual:source] ||
+            [record[@"app"] isEqual:source] || [record[@"name"] isEqual:source])) {
+            KGURLRouterLaunchRecord(record, url, source);
+            if (done) done();
+            return;
+        }
+    }
+    if (apps.count == 1) {
+        KGURLRouterLaunchRecord(apps.firstObject, url, source);
+        if (done) done();
+        return;
+    }
+    NSString *title = apps.count ? @"リンクを開くアプリ" : @"リンクを開くアプリがありません";
+    NSString *message = [NSString stringWithFormat:@"%@ をKAGURA内で開きます。", url.scheme ?: @"このURL"];
+    KGURLRouterChoose(title, message, apps, @"外部アプリで開く", ^(NSDictionary *record, BOOL external) {
+        if (external) KGURLRouterOpenExternally(url, done);
+        else { KGURLRouterLaunchRecord(record, url, source); if (done) done(); }
+    });
+}
+
+static void KGURLRouterProcessNext(void) {
+    if (g_sbh_url_processing || !g_sbh_url_queue.count) return;
+    NSDictionary *request = g_sbh_url_queue.firstObject;
+    [g_sbh_url_queue removeObjectAtIndex:0];
+    g_sbh_url_processing = YES;
+    NSString *string = request[@"url"];
+    NSString *source = request[@"source"];
+    NSURL *url = [string isKindOfClass:NSString.class] ? [NSURL URLWithString:string] : nil;
+    void (^done)(void) = ^{
+        g_sbh_url_processing = NO;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            KGURLRouterProcessNext();
+        });
+    };
+    if (!url.scheme.length) { done(); return; }
+    URLLOG("[url] received %s from %s", url.absoluteString.UTF8String, [source UTF8String] ?: "-");
+    if ([request[@"unhandled"] boolValue]) {
+        // The guest could not consume a URL that KAGURA decided was an in-app
+        // target. Never fall out to the system on our own; ask explicitly.
+        NSString *message = [NSString stringWithFormat:@"%@ をKAGURA内で開けるアプリが見つかりませんでした。", url.absoluteString];
+        KGURLRouterChoose(@"リンクを開けません", message, @[], @"外部アプリで開く",
+                          ^(NSDictionary *record, BOOL external) {
+            if (external) KGURLRouterOpenExternally(url, done);
+            else if (done) done();
+        });
+        return;
+    }
+    if ([url.scheme.lowercaseString isEqualToString:@"kagura"]) {
+        if (!KGHandleIPAURL(url)) KGURLRouterAlert(@"KAGURA", @"このKAGURAリンクは未対応です。");
+        done();
+        return;
+    }
+    if ([url.scheme.lowercaseString isEqualToString:@"http"] || [url.scheme.lowercaseString isEqualToString:@"https"]) {
+        KGURLRouterOpenHTTP(url, source, done);
+        return;
+    }
+    KGURLRouterOpenCustom(url, source, done);
+}
+
+static void KGURLRouterDrainRequests(void) {
+    NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/Library/KAGURA/URLRequests"];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSArray<NSString *> *names = [[fm contentsOfDirectoryAtPath:dir error:nil] sortedArrayUsingSelector:@selector(compare:)];
+    if (!g_sbh_url_queue) g_sbh_url_queue = [NSMutableArray array];
+    for (NSString *name in names) {
+        if (![name.pathExtension.lowercaseString isEqualToString:@"json"]) continue;
+        NSString *path = [dir stringByAppendingPathComponent:name];
+        struct stat info;
+        if (lstat(path.fileSystemRepresentation, &info) != 0 || !S_ISREG(info.st_mode) || info.st_size <= 0 || info.st_size > 16384) {
+            [fm removeItemAtPath:path error:nil];
+            continue;
+        }
+        NSData *data = [NSData dataWithContentsOfFile:path options:0 error:nil];
+        [fm removeItemAtPath:path error:nil];
+        if (!data.length) continue;
+        NSDictionary *payload = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if (![payload isKindOfClass:NSDictionary.class]) continue;
+        NSString *urlString = payload[@"url"];
+        if (![urlString isKindOfClass:NSString.class] || !urlString.length) continue;
+        NSString *source = payload[@"source"];
+        [g_sbh_url_queue addObject:@{@"url": urlString,
+                                     @"source": [source isKindOfClass:NSString.class] ? source : @"",
+                                     @"unhandled": @([payload[@"unhandled"] boolValue])}];
+    }
+    KGURLRouterProcessNext();
+}
+
+static void KGURLRouterPresentBrowserSettings(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIViewController *presenter = KGURLRouterPresenter();
+        if (!presenter) return;
+        NSArray *browsers = KGURLRouterBrowserApps();
+        NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:KGInternalBrowserDefaultsKey];
+        NSString *message = browsers.count
+            ? @"HTTP(S)リンクをKAGURA内で開くアプリを選びます。"
+            : @"HTTP(S)リンクを開けるアプリがKAGURA内に見つかりません。";
+        UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"KAGURA内ブラウザ"
+                                                                       message:message
+                                                                preferredStyle:UIAlertControllerStyleActionSheet];
+        for (NSDictionary *record in browsers) {
+            NSString *name = record[@"name"] ?: record[@"id"] ?: @"アプリ";
+            BOOL current = [record[@"id"] isEqual:saved];
+            NSString *title = current ? [NSString stringWithFormat:@"%@（現在）", name] : name;
+            [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+                [NSUserDefaults.standardUserDefaults setObject:record[@"id"] forKey:KGInternalBrowserDefaultsKey];
+                URLLOG("[url] default browser set to %s", [record[@"id"] UTF8String]);
+            }]];
+        }
+        [sheet addAction:[UIAlertAction actionWithTitle:@"毎回選ぶ" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            [NSUserDefaults.standardUserDefaults removeObjectForKey:KGInternalBrowserDefaultsKey];
+        }]];
+        [sheet addAction:[UIAlertAction actionWithTitle:@"キャンセル" style:UIAlertActionStyleCancel handler:nil]];
+        if (sheet.popoverPresentationController) {
+            sheet.popoverPresentationController.sourceView = presenter.view;
+            sheet.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(presenter.view.bounds),
+                                                                        CGRectGetMidY(presenter.view.bounds), 1, 1);
+        }
+        [presenter presentViewController:sheet animated:YES completion:nil];
+    });
+}
+
+static void KGURLRouterEnqueuePayload(NSDictionary *payload) {
+    if (![payload isKindOfClass:NSDictionary.class]) return;
+    NSString *string = payload[@"url"];
+    if (![string isKindOfClass:NSString.class] || !string.length) return;
+    NSURL *url = [NSURL URLWithString:string];
+    if (!url.scheme.length) return;
+    NSString *source = payload[@"source"];
+    if (![source isKindOfClass:NSString.class] || !source.length) source = @"guest";
+    NSNumber *unhandled = @([payload[@"unhandled"] boolValue]);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!g_sbh_url_queue) g_sbh_url_queue = [NSMutableArray array];
+        [g_sbh_url_queue addObject:@{@"url": string, @"source": source, @"unhandled": unhandled}];
+        KGURLRouterProcessNext();
+    });
+}
+
+static void KGURLRouterEnqueue(NSURL *url, NSString *source) {
+    if (!url.scheme.length) return;
+    KGURLRouterEnqueuePayload(@{@"url": url.absoluteString ?: @"",
+                                @"source": source ?: @"host"});
+}
+
+// Guest -> host transport. The guest cannot write into the host container, so it
+// connects to this loopback listener instead. The port is created once and handed
+// to each guest request in its appInfo.
+static dispatch_source_t g_sbh_url_listen_source;
+
+static void KGURLRouterAcceptConnection(int fd) {
+    struct timeval timeout = { .tv_sec = 2, .tv_usec = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+    NSMutableData *data = [NSMutableData data];
+    char buffer[4096];
+    BOOL tooLarge = NO;
+    while (data.length <= 16384) {
+        ssize_t count = read(fd, buffer, sizeof(buffer));
+        if (count <= 0) break;
+        [data appendBytes:buffer length:(NSUInteger)count];
+        if (memchr(buffer, '\n', (size_t)count)) break;
+    }
+    if (data.length > 16384) tooLarge = YES;
+    NSDictionary *payload = nil;
+    if (!tooLarge && data.length) {
+        NSRange newline = [data rangeOfData:[NSData dataWithBytes:"\n" length:1]
+                                     options:0 range:NSMakeRange(0, data.length)];
+        NSData *json = newline.location == NSNotFound ? data : [data subdataWithRange:NSMakeRange(0, newline.location)];
+        payload = [NSJSONSerialization JSONObjectWithData:json options:0 error:nil];
+        if (![payload isKindOfClass:NSDictionary.class]) payload = nil;
+    }
+    if (payload) {
+        URLLOG("[url] bridge request from %s",
+               [(payload[@"source"] ?: @"?") description].UTF8String);
+        KGURLRouterEnqueuePayload(payload);
+    } else {
+        URLLOG("[url] bridge request rejected (%s, %lu bytes)",
+               tooLarge ? "too large" : "malformed", (unsigned long)data.length);
+    }
+    if (payload) {
+        const char ack[] = "OK\n";
+        (void)write(fd, ack, sizeof(ack) - 1);
+    }
+}
+
+static void KGURLRouterStartListener(void) {
+    if (g_sbh_url_listen_fd >= 0) return;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        URLLOG("[url] bridge listener socket failed errno=%d", errno);
+        return;
+    }
+    int reuse = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = 0;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(fd, 8) != 0) {
+        URLLOG("[url] bridge listener bind failed errno=%d", errno);
+        close(fd);
+        return;
+    }
+    socklen_t length = sizeof(addr);
+    if (getsockname(fd, (struct sockaddr *)&addr, &length) != 0) {
+        URLLOG("[url] bridge listener getsockname failed errno=%d", errno);
+        close(fd);
+        return;
+    }
+    g_sbh_url_listen_fd = fd;
+    g_sbh_url_port = ntohs(addr.sin_port);
+    dispatch_queue_t queue = dispatch_queue_create("jp.amania.kagura.urlbridge", DISPATCH_QUEUE_SERIAL);
+    g_sbh_url_listen_source = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)fd, 0, queue);
+    if (!g_sbh_url_listen_source) {
+        close(fd);
+        g_sbh_url_listen_fd = -1;
+        g_sbh_url_port = 0;
+        return;
+    }
+    dispatch_source_set_event_handler(g_sbh_url_listen_source, ^{
+        int client = accept(fd, NULL, NULL);
+        if (client < 0) return;
+        KGURLRouterAcceptConnection(client);
+        close(client);
+    });
+    dispatch_resume(g_sbh_url_listen_source);
+    URLLOG("[url] bridge listening port=%u", (unsigned)g_sbh_url_port);
+}
+
+// Code running inside the host (the in-process guest backend, bundled tweaks and
+// KAGURA's own UI) can also call -openURL:. Send those through the same policy so
+// an HTTP(S) link cannot slip out to the system browser by accident.
+static void hKGHostOpenURL(id self, SEL _cmd, NSURL *url, NSDictionary *options, void (^completion)(BOOL)) {
+    if (g_sbh_url_allow_external || !url || url.isFileURL) {
+        if (g_sbh_url_open_original)
+            ((void(*)(id, SEL, id, id, id))g_sbh_url_open_original)(self, _cmd, url, options, completion);
+        else if (completion) completion(NO);
+        return;
+    }
+    KGURLRouterEnqueue(url, NSBundle.mainBundle.bundleIdentifier ?: @"host");
+    if (completion) completion(YES);
+}
+
+static void KGURLRouterInstallHostHook(void) {
+    if (g_sbh_url_open_original) return;
+    Method method = class_getInstanceMethod(UIApplication.class, @selector(openURL:options:completionHandler:));
+    if (!method) return;
+    g_sbh_url_open_original = method_setImplementation(method, (IMP)hKGHostOpenURL);
+    URLLOG("[url] host openURL hook installed");
+}
+
+static void KGURLRouterStart(void) {
+    if (g_sbh_url_bridge_started) return;
+    g_sbh_url_bridge_started = YES;
+    NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/Library/KAGURA/URLRequests"];
+    [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    KGURLRouterInstallHostHook();
+    KGURLRouterStartListener();
+    uint32_t status = notify_register_dispatch("jp.amania.kagura.guest.openURL", &g_sbh_url_bridge_token,
+        dispatch_get_main_queue(), ^(int token) { KGURLRouterDrainRequests(); });
+    URLLOG("[url] bridge started status=%u", status);
+    KGURLRouterDrainRequests();
+    const char *selftest = KGRGetenv("KAGURA_URL_SELFTEST");
+    if (selftest && selftest[0]) {
+        NSMutableArray *labels = [NSMutableArray array];
+        for (NSDictionary *record in KGURLRouterBrowserApps())
+            [labels addObject:record[@"id"] ?: record[@"name"] ?: @"?"];
+        URLLOG("[url] selftest browser candidates=%s",
+             [labels componentsJoinedByString:@","].UTF8String ?: "-");
+        NSURL *url = [NSURL URLWithString:@(selftest)];
+        if (url.scheme.length) {
+            URLLOG("[url] selftest enqueue %s", url.absoluteString.UTF8String);
+            KGURLRouterEnqueue(url, @"selftest");
+        }
+    }
+}
+
+// Final launch boundary shared by native delegate activation and the explicit
+// legacy fallback. No gesture recognition, hit-testing or folder mutation here.
+static BOOL sbh_launch_guest_from_icon_view(UIView *iconView, const char *origin) {
+    if (![iconView isKindOfClass:UIView.class] || !iconView.window) return NO;
+    NSString *bundleID = sbh_icon_bundle_id(sbh_icv_icon(iconView));
+    if (!bundleID.length || (!sbh_bundle_is_sileo(bundleID) &&
+        ![bundleID hasPrefix:@"ws.hbang"] && !g_sbh_guest_catalog[bundleID])) return NO;
+    CLOG("[guest] %s launch boundary bundle=%s", origin, bundleID.UTF8String);
+    sbh_set_guest_target_for_bundle(bundleID);
+    if (sbh_guest_backend_is_apex()) {
+        NSString *name = g_sbh_guest_catalog[bundleID][@"name"] ?: bundleID;
+        extern void KGGuestZoomNoteSourceIcon(UIView *iconView);
+        extern void KGGuestBeginLaunchZoom(UIView *iconView);
+        extern void KGGuestEndLaunchZoom(void);
+        KGGuestZoomNoteSourceIcon(iconView);
+        // The icon grows to full screen immediately on tap; the loading spinner
+        // only appears after that zoom finishes.
+        if (iconView) KGGuestBeginLaunchZoom(iconView);
+        else sbh_show_launch_wait(name);
+        NSString *error = nil;
+        BOOL ok = [[KGGuestHost shared] launchOrResumeSafeInWindowScene:iconView.window.windowScene error:&error];
+        if (!ok) { sbh_hide_launch_wait(); KGGuestEndLaunchZoom(); }
+        CLOG("[guest] %s apex launch ok=%d err=%s", origin, ok, error.UTF8String ?: "-");
+    } else {
+        extern void KGGuestInProcLaunchOrResume(UIWindowScene *, UIWindow *, UIView *);
+        KGGuestInProcLaunchOrResume(iconView.window.windowScene, iconView.window, iconView);
+    }
+    return YES;
+}
+
 static void sbh_present_catalog(UIViewController *presenter, BOOL library, UIWindowScene *scene) {
     if (!presenter || presenter.presentedViewController) return;
     NSArray *apps = g_sbh_guest_catalog.allValues ?: @[];
@@ -7506,6 +9759,30 @@ static void sbh_augment_icon_view(UIView* icv) {
         CLOG("[home-hidden] hid ignored icon view %s before restore", ignoredID.UTF8String);
         return;
     }
+    if (g_sbh_native_icon_input) {
+        // Remove only recognizers owned by this host; never alter UIKit's or a
+        // tweak's recognizers, failure relationships, tap counts or hit regions.
+        for (UIGestureRecognizer *gesture in [icv.gestureRecognizers copy])
+            if ([gesture isKindOfClass:KGIconTapGesture.class]) [icv removeGestureRecognizer:gesture];
+        static char tracedKey;
+        static int tracedViews;
+        if (KGRGetenv("KAGURA_NATIVE_INPUT_TRACE") && tracedViews < 4 &&
+            !objc_getAssociatedObject(icv, &tracedKey)) {
+            objc_setAssociatedObject(icv, &tracedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            tracedViews++;
+            for (NSString *name in @[@"delegate", @"actionDelegate", @"behaviorDelegate", @"dragDelegate", @"tapGestureRecognizer"]) {
+                id value = sbh_home_object(icv, name.UTF8String);
+                CLOG("[native-input] view=%p %s=%s", icv, name.UTF8String,
+                    value ? class_getName(object_getClass(value)) : "nil");
+            }
+            NSMutableArray *gestures = [NSMutableArray array];
+            for (UIGestureRecognizer *gesture in icv.gestureRecognizers)
+                [gestures addObject:NSStringFromClass(gesture.class) ?: @"?"];
+            CLOG("[native-input] view=%p gestures=%s", icv,
+                gestures.count ? [gestures componentsJoinedByString:@","].UTF8String : "-");
+        }
+        return;
+    }
     for (UIGestureRecognizer* g in icv.gestureRecognizers) {
         if ([g isKindOfClass:[KGIconTapGesture class]]) return;
     }
@@ -7539,13 +9816,11 @@ static void sbh_install_icon_tap_hook(void) {
     dispatch_once(&once, ^{
         Class icv = NSClassFromString(@"SBIconView");
         if (!icv) { CLOG("[sbhome] no SBIconView for icon tap hook"); return; }
-        Method m = class_getInstanceMethod(icv, sel_registerName("didMoveToWindow"));
-        if (m) {
-            o_icv_didMove = method_getImplementation(m);
-            method_setImplementation(m, (IMP)h_icv_didMove);
-            CLOG("[sbhome] SBIconView didMoveToWindow hooked");
+        if (KGReplaceInstanceMethod(icv, sel_registerName("didMoveToWindow"),
+                                    (IMP)h_icv_didMove, &o_icv_didMove, "v@:")) {
+            CLOG("[sbhome] SBIconView scoped didMoveToWindow observer installed");
         } else {
-            CLOG("[sbhome] SBIconView didMoveToWindow missing");
+            CLOG("[sbhome] SBIconView didMoveToWindow missing/incompatible");
         }
     });
 }
@@ -7584,6 +9859,25 @@ static void sbh_leave_editing(void) {
             ((void(*)(id,SEL,BOOL,BOOL))objc_msgSend)(g_sbh_rfc, sel_registerName("setEditing:animated:"), NO,
                 !UIAccessibilityIsReduceMotionEnabled());
     } @catch (NSException *e) { CLOG("[sbhome] leave editing threw %s", e.reason.UTF8String); }
+}
+
+static BOOL sbh_native_background_busy(void) {
+    // Query the native state instead of inferring a drag from touch count or
+    // custom recognizers. Recheck on recognition as a drag may start mid-tap.
+    id dragManager = sbh_home_object(g_sbh_icon_manager, "iconDragManager");
+    id targets[] = { g_sbh_icon_manager, dragManager, dragManager };
+    const char *names[] = { "hasOpenFolder", "isTrackingActiveOrDroppingIconDrags", "isIconDragging" };
+    BOOL folderOpen = NO, dragging = NO;
+    for (unsigned i = 0; i < 3; i++) {
+        SEL selector = sel_registerName(names[i]);
+        Method method = class_getInstanceMethod(object_getClass(targets[i]), selector);
+        if (method && KGMethodSignaturesMatch(method_getTypeEncoding(method), "B@:") &&
+            ((BOOL(*)(id,SEL))objc_msgSend)(targets[i], selector)) {
+            if (i == 0) folderOpen = YES;
+            else dragging = YES;
+        }
+    }
+    return !KGHomeBackgroundMayEndEditing(YES, folderOpen, dragging);
 }
 
 static BOOL sbh_icon_content_hit(UIView *iconView, CGPoint localPoint) {
@@ -7627,6 +9921,23 @@ static BOOL sbh_drag_mode_native(void) {
 }
 
 @implementation KGShowSceneDelegate
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)recognizer shouldReceiveTouch:(UITouch *)touch {
+    if (!g_sbh_native_icon_input || !objc_getAssociatedObject(recognizer, &g_sbh_catalog_input_key)) return YES;
+    if (sbh_native_background_busy()) return NO;
+    // Keep native icon/folder actions untouched. The host additionally owns
+    // dismissal when a new tap starts on the empty home while already editing.
+    UIStackView *controls = (UIStackView *)g_sbh_catalog_buttons;
+    for (UIView *view = touch.view; view; view = view.superview)
+        if ([view isKindOfClass:NSClassFromString(@"SBIconView")]) return NO;
+    CGPoint point = [touch locationInView:recognizer.view];
+    for (UIView *button in controls.hidden ? @[] : controls.arrangedSubviews) {
+        CGRect frame = [button convertRect:button.bounds toView:recognizer.view];
+        if (CGRectContainsPoint(CGRectInset(frame, -4, -4), point)) return YES;
+    }
+    for (UIView *view = touch.view; view; view = view.superview)
+        if ([view isKindOfClass:UIControl.class] || [view isKindOfClass:UITextView.class]) return NO;
+    return sbh_editing_now() && !sbh_iconview_at(recognizer.view, point);
+}
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
     // Never starve SpringBoardHome's own long-press/drag recognizers.
     return YES;
@@ -7712,6 +10023,7 @@ static BOOL sbh_drag_mode_native(void) {
     }
 }
 - (void)sbhIconTap:(UITapGestureRecognizer*)g {
+    if (g_sbh_native_icon_input) return;
     UIView* icv = g.view;
     CGPoint local = [g locationInView:icv];
     if (sbh_editing_now() && sbh_icon_tap_is_close_box(icv, local)) {
@@ -7724,21 +10036,7 @@ static BOOL sbh_drag_mode_native(void) {
         return;
     }
     if ([self sbhOpenFolderForIconView:icv]) return;
-    NSString* bundleId = sbh_icon_bundle_id(sbh_icv_icon(icv));
-    CLOG("[guest] icon-tap bundle=%s", bundleId.UTF8String ?: "(nil)");
-    sbh_set_guest_target_for_bundle(bundleId);
-    if (!sbh_bundle_is_sileo(bundleId) && ![bundleId hasPrefix:@"ws.hbang"] && !g_sbh_guest_catalog[bundleId]) return;
-    if (sbh_guest_backend_is_apex()) {
-        NSString *displayName = g_sbh_guest_catalog[bundleId][@"name"] ?: bundleId ?: @"App";
-        sbh_show_launch_wait(displayName);
-        NSString* error = nil;
-        BOOL ok = [[KGGuestHost shared] launchOrResumeSafeInWindowScene:icv.window.windowScene error:&error];
-        if (!ok) sbh_hide_launch_wait();
-        CLOG("[guest] apex icon launch ok=%d err=%s", ok, error.UTF8String ?: "(nil)");
-        return;
-    }
-    extern void KGGuestInProcLaunchOrResume(UIWindowScene* scene, UIWindow* homeWindow, UIView* iconView);
-    KGGuestInProcLaunchOrResume(icv.window.windowScene, icv.window, icv);
+    sbh_launch_guest_from_icon_view(icv, "legacy-input");
 }
 - (BOOL)sbhFolderIsOpen {
     // Use the actual presented folder view. The manager's openedFolder
@@ -7902,6 +10200,17 @@ static BOOL sbh_drag_mode_native(void) {
 }
 
 - (void)sbhHomeTap:(UITapGestureRecognizer*)g {    UIView* hv = g.view;
+    if (g_sbh_native_icon_input) {
+        if (g.state != UIGestureRecognizerStateRecognized) return;
+        if (sbh_native_background_busy()) return;
+        CGPoint point = [g locationInView:hv];
+        if ([self sbhHandleCatalogTapAtPoint:point inView:hv]) return;
+        if (sbh_editing_now() && !sbh_iconview_at(hv, point)) {
+            CLOG("[native-edit] empty home tap -> leave editing");
+            sbh_leave_editing();
+        }
+        return;
+    }
     if (g_sbh_long_press_end_uptime > 0 &&
         NSProcessInfo.processInfo.systemUptime - g_sbh_long_press_end_uptime < 0.5) {
         // The tap recognizer can fire on finger-up after a long press. Do not
@@ -8305,6 +10614,11 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
     // Capture the real host bundle before guests can change NSBundle.mainBundle.
     KGExecBridgeStart();
     if (KGRGetenv("KAGURA_SSH") || [NSUserDefaults.standardUserDefaults boolForKey:@"KAGURA_SSH_ENABLED"]) {
+        // Development convenience: pin the password from the environment so the
+        // Mac side can script the connection (production keeps the generated one).
+        const char *sshPassword = KGRGetenv("KAGURA_SSH_PASSWORD");
+        if (sshPassword && strlen(sshPassword) >= 8)
+            [NSUserDefaults.standardUserDefaults setObject:@(sshPassword) forKey:@"KAGURA_SSH_PASSWORD"];
         BOOL sshOK = [[KGSSHServer shared] start];
         CLOG("[ssh] start ok=%d hint=%s", sshOK, [[KGSSHServer connectionHint] UTF8String]);
     }
@@ -8367,6 +10681,12 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
         dlopen("/System/Library/PrivateFrameworks/SpringBoardUI.framework/SpringBoardUI", RTLD_NOW|RTLD_GLOBAL);
          dlopen("/System/Library/PrivateFrameworks/SpringBoardFoundation.framework/SpringBoardFoundation", RTLD_NOW|RTLD_GLOBAL);
          dlopen("/System/Library/PrivateFrameworks/SpringBoard.framework/SpringBoard", RTLD_NOW|RTLD_GLOBAL);
+          // Install host fallback seams FIRST, then let third-party hooks wrap
+          // them, before any model/cache/icon view can capture an old IMP/image.
+          KGImagePathsStart(nil, KGBindfsMapPath);
+          sbh_install_icon_image_seam();
+         sbh_hook_icon_image_view();
+         sbh_load_tweaks();
          if (KGRGetenv("KAGURA_DUMP_ICON_RUNTIME")) {
              dump_classes_like("IconRepository");
              dump_classes_like("IconViewProvider");
@@ -8403,6 +10723,46 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
                      unsigned int ivn = 0; Ivar* ivs = class_copyIvarList(dc, &ivn);
                      for (unsigned int ii = 0; ii < ivn; ii++) CLOG("[dm] SBIconView ivar %s", ivar_getName(ivs[ii]));
                      if (ivs) free(ivs);
+                 }
+             }
+         }
+         if (KGRGetenv("KAGURA_NATIVE_INPUT_TRACE")) {
+             static IMP originalEditFire;
+             static BOOL editTracingInstalled;
+             if (!editTracingInstalled &&
+                 KGReplaceInstanceMethod(NSClassFromString(@"SBIconView"),
+                                         sel_registerName("editingModeGestureRecognizerDidFire:"),
+                                         (IMP)g_edit_fire_trace, &originalEditFire, "v@:@")) {
+                 editTracingInstalled = YES;
+                 g_orig_edit_fire = originalEditFire;
+                 CLOG("[native-edit] tracing editingModeGestureRecognizerDidFire:");
+             }
+             for (NSString *name in @[@"SBHIconManager", @"SBRootFolderController", @"SBFolderController", @"SBIconView"]) {
+                 Class cls = NSClassFromString(name);
+                 for (Class current = cls; current && current != NSObject.class; current = class_getSuperclass(current)) {
+                     unsigned int count = 0;
+                     Method *methods = class_copyMethodList(current, &count);
+                     for (unsigned int i = 0; i < count; i++) {
+                         NSString *selector = NSStringFromSelector(method_getName(methods[i]));
+                         NSString *lower = selector.lowercaseString;
+                         if ([lower containsString:@"tap"] || [lower containsString:@"touch"] ||
+                             [lower containsString:@"launch"] || [lower containsString:@"activat"] ||
+                             [lower containsString:@"delegate"] || [lower containsString:@"press"])
+                             CLOG("[native-input] %s -%s %s", class_getName(current), selector.UTF8String,
+                                 method_getTypeEncoding(methods[i]));
+                     }
+                     free(methods);
+                 }
+             }
+             for (NSString *name in @[@"SBHIconManagerDelegate", @"SBIconViewDelegate", @"SBFolderControllerDelegate"]) {
+                 Protocol *protocol = NSProtocolFromString(name);
+                 for (int required = 0; protocol && required <= 1; required++) {
+                     unsigned int count = 0;
+                     struct objc_method_description *methods = protocol_copyMethodDescriptionList(protocol, required, YES, &count);
+                     for (unsigned int i = 0; i < count; i++)
+                         CLOG("[native-input] protocol %s %s %s", name.UTF8String,
+                             sel_getName(methods[i].name), methods[i].types ?: "-");
+                     free(methods);
                  }
              }
          }
@@ -9059,16 +11419,33 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
                     }
                 } @catch (NSException* e) { CLOG("[sbhome] iconDragManager threw %s", e.reason.UTF8String); }
             }
+            g_sbh_native_icon_input = NO;
+            if (nativeIconManager && !KGRGetenv("KAGURA_LEGACY_ICON_INPUT")) {
+                g_sbh_native_icon_input = KGInstallNativeIconLaunchDelegate(nativeIconManager,
+                    NSProtocolFromString(@"SBHIconManagerDelegate"),
+                    ^BOOL(id manager, id iconView, id actions, NSInteger flags) {
+                        CLOG("[native-input] final launch callback flags=%ld actions=%s", (long)flags,
+                            [actions description].UTF8String ?: "nil");
+                        return sbh_launch_guest_from_icon_view(iconView, "native-input");
+                    });
+                id launchDelegate = sbh_home_object(nativeIconManager, "delegate");
+                CLOG("[native-input] route=%s delegate=%s", g_sbh_native_icon_input ? "native" : "legacy-fallback",
+                    launchDelegate ? class_getName(object_getClass(launchDelegate)) : "nil");
+            }
             if (hv) {
-                UILongPressGestureRecognizer* lp = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(sbhHomeLongPress:)];
-                lp.minimumPressDuration = 0.4;
-                lp.allowableMovement = 1e9;
-                lp.cancelsTouchesInView = NO;
-                lp.delegate = self;
-                [hv addGestureRecognizer:lp];
+                if (!g_sbh_native_icon_input) {
+                    UILongPressGestureRecognizer* lp = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(sbhHomeLongPress:)];
+                    lp.minimumPressDuration = 0.4;
+                    lp.allowableMovement = 1e9;
+                    lp.cancelsTouchesInView = NO;
+                    lp.delegate = self;
+                    [hv addGestureRecognizer:lp];
+                }
                 UITapGestureRecognizer* tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(sbhHomeTap:)];
                 tap.cancelsTouchesInView = NO;
                 tap.delegate = self;
+                if (g_sbh_native_icon_input)
+                    objc_setAssociatedObject(tap, &g_sbh_catalog_input_key, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                 [hv addGestureRecognizer:tap];
                 // Icon taps land on the SBIconView itself, so give every icon its own recogniser.
                 g_sbh_scene_delegate = self;
@@ -9081,7 +11458,7 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
                         sbh_augment_all_icon_views(g_sbh_homeView ?: root.view);
                     });
                 }
-                CLOG("[sbhome] long-press + tap gestures added");
+                CLOG("[sbhome] input=%s", g_sbh_native_icon_input ? "native icons; host catalog and empty-home dismissal" : "legacy host recognizers");
                 if (KGRGetenv("KAGURA_FOLDER_AUTO_TEST")) {
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                         id rootModel = g_sbh_model;
@@ -9210,7 +11587,11 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
         // Wire the main page's SBIconListView to the root folder's first list and, if the store did
         // not populate it, seed it from the repository icons (same idea as the Dock list). No
         // SBIconView is constructed here; SpringBoard's own list/provider pipeline renders them.
-        if (pageListView && rf) {
+        // The hierarchy walk above can end on *any* page, especially the last
+        // one. Native SpringBoardHome already binds every page to its own model;
+        // forcing list zero here duplicates page one until the next edit reload.
+        // Keep the historical single-page wiring only for the legacy fallback.
+        if (!g_sbh_native_icon_input && pageListView && rf) {
             @try {
                 id pageModel = ((id(*)(id,SEL,unsigned long))objc_msgSend)(rf, sel_registerName("listAtIndex:"), (unsigned long)0);
                 CLOG("[sbhome] page listAtIndex:0 = %p (%s)", pageModel, pageModel?class_getName([pageModel class]):"-");
@@ -9383,8 +11764,8 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
     CLOG("[show] scene window shown %p scene=%lu sceneWindows=%lu", w,
          (unsigned long)w.windowScene.hash,
          (unsigned long)w.windowScene.windows.count);
-    sbh_load_tweaks();
-    sbh_debug_snowboard_state();
+    // Hooks were installed before home construction. Deliver lifecycle only
+    // once the real model/controller graph is available to their callbacks.
     sbh_notify_springboard_class();
     sbh_repair_dpkg_state();
     sbh_start_icon_state_monitor();
@@ -9423,6 +11804,32 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
         extern void KGHomeButtonInstallInView(UIView* container);
         @try { KGHomeButtonInstallInView(root.view.window ?: root.view); CLOG("[show] floating home button hosted in home window"); }
         @catch (NSException* e) { CLOG("[show] floating home button failed: %s", e.reason.UTF8String); }
+        // Native CoverSheet: a downward pull from the top edge opens it, an upward
+        // swipe (or the floating home button) closes it. It runs in this process and
+        // is deliberately disconnected from the device notification store.
+        @try {
+            static KGCoverSheetHost *coverSheetHost = nil;
+            coverSheetHost = [KGCoverSheetHost installInView:root.view hostController:root];
+            CLOG("[coversheet] host installed=%d deferTopEdge=%d", coverSheetHost != nil,
+                 root.preferredScreenEdgesDeferringSystemGestures == UIRectEdgeTop);
+            // Same unlock motion as the CoverSheet dismissal: icons fly in from
+            // outside once SpringBoard has finished building the grid.
+            [KGCoverSheetHost playHomeIconFlyInInView:root.view];
+            if (coverSheetHost && KGRGetenv("KAGURA_COVERSHEET_SHOW")) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    [coverSheetHost presentAnimated:YES];
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        NSString *summary = [coverSheetHost debugSummary];
+                        CLOG("[coversheet] %s", summary.UTF8String);
+                        [summary writeToFile:[NSTemporaryDirectory() stringByAppendingPathComponent:@"kagura-coversheet-state.txt"]
+                                  atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                        [coverSheetHost dumpViewTree];
+                    });
+                });
+            }
+        } @catch (NSException* e) {
+            CLOG("[coversheet] host install failed: %s", e.reason.UTF8String);
+        }
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             sbh_clear_tweak_pending();
         });
@@ -9590,6 +11997,86 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
             CLOG("[show] apex guest autolaunch ok=%d err=%s", ok, error.UTF8String ?: "(nil)");
         });
     }
+    if (KGRGetenv("KAGURA_ICON_CAPTURE")) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (g_sbh_homeView) capture_layer_to(g_sbh_homeView.layer, @"icon-api-home.png");
+        });
+    }
+    const char *nativeTestBundle = KGRGetenv("KAGURA_NATIVE_ICON_TEST_BUNDLE");
+    if (nativeTestBundle && nativeTestBundle[0]) {
+        NSString *bundleID = @(nativeTestBundle);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (!g_sbh_native_icon_input) { CLOG("[native-input-test] skipped: native route unavailable"); return; }
+            NSMutableArray *views = [NSMutableArray arrayWithObject:g_sbh_homeView ?: root.view];
+            while (views.count) {
+                UIView *view = views.lastObject;
+                [views removeLastObject];
+                [views addObjectsFromArray:view.subviews];
+                if (![view isKindOfClass:NSClassFromString(@"SBIconView")] ||
+                    ![sbh_icon_bundle_id(sbh_icv_icon(view)) isEqualToString:bundleID]) continue;
+                BOOL hostGesture = NO;
+                for (UIGestureRecognizer *gesture in view.gestureRecognizers)
+                    if ([gesture isKindOfClass:KGIconTapGesture.class]) hostGesture = YES;
+                SEL selector = sel_registerName("performTap");
+                Method method = class_getInstanceMethod(object_getClass(view), selector);
+                if (!method || !KGMethodSignaturesMatch(method_getTypeEncoding(method), "v@:")) {
+                    CLOG("[native-input-test] skipped: native activation API unavailable"); return;
+                }
+                CLOG("[native-input-test] performTap bundle=%s host-gesture=%d", bundleID.UTF8String, hostGesture);
+                @try {
+                    ((void(*)(id,SEL))objc_msgSend)(view, selector);
+                } @catch (NSException *exception) {
+                    CLOG("[native-input-test] exception: %s", exception.reason.UTF8String);
+                }
+                return;
+            }
+            CLOG("[native-input-test] icon not found: %s", bundleID.UTF8String);
+        });
+    }
+    if (KGRGetenv("KAGURA_EDIT_TEST")) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            NSMutableArray *views = [NSMutableArray arrayWithObject:g_sbh_homeView ?: root.view];
+            while (views.count) {
+                UIView *view = views.lastObject;
+                [views removeLastObject];
+                [views addObjectsFromArray:view.subviews];
+                if (![view isKindOfClass:NSClassFromString(@"SBIconView")]) continue;
+                SEL fire = sel_registerName("editingModeGestureRecognizerDidFire:");
+                Method method = class_getInstanceMethod(object_getClass(view), fire);
+                if (!method || !KGMethodSignaturesMatch(method_getTypeEncoding(method), "v@:@")) {
+                    CLOG("[native-edit-test] skipped: editing gesture API unavailable");
+                    return;
+                }
+                id recognizer = [[KGEditingDiagnosticGesture alloc] initWithTarget:nil action:NULL];
+                CLOG("[native-edit-test] fire view=%p recognizer=%s bundle=%s", view,
+                    recognizer ? class_getName(object_getClass(recognizer)) : "nil",
+                    sbh_icon_bundle_id(sbh_icv_icon(view)).UTF8String ?: "-");
+                @try { ((void(*)(id,SEL,id))objc_msgSend)(view, fire, recognizer); }
+                @catch (NSException *exception) {
+                    CLOG("[native-edit-test] exception: %s", exception.reason.UTF8String);
+                }
+                sbh_log_editing_state("test-immediate", view);
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    sbh_log_editing_state("test-settled", view);
+                    id managerRoot = sbh_home_object(g_sbh_icon_manager, "rootFolderController");
+                    CLOG("[native-edit-test] roots manager=%p host=%p", managerRoot, g_sbh_rfc);
+                    // Verify the reverse notification too, and leave the home
+                    // out of editing after this explicit diagnostic launch.
+                    SEL setEditing = sel_registerName("setEditing:");
+                    Method editMethod = class_getInstanceMethod(object_getClass(g_sbh_icon_manager), setEditing);
+                    if (editMethod && KGMethodSignaturesMatch(method_getTypeEncoding(editMethod), "v@:B")) {
+                        @try { ((void(*)(id,SEL,BOOL))objc_msgSend)(g_sbh_icon_manager, setEditing, NO); }
+                        @catch (NSException *exception) {
+                            CLOG("[native-edit-test] exit exception: %s", exception.reason.UTF8String);
+                        }
+                        sbh_log_editing_state("test-exited", view);
+                    }
+                });
+                return;
+            }
+            CLOG("[native-edit-test] no icon view");
+        });
+    }
     const char* tapBundle = KGRGetenv("KAGURA_TAP_BUNDLE");
     if (tapBundle && tapBundle[0]) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -9616,6 +12103,462 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
                 [stack addObjectsFromArray:v.subviews];
             }
             CLOG("[tap-bundle] bundle %s not found", tapBundle);
+        });
+    }
+    if (KGRGetenv("KAGURA_PLACEHOLDER_PROBE")) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            sbh_run_placeholder_probe();
+        });
+    }
+    g_sbh_home_ready_for_import = YES;
+    KGURLRouterStart();
+    if (KGRGetenv("KAGURA_FS_PROBE")) {
+        // Read-only filesystem/class probe: "path1|path2" -> exists? dir listing?
+        // plus which Poster/Wallpaper images dyld already has, so feasibility of
+        // hosting Apple's poster/wallpaper stack can be judged from one launch.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            NSArray *paths = [[NSString stringWithUTF8String:KGRGetenv("KAGURA_FS_PROBE")]
+                componentsSeparatedByString:@"|"];
+            NSFileManager *fm = NSFileManager.defaultManager;
+            for (NSString *raw in paths) {
+                NSString *path = [raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+                if (!path.length) continue;
+                BOOL isDir = NO;
+                BOOL exists = [fm fileExistsAtPath:path isDirectory:&isDir];
+                CLOG("[fs-probe] %s exists=%d dir=%d", path.UTF8String, (int)exists, (int)isDir);
+                if (exists && isDir) {
+                    NSArray *entries = [fm contentsOfDirectoryAtPath:path error:nil];
+                    CLOG("[fs-probe] %s entries=%lu", path.UTF8String, (unsigned long)entries.count);
+                    for (NSUInteger i = 0; i < entries.count && i < 40; i++) {
+                        NSString *entry = entries[i];
+                        CLOG("[fs-probe]   %s", entry.UTF8String ?: "-");
+                    }
+                }
+            }
+            for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+                const char *name = _dyld_get_image_name(i);
+                if (name && (strstr(name, "Poster") || strstr(name, "Wallpaper") || strstr(name, "wallpaper")))
+                    CLOG("[fs-probe] loaded image %s", name);
+            }
+            for (NSString *cls in @[@"PBPosterEngine", @"PBConfigurationView", @"PosterBoardSystemService",
+                                    @"WKWallpaperManager", @"PKPosterConfiguration", @"CSCoverSheetViewController"]) {
+                CLOG("[fs-probe] class %s = %d", cls.UTF8String ?: "-", NSClassFromString(cls) != NULL);
+            }
+        });
+    }
+    if (KGRGetenv("KAGURA_TENDIES_PROBE")) {
+        // Verify the poster store discovery and access from inside the app
+        // sandbox before attempting a real .tendies import.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            NSURL *store = [KGTendiesImporter posterStoreDirectory];
+            NSMutableString *report = [NSMutableString stringWithFormat:@"store=%@\n", store.path];
+            NSArray *storeEntries = [NSFileManager.defaultManager contentsOfDirectoryAtPath:store.path error:nil];
+            [report appendFormat:@"descriptors(%lu) = %@\n", (unsigned long)storeEntries.count,
+                 storeEntries.count ? [[storeEntries subarrayWithRange:NSMakeRange(0, MIN(storeEntries.count, 12))]
+                                       componentsJoinedByString:@", "] : @"(none imported yet)"];
+            // The system's live poster data lives outside the app sandbox in a
+            // fixed path; direct reads of known paths may still be allowed even
+            // though directory listings of /var/mobile are denied.
+            NSString *systemStore = @"/var/mobile/Library/PosterBoard";
+            NSArray *systemEntries = [NSFileManager.defaultManager contentsOfDirectoryAtPath:systemStore error:nil];
+            [report appendFormat:@"system store = %@\n",
+                 systemEntries.count ? [systemEntries componentsJoinedByString:@", "] : @"(empty or denied)"];
+            NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"kagura-tendies.txt"];
+            [report writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            CLOG("[tendies] probe %lu chars", (unsigned long)report.length);
+        });
+    }
+    if (KGRGetenv("KAGURA_COVERSHEET_PROBE")) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSMutableString *report = [NSMutableString stringWithString:@"stage 1 begin\n"];
+            NSString *probePath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"kagura-coversheet.txt"];
+            void (^flush)(void) = ^{
+                [report writeToFile:probePath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            };
+            flush();
+            // SpringBoard supplies a UIApplication subclass. UIKit can override
+            // these legacy getters there, so replacing UIApplication's methods
+            // alone does not intercept the actual receiver.
+            Class applicationClass = object_getClass(UIApplication.sharedApplication);
+            SEL statusSelector = NSSelectorFromString(@"statusBar");
+            SEL windowSelector = NSSelectorFromString(@"statusBarWindow");
+            Method inheritedStatus = class_getInstanceMethod(applicationClass, statusSelector);
+            Method inheritedWindow = class_getInstanceMethod(applicationClass, windowSelector);
+            if (inheritedStatus) class_addMethod(applicationClass, statusSelector,
+                method_getImplementation(inheritedStatus), method_getTypeEncoding(inheritedStatus));
+            if (inheritedWindow) class_addMethod(applicationClass, windowSelector,
+                method_getImplementation(inheritedWindow), method_getTypeEncoding(inheritedWindow));
+            Method legacyStatus = class_getInstanceMethod(applicationClass, statusSelector);
+            Method legacyWindow = class_getInstanceMethod(applicationClass, windowSelector);
+            UIView *statusStub = [[UIView alloc] initWithFrame:CGRectZero];
+            statusStub.hidden = YES;
+            statusStub.userInteractionEnabled = NO;
+            UIWindow *windowStub = [[UIWindow alloc] initWithFrame:CGRectZero];
+            windowStub.hidden = YES;
+            windowStub.userInteractionEnabled = NO;
+            IMP statusPlaceholder = imp_implementationWithBlock(^id(id application) { return statusStub; });
+            IMP windowPlaceholder = imp_implementationWithBlock(^id(id application) { return windowStub; });
+            IMP oldStatus = legacyStatus ? method_setImplementation(legacyStatus, statusPlaceholder) : NULL;
+            IMP oldWindow = legacyWindow ? method_setImplementation(legacyWindow, windowPlaceholder) : NULL;
+            [report appendFormat:@"applicationClass=%@ statusStub=%d windowStub=%d\n",
+                NSStringFromClass(applicationClass), oldStatus != NULL, oldWindow != NULL];
+            [report appendString:@"stage 2 stubs installed\n"];
+            flush();
+            @try {
+                Class cls = NSClassFromString(@"CSCoverSheetViewController");
+                SEL initializer = NSSelectorFromString(@"initWithPageViewControllers:mainPageContentViewController:context:");
+                Method method = class_getInstanceMethod(cls, initializer);
+                [report appendFormat:@"initializer=%s\n", method ? method_getTypeEncoding(method) : "missing"];
+                {
+                    int count = objc_getClassList(NULL, 0);
+                    Class *classes = count > 0 ? (__unsafe_unretained Class *)calloc((size_t)count, sizeof(Class)) : NULL;
+                    if (classes) {
+                        count = objc_getClassList(classes, count);
+                        for (int i = 0; i < count; i++) {
+                            const char *name = class_getName(classes[i]);
+                            if (strncmp(name, "CS", 2) != 0) continue;
+                            [report appendFormat:@"class %s : %s\n", name, class_getName(class_getSuperclass(classes[i]))];
+                            unsigned int mcount = 0;
+                            Method *methods = class_copyMethodList(classes[i], &mcount);
+                            for (unsigned int k = 0; k < mcount; k++) {
+                                const char *sel = sel_getName(method_getName(methods[k]));
+                                if (strncmp(sel, "init", 4) == 0 || strstr(sel, "pageView") ||
+                                    strstr(sel, "context") || strstr(sel, "Pages"))
+                                    [report appendFormat:@"  %s %s\n", sel, method_getTypeEncoding(methods[k])];
+                            }
+                            free(methods);
+                        }
+                        free(classes);
+                    }
+                    flush();
+                }
+                flush();
+                if (method) {
+                    id page = nil;
+                    Class pageClass = NSClassFromString(@"CSMainPageContentViewController");
+                    SEL pageInit = NSSelectorFromString(@"initWithAuthenticationProvider:");
+                    if (pageClass && class_getInstanceMethod(pageClass, pageInit)) {
+                        page = ((id(*)(id, SEL, id))objc_msgSend)([pageClass alloc], pageInit, nil);
+                        [report appendFormat:@"page=%@\n", page ? NSStringFromClass([page class]) : @"nil"];
+                        flush();
+                    }
+                    id controller = ((id(*)(id, SEL, id, id, id))objc_msgSend)([cls alloc], initializer,
+                        page ? @[page] : @[], page, nil);
+                    [report appendFormat:@"controller=%@\n", controller ? NSStringFromClass([controller class]) : @"nil"];
+                    [report appendString:@"stage 3 controller allocated\n"];
+                    flush();
+                    if ([controller isKindOfClass:UIViewController.class]) {
+                        UIView *view = [(UIViewController *)controller view];
+                        [report appendFormat:@"view=%@ subviews=%lu\n", NSStringFromClass(view.class), (unsigned long)view.subviews.count];
+                        [report appendString:@"stage 4 view loaded\n"];
+                        flush();
+                    }
+                }
+            } @catch (NSException *exception) {
+                [report appendFormat:@"exception=%@: %@\n", exception.name, exception.reason];
+                [report appendFormat:@"stack=%@\n", exception.callStackSymbols];
+                flush();
+            } @finally {
+                if (oldStatus) method_setImplementation(legacyStatus, oldStatus);
+                if (oldWindow) method_setImplementation(legacyWindow, oldWindow);
+                imp_removeBlock(statusPlaceholder);
+                imp_removeBlock(windowPlaceholder);
+            }
+            [report writeToFile:[NSTemporaryDirectory() stringByAppendingPathComponent:@"kagura-coversheet.txt"]
+                atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        });
+    }
+    if (KGRGetenv("KAGURA_CAML_PROBE")) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSMutableString *report = [NSMutableString string];
+            NSURL *store = [KGTendiesImporter posterStoreDirectory];
+            NSDirectoryEnumerator *walker = [NSFileManager.defaultManager enumeratorAtURL:store
+                includingPropertiesForKeys:nil options:0 errorHandler:nil];
+            NSURL *caml = nil;
+            for (NSURL *entry in walker) {
+                if ([entry.lastPathComponent isEqualToString:@"main.caml"]) { caml = entry; break; }
+            }
+            [report appendFormat:@"caml=%@\n", caml ?: @"not found"];
+            const char *layerKitPath = "/System/Library/PrivateFrameworks/LayerKit.framework/LayerKit";
+            void *layerKit = dlopen(layerKitPath, RTLD_LAZY | RTLD_LOCAL);
+            [report appendFormat:@"LayerKit=%@ LKState=%@\n", layerKit ? @"loaded" : @"unavailable",
+                NSClassFromString(@"LKState") ? @"available" : @"unavailable"];
+            NSArray *frameworks = [NSFileManager.defaultManager contentsOfDirectoryAtPath:
+                @"/System/Library/PrivateFrameworks" error:nil];
+            for (NSString *name in frameworks) {
+                NSString *lower = name.lowercaseString;
+                if ([lower containsString:@"mica"] || [lower containsString:@"layerkit"] ||
+                    [lower containsString:@"wallpaper"] || [lower containsString:@"poster"]) {
+                    [report appendFormat:@"framework=%@\n", name];
+                }
+            }
+            for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+                const char *name = _dyld_get_image_name(i);
+                if (name && (strstr(name, "LayerKit") || strstr(name, "Mica")))
+                    [report appendFormat:@"image=%s\n", name];
+            }
+            Class cls = NSClassFromString(@"CAMLParser");
+            [report appendFormat:@"parser=%@\n", cls ? @"available" : @"unavailable"];
+            if (caml && cls) {
+                @try {
+                    id parser = [[cls alloc] init];
+                    KGCAMLCompatibilityDelegate *compatibility = [KGCAMLCompatibilityDelegate new];
+                    SEL setDelegate = NSSelectorFromString(@"setDelegate:");
+                    if ([parser respondsToSelector:setDelegate])
+                        ((void(*)(id, SEL, id))objc_msgSend)(parser, setDelegate, compatibility);
+                    SEL base = NSSelectorFromString(@"setBaseURL:");
+                    if ([parser respondsToSelector:base])
+                        ((void(*)(id, SEL, id))objc_msgSend)(parser, base, [caml URLByDeletingLastPathComponent]);
+                    SEL parse = NSSelectorFromString(@"parseContentsOfURL:");
+                    BOOL ok = ((BOOL(*)(id, SEL, id))objc_msgSend)(parser, parse, caml);
+                    id result = ((id(*)(id, SEL))objc_msgSend)(parser, NSSelectorFromString(@"result"));
+                    id error = ((id(*)(id, SEL))objc_msgSend)(parser, NSSelectorFromString(@"error"));
+                    [report appendFormat:@"parsed=%d resultClass=%@ error=%@\n", ok,
+                        result ? NSStringFromClass([result class]) : @"nil", error ?: @"none"];
+                    // Walk every sibling .ca bundle next to the parsed one so the
+                    // foreground/floating layers are covered too, not just the
+                    // first main.caml found.
+                    if (ok && [result isKindOfClass:CALayer.class]) {
+                        NSString *bundleDir = [caml URLByDeletingLastPathComponent].path;
+                        NSArray *siblingNames = [NSFileManager.defaultManager
+                            contentsOfDirectoryAtPath:[bundleDir stringByDeletingLastPathComponent]
+                                                error:nil];
+                        for (NSString *sibling in siblingNames) {
+                            if (![sibling.pathExtension.lowercaseString isEqualToString:@"ca"]) continue;
+                            NSURL *otherCaml = [[NSURL fileURLWithPath:
+                                [[bundleDir stringByDeletingLastPathComponent]
+                                 stringByAppendingPathComponent:sibling]]
+                                URLByAppendingPathComponent:@"main.caml"];
+                            if ([otherCaml.path isEqualToString:caml.path]) continue;
+                            @try {
+                                id otherParser = [[cls alloc] init];
+                                if ([otherParser respondsToSelector:setDelegate])
+                                    ((void(*)(id, SEL, id))objc_msgSend)(otherParser, setDelegate, compatibility);
+                                if ([otherParser respondsToSelector:base])
+                                    ((void(*)(id, SEL, id))objc_msgSend)(otherParser, base,
+                                        [otherCaml URLByDeletingLastPathComponent]);
+                                BOOL otherOK = ((BOOL(*)(id, SEL, id))objc_msgSend)(
+                                    otherParser, parse, otherCaml);
+                                id otherResult = ((id(*)(id, SEL))objc_msgSend)(
+                                    otherParser, NSSelectorFromString(@"result"));
+                                id otherError = ((id(*)(id, SEL))objc_msgSend)(
+                                    otherParser, NSSelectorFromString(@"error"));
+                                [report appendFormat:@"sibling %@ parsed=%d resultClass=%@ error=%@\n",
+                                    sibling, otherOK,
+                                    otherResult ? NSStringFromClass([otherResult class]) : @"nil",
+                                    otherError ?: @"none"];
+                                if (otherOK && [otherResult isKindOfClass:CALayer.class]) {
+                                    CALayer *otherLayer = otherResult;
+                                    NSMutableArray<CALayer *> *stack = [NSMutableArray
+                                        arrayWithObject:otherLayer];
+                                    NSUInteger layerCount = 0, withContents = 0, hiddenCount = 0;
+                                    while (stack.count && layerCount < 500) {
+                                        CALayer *layer = stack.lastObject;
+                                        [stack removeLastObject];
+                                        layerCount++;
+                                        if (layer.contents) withContents++;
+                                        if (layer.isHidden) hiddenCount++;
+                                        [stack addObjectsFromArray:layer.sublayers ?: @[]];
+                                    }
+                                    [report appendFormat:@"sibling %@ layers=%lu withContents=%lu hidden=%lu size=%@\n",
+                                        sibling, (unsigned long)layerCount,
+                                        (unsigned long)withContents, (unsigned long)hiddenCount,
+                                        NSStringFromCGSize(otherLayer.bounds.size)];
+                                }
+                            } @catch (NSException *exception) {
+                                [report appendFormat:@"sibling %@ exception=%@: %@\n", sibling,
+                                     exception.name, exception.reason];
+                            }
+                        }
+                    }
+                    if (ok && [result isKindOfClass:CALayer.class]) {
+                        NSMutableArray<CALayer *> *layers = [NSMutableArray arrayWithObject:result];
+                        NSUInteger count = 0, populated = 0;
+                        while (layers.count && count < 1000) {
+                            CALayer *layer = layers.lastObject;
+                            [layers removeLastObject];
+                            count++;
+                            if (layer.contents) populated++;
+                            [layers addObjectsFromArray:layer.sublayers ?: @[]];
+                        }
+                        SEL statesSelector = NSSelectorFromString(@"states");
+                        SEL transitionsSelector = NSSelectorFromString(@"stateTransitions");
+                        id states = [result respondsToSelector:statesSelector]
+                            ? ((id(*)(id, SEL))objc_msgSend)(result, statesSelector) : nil;
+                        id transitions = [result respondsToSelector:transitionsSelector]
+                            ? ((id(*)(id, SEL))objc_msgSend)(result, transitionsSelector) : nil;
+                        [report appendFormat:@"layers=%lu populated=%lu states=%@ transitions=%@\n",
+                            (unsigned long)count, (unsigned long)populated,
+                            states ?: @"unavailable", transitions ?: @"unavailable"];
+                        CALayer *rootLayer = result;
+                        CGSize size = rootLayer.bounds.size;
+                        if (size.width > 0 && size.height > 0 && size.width <= 4096 && size.height <= 4096) {
+                            UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:size];
+                            UIImage *preview = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+                                [rootLayer renderInContext:context.CGContext];
+                            }];
+                            NSData *png = UIImagePNGRepresentation(preview);
+                            NSError *saveError = nil;
+                            BOOL saved = [png writeToFile:[NSTemporaryDirectory()
+                                stringByAppendingPathComponent:@"kagura-caml-preview.png"]
+                                                   options:NSDataWritingAtomic error:&saveError];
+                            [report appendFormat:@"previewSaved=%d bytes=%lu error=%@\n", saved,
+                                (unsigned long)png.length, saveError ?: @"none"];
+                        }
+                    }
+                } @catch (NSException *exception) {
+                    [report appendFormat:@"exception=%@: %@\n", exception.name, exception.reason];
+                }
+            }
+            [report writeToFile:[NSTemporaryDirectory() stringByAppendingPathComponent:@"kagura-caml-probe.txt"]
+                     atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        });
+    }
+    if (KGRGetenv("KAGURA_TENDIES_RENDER")) {
+        // Render the first stored descriptor with the in-house CAML renderer and
+        // save it as the wallpaper image. Runs immediately on a background
+        // queue: launches into a locked device get suspended within seconds, so
+        // a delayed main-queue probe never fires.
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSMutableString *report = [NSMutableString string];
+            NSURL *store = [KGTendiesImporter posterStoreDirectory];
+            NSArray *entries = KGTendiesValidDescriptorNames(store);
+            [report appendFormat:@"descriptors=%lu\n", (unsigned long)entries.count];
+            if (entries.count) {
+                NSString *newest = [store.path stringByAppendingPathComponent:
+                    [entries sortedArrayUsingSelector:@selector(compare:)].firstObject];
+                CGSize canvas = UIScreen.mainScreen.bounds.size;
+                // Dump what the app actually sees inside the descriptor (bounded).
+                [report appendFormat:@"tree of %@:\n", newest];
+                NSDirectoryEnumerator *walker = [NSFileManager.defaultManager
+                    enumeratorAtURL:[NSURL fileURLWithPath:newest]
+                    includingPropertiesForKeys:nil options:0 errorHandler:nil];
+                NSUInteger seen = 0;
+                for (NSURL *entry in walker) {
+                    if (seen++ >= 60) { [report appendString:@"  ...(truncated)\n"]; break; }
+                    [report appendFormat:@"  %@\n", entry.path];
+                }
+                NSError *error = nil;
+                UIImage *poster = [KGPosterRenderer renderPosterInDescriptorAtURL:
+                    [NSURL fileURLWithPath:newest] canvas:canvas outFloating:nil error:&error];
+                [report appendFormat:@"render=%@ size=%@\nerror=%@\n",
+                     poster ? @"YES" : @"NO",
+                     poster ? NSStringFromCGSize(poster.size) : @"-", error];
+                if (poster) {
+                    NSString *png = [NSTemporaryDirectory() stringByAppendingPathComponent:@"kagura-poster-preview.png"];
+                    NSData *data = UIImagePNGRepresentation(poster);
+                    [data writeToFile:png atomically:YES];
+                    [report appendFormat:@"saved=%@ bytes=%lu\n", png, (unsigned long)data.length];
+                }
+            }
+            NSString *outPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"kagura-render.txt"];
+            [report writeToFile:outPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            CLOG("[tendies-render] report %lu chars", (unsigned long)report.length);
+        });
+    }
+    if (KGRGetenv("KAGURA_METHOD_PROBE")) {
+        // Dump classes' instance+class method selectors to a small file. Used to
+        // design the native backdrop/poster wiring. Accepts a comma-separated
+        // class list so one launch can survey a whole pipeline.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            NSMutableString *report = [NSMutableString string];
+            NSArray *names = [[NSString stringWithUTF8String:KGRGetenv("KAGURA_METHOD_PROBE")]
+                componentsSeparatedByString:@","];
+            for (NSString *name in names) {
+                Class cls = NSClassFromString([name stringByTrimmingCharactersInSet:
+                    NSCharacterSet.whitespaceCharacterSet]);
+                if (!cls) { [report appendFormat:@"class %@ NOT FOUND\n", name]; continue; }
+                [report appendFormat:@"class %@ (isa %p)\n", NSStringFromClass(cls), object_getClass(cls)];
+                unsigned int count = 0;
+                Method *methods = class_copyMethodList(cls, &count);
+                for (unsigned int i = 0; i < count; i++)
+                    [report appendFormat:@"  - %@\n", NSStringFromSelector(method_getName(methods[i]))];
+                free(methods);
+                methods = class_copyMethodList(object_getClass(cls), &count);
+                for (unsigned int i = 0; i < count; i++)
+                    [report appendFormat:@"  + %@\n", NSStringFromSelector(method_getName(methods[i]))];
+                free(methods);
+            }
+            CLOG("[method-probe] report %lu chars", (unsigned long)report.length);
+            NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"kagura-methods.txt"];
+            [report writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        });
+    }
+    if (KGRGetenv("KAGURA_CLASS_PROBE")) {
+        // Enumerate classes of one loaded image and log the likely editor entry
+        // points (view controllers / configuration / storage APIs). Runs without
+        // KAGURA_FS_PROBE so class dumps need only one env var. Results also go
+        // to their own file: kagura.log floods and the SSH path must read small
+        // bounded files only.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            NSString *needle = [NSString stringWithUTF8String:KGRGetenv("KAGURA_CLASS_PROBE")];
+            NSMutableString *report = [NSMutableString string];
+            for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+                const char *name = _dyld_get_image_name(i);
+                if (!name || ![[NSString stringWithUTF8String:name] containsString:needle]) continue;
+                [report appendFormat:@"classes of %s\n", name];
+                unsigned int count = 0;
+                const char **classes = objc_copyClassNamesForImage(name, &count);
+                for (unsigned int j = 0; j < count; j++) {
+                    NSString *cls = @(classes[j]);
+                    if ([cls containsString:@"ViewController"] || [cls containsString:@"Edit"] ||
+                        [cls containsString:@"Configuration"] || [cls containsString:@"Storage"] ||
+                        [cls containsString:@"SystemService"] || [cls containsString:@"Manager"] ||
+                        [cls containsString:@"Backdrop"] || [cls containsString:@"Wallpaper"] ||
+                        [cls containsString:@"Poster"] || [cls containsString:@"Material"])
+                        [report appendFormat:@"  %s\n", classes[j]];
+                }
+                free(classes);
+                [report appendFormat:@"  (total %u classes)\n", count];
+                break;
+            }
+            CLOG("[fs-probe] class report %lu chars", (unsigned long)report.length);
+            NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"kagura-classes.txt"];
+            [report writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        });
+    }
+    if (KGRGetenv("KAGURA_VIEW_PROBE")) {
+        // Walk the live window tree and report native backdrop/wallpaper views,
+        // plus which native backdrop classes exist. Bounded file output so the
+        // SSH path can read it without scanning the flooded kagura.log.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            NSMutableString *report = [NSMutableString string];
+            for (NSString *cls in @[@"SBHomeScreenBackdropView", @"SBWallpaperView", @"WKWallpaperView",
+                                    @"SBBacklightBackdropView", @"WKPosterView", @"SBFLHomeScreenBackdropView"]) {
+                [report appendFormat:@"class %@ = %d\n", cls, NSClassFromString(cls) != NULL];
+            }
+            __block NSUInteger scanned = 0;
+            NSMutableArray<UIView *> *stack = [NSMutableArray array];
+            for (UIWindow *w in UIApplication.sharedApplication.windows) {
+                [report appendFormat:@"window %@ visible=%d frame=%@\n", NSStringFromClass(w.class),
+                     (int)!w.hidden, NSStringFromCGRect(w.frame)];
+                [stack addObject:w];
+            }
+            while (stack.count && scanned < 4000) {
+                UIView *view = [stack lastObject];
+                [stack removeLastObject];
+                scanned++;
+                NSString *name = NSStringFromClass(view.class);
+                if ([name containsString:@"Backdrop"] || [name containsString:@"Wallpaper"] ||
+                    [name containsString:@"Poster"] || [name containsString:@"Legibility"])
+                    [report appendFormat:@"  view %@ frame=%@ hidden=%d\n", name,
+                         NSStringFromCGRect(view.frame), (int)view.isHidden];
+                [stack addObjectsFromArray:[view.subviews reverseObjectEnumerator].allObjects];
+            }
+            [report appendFormat:@"scanned %lu views\n", (unsigned long)scanned];
+            CLOG("[view-probe] report %lu chars", (unsigned long)report.length);
+            NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"kagura-views.txt"];
+            [report writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        });
+    }
+    const char *installProbe = KGRGetenv("KAGURA_INSTALL_IPA");
+    if (installProbe && installProbe[0]) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            NSString *path = @(installProbe);
+            if (!path.isAbsolutePath)
+                path = [[NSHomeDirectory() stringByAppendingPathComponent:@"Documents"] stringByAppendingPathComponent:path];
+            CLOG("[ipa] probe install %s", path.UTF8String);
+            sbh_install_local_ipa(path);
         });
     }
 }

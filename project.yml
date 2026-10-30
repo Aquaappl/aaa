@@ -35,6 +35,8 @@ targets:
       - path: Resources/LinuxBinaries
         type: folder
         buildPhase: resources
+      - path: Resources/Assets.xcassets
+        buildPhase: resources
       # Debug-only signing identity for staged guests. The release packager strips this
       # directory; OSS builds normally have it absent and import a p12 instead.
       - path: Resources/P12
@@ -119,6 +121,15 @@ targets:
             fi
             /usr/bin/codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" "$destination"
           fi
+      - name: Sign guest support dependencies
+        basedOnDependencyAnalysis: false
+        script: |
+          set -eu
+          if [ "${CODE_SIGNING_ALLOWED:-NO}" = YES ] && [ -n "${EXPANDED_CODE_SIGN_IDENTITY:-}" ]; then
+            /bin/bash "${SRCROOT}/Tools/sign-guest-support.sh" \
+              "${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}" \
+              "$EXPANDED_CODE_SIGN_IDENTITY"
+          fi
       - name: Remove obsolete bundled firmware
         basedOnDependencyAnalysis: false
         script: |
@@ -187,6 +198,8 @@ targets:
           - "dyld_bypass_validation.m"
           - "LCGuestUI.m"
       - path: Sources/KGAsyncDisplayKitFallback.m
+      - path: Sources/KGSupportLibrary.m
+      - path: Sources/KGImagePaths.m
       # In-process tool execution for Sileo inside the appex. iOS denies real
       # posix_spawn, so dpkg/apt run as dylibs in this process just as they do
       # in the host (see KGExecBridge.m).

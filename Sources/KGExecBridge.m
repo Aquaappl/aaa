@@ -621,6 +621,24 @@ static void *runnerMain(void *arg) {
 // Hooks
 // ------------------------------------------------------------------------------------------
 
+#import "KGDpkgStatusRepair.h"
+static void ebRepairIdenticalDpkgDuplicates(void) {
+    char buffer[2048];
+    const char *mapped = KGBindfsMapPath("/var/jb/var/lib/dpkg/status", buffer, sizeof(buffer), 1);
+    if (!mapped) return;
+    NSString *path = @(mapped);
+    NSData *original = [NSData dataWithContentsOfFile:path];
+    NSString *text = original ? [[NSString alloc] initWithData:original encoding:NSUTF8StringEncoding] : nil;
+    if (!text) return;
+    NSString *repaired = KGDpkgRemoveIdenticalDuplicates(text);
+    if (!repaired || [repaired isEqual:text]) return;
+    NSString *backup = [path stringByAppendingFormat:@".kagura-before-dedup-%@", NSUUID.UUID.UUIDString];
+    NSError *error = nil;
+    if ([original writeToFile:backup options:NSDataWritingAtomic error:&error] &&
+        [repaired writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&error])
+        EBLOG(@"preserved status backup and removed identical duplicate stanzas");
+    else EBLOG(@"duplicate status repair failed: %@", error.localizedDescription);
+}
 static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_actions_t *fa,
                        const posix_spawnattr_t *attr, char *const argv[], char *const envp[]);
 
@@ -691,7 +709,10 @@ static void ebFreeSpawnArgv(char ***owned) {
 static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_actions_t *fa,
                        const posix_spawnattr_t *attr, char *const argv[], char *const envp[]) {
     char **ownedArgv __attribute__((cleanup(ebFreeSpawnArgv))) = NULL;
-    if (path && strstr(path, "dpkg")) KGEnsureGawkPostinstNoop();
+    if (path && strstr(path, "dpkg")) {
+        KGEnsureGawkPostinstNoop();
+        ebRepairIdenticalDpkgDuplicates();
+    }
     if (bridgeIsAptKeyVerify(path, argv)) {
         char *rewritten[32];
         int count = 0;
@@ -3976,12 +3997,23 @@ int KGSSHRunShellCommand(const char *command, int outFd, int errFd) {
     if (!g_bashMain) { errno = ENOEXEC; return -1; }
     const char *shell = "/var/jb/bin/bash";
     char *argv[] = { (char *)shell, (char *)"-c", (char *)command, NULL };
+    // KAGURA_HOME/TMPDIR let the remote side reach the host's own container and
+    // kagura.log directly; path-free variables avoid directory globbing, which
+    // stalls the captured run for minutes on this sandbox.
+    char kaguraHome[512] = "KAGURA_HOME=";
+    char tmpdir[512] = "TMPDIR=";
+    const char *home = getenv("HOME");
+    const char *tmp = getenv("TMPDIR");
+    strlcat(kaguraHome, home ? home : "/var/mobile", sizeof(kaguraHome));
+    strlcat(tmpdir, tmp ? tmp : "/tmp", sizeof(tmpdir));
     char *envp[] = {
         (char *)"PATH=/var/jb/usr/bin:/var/jb/usr/local/bin:/var/jb/bin:/var/jb/usr/sbin",
         (char *)"HOME=/var/mobile",
         (char *)"TERM=xterm-256color",
         (char *)"BASH_ENV=",
         (char *)"ENV=",
+        kaguraHome,
+        tmpdir,
         NULL
     };
     return KGExecBridgeRunCaptured(shell, argv, envp, outFd, errFd);

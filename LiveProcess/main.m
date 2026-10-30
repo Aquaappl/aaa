@@ -17,17 +17,23 @@
 #import "KGRuntime.h"
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #import <mach-o/dyld.h>
 #import <os/log.h>
 #import <errno.h>
 #import <fcntl.h>
 #import <unistd.h>
 #import <notify.h>
+#import <sys/socket.h>
+#import <netinet/in.h>
+#import <arpa/inet.h>
 
 #import "../Sources/LC/utils.h"
 #import "../Sources/LC/Tweaks.h"
 #import "../Sources/LC/FoundationPrivate.h"
 #import "KGAppexBindfs.h"
+#import "KGGuestSupportLoader.h"
+#import "../Sources/KGImagePaths.h"
 #import "../Sources/KGAPTPayload.h"
 #import "../Sources/KGExecBridge.h"
 
@@ -47,6 +53,15 @@ static NSDictionary *retrievedAppInfo;
 - (void)beginRequestWithExtensionContext:(NSExtensionContext *)context {
     extensionContext = context;
     retrievedAppInfo = [context.inputItems.firstObject userInfo];
+    NSString *exitNotification = retrievedAppInfo[@"exitNotification"];
+    if ([exitNotification isKindOfClass:NSString.class] && exitNotification.length) {
+        int token = 0;
+        uint32_t status = notify_register_dispatch(exitNotification.UTF8String, &token,
+            dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(int unused) {
+                _exit(0);
+            });
+        KGGuestLogf("handler: exit observer status=%u", status);
+    }
     KGGuestLogf("handler: beginRequest appInfo=%@", retrievedAppInfo);
     // Return control to LiveProcessMain
     CFRunLoopStop(CFRunLoopGetMain());
@@ -482,7 +497,395 @@ static void KGBuildGuestUIInAppex(void) {
     }
 }
 
-static void KGInstallAppexHomeStrip(void);
+// ---------------------------------------------------------------------------------------------
+// Guest URL interception
+//
+// The guest runs in this extension process. Instead of letting UIApplication hand a URL to
+// SpringBoard (which would leave KAGURA), write a small request into the host's Documents
+// directory and post a Darwin notification. The host decides whether to route it to another
+// guest, to a KAGURA-internal browser, or to show an explicit external-open choice.
+// ---------------------------------------------------------------------------------------------
+static NSString *gKGURLRequestDirectory;
+static NSString *gKGURLDeliveryDirectory;
+static NSString *gKGURLNotification;
+static IMP gKGOriginalOpenURL;
+static IMP gKGOriginalOpenURLLegacy;
+static IMP gKGOriginalCanOpenURL;
+static BOOL gKGDeliveringURL;
+static NSURL *gKGDeliveredURL;
+static uint16_t gKGURLBridgePort;
+
+// The host container is readable from the guest sandbox but not writable, so the
+// primary transport is a loopback connection to the host's listener. Writing a
+// request file is only a fallback for builds where the listener is unavailable.
+static BOOL KGURLBridgeSendTCP(NSData *data) {
+    if (!gKGURLBridgePort || !data.length) return NO;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return NO;
+    struct timeval timeout = { .tv_sec = 1, .tv_usec = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(gKGURLBridgePort);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    BOOL written = NO;
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+        NSMutableData *framed = [data mutableCopy];
+        uint8_t newline = '\n';
+        [framed appendBytes:&newline length:1];
+        const uint8_t *bytes = framed.bytes;
+        size_t remaining = framed.length;
+        while (remaining) {
+            ssize_t count = write(fd, bytes, remaining);
+            if (count <= 0) break;
+            bytes += count;
+            remaining -= (size_t)count;
+        }
+        written = remaining == 0;
+        if (written) {
+            char ack[8];
+            (void)read(fd, ack, sizeof(ack));
+        }
+    }
+    close(fd);
+    return written;
+}
+
+static BOOL KGURLBridgeWritePayload(NSURL *url, NSDictionary *extra) {
+    if (!url.absoluteString.length) return NO;
+    NSMutableDictionary *payload = [@{@"url": url.absoluteString,
+                                      @"source": NSBundle.mainBundle.bundleIdentifier ?: @"guest"} mutableCopy];
+    if (extra) [payload addEntriesFromDictionary:extra];
+    NSData *data = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+    if (!data.length || data.length > 16384) return NO;
+    if (KGURLBridgeSendTCP(data)) {
+        KGGuestLogf("url: request %s via tcp port=%u", url.absoluteString.UTF8String,
+                    (unsigned)gKGURLBridgePort);
+        return YES;
+    }
+    if (!gKGURLRequestDirectory.length) return NO;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (![fm createDirectoryAtPath:gKGURLRequestDirectory withIntermediateDirectories:YES attributes:nil error:nil]) return NO;
+    NSString *path = [gKGURLRequestDirectory stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"%@.json", NSUUID.UUID.UUIDString]];
+    if (![data writeToFile:path atomically:YES]) return NO;
+    uint32_t status = notify_post("jp.amania.kagura.guest.openURL");
+    KGGuestLogf("url: request %s fallback status=%u", url.absoluteString.UTF8String, status);
+    return status == NOTIFY_STATUS_OK;
+}
+
+static BOOL KGURLBridgeWriteRequest(NSURL *url) {
+    return KGURLBridgeWritePayload(url, nil);
+}
+
+// Hand a delivered URL to the guest app the same way UIKit would for an inbound
+// URL: the app delegate first, then scene delegates. -openURL: must not be used
+// as a fallback because it sends the URL back out to the system and leaves KAGURA.
+static BOOL KGSetObjectIvar(id object, const char *name, id value) {
+    if (!object) return NO;
+    Ivar ivar = class_getInstanceVariable(object_getClass(object), name);
+    if (!ivar) return NO;
+    @try {
+        object_setIvar(object, ivar, value);
+        return YES;
+    } @catch (__unused NSException *e) {
+        return NO;
+    }
+}
+
+static id KGURLOptionsObject(NSString *source) {
+    Class optionsClass = NSClassFromString(@"UISceneOpenURLOptions");
+    if (!optionsClass) return nil;
+    id options = [[optionsClass alloc] init];
+    if (![source isKindOfClass:NSString.class] || !source.length) return options;
+    @try {
+        [options setValue:source forKey:@"sourceApplication"];
+        return options;
+    } @catch (__unused NSException *e) {}
+    // UISceneOpenURLOptions is not KVC-compliant on current iOS; write the ivar
+    // the same way UIKit would populate it.
+    KGSetObjectIvar(options, "_sourceApplication", source);
+    return options;
+}
+
+static BOOL KGURLBridgeDeliverToApp(id app, NSURL *url, NSString *source) {
+    id delegate = nil;
+    @try { delegate = [app delegate]; } @catch (__unused NSException *e) {}
+    if (delegate) {
+        SEL modern = @selector(application:openURL:options:);
+        if ([delegate respondsToSelector:modern]) {
+            NSMutableDictionary *options = [NSMutableDictionary dictionary];
+            if (source.length) options[UIApplicationOpenURLOptionsSourceApplicationKey] = source;
+            @try {
+                BOOL handled = ((BOOL(*)(id, SEL, id, id, id))objc_msgSend)(
+                    delegate, modern, app, url, options);
+                KGGuestLogf("url: app delegate handled=%d", handled);
+                if (handled) return YES;
+            } @catch (NSException *exception) {
+                KGGuestLogf("url: app delegate threw %s", exception.reason.UTF8String);
+            }
+        }
+        SEL legacy = @selector(application:openURL:sourceApplication:annotation:);
+        if ([delegate respondsToSelector:legacy]) {
+            @try {
+                BOOL handled = ((BOOL(*)(id, SEL, id, id, id, id))objc_msgSend)(
+                    delegate, legacy, app, url, source, nil);
+                KGGuestLogf("url: legacy delegate handled=%d", handled);
+                if (handled) return YES;
+            } @catch (NSException *exception) {
+                KGGuestLogf("url: legacy delegate threw %s", exception.reason.UTF8String);
+            }
+        }
+    }
+    // Scene-based apps receive inbound URLs through their scene delegate. Both
+    // UIOpenURLContext and UISceneOpenURLOptions are readonly, so populate them
+    // directly; a KVC failure must not discard the whole context.
+    Class contextClass = NSClassFromString(@"UIOpenURLContext");
+    id context = contextClass ? [[contextClass alloc] init] : nil;
+    if (context) {
+        BOOL hasURL = NO;
+        @try { [context setValue:url forKey:@"URL"]; hasURL = YES; }
+        @catch (__unused NSException *e) {}
+        if (!hasURL) hasURL = KGSetObjectIvar(context, "_URL", url);
+        if (!hasURL) {
+            KGGuestLogf("url: could not build an open-URL context");
+            context = nil;
+        } else {
+            id options = KGURLOptionsObject(source);
+            if (options) {
+                BOOL hasOptions = NO;
+                @try { [context setValue:options forKey:@"options"]; hasOptions = YES; }
+                @catch (__unused NSException *e) {}
+                if (!hasOptions) KGSetObjectIvar(context, "_options", options);
+            }
+        }
+    }
+    if (context) {
+        NSSet *contexts = [NSSet setWithObject:context];
+        NSSet *scenes = nil;
+        @try { scenes = [app connectedScenes]; } @catch (__unused NSException *e) {}
+        NSUInteger seen = 0;
+        for (UIScene *scene in scenes) {
+            id sceneDelegate = scene.delegate;
+            SEL openContexts = @selector(scene:openURLContexts:);
+            if (![sceneDelegate respondsToSelector:openContexts]) continue;
+            seen++;
+            @try {
+                ((void(*)(id, SEL, id, id))objc_msgSend)(sceneDelegate, openContexts, scene, contexts);
+                KGGuestLogf("url: scene delegate accepted on %s", class_getName([sceneDelegate class]));
+                return YES;
+            } @catch (NSException *exception) {
+                KGGuestLogf("url: scene delegate threw %s", exception.reason.UTF8String);
+            }
+        }
+        KGGuestLogf("url: no scene delegate accepted (%lu candidates)", (unsigned long)seen);
+    }
+    return NO;
+}
+
+static void KGURLBridgeDeliver(void) {
+    if (!gKGURLDeliveryDirectory.length) return;
+    static NSMutableSet *consumed;
+    if (!consumed) consumed = [NSMutableSet set];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSArray<NSString *> *names = [[fm contentsOfDirectoryAtPath:gKGURLDeliveryDirectory error:nil]
+        sortedArrayUsingSelector:@selector(compare:)];
+    for (NSString *name in names) {
+        if (![name.pathExtension.lowercaseString isEqualToString:@"json"]) continue;
+        // The sandbox cannot delete host files, so remember consumed names instead;
+        // otherwise every notification replays the whole directory.
+        if ([consumed containsObject:name]) continue;
+        [consumed addObject:name];
+        NSString *path = [gKGURLDeliveryDirectory stringByAppendingPathComponent:name];
+        NSData *data = [NSData dataWithContentsOfFile:path options:0 error:nil];
+        [fm removeItemAtPath:path error:nil];
+        if (!data.length || data.length > 16384) continue;
+        NSDictionary *payload = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        NSString *string = payload[@"url"];
+        NSURL *url = [string isKindOfClass:NSString.class] ? [NSURL URLWithString:string] : nil;
+        if (!url.scheme.length) continue;
+        NSString *source = payload[@"source"];
+        if (![source isKindOfClass:NSString.class]) source = nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            id app = [NSClassFromString(@"UIApplication") performSelector:@selector(sharedApplication)];
+            if (!app) return;
+            gKGDeliveringURL = YES;
+            gKGDeliveredURL = url;
+            KGGuestLogf("url: delivering %s", url.absoluteString.UTF8String);
+            BOOL handled = KGURLBridgeDeliverToApp(app, url, source);
+            if (!handled) {
+                // Never hand the URL to the system automatically: that leaves
+                // KAGURA. Ask the host for an explicit external/cancel choice.
+                KGGuestLogf("url: no delegate accepted %s; asking the host", url.absoluteString.UTF8String);
+                KGURLBridgeWritePayload(url, @{@"unhandled": @YES});
+            }
+            // Some apps deliver asynchronously and never settle; never leave URL
+            // interception permanently disabled.
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{ gKGDeliveringURL = NO; gKGDeliveredURL = nil; });
+        });
+    }
+}
+
+// The delivery window exists only to break handler recursion: when an app's
+// open-URL handler calls -openURL: back with the URL that was just delivered,
+// the call must be swallowed - never forwarded to the system (that would leave
+// KAGURA) and never re-bridged (that would loop host -> guest forever). Any
+// OTHER url during the window is bridged like a normal request.
+static BOOL KGURLBridgeLoopGuardURL(NSURL *url) {
+    return gKGDeliveringURL && url && [url isEqual:gKGDeliveredURL];
+}
+
+static void hKGOpenURL(id self, SEL _cmd, NSURL *url, NSDictionary *options, void (^completion)(BOOL)) {
+    if (KGURLBridgeLoopGuardURL(url)) {
+        if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(YES); });
+        return;
+    }
+    if (!url || url.isFileURL) {
+        if (gKGOriginalOpenURL)
+            ((void(*)(id, SEL, id, id, id))gKGOriginalOpenURL)(self, _cmd, url, options, completion);
+        else if (completion) completion(NO);
+        return;
+    }
+    BOOL accepted = KGURLBridgeWriteRequest(url);
+    if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(accepted); });
+}
+
+static BOOL hKGOpenURLLegacy(id self, SEL _cmd, NSURL *url) {
+    if (KGURLBridgeLoopGuardURL(url)) return YES;
+    if (!url || url.isFileURL) {
+        return gKGOriginalOpenURLLegacy
+            ? ((BOOL(*)(id, SEL, id))gKGOriginalOpenURLLegacy)(self, _cmd, url) : NO;
+    }
+    return KGURLBridgeWriteRequest(url);
+}
+
+static BOOL hKGCanOpenURL(id self, SEL _cmd, NSURL *url) {
+    if (!url || url.isFileURL) {
+        return gKGOriginalCanOpenURL
+            ? ((BOOL(*)(id, SEL, id))gKGOriginalCanOpenURL)(self, _cmd, url) : NO;
+    }
+    // KAGURA accepts the request and decides where it goes. Reporting NO here
+    // makes apps silently skip links that the host could still route.
+    return YES;
+}
+
+// Some apps hand links to SFSafariViewController instead of -openURL:. Its
+// "open in Safari" action runs inside the system's SafariViewService process,
+// which no hook in this process can reach, so an in-app Safari sheet is a live
+// path out of KAGURA. Bridge the URL at init time: the link goes to the KAGURA
+// browser and the sheet is never created.
+static IMP gKGOriginalSafariViewInit;
+static IMP gKGOriginalSafariViewConfigInit;
+
+static id hKGSafariViewInit(id self, SEL _cmd, NSURL *url) {
+    if (url && !url.isFileURL) {
+        KGGuestLogf("url: safari view controller bridged %s", url.absoluteString.UTF8String);
+        KGURLBridgeWriteRequest(url);
+        return nil;
+    }
+    return gKGOriginalSafariViewInit
+        ? ((id(*)(id, SEL, id))gKGOriginalSafariViewInit)(self, _cmd, url) : nil;
+}
+
+static id hKGSafariViewConfigInit(id self, SEL _cmd, NSURL *url, id configuration) {
+    if (url && !url.isFileURL) {
+        KGGuestLogf("url: safari view controller (configured) bridged %s", url.absoluteString.UTF8String);
+        KGURLBridgeWriteRequest(url);
+        return nil;
+    }
+    return gKGOriginalSafariViewConfigInit
+        ? ((id(*)(id, SEL, id, id))gKGOriginalSafariViewConfigInit)(self, _cmd, url, configuration) : nil;
+}
+
+// A few apps bypass UIApplication entirely and open through LSApplicationWorkspace.
+static IMP gKGOriginalWSOpenURL;
+static IMP gKGOriginalWSOpenURLOptions;
+
+static BOOL hKGWSOpenURL(id self, SEL _cmd, NSURL *url) {
+    if (url && !url.isFileURL) {
+        KGGuestLogf("url: workspace openURL bridged %s", url.absoluteString.UTF8String);
+        return KGURLBridgeWriteRequest(url);
+    }
+    return gKGOriginalWSOpenURL ? ((BOOL(*)(id, SEL, id))gKGOriginalWSOpenURL)(self, _cmd, url) : NO;
+}
+
+static BOOL hKGWSOpenURLOptions(id self, SEL _cmd, NSURL *url, NSDictionary *options, void *error) {
+    if (url && !url.isFileURL) {
+        KGGuestLogf("url: workspace openURL:options bridged %s", url.absoluteString.UTF8String);
+        return KGURLBridgeWriteRequest(url);
+    }
+    return gKGOriginalWSOpenURLOptions
+        ? ((BOOL(*)(id, SEL, id, id, void *))gKGOriginalWSOpenURLOptions)(self, _cmd, url, options, error) : NO;
+}
+
+static void KGURLBridgeInstallSecondaryHooks(void) {
+    static BOOL safariDone = NO;
+    static BOOL workspaceDone = NO;
+    if (!safariDone) {
+        Class safariView = NSClassFromString(@"SFSafariViewController");
+        if (!safariView) {
+            // SafariServices loads lazily in many processes; pull it in so the
+            // class exists before an app builds its first in-app Safari sheet.
+            dlopen("System/Library/Frameworks/SafariServices.framework/SafariServices", RTLD_LAZY);
+            safariView = NSClassFromString(@"SFSafariViewController");
+        }
+        Method modernInit = safariView ? class_getInstanceMethod(safariView, @selector(initWithURL:)) : NULL;
+        Method configInit = safariView ? class_getInstanceMethod(safariView, @selector(initWithURL:configuration:)) : NULL;
+        if (modernInit) gKGOriginalSafariViewInit = method_setImplementation(modernInit, (IMP)hKGSafariViewInit);
+        if (configInit) gKGOriginalSafariViewConfigInit = method_setImplementation(configInit, (IMP)hKGSafariViewConfigInit);
+        safariDone = (modernInit != NULL || configInit != NULL);
+        KGGuestLogf("url: secondary hooks safari=%d/%d", modernInit != NULL, configInit != NULL);
+        // The class image can still appear late; retry a few times.
+        if (!safariDone) {
+            static int retries = 0;
+            if (retries++ < 3)
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{ KGURLBridgeInstallSecondaryHooks(); });
+        }
+    }
+    if (!workspaceDone) {
+        Class workspace = NSClassFromString(@"LSApplicationWorkspace");
+        Method wsOpen = workspace ? class_getInstanceMethod(workspace, @selector(openURL:)) : NULL;
+        Method wsOpenOptions = workspace ? class_getInstanceMethod(workspace, NSSelectorFromString(@"openURL:withOptions:error:")) : NULL;
+        if (wsOpen) gKGOriginalWSOpenURL = method_setImplementation(wsOpen, (IMP)hKGWSOpenURL);
+        if (wsOpenOptions) gKGOriginalWSOpenURLOptions = method_setImplementation(wsOpenOptions, (IMP)hKGWSOpenURLOptions);
+        workspaceDone = (wsOpen != NULL || wsOpenOptions != NULL);
+        KGGuestLogf("url: secondary hooks workspace=%d/%d", wsOpen != NULL, wsOpenOptions != NULL);
+    }
+}
+
+static void KGURLBridgeInstall(NSDictionary *appInfo) {
+    NSString *hostHome = appInfo[@"lcHomePath"];
+    if ([hostHome isKindOfClass:NSString.class] && hostHome.length)
+        gKGURLRequestDirectory = [hostHome stringByAppendingPathComponent:@"Documents/Library/KAGURA/URLRequests"];
+    NSString *delivery = appInfo[@"urlDeliveryDirectory"];
+    if ([delivery isKindOfClass:NSString.class] && delivery.length)
+        gKGURLDeliveryDirectory = [delivery copy];
+    NSNumber *bridgePort = appInfo[@"urlBridgePort"];
+    if ([bridgePort isKindOfClass:NSNumber.class] && bridgePort.unsignedShortValue > 0)
+        gKGURLBridgePort = bridgePort.unsignedShortValue;
+    KGURLBridgeInstallSecondaryHooks();
+    NSString *notification = appInfo[@"urlNotification"];
+    if ([notification isKindOfClass:NSString.class] && notification.length) {
+        gKGURLNotification = [notification copy];
+        int token = 0;
+        uint32_t status = notify_register_dispatch(gKGURLNotification.UTF8String, &token,
+            dispatch_get_main_queue(), ^(int unused) { KGURLBridgeDeliver(); });
+        KGGuestLogf("url: delivery observer status=%u", status);
+    }
+    Class appClass = NSClassFromString(@"UIApplication");
+    Method modern = class_getInstanceMethod(appClass, @selector(openURL:options:completionHandler:));
+    Method legacy = class_getInstanceMethod(appClass, @selector(openURL:));
+    Method canOpen = class_getInstanceMethod(appClass, @selector(canOpenURL:));
+    if (modern) gKGOriginalOpenURL = method_setImplementation(modern, (IMP)hKGOpenURL);
+    if (legacy) gKGOriginalOpenURLLegacy = method_setImplementation(legacy, (IMP)hKGOpenURLLegacy);
+    if (canOpen) gKGOriginalCanOpenURL = method_setImplementation(canOpen, (IMP)hKGCanOpenURL);
+    KGGuestLogf("url: hooks modern=%d legacy=%d canOpen=%d tcpPort=%u",
+                modern != NULL, legacy != NULL, canOpen != NULL, (unsigned)gKGURLBridgePort);
+}
 
 int LiveProcessMain(int argc, char *argv[]) {
     KGRedirectStderrToOSLog();
@@ -535,6 +938,32 @@ int LiveProcessMain(int argc, char *argv[]) {
                     url.path.UTF8String, url.lastPathComponent.UTF8String, accessed, stale);
         if ([url.lastPathComponent isEqualToString:@"bindfs"]) resolvedBindfsRoot = url.path;
         if (accessed) [accessedURLs addObject:url];
+    }
+    // Install URL interception before the guest's main runs. The host Documents
+    // bookmark is active at this point, so requests and deliveries can use it.
+    KGURLBridgeInstall(appInfo);
+    NSString *urlSelftest = appInfo[@"urlSelftest"];
+    if (![urlSelftest isKindOfClass:NSString.class]) {
+        const char *envUrl = KGRGetenv("KAGURA_GUEST_URL_SELFTEST");
+        if (envUrl && envUrl[0]) urlSelftest = @(envUrl);
+    }
+    if (urlSelftest.length) {
+        NSString *at = appInfo[@"urlSelftestAt"];
+        if (![at isKindOfClass:NSString.class]) {
+            const char *envAt = KGRGetenv("KAGURA_GUEST_URL_SELFTEST_AT");
+            if (envAt && envAt[0]) at = @(envAt);
+        }
+        double delay = at.length ? at.doubleValue : 8.0;
+        // Integration test: exercise the intercepted UIApplication path exactly as
+        // a link tap in the guest app would.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            NSURL *url = [NSURL URLWithString:urlSelftest];
+            KGGuestLogf("url: selftest opening %s", urlSelftest.UTF8String);
+            id app = [NSClassFromString(@"UIApplication") performSelector:@selector(sharedApplication)];
+            ((void(*)(id, SEL, id, id, id))objc_msgSend)(app, @selector(openURL:options:completionHandler:),
+                url, @{}, ^(BOOL ok) { KGGuestLogf("url: selftest result=%d", ok); });
+        });
     }
     // Keep our own home so the guest runs entirely inside this extension's container.
     setenv("LP_HOME_PATH", getenv("HOME") ?: "/tmp", 1);
@@ -684,17 +1113,16 @@ int LiveProcessMain(int argc, char *argv[]) {
         });
     }
 
-    // The guest's UIApplicationMain normally never returns, so install the appex-side
-    // home strip from the guest run loop. Retry until the guest's scene exists.
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{ KGInstallAppexHomeStrip(); });
+    // The floating home button (host process) is the only navigation affordance
+    // now; the in-app home strip was removed with it in place.
+    KGImagePathsStart(gAppexGuestPath, KGAppexBindfsMapPath);
+    KGGuestSupportLoaderStart(gAppexGuestPath);
     int guestResult = LiveContainerMain(argc, argv);
     KGGuestLogf("liveprocess: LiveContainerMain returned %d", guestResult);
     // Some guests return from main without keeping a run loop (YouTube). Build
     // their delegate/window here; this is still the same appex process, not an
     // in-process fallback.
     KGBuildGuestUIInAppex();
-    KGInstallAppexHomeStrip();
     id app = [NSClassFromString(@"UIApplication") performSelector:@selector(sharedApplication)];
     NSArray *windows = [app performSelector:@selector(windows)];
     KGGuestLogf("liveprocess: post-main windows=%lu", (unsigned long)windows.count);
@@ -712,95 +1140,8 @@ int LiveProcessMain(int argc, char *argv[]) {
     return guestResult;
 }
 
-@interface KGAppexHomeStripTarget : NSObject
-@end
-
-// Appex-side home affordance. The host process cannot overlay the remote guest
-// scene reliably (the extension owns touch routing), so the strip lives in the
-// guest process and signals the host through Darwin notifications instead.
-static void KGInstallAppexHomeStrip(void) {
-    static BOOL installed = NO;
-    if (installed) return;
-    id app = [NSClassFromString(@"UIApplication") performSelector:@selector(sharedApplication)];
-    if (!app) return;
-    UIWindow *guestWindow = nil;
-    for (UIWindow *window in [app windows]) {
-        if (!window.hidden && window.rootViewController && window.windowScene) { guestWindow = window; break; }
-    }
-    if (!guestWindow) guestWindow = [app keyWindow];
-    UIViewController *guestRoot = guestWindow.rootViewController;
-    UIView *guestView = guestRoot.view;
-    if (!guestWindow || !guestView) {
-        KGGuestLogf("home controls: no guest window yet; retrying");
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ KGInstallAppexHomeStrip(); });
-        return;
-    }
-    installed = YES;
-    if ([guestRoot isKindOfClass:UINavigationController.class])
-        guestRoot = ((UINavigationController *)guestRoot).topViewController;
-    if ([guestRoot isKindOfClass:UITabBarController.class])
-        guestRoot = ((UITabBarController *)guestRoot).selectedViewController;
-    if (guestRoot.navigationController) guestView = guestRoot.navigationController.view;
-
-    KGAppexHomeStripTarget *target = [KGAppexHomeStripTarget new];
-    objc_setAssociatedObject(guestView, "KAGURA_appex_home_target", target, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    UINavigationController *nav = guestRoot.navigationController;
-    if (nav) {
-        UIBarButtonItem *home = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"house.fill"]
-                                                                 style:UIBarButtonItemStylePlain
-                                                                target:target action:@selector(kgHomeButtonTap:)];
-        home.accessibilityLabel = @"KAGURAホームへ戻る";
-        UIBarButtonItem *switcher = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"rectangle.on.rectangle"]
-                                                                     style:UIBarButtonItemStylePlain
-                                                                    target:target action:@selector(kgSwitcherButtonTap:)];
-        switcher.accessibilityLabel = @"KAGURA App Switcher";
-        NSMutableArray *left = [guestRoot.navigationItem.leftBarButtonItems mutableCopy] ?: [NSMutableArray array];
-        [left insertObject:home atIndex:0];
-        [left insertObject:switcher atIndex:1];
-        guestRoot.navigationItem.leftBarButtonItems = left;
-        KGGuestLogf("home controls: added navigation-bar controls to %s", class_getName(guestRoot.class));
-    } else {
-        CGFloat width = guestView.bounds.size.width;
-        UIButton *home = [UIButton buttonWithType:UIButtonTypeSystem];
-        home.frame = CGRectMake(width - 112.0, 54.0, 44.0, 44.0);
-        [home setImage:[UIImage systemImageNamed:@"house.fill"] forState:UIControlStateNormal];
-        home.backgroundColor = [UIColor colorWithWhite:0.2 alpha:0.65];
-        home.layer.cornerRadius = 22.0;
-        home.accessibilityLabel = @"KAGURAホームへ戻る";
-        [home addTarget:target action:@selector(kgHomeButtonTap:) forControlEvents:UIControlEventTouchUpInside];
-        [guestView addSubview:home];
-        [guestView bringSubviewToFront:home];
-        UIButton *switcher = [UIButton buttonWithType:UIButtonTypeSystem];
-        switcher.frame = CGRectMake(width - 60.0, 54.0, 44.0, 44.0);
-        [switcher setImage:[UIImage systemImageNamed:@"rectangle.on.rectangle"] forState:UIControlStateNormal];
-        switcher.backgroundColor = [UIColor colorWithWhite:0.2 alpha:0.65];
-        switcher.layer.cornerRadius = 22.0;
-        switcher.accessibilityLabel = @"KAGURA App Switcher";
-        [switcher addTarget:target action:@selector(kgSwitcherButtonTap:) forControlEvents:UIControlEventTouchUpInside];
-        [guestView addSubview:switcher];
-        [guestView bringSubviewToFront:switcher];
-        KGGuestLogf("home controls: added floating controls to %s", class_getName(guestView.class));
-    }
-}
-@implementation KGAppexHomeStripTarget
-- (void)kgHomeSingleTap:(UITapGestureRecognizer *)g {
-    notify_post("jp.amania.kagura.guest.returnHome");
-    KGGuestLogf("home strip: single tap -> host");
-}
-- (void)kgHomeDoubleTap:(UITapGestureRecognizer *)g {
-    notify_post("jp.amania.kagura.guest.showSwitcher");
-    KGGuestLogf("home strip: double tap -> host switcher");
-}
-- (void)kgHomeButtonTap:(id)sender {
-    notify_post("jp.amania.kagura.guest.returnHome");
-    KGGuestLogf("home strip: nav home tap -> host");
-}
-- (void)kgSwitcherButtonTap:(id)sender {
-    notify_post("jp.amania.kagura.guest.showSwitcher");
-    KGGuestLogf("home strip: nav switcher tap -> host");
-}
-@end
+// The appex-side home strip was removed: the floating home button in the host
+// process is the single navigation affordance over guest apps.
 
 // this is our fake UIApplicationMain called from _xpc_objc_uimain (xpc_main)
 __attribute__((visibility("default")))

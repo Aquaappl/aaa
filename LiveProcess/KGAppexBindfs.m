@@ -14,6 +14,8 @@
 //    /var[/private]/mobile/... -> the extension's simulated data container
 //
 #import "KGAppexBindfs.h"
+#import "../Sources/KGSharedPreferencesPath.h"
+#import "../Sources/KGSharedPreferenceDomains.h"
 
 #import <dirent.h>
 #import <dlfcn.h>
@@ -98,6 +100,8 @@ static const char *ab_data_map(const char *path, char *buf, size_t n) {
 
 static const char *ab_map(const char *path, char *buf, size_t n, int force) {
     if (!g_ready || !path || !path[0]) return path;
+    const char *preferences = KGMapSharedPreferencesPath(path, g_root, buf, n);
+    if (preferences) return preferences;
     BOOL statusPath = strstr(path, "status") != NULL;
     if (statusPath) ABLog(@"c status read %@", @(path));
 
@@ -959,6 +963,63 @@ static void ab_install_objc_hooks(void) {
 
 // ---- entry point ----------------------------------------------------------------------------
 
+static NSSet *ab_preference_domains;
+static NSString *ab_preference_container;
+static IMP ab_original_preference_source;
+static id ab_shared_preference_source(id self, SEL command, CFStringRef domain,
+                                     CFStringRef user, BOOL byHost, CFStringRef container, id preferences) {
+    if (domain && [ab_preference_domains containsObject:(__bridge NSString *)domain]) {
+        user = kCFPreferencesCurrentUser;
+        container = (__bridge CFStringRef)ab_preference_container;
+        KGGuestLogf("preferences: shared domain=%s", [(__bridge NSString *)domain UTF8String]);
+    }
+    return ((id(*)(id,SEL,CFStringRef,CFStringRef,BOOL,CFStringRef,id))ab_original_preference_source)
+        (self, command, domain, user, byHost, container, preferences);
+}
+static void ab_share_preference_domains(NSString *root, NSString *home) {
+    ab_preference_domains = KGInstalledPreferenceDomains(root);
+    ab_preference_container = [root stringByAppendingPathComponent:@"var/mobile"];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    for (NSString *domain in ab_preference_domains) {
+        NSString *relative = [NSString stringWithFormat:@"Library/Preferences/%@.plist", domain];
+        NSString *source = [home stringByAppendingPathComponent:relative];
+        NSString *destination = [ab_preference_container stringByAppendingPathComponent:relative];
+        // Preserve isolated preferences as a backup, and never replace an
+        // existing shared configuration with an older per-process copy.
+        if (![fm fileExistsAtPath:destination] && [fm fileExistsAtPath:source]) {
+            NSError *error = nil;
+            BOOL copied = [fm copyItemAtPath:source toPath:destination error:&error];
+            KGGuestLogf("preferences: initial copy domain=%s success=%d", domain.UTF8String, copied);
+        }
+    }
+    Class cls = NSClassFromString(@"CFPrefsPlistSource");
+    SEL selector = sel_registerName("initWithDomain:user:byHost:containerPath:containingPreferences:");
+    Method method = class_getInstanceMethod(cls, selector);
+    if (!method || method_getNumberOfArguments(method) != 7) return;
+    char type[32];
+    method_getReturnType(method, type, sizeof(type));
+    if (type[0] != '@') return;
+    for (unsigned i = 2; i < 7; i++) {
+        method_getArgumentType(method, i, type, sizeof(type));
+        if (i == 4 ? (type[0] != 'B' && type[0] != 'c') : (type[0] != '@' && type[0] != '^')) return;
+    }
+    ab_swizzle_any(cls, sel_getName(selector), (IMP)ab_shared_preference_source, &ab_original_preference_source);
+    KGGuestLogf("preferences: sharing %lu installed domains", (unsigned long)ab_preference_domains.count);
+    for (NSString *domain in ab_preference_domains) {
+        NSString *path = [[ab_preference_container stringByAppendingPathComponent:@"Library/Preferences"]
+            stringByAppendingPathComponent:[domain stringByAppendingString:@".plist"]];
+        NSDictionary *saved = [NSDictionary dictionaryWithContentsOfFile:path];
+        if (![saved isKindOfClass:NSDictionary.class] || !saved.count) continue;
+        NSUserDefaults *defaults = [[NSUserDefaults alloc] initWithSuiteName:domain];
+        BOOL matches = YES;
+        for (NSString *key in saved) {
+            if (![[defaults objectForKey:key] isEqual:saved[key]]) { matches = NO; break; }
+        }
+        KGGuestLogf("preferences: shared readback domain=%s matches=%d keys=%lu", domain.UTF8String,
+            matches, (unsigned long)saved.count);
+    }
+}
+
 void KGAppexBindfsStart(NSString *root, NSString *home, NSString *dataUUID) {
     if (g_ready) return;
     if (root.length == 0 || home.length == 0) {
@@ -966,6 +1027,10 @@ void KGAppexBindfsStart(NSString *root, NSString *home, NSString *dataUUID) {
         return;
     }
     strlcpy(g_root, root.fileSystemRepresentation, sizeof(g_root));
+    [NSFileManager.defaultManager createDirectoryAtPath:
+        [root stringByAppendingPathComponent:@"var/mobile/Library/Preferences"]
+        withIntermediateDirectories:YES attributes:nil error:nil];
+    ab_share_preference_domains(root, home);
     strlcpy(g_home, home.fileSystemRepresentation, sizeof(g_home));
     NSString *uuid = dataUUID.length ? dataUUID : @"SileoData";
     NSString *data = [[home stringByAppendingPathComponent:@"Documents/Data/Application"]
