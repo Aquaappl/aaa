@@ -18,6 +18,8 @@
 #include <stdlib.h>
 #include "../litehook/src/litehook.h"
 #import "Tweaks.h"
+#import "../KGGuestSigning.h"
+#import "../KGCSigner.h"
 #include <mach-o/ldsyms.h>
 
 extern char **environ;
@@ -1015,6 +1017,49 @@ void KGSetGuestSigningCredentials(NSData *p12, NSString *pass) {
     }
 }
 
+// Identity used for the final signing gate: the one handed over by the host (appex), the
+// host's own imported identity, or - development builds only - the bundled one.
+static void KGResolveGuestSigning(NSData **p12, NSString **pass) {
+    *p12 = nil; *pass = nil;
+    if (g_sbhGuestSigningP12) { *p12 = g_sbhGuestSigningP12; *pass = g_sbhGuestSigningPass ?: @""; return; }
+    Class environment = NSClassFromString(@"KGEnvironmentStore");
+    SEL credentialsSel = NSSelectorFromString(@"signingCredentials");
+    if (environment && [environment respondsToSelector:credentialsSel]) {
+        NSDictionary *credentials = ((NSDictionary *(*)(id, SEL))objc_msgSend)(environment, credentialsSel);
+        if ([credentials[@"p12"] isKindOfClass:NSData.class]) {
+            *p12 = credentials[@"p12"];
+            *pass = [credentials[@"password"] isKindOfClass:NSString.class] ? credentials[@"password"] : @"";
+            return;
+        }
+    }
+    NSData *bundled = [NSData dataWithContentsOfFile:
+        [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"P12/devidentity.p12"]];
+    if (bundled) { *p12 = bundled; *pass = @"7216"; }
+}
+
+// Final gate before invokeAppMain/dlopen on EVERY route (dpkg-staged, Sileo payload, IPA
+// guests, cached copies): see KGGuestSigning. NO means the guest must not be loaded.
+static BOOL KGFinalizeStagedGuest(NSString *appPath, NSString *appsDir, NSString *appNameStr, NSString **reason) {
+    NSData *p12 = nil; NSString *pass = nil;
+    KGResolveGuestSigning(&p12, &pass);
+    NSString *processTeam = NSBundle.mainBundle.executablePath.length
+        ? [KGCSigner teamIDOfFileAt:NSBundle.mainBundle.executablePath] : nil;
+    // Mapped guests run with this process's rights: sign under its own identifier so AMFI
+    // selects this process's provisioning profile for them.
+    NSString *processIdentifier = NSBundle.mainBundle.executablePath.length
+        ? [KGCSigner identifierOfFileAt:NSBundle.mainBundle.executablePath] : nil;
+    if (!processIdentifier.length) processIdentifier = NSBundle.mainBundle.bundleIdentifier;
+    NSString *stamp = [appsDir stringByAppendingPathComponent:[NSString stringWithFormat:@".KAGURA-%@.signed", appNameStr]];
+    NSString *report = nil; NSError *error = nil;
+    if ([KGGuestSigning finalizeGuestAt:appPath stampPath:stamp p12:p12 pass:pass processTeam:processTeam
+                      processIdentifier:processIdentifier report:&report error:&error]) {
+        KG_LOG("guest signing ok identity=%d %@", p12.length > 0, report ?: @"");
+        return YES;
+    }
+    if (reason) *reason = error.localizedDescription ?: @"signing failed";
+    return NO;
+}
+
 // Also capture at constructor time: LiveProcess.appex links this file but has no main.m,
 // and LC hooks only run later (inside invokeAppMain), so a constructor is early enough
 // for both binaries.
@@ -1082,6 +1127,10 @@ static int KGRunGuestAppInternal(const char *appName, const char *containerUUID,
                         if (![fm copyItemAtPath:bindfsAppPath toPath:appPath error:&cerr]) {
                             KG_LOG("staging copy failed: %@", cerr.localizedDescription);
                         } else {
+                            // The staged copy is a fresh copy of the dpkg app: any receipt
+                            // from an earlier copy no longer describes it.
+                            [fm removeItemAtPath:[appsDir stringByAppendingPathComponent:
+                                [NSString stringWithFormat:@".KAGURA-%@.signed", appNameStr]] error:nil];
                             __block BOOL segMismatch = false;
                             NSString *perr = LCParseMachO(stagedExe.fileSystemRepresentation, false,
                                 ^(const char *p2, struct mach_header_64 *hdr, int fd2, void *fp2) {
@@ -1090,33 +1139,14 @@ static int KGRunGuestAppInternal(const char *appName, const char *containerUUID,
                                     if (rc & PATCH_EXEC_RESULT_SEG_COUNT_MISMATCH) segMismatch = true;
                                 });
                             if (perr) {
-                                KG_LOG("patch failed: %@", perr);
-                            } else {
-                                NSData *p12 = g_sbhGuestSigningP12;
-                                NSString *p12Pass = g_sbhGuestSigningPass ?: @"7216";
-                                if (!p12) {
-                                    NSString *p12Path = [lcMainBundle.bundlePath stringByAppendingPathComponent:@"P12/devidentity.p12"];
-                                    p12 = [NSData dataWithContentsOfFile:p12Path];
-                                    p12Pass = @"7216";
-                                }
-                                // KGCSigner is linked into this appex target; the
-                                // identity comes from the launch request (imported)
-                                // with the bundled development identity as fallback.
-                                Class signerCls = NSClassFromString(@"KGCSigner");
-                                SEL signSel = NSSelectorFromString(@"signFileAt:p12:pass:error:");
-                                NSDictionary *signLog = nil;
-                                NSError *serr = nil;
-                                if (signerCls && p12 && [signerCls respondsToSelector:signSel]) {
-                                    signLog = ((id (*)(id, SEL, id, id, id, NSError **))objc_msgSend)
-                                        (signerCls, signSel, stagedExe, p12, p12Pass, &serr);
-                                }
-                                if (!signLog) {
-                                    KG_LOG("staged re-sign failed: %@ (p12=%@ signer=%@)",
-                                             serr.localizedDescription ?: @"-", p12 ? @"present" : @"missing", signerCls ?: @"(nil)");
-                                } else {
-                                    KG_LOG("staged re-sign ok");
-                                }
+                                // A half-staged copy would be reused by the size check next
+                                // time; drop it (the dpkg original is untouched) and fail.
+                                KG_LOG("patch failed: %@; removing staged copy", perr);
+                                [fm removeItemAtPath:appPath error:nil];
+                                return 1;
                             }
+                            // The patch invalidated the signature; the final gate below
+                            // re-signs it (and everything else) before anything is loaded.
                             stagedSegMismatch = segMismatch;
                         }
                     }
@@ -1186,12 +1216,12 @@ static int KGRunGuestAppInternal(const char *appName, const char *containerUUID,
                 KG_LOG("payload not found at %s", payload.UTF8String);
             }
         }
-        Class environment = NSClassFromString(@"KGEnvironmentStore");
-        if (environment && ((BOOL (*)(id, SEL))objc_msgSend)(environment, NSSelectorFromString(@"hasImportedIdentity"))) {
-            NSError *signError = nil;
-            BOOL signedOK = ((BOOL (*)(id, SEL, id, NSError **))objc_msgSend)(environment,
-                NSSelectorFromString(@"signMachOFilesAt:error:"), appPath, &signError);
-            if (!signedOK) { KG_LOG("guest signing failed: %@", signError.localizedDescription ?: @"Signing failed"); return 1; }
+        {
+            NSString *signingReason = nil;
+            if (!KGFinalizeStagedGuest(appPath, appsDir, appNameStr, &signingReason)) {
+                KG_LOG("guest signing failed: %@", signingReason ?: @"Signing failed");
+                return 1;
+            }
         }
         NSString *uuid = containerUUID ? [NSString stringWithUTF8String:containerUUID] : @"SileoData";
 

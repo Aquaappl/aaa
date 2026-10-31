@@ -60,6 +60,18 @@ BOOL KGTweakFilterMatches(id plist, NSSet *bundles, NSSet *executables,
     return !hasTarget || matched;
 }
 
+NSSet<NSString *> *KGTweakFilterLoadedBundles(id plist) {
+    NSMutableSet *loaded = [NSMutableSet set];
+    id filter = [plist isKindOfClass:NSDictionary.class] ? plist[@"Filter"] : nil;
+    id values = [filter isKindOfClass:NSDictionary.class] ? filter[@"Bundles"] : nil;
+    if (!KGStringArray(values)) return loaded;
+    for (NSString *identifier in values) {
+        CFBundleRef bundle = CFBundleGetBundleWithIdentifier((__bridge CFStringRef)identifier);
+        if (bundle && CFBundleIsExecutableLoaded(bundle)) [loaded addObject:identifier];
+    }
+    return loaded;
+}
+
 BOOL KGTweakGuestFilterMatches(id plist, NSSet *bundles, NSSet *executables,
                               BOOL (^classExists)(NSString *), double cfVersion) {
     if (![plist isKindOfClass:NSDictionary.class]) return NO;

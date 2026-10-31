@@ -11,8 +11,14 @@ FW="$APP/Frameworks"
 SRC="$FW/KGTools.framework/KGTools"
 [ -f "$SRC" ] || { echo "KGTools missing"; exit 1; }
 
+# Copies are shared with the public packager (Tools/place-epochs.sh); only the
+# developer signing below is specific to this pipeline.
+if [ -f "$APP/PlugIns/LiveProcess.appex/Frameworks/KGTools.framework/KGTools" ]; then
+    /bin/zsh "$(dirname "$0")/place-epochs.sh" "$APP"
+else
+    for i in $(seq 1 $N); do cp -f "$SRC" "$FW/KGToolsEpoch$i.dylib"; done
+fi
 for i in $(seq 1 $N); do
-    cp -f "$SRC" "$FW/KGToolsEpoch$i.dylib"
     codesign -f -s "$IDENT" "$FW/KGToolsEpoch$i.dylib" >/dev/null 2>&1
 done
 echo "epochs placed ($N)"
@@ -26,7 +32,6 @@ if [ -d "$APPEX" ]; then
     ASRC="$APPEX/Frameworks/KGTools.framework/KGTools"
     if [ -f "$ASRC" ]; then
         for i in $(seq 1 $N); do
-            cp -f "$ASRC" "$APPEX/Frameworks/KGToolsEpoch$i.dylib"
             codesign -f -s "$IDENT" "$APPEX/Frameworks/KGToolsEpoch$i.dylib" >/dev/null 2>&1
         done
         AENT=$(mktemp -t sbh-appex-ent)

@@ -11,6 +11,8 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <errno.h>
+#include <sys/sysctl.h>
+#include <mach/machine.h>
 
 static NSString *HostBundle, *StoreRoot, *HostHome;
 static void AppendSetupLog(NSString *path, NSString *message) {
@@ -303,6 +305,75 @@ static NSArray<NSDate *> *Validity(NSData *der) {
     }
     return YES;
 }
+// Capabilities the host itself provides, recorded as package stanzas so apt can
+// resolve repository packages that depend on them. Only stanzas carrying this
+// marker are ever replaced or removed; other packages stay byte-for-byte intact.
+static BOOL KGDeviceCPUIsArm64e(void) {
+    cpu_subtype_t subtype = 0;
+    size_t size = sizeof(subtype);
+    if (sysctlbyname("hw.cpusubtype", &subtype, &size, NULL, 0) != 0) return NO;
+    return (subtype & ~CPU_SUBTYPE_MASK) == CPU_SUBTYPE_ARM64E;
+}
++ (BOOL)reconcileRuntimeCapabilitiesAtPrefix:(NSString *)prefix cpuIsArm64e:(BOOL)cpuIsArm64e error:(NSError **)error {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *dpkg = [prefix stringByAppendingPathComponent:@"var/lib/dpkg"];
+    NSString *statusPath = [dpkg stringByAppendingPathComponent:@"status"];
+    // Never edit the database underneath a running or interrupted dpkg. Retried next launch.
+    int lockFD = open([dpkg stringByAppendingPathComponent:@"lock"].fileSystemRepresentation, O_RDWR | O_CREAT | O_CLOEXEC, 0640);
+    if (lockFD < 0) return StoreError(error, @"Cannot open the dpkg lock.");
+    struct flock lock = { .l_type = F_WRLCK, .l_whence = SEEK_SET };
+    BOOL ok = YES;
+    if (fcntl(lockFD, F_SETLK, &lock) == 0 &&
+        ![fm contentsOfDirectoryAtPath:[dpkg stringByAppendingPathComponent:@"updates"] error:nil].count) {
+        NSData *raw = ReadRegularFile(statusPath, 16 * 1024 * 1024);
+        NSString *current = raw.length ? [[NSString alloc] initWithData:raw encoding:NSUTF8StringEncoding] : nil;
+        if (!current) ok = StoreError(error, @"Cannot read dpkg status for runtime capabilities.");
+        else {
+            NSString *marker = @"X-KAGURA-Managed: runtime-capability-v1";
+            NSMutableArray<NSString *> *stanzas = [NSMutableArray array];
+            for (NSString *block in [current componentsSeparatedByString:@"\n\n"]) {
+                NSString *stanza = [block stringByTrimmingCharactersInSet:NSCharacterSet.newlineCharacterSet];
+                if (stanza.length && ![stanza containsString:marker]) [stanzas addObject:stanza];
+            }
+            NSMutableDictionary<NSString *, NSString *> *wanted = [NSMutableDictionary dictionary];
+            wanted[@"kagura-ellekit"] = [NSString stringWithFormat:
+                @"Package: kagura-ellekit\nStatus: install ok installed\nSection: System\nMaintainer: KAGURA\n"
+                 "Architecture: iphoneos-arm64\nVersion: 0.3+kagura1\nProvides: ellekit (= 0.3)\n"
+                 "Description: Loaded KGEllekit Substrate API compatibility provider\n%@", marker];
+            if (cpuIsArm64e) wanted[@"kagura-cpu-arm64e"] = [NSString stringWithFormat:
+                @"Package: kagura-cpu-arm64e\nStatus: install ok installed\nSection: System\nMaintainer: KAGURA\n"
+                 "Architecture: iphoneos-arm64\nVersion: 1.0\nProvides: cy+cpu.arm64e\n"
+                 "Description: arm64e CPU capability reported by hw.cpusubtype\n%@", marker];
+            for (NSString *name in [wanted.allKeys sortedArrayUsingSelector:@selector(compare:)])
+                [stanzas addObject:wanted[name]];
+            NSString *updated = [[stanzas componentsJoinedByString:@"\n\n"] stringByAppendingString:@"\n\n"];
+            NSMutableSet *currentStanzas = [NSMutableSet set], *updatedStanzas = [NSMutableSet setWithArray:stanzas];
+            for (NSString *block in [current componentsSeparatedByString:@"\n\n"]) {
+                NSString *stanza = [block stringByTrimmingCharactersInSet:NSCharacterSet.newlineCharacterSet];
+                if (stanza.length) [currentStanzas addObject:stanza];
+            }
+            if (![currentStanzas isEqualToSet:updatedStanzas])
+                ok = [updated writeToFile:statusPath atomically:YES encoding:NSUTF8StringEncoding error:error];
+            NSString *info = [dpkg stringByAppendingPathComponent:@"info"];
+            if (ok) ok = [fm createDirectoryAtPath:info withIntermediateDirectories:YES attributes:nil error:error];
+            for (NSString *name in @[@"kagura-ellekit", @"kagura-cpu-arm64e"]) {
+                NSString *list = [info stringByAppendingPathComponent:[name stringByAppendingPathExtension:@"list"]];
+                if (!ok) break;
+                if (!wanted[name]) [fm removeItemAtPath:list error:nil];
+                else if (![fm fileExistsAtPath:list])
+                    ok = [@"" writeToFile:list atomically:YES encoding:NSUTF8StringEncoding error:error];
+            }
+        }
+    }
+    close(lockFD);
+    return ok;
+}
++ (BOOL)ensureRuntimeCapabilityPackages:(NSError **)error {
+    NSString *prefix = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/bindfs/var/jb"];
+    NSString *status = [prefix stringByAppendingPathComponent:@"var/lib/dpkg/status"];
+    if (![NSFileManager.defaultManager fileExistsAtPath:status]) return YES;
+    return [self reconcileRuntimeCapabilitiesAtPrefix:prefix cpuIsArm64e:KGDeviceCPUIsArm64e() error:error];
+}
 + (NSString *)platformPackagesAtPrefix:(NSString *)prefix sileoPayload:(NSString *)sileoPayload error:(NSError **)error {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *statusPath = [prefix stringByAppendingPathComponent:@"var/lib/dpkg/status"];
@@ -443,6 +514,7 @@ static NSArray<NSDate *> *Validity(NSData *der) {
         ok = summary != nil;
         if (ok) AppendSetupLog(log, summary);
     }
+    if (ok) ok = [self reconcileRuntimeCapabilitiesAtPrefix:prefix cpuIsArm64e:KGDeviceCPUIsArm64e() error:error];
     if (ok) {
         // Sileo verifies Release.gpg itself through `sh apt-key verify`. The
         // bootstrap script assumes a real gpg/gpgv child; this shim routes the
@@ -541,36 +613,31 @@ static NSArray<NSDate *> *Validity(NSData *der) {
     OSStatus status = SecItemDelete((__bridge CFDictionaryRef)KeyQuery());
     return status == errSecSuccess || status == errSecItemNotFound || StoreError(error, @"Could not remove signing identity.");
 }
+// Anything this process loads must carry its CodeDirectory identifier. AMFI selects the
+// provisioning profile by team + identifier, and an app-specific profile (AltStore, SideStore)
+// matches nothing else: dyld then reports "code signature invalid".
+static NSString *KGLoadingProcessIdentifier(void) {
+    NSString *executable = NSBundle.mainBundle.executablePath;
+    NSString *identifier = executable.length ? [KGCSigner identifierOfFileAt:executable] : nil;
+    return identifier.length ? identifier : NSBundle.mainBundle.bundleIdentifier;
+}
 + (BOOL)signGuestAt:(NSString *)path error:(NSError **)error {
     NSDictionary *credentials = Credentials();
     if (!credentials) return StoreError(error, @"Import a signing identity first.");
     if ([credentials[@"info"][@"expires"] timeIntervalSinceNow] <= 0) return StoreError(error, @"Signing certificate has expired.");
-    return [KGCSigner signFileAt:path p12:credentials[@"p12"] pass:credentials[@"password"] dynamicRequirements:YES error:error] != nil;
+    return [KGCSigner signFileAt:path p12:credentials[@"p12"] pass:credentials[@"password"] identifier:KGLoadingProcessIdentifier() error:error] != nil;
 }
 + (BOOL)signMachOFilesAt:(NSString *)directory error:(NSError **)error {
-    if (![self hasImportedIdentity]) return StoreError(error, @"Import a signing identity first.");
-    NSDirectoryEnumerator *enumerator = [NSFileManager.defaultManager enumeratorAtURL:[NSURL fileURLWithPath:directory] includingPropertiesForKeys:@[NSURLIsRegularFileKey, NSURLIsSymbolicLinkKey] options:0 errorHandler:nil];
-    for (NSURL *url in enumerator) {
-        NSNumber *regular = nil, *link = nil;
-        [url getResourceValue:&regular forKey:NSURLIsRegularFileKey error:nil];
-        [url getResourceValue:&link forKey:NSURLIsSymbolicLinkKey error:nil];
-        if (!regular.boolValue || link.boolValue) continue;
-        NSFileHandle *file = [NSFileHandle fileHandleForReadingAtPath:url.path];
-        NSData *header = [file readDataOfLength:4]; [file closeFile];
-        uint32_t magic = 0; if (header.length == 4) memcpy(&magic, header.bytes, 4);
-        if (magic != MH_MAGIC_64) continue;
-        if (![self signGuestAt:url.path error:error]) return NO;
-        // A same-length in-place edit after signing (or any hash drift) produces a
-        // file dyld rejects with an opaque "code signature invalid"; catch it here.
-        NSError *verifyError = nil;
-        if (![KGCSigner verifyFileAt:url.path error:&verifyError]) {
-            NSError *retryError = nil;
-            if ([self signGuestAt:url.path error:&retryError] && [KGCSigner verifyFileAt:url.path error:nil]) continue;
-            return StoreError(error, [NSString stringWithFormat:@"%@: %@",
-                url.lastPathComponent, verifyError.localizedDescription ?: @"signature verification failed"]);
-        }
-    }
-    return YES;
+    NSDictionary *credentials = Credentials();
+    if (!credentials) return StoreError(error, @"Import a signing identity first.");
+    if ([credentials[@"info"][@"expires"] timeIntervalSinceNow] <= 0) return StoreError(error, @"Signing certificate has expired.");
+    // Every Mach-O is re-signed through a verified sibling candidate that is renamed into
+    // place (never rewritten in place), and enumeration or per-file failures fail the call
+    // rather than being skipped; a failure leaves each original file as it was.
+    NSError *treeError = nil;
+    if ([KGCSigner ensureSignedTreeAt:directory p12:credentials[@"p12"] pass:credentials[@"password"]
+                         expectedTeam:nil force:YES summary:nil error:&treeError]) return YES;
+    return StoreError(error, treeError.localizedDescription ?: @"signing failed");
 }
 // Resolve the p12 to sign runtime binaries with: the imported identity first,
 // then the development staging identity when this build carries one. Public
@@ -616,7 +683,7 @@ static NSArray<NSDate *> *Validity(NSData *der) {
         uint32_t magic = 0; if (header.length == 4) memcpy(&magic, header.bytes, 4);
         if (magic != MH_MAGIC_64) continue;
         NSError *signError = nil;
-        if ([KGCSigner signFileAt:url.path p12:credentials[@"p12"] pass:credentials[@"password"] dynamicRequirements:YES error:&signError]) {
+        if ([KGCSigner signFileAt:url.path p12:credentials[@"p12"] pass:credentials[@"password"] identifier:KGLoadingProcessIdentifier() error:&signError]) {
             signedCount++;
         } else {
             failed++;

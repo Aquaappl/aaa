@@ -10,6 +10,8 @@
 #import "GuestHost.h"
 #import "KGIPAInstaller.h"
 #import "KGRuntime.h"
+#import "KGHostPaths.h"
+#import <mach-o/dyld.h>
 #import <dlfcn.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -221,6 +223,25 @@ static BOOL g_guestScenePresented = NO;
 // Implemented in main.m: PC + frame-pointer walk of every thread, written to stderr/kagura.log.
 extern void dump_threads_pc(void);
 
+// Identifier of the LiveProcess extension embedded in THIS host app (developer build and re-signed
+// copies carry different ids). Anchored on the executable path, resolved once, no fallback.
+static NSString *KGHostLiveProcessIdentifier(NSError **error) {
+    static NSString *identifier; static NSError *failure; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        char buf[PATH_MAX]; uint32_t size = sizeof(buf);
+        NSString *app = nil;
+        if (_NSGetExecutablePath(buf, &size) == 0)
+            app = KGHostAppBundlePathFromExecutable([NSString stringWithUTF8String:buf]);
+        NSString *hostID = nil; NSError *e = nil;
+        identifier = KGResolveLiveProcessExtensionIdentifier(app, &hostID, &e);
+        failure = e;
+        if (identifier) KGHostLogf(@"live process extension id=%@ host=%@", identifier, hostID);
+        else KGHostLogf(@"live process extension unresolved: %@", e.localizedDescription);
+    });
+    if (!identifier && error) *error = failure;
+    return identifier;
+}
+
 @implementation KGGuestHost
 
 + (instancetype)shared {
@@ -354,7 +375,7 @@ extern void dump_threads_pc(void);
         return NO;
     }
     uint32_t status = notify_post(self.urlNotification.UTF8String);
-    KGHostLogf(@"url: delivered %@ status=%u", url.absoluteString, status);
+    KGHostLogf(@"url: delivered %@://%@/… status=%u", url.scheme ?: @"?", url.host ?: @"", status);
     return status == NOTIFY_STATUS_OK;
 }
 
@@ -495,13 +516,23 @@ extern void dump_threads_pc(void);
         uint64_t payloadState = 0;
         notify_get_state(token, &payloadState);
         KGHostLogf(@"stageReady notification received pid=%d payload=%s", self.guestPid,
-                   payloadState == 1 ? "reused" : (payloadState == 2 ? "copied" : "unknown"));
+                   payloadState == 1 ? "reused" : (payloadState == 2 ? "copied" : (payloadState == 3 ? "FAILED" : "unknown")));
+        if (payloadState == 3) {
+            // The extension refused to load the guest (signing could not be guaranteed).
+            // Do not attach an empty scene; the reason is in the extension log.
+            KGHostLogf(@"guest launch aborted by the extension (signature gate)");
+            if (self.guestPid > 0) kill(self.guestPid, SIGKILL);
+            self.launching = NO;
+            [self tearDownGuestWindow];
+            return;
+        }
         if (self.guestPid > 0 && !self.presenterStarted) [self setUpAppPresenter];
     });
     self.stageReadyToken = stageToken;
 
     NSError *error = nil;
-    NSExtension *extension = [NSClassFromString(@"NSExtension") extensionWithIdentifier:@"jp.amania.kagura.LiveProcess" error:&error];
+    NSString *extensionIdentifier = KGHostLiveProcessIdentifier(&error);
+    NSExtension *extension = extensionIdentifier ? [NSClassFromString(@"NSExtension") extensionWithIdentifier:extensionIdentifier error:&error] : nil;
     if (!extension) {
         self.launching = NO;
         if (errorMessage) *errorMessage = error.localizedDescription ?: @"Extension not found";
@@ -1018,7 +1049,8 @@ static void KGHideLoadingOverlay(void) {
     RBSProcessIdentity *identity = nil;
     if (KGRGetenv("KAGURA_IDENTITY_BY_BUNDLE")) {
         // Avoids the synchronous RBS lookups below, which hang inside the SpringBoard-replica host.
-        identity = [NSClassFromString(@"RBSProcessIdentity") identityForEmbeddedApplicationIdentifier:@"jp.amania.kagura.LiveProcess"];
+        NSString *extensionIdentifier = KGHostLiveProcessIdentifier(NULL);
+        identity = extensionIdentifier ? [NSClassFromString(@"RBSProcessIdentity") identityForEmbeddedApplicationIdentifier:extensionIdentifier] : nil;
         KGHostLogf(@"identity by bundle id: %@", identity);
     } else {
         RBSProcessPredicate *predicate = [NSClassFromString(@"RBSProcessPredicate") predicateMatchingIdentifier:@(self.guestPid)];

@@ -117,21 +117,13 @@ class HostPolicy(unittest.TestCase):
         self.assertIn('session[@"visible"]', launch)
         self.assertIn("alreadyVisible", launch)
 
-    def test_snowboard_icon_shape_covers_unthemed_icons(self):
-        # KAGURA re-applies its own squircle after every image update, which used
-        # to erase SnowBoard's shape on icons a theme does not provide.
-        bridge = block(HOST, "static CGFloat sbh_snowboard_custom_corner_radius", "static void sbh_iciv_apply_squircle")
-        self.assertIn('NSClassFromString(@"SnowBoardPreferencesManager")', bridge)
-        self.assertIn('@"CustomCornerRadiusEnabled"', bridge)
-        self.assertIn('@"CustomCornerRadius"', bridge)
-        self.assertIn("dictionaryWithContentsOfFile", bridge)  # fallback to the pref file
-        # Read-only: the bridge must never write the preference back.
-        self.assertNotIn("writeToFile", bridge)
-        self.assertNotIn("setObject:forKey:", bridge)
+    def test_host_icon_rounding_yields_to_themes_and_tweaks(self):
+        # KAGURA re-applies its squircle after every image update, which must not
+        # erase a shape set by whichever theme or tweak owns the icon's look.
         squircle = block(HOST, "static void sbh_iciv_apply_squircle", "static void sbh_iciv_seticon")
-        self.assertIn("sbh_snowboard_custom_corner_radius()", squircle)
-        # The stock squircle stays the fallback when no shape is configured.
-        self.assertIn("else if (ii2.cr > 0.5)", squircle)
+        self.assertIn("appliedRadiusKey", squircle)
+        self.assertIn("applied ? fabs(current - applied.doubleValue) > 0.5 : current > 0.5", squircle)
+        self.assertNotIn("Snow", squircle)
 
     def test_unknown_scheme_never_leaves_kagura_automatically(self):
         custom = block(HOST, "static void KGURLRouterOpenCustom", "static void KGURLRouterProcessNext")

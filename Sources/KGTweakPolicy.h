@@ -15,6 +15,11 @@ BOOL KGTweakFilterMatches(id _Nullable plist, NSSet<NSString *> *bundles,
                          NSSet<NSString *> *executables,
                          BOOL (^classExists)(NSString *name), double cfVersion);
 
+/// Identifiers from a filter's Bundles list that are loaded in this process. Substrate
+/// matches a Bundles entry against any loaded bundle, such as com.apple.UIKit, not only
+/// against the host's own identity.
+NSSet<NSString *> *KGTweakFilterLoadedBundles(id _Nullable plist);
+
 /// Guest injection requires an explicit process/class target. Unlike manual
 /// home injection, missing or version-only filters must never select every app.
 /// Pass only the guest's real identity/capabilities, not SpringBoard or Settings

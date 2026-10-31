@@ -6,6 +6,7 @@
 // Run only against caller-provided disposable paths; never touch the active environment.
 @interface KGEnvironmentStore (Testing)
 + (BOOL)validateFirmware:(NSURL *)directory error:(NSError **)error;
++ (BOOL)reconcileRuntimeCapabilitiesAtPrefix:(NSString *)prefix cpuIsArm64e:(BOOL)cpuIsArm64e error:(NSError **)error;
 + (BOOL)uninstallFirmwareAtRoot:(NSString *)root home:(NSString *)home error:(NSError **)error;
 + (BOOL)seedDefaultRepositoriesAtRoot:(NSString *)root home:(NSString *)home error:(NSError **)error;
 + (BOOL)installRuntimeForRelease:(NSString *)release root:(NSString *)root home:(NSString *)home script:(NSString *)script error:(NSError **)error;
@@ -15,6 +16,12 @@ int main(int argc, char **argv) {
         if (argc == 3 && !strcmp(argv[1], "--unify-dpkg")) {
             NSError *error = nil;
             BOOL ok = [KGDpkgDatabase unifyAtPrefix:@(argv[2]) error:&error];
+            if (!ok) fprintf(stderr, "%s\n", error.localizedDescription.UTF8String ?: "Failed");
+            return ok ? 0 : 1;
+        }
+        if (argc == 4 && !strcmp(argv[1], "--capabilities")) {
+            NSError *error = nil;
+            BOOL ok = [KGEnvironmentStore reconcileRuntimeCapabilitiesAtPrefix:@(argv[2]) cpuIsArm64e:!strcmp(argv[3], "arm64e") error:&error];
             if (!ok) fprintf(stderr, "%s\n", error.localizedDescription.UTF8String ?: "Failed");
             return ok ? 0 : 1;
         }

@@ -22,5 +22,8 @@ NS_ASSUME_NONNULL_BEGIN
 + (BOOL)seedDefaultRepositories:(NSError * _Nullable * _Nullable)error;
 + (BOOL)runSetup:(NSError * _Nullable * _Nullable)error;
 + (NSString *)setupLogPath;
+// Records host-provided capabilities (ellekit API, arm64e CPU) in the dpkg database.
+// Safe to call on every launch: leaves other packages alone and skips while dpkg is busy.
++ (BOOL)ensureRuntimeCapabilityPackages:(NSError * _Nullable * _Nullable)error;
 @end
 NS_ASSUME_NONNULL_END

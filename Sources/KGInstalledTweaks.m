@@ -1,5 +1,6 @@
 #import "KGInstalledTweaks.h"
 #import <CommonCrypto/CommonDigest.h>
+#import <mach-o/loader.h>
 
 static NSString *KGInstalledDigest(NSData *data) {
     if (!data) return nil;
@@ -88,4 +89,139 @@ NSDictionary *KGReconcileInstalledTweaks(NSArray<NSString *> *roots, NSString *c
         [ready removeAllObjects];
     }
     return @{@"paths": ready, @"managedNames": managed};
+}
+
+NSString *KGPrepareInstalledSupportLibrary(NSString *source, NSString *cache, NSString *signingContext,
+    BOOL (^prepare)(NSString *, NSError **), NSError **error) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSData *data = [NSData dataWithContentsOfFile:source options:0 error:error];
+    if (!data) return nil;
+    NSString *key = KGInstalledDigest([[NSString stringWithFormat:@"prepare-v1:%@:%@", signingContext ?: @"",
+        KGInstalledDigest(data)] dataUsingEncoding:NSUTF8StringEncoding]);
+    NSString *root = [cache stringByAppendingPathComponent:@"Support"];
+    NSString *directory = [root stringByAppendingPathComponent:key];
+    NSString *binary = [directory stringByAppendingPathComponent:source.lastPathComponent];
+    if ([fm fileExistsAtPath:binary]) return binary;
+    NSString *staging = [root stringByAppendingPathComponent:[@".staging-" stringByAppendingString:NSUUID.UUID.UUIDString]];
+    NSString *candidate = [staging stringByAppendingPathComponent:source.lastPathComponent];
+    BOOL ok = [fm createDirectoryAtPath:staging withIntermediateDirectories:YES attributes:nil error:error] &&
+        [fm copyItemAtPath:source toPath:candidate error:error] && prepare(candidate, error) &&
+        [fm moveItemAtPath:staging toPath:directory error:error];
+    if (!ok) [fm removeItemAtPath:staging error:nil];
+    return ok ? binary : nil;
+}
+
+NSDictionary *KGMachOLoadInfo(NSString *path) {
+    NSMutableArray *dylibs = [NSMutableArray array], *rpaths = [NSMutableArray array];
+    NSDictionary *result = @{@"dylibs": dylibs, @"rpaths": rpaths};
+    NSFileHandle *file = [NSFileHandle fileHandleForReadingAtPath:path];
+    NSData *headerData = [file readDataOfLength:sizeof(struct mach_header_64)];
+    if (headerData.length < sizeof(struct mach_header_64)) { [file closeFile]; return result; }
+    struct mach_header_64 header;
+    memcpy(&header, headerData.bytes, sizeof(header));
+    if (header.magic != MH_MAGIC_64) { [file closeFile]; return result; }
+    NSData *commands = [file readDataOfLength:header.sizeofcmds];
+    [file closeFile];
+    const uint8_t *base = commands.bytes;
+    size_t offset = 0;
+    for (uint32_t i = 0; i < header.ncmds && offset + sizeof(struct load_command) <= commands.length; i++) {
+        const struct load_command *command = (const struct load_command *)(base + offset);
+        if (command->cmdsize < sizeof(struct load_command) || offset + command->cmdsize > commands.length) break;
+        uint32_t nameOffset = 0;
+        NSMutableArray *list = nil;
+        if (command->cmd == LC_LOAD_DYLIB || command->cmd == LC_LOAD_WEAK_DYLIB || command->cmd == LC_REEXPORT_DYLIB) {
+            if (command->cmdsize >= sizeof(struct dylib_command)) {
+                nameOffset = ((const struct dylib_command *)command)->dylib.name.offset;
+                list = dylibs;
+            }
+        } else if (command->cmd == LC_RPATH && command->cmdsize >= sizeof(struct rpath_command)) {
+            nameOffset = ((const struct rpath_command *)command)->path.offset;
+            list = rpaths;
+        }
+        if (list && nameOffset < command->cmdsize) {
+            const char *name = (const char *)command + nameOffset;
+            size_t length = strnlen(name, command->cmdsize - nameOffset);
+            NSString *value = [[NSString alloc] initWithBytes:name length:length encoding:NSUTF8StringEncoding];
+            if (value.length) [list addObject:value];
+        }
+        offset += command->cmdsize;
+    }
+    return result;
+}
+
+static NSString *KGExistingFile(NSString *path) {
+    BOOL directory = NO;
+    return [NSFileManager.defaultManager fileExistsAtPath:path isDirectory:&directory] && !directory ? path : nil;
+}
+
+// One candidate path, after @-prefixes are expanded, mapped onto the package tree.
+static NSString *KGMapBootstrapPath(NSString *path, NSString *bootstrap, NSString *root, BOOL (^systemProvides)(NSString *)) {
+    if (![path hasPrefix:@"/"]) return nil;
+    path = path.stringByStandardizingPath;
+    if ([path hasPrefix:@"/private/var/"]) path = [path substringFromIndex:@"/private".length];
+    if ([path hasPrefix:@"/var/jb/"])
+        return KGExistingFile([bootstrap stringByAppendingPathComponent:[path substringFromIndex:@"/var/jb/".length]]);
+    NSString *standardRoot = root.stringByStandardizingPath;
+    if ([path hasPrefix:[standardRoot stringByAppendingString:@"/"]]) return KGExistingFile(path);
+    if ([path hasPrefix:@"/System/"] || (systemProvides && systemProvides(path))) return nil;
+    return KGExistingFile([bootstrap stringByAppendingPathComponent:path]) ?:
+        KGExistingFile([root stringByAppendingPathComponent:path]);
+}
+
+static NSString *KGExpandLoaderPath(NSString *path, NSString *sourceDirectory, NSString *bootstrap) {
+    static NSString *const prefix = @"@loader_path/";
+    if ([path isEqualToString:@"@loader_path"]) return sourceDirectory;
+    if (![path hasPrefix:prefix]) return path;
+    NSString *relative = [path substringFromIndex:prefix.length];
+    if ([relative hasPrefix:@".jbroot/"])
+        return [bootstrap stringByAppendingPathComponent:[relative substringFromIndex:@".jbroot/".length]];
+    return sourceDirectory ? [sourceDirectory stringByAppendingPathComponent:relative] : nil;
+}
+
+NSString *KGResolveBootstrapLibrary(NSString *name, NSArray<NSString *> *rpaths, NSString *sourceDirectory,
+    NSString *bootstrap, NSString *root, BOOL (^systemProvides)(NSString *)) {
+    if ([name hasPrefix:@"@loader_path/.KG"] || [name isEqualToString:@"@loader_path/libprefs"]) return nil;
+    if ([name hasPrefix:@"@rpath/"]) {
+        NSString *relative = [name substringFromIndex:@"@rpath/".length];
+        for (NSString *rpath in rpaths) {
+            NSString *directory = KGExpandLoaderPath(rpath, sourceDirectory, bootstrap);
+            NSString *found = directory ? KGMapBootstrapPath([directory stringByAppendingPathComponent:relative],
+                bootstrap, root, systemProvides) : nil;
+            if (found) return found;
+        }
+        return nil;
+    }
+    NSString *expanded = KGExpandLoaderPath(name, sourceDirectory, bootstrap);
+    return expanded ? KGMapBootstrapPath(expanded, bootstrap, root, systemProvides) : nil;
+}
+
+static void KGWalkDependencies(NSString *binary, NSString *sourceDirectory, NSString *bootstrap, NSString *root,
+    BOOL (^systemProvides)(NSString *), NSDictionary *(^inspect)(NSString *), NSString *(^prepare)(NSString *, NSError **),
+    void (^log)(NSString *), NSMutableSet *visited, NSMutableArray *order) {
+    NSDictionary *info = inspect(binary);
+    for (NSString *name in info[@"dylibs"]) {
+        NSString *source = KGResolveBootstrapLibrary(name, info[@"rpaths"], sourceDirectory, bootstrap, root, systemProvides);
+        if (!source || [visited containsObject:source]) continue;
+        [visited addObject:source];
+        NSError *error = nil;
+        NSString *prepared = prepare(source, &error);
+        if (!prepared) {
+            if (log) log([NSString stringWithFormat:@"%@ needed by %@ not prepared: %@", source.lastPathComponent,
+                binary.lastPathComponent, error.localizedDescription ?: @"-"]);
+            continue;
+        }
+        KGWalkDependencies(prepared, source.stringByDeletingLastPathComponent, bootstrap, root, systemProvides,
+            inspect, prepare, log, visited, order);
+        [order addObject:prepared];
+    }
+}
+
+NSArray<NSString *> *KGPrepareDependencyClosure(NSString *binary, NSString *sourceDirectory,
+    NSString *bootstrap, NSString *root, BOOL (^systemProvides)(NSString *),
+    NSDictionary *(^inspect)(NSString *), NSString *(^prepare)(NSString *, NSError **), void (^log)(NSString *)) {
+    NSMutableArray *order = [NSMutableArray array];
+    KGWalkDependencies(binary, sourceDirectory, bootstrap, root, systemProvides, inspect ?: ^(NSString *path) {
+        return KGMachOLoadInfo(path);
+    }, prepare, log, [NSMutableSet set], order);
+    return order;
 }

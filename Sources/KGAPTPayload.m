@@ -16,6 +16,7 @@
 #import "KGAPTMethods.h"
 #import "KGExecBridge.h"
 #import "KGEnvironmentStore.h"
+#import "KGCSigner.h"
 
 #import <Foundation/Foundation.h>
 #import <dlfcn.h>
@@ -76,7 +77,8 @@ static BOOL KGAptStage(void) {
     NSString *dstBin = [dst stringByAppendingPathComponent:@"apt-get"];
     NSString *stampPath = [[dst stringByDeletingLastPathComponent]
         stringByAppendingPathComponent:@".aptpayload.stamp"];
-    NSString *want = [NSString stringWithFormat:@"%@-%@-%llu-%.0f", src, [KGEnvironmentStore signingInfo][@"fingerprint"] ?: @"bundled",
+    NSString *want = [NSString stringWithFormat:@"%@-g%lu-%@-%llu-%.0f", src, (unsigned long)KGCSigner.signerGeneration,
+                      [KGEnvironmentStore signingInfo][@"fingerprint"] ?: @"bundled",
                       [attrs[NSFileSize] unsignedLongLongValue],
                       [attrs[NSFileModificationDate] timeIntervalSince1970]];
     NSString *have = [NSString stringWithContentsOfFile:stampPath encoding:NSUTF8StringEncoding error:nil];

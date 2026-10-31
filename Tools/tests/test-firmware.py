@@ -170,6 +170,31 @@ with tempfile.TemporaryDirectory(prefix="setup with spaces-", dir=build) as temp
     assert b"Package: firmware\n" in status_after
     assert b"Package: org.coolstar.sileo\n" in status_after
     assert b"Package: mobilesubstrate\n" in status_after
+    assert b"Package: kagura-ellekit\n" in status_after
+    assert b"Provides: ellekit (= 0.3)\n" in status_after
+
+    # Runtime capabilities: exact stanzas for an existing install, other packages
+    # untouched, stable when repeated, CPU claim only on arm64e, no edit while dpkg is mid-transaction.
+    capability = pathlib.Path(tempfile.mkdtemp(dir=build))
+    cap_dpkg = capability / "var/lib/dpkg"
+    (cap_dpkg / "updates").mkdir(parents=True)
+    user_stanza = b"Package: user-tweak\nStatus: install ok unpacked\nVersion: 1\nDepends: ellekit\n\n"
+    (cap_dpkg / "status").write_bytes(user_stanza)
+    def capabilities(cpu):
+        subprocess.run([str(binary), "--capabilities", str(capability), cpu], check=True, timeout=15)
+        return (cap_dpkg / "status").read_bytes()
+    (cap_dpkg / "updates/0001").write_bytes(b"journal")
+    assert capabilities("arm64e") == user_stanza
+    (cap_dpkg / "updates/0001").unlink()
+    first = capabilities("arm64e")
+    assert first.startswith(user_stanza)
+    assert b"Provides: ellekit (= 0.3)\n" in first and b"Provides: cy+cpu.arm64e\n" in first
+    assert (cap_dpkg / "info/kagura-cpu-arm64e.list").is_file()
+    assert capabilities("arm64e") == first
+    downgraded = capabilities("arm64")
+    assert user_stanza in downgraded and b"Package: kagura-ellekit\n" in downgraded
+    assert b"cy+cpu.arm64e" not in downgraded
+    assert not (cap_dpkg / "info/kagura-cpu-arm64e.list").exists()
     assert (prefix / "etc/apt/apt.conf.d/00-kagura.conf").is_file()
     assert (prefix / "etc/apt/sources.list.d/kagura-chariz.sources").is_file()
     assert (prefix / "etc/apt/sources.list.d/kagura-havoc.sources").is_file()

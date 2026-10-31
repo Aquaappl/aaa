@@ -220,6 +220,7 @@ targets:
       # In-app signer: the appex re-signs guest binaries after its own
       # exec→dylib patching, using the identity passed in the launch request.
       - path: Sources/KGCSigner.m
+      - path: Sources/KGGuestSigning.m
       - path: Sources/litehook/src
       - path: Resources/APTPayload
         type: folder

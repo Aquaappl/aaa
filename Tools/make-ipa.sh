@@ -49,11 +49,23 @@ for forbidden in P12 ProcursusBootstrap embedded.mobileprovision; do
     fi
 done
 
-for required in Frameworks/KGTools.framework/KGTools SileoPayload SileoPayload/Sileo PlugIns/LiveProcess.appex/LiveProcess Frameworks/KGProbeTool.framework/KGProbeTool; do
+# The isolated-guest engine loads per-guest copies of KGTools by path from inside
+# the bundle (host and appex each have their own Frameworks directory). Create them
+# here, BEFORE the sideloading tool signs the IPA, so they are covered by its signing.
+/bin/zsh "$ROOT/Tools/place-epochs.sh" "$APP"
+
+for required in Frameworks/KGTools.framework/KGTools SileoPayload SileoPayload/Sileo PlugIns/LiveProcess.appex/LiveProcess PlugIns/LiveProcess.appex/Frameworks/KGTools.framework/KGTools Frameworks/KGProbeTool.framework/KGProbeTool; do
     if [ ! -e "$APP/$required" ]; then
         echo "release payload is missing $required" >&2
         exit 1
     fi
+done
+
+for i in 1 2 3 4 5 6; do
+    for epoch in "Frameworks/KGToolsEpoch$i.dylib" "PlugIns/LiveProcess.appex/Frameworks/KGToolsEpoch$i.dylib"; do
+        [ -f "$APP/$epoch" ] || { echo "release payload is missing $epoch" >&2; exit 1; }
+        cmp -s "$APP/$epoch" "$APP/${epoch%/*}/KGTools.framework/KGTools" || { echo "$epoch differs from KGTools" >&2; exit 1; }
+    done
 done
 
 # A stale load-time link on a stripped framework kills the app in dyld before

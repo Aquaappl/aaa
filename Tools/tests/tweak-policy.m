@@ -53,7 +53,10 @@ int main(void) {
         NSArray *paths = KGDiscoverTweakPaths(@[first, second]);
         Check([paths isEqual:@[[first stringByAppendingPathComponent:@"A.dylib"], [first stringByAppendingPathComponent:@"Z.dylib"], [second stringByAppendingPathComponent:@"B.dylib"]]], @"stable order and first-directory precedence");
         [fm removeItemAtPath:root error:NULL];
-        puts("PASS: tweak policy (31 assertions)");
+        NSSet *loaded = KGTweakFilterLoadedBundles(@{@"Filter": @{@"Bundles": @[@"com.apple.Foundation", @"com.example.absent"]}});
+        Check([loaded isEqual:[NSSet setWithObject:@"com.apple.Foundation"]], @"only loaded filter bundles match");
+        Check(!KGTweakFilterLoadedBundles(@{@"Filter": @{@"Bundles": @"not an array"}}).count, @"malformed bundle list matches nothing");
+        puts("PASS: tweak policy (33 assertions)");
     }
     return 0;
 }

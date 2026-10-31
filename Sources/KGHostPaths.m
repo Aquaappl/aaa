@@ -29,3 +29,39 @@ BOOL KGRefreshHostLink(NSString *link, NSString *target, NSError **error) {
     }
     return status == 0;
 }
+
+static NSError *KGHostPathsError(NSInteger code, NSString *message) {
+    return [NSError errorWithDomain:@"KGHostPaths" code:code userInfo:@{NSLocalizedDescriptionKey: message}];
+}
+
+NSString *KGHostAppBundlePathFromExecutable(NSString *executablePath) {
+    if (!executablePath.length) return nil;
+    NSString *dir = executablePath.stringByDeletingLastPathComponent;
+    return [dir.pathExtension isEqualToString:@"app"] ? dir : nil;
+}
+
+NSString *KGResolveLiveProcessExtensionIdentifier(NSString *hostAppPath, NSString **hostIdentifier, NSError **error) {
+    if (!hostAppPath.length) {
+        if (error) *error = KGHostPathsError(1, @"host app bundle path unavailable");
+        return nil;
+    }
+    NSDictionary *host = [NSDictionary dictionaryWithContentsOfFile:[hostAppPath stringByAppendingPathComponent:@"Info.plist"]];
+    NSString *hostID = [host[@"CFBundleIdentifier"] isKindOfClass:NSString.class] ? host[@"CFBundleIdentifier"] : nil;
+    if (!hostID.length) {
+        if (error) *error = KGHostPathsError(2, @"host Info.plist has no CFBundleIdentifier");
+        return nil;
+    }
+    NSString *appexPath = [hostAppPath stringByAppendingPathComponent:@"PlugIns/LiveProcess.appex"];
+    NSDictionary *ext = [NSDictionary dictionaryWithContentsOfFile:[appexPath stringByAppendingPathComponent:@"Info.plist"]];
+    NSString *extID = [ext[@"CFBundleIdentifier"] isKindOfClass:NSString.class] ? ext[@"CFBundleIdentifier"] : nil;
+    if (!extID.length) {
+        if (error) *error = KGHostPathsError(3, @"embedded LiveProcess.appex missing or has no CFBundleIdentifier");
+        return nil;
+    }
+    if (![extID hasPrefix:[hostID stringByAppendingString:@"."]]) {
+        if (error) *error = KGHostPathsError(4, [NSString stringWithFormat:@"LiveProcess.appex id %@ does not belong to host %@", extID, hostID]);
+        return nil;
+    }
+    if (hostIdentifier) *hostIdentifier = hostID;
+    return extID;
+}

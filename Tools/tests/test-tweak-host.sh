@@ -42,6 +42,7 @@ xcrun clang -fobjc-arc -fblocks -framework Foundation -I "$ROOT/Sources" \
 "$BUILD/native-input"
 
 xcrun clang -fobjc-arc -fblocks -framework Foundation -I "$ROOT/Sources" \
+  -Wl,-rpath,/var/jb/usr/lib \
   "$ROOT/Sources/KGInstalledTweaks.m" "$ROOT/Tools/tests/installed-tweaks.m" -o "$BUILD/installed-tweaks"
 "$BUILD/installed-tweaks"
 
@@ -49,3 +50,4 @@ xcrun clang -fobjc-arc -fblocks -framework Foundation -I "$ROOT/Sources" \
 # only; device behaviour is verified separately.
 python3 "$ROOT/Tools/tests/test-url-router.py" > /dev/null
 echo "PASS: url router contract (18 assertions)"
+bash "$ROOT/Tools/tests/test-packaging.sh"

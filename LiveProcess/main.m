@@ -15,6 +15,8 @@
 //
 #import <dlfcn.h>
 #import "KGRuntime.h"
+#import "../Sources/KGGuestSigning.h"
+#import "../Sources/KGCSigner.h"
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -36,6 +38,33 @@
 #import "../Sources/KGImagePaths.h"
 #import "../Sources/KGAPTPayload.h"
 #import "../Sources/KGExecBridge.h"
+
+// Logging helpers. The launch request carries signing credentials (signingP12 /
+// signingPass) and URLs can carry callback tokens, so NEVER log those containers whole:
+// log an allowlist of non-secret fields, and only the scheme/host of a URL.
+static NSString *KGAppInfoLogSummary(NSDictionary *info) {
+    if (![info isKindOfClass:NSDictionary.class]) return @"(none)";
+    static NSArray<NSString *> *allowed;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        allowed = @[@"selected", @"selectedContainer", @"hostUrlScheme", @"launchAppUrlScheme",
+                    @"noExecBridge", @"execProbe", @"urlBridgePort", @"customPayloadEntry"];
+    });
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    for (NSString *key in allowed) {
+        id value = info[key];
+        if ([value isKindOfClass:NSString.class] || [value isKindOfClass:NSNumber.class])
+            [parts addObject:[NSString stringWithFormat:@"%@=%@", key, value]];
+    }
+    [parts addObject:[NSString stringWithFormat:@"signing=%@", info[@"signingP12"] ? @"present" : @"absent"]];
+    [parts addObject:[NSString stringWithFormat:@"keys=%lu", (unsigned long)info.count]];
+    return [parts componentsJoinedByString:@" "];
+}
+
+static const char *KGURLLogSummary(NSURL *url) {
+    NSString *s = [NSString stringWithFormat:@"%@://%@/…", url.scheme ?: @"?", url.host ?: @""];
+    return s.UTF8String;
+}
 
 @interface LiveProcessHandler : NSObject<NSExtensionRequestHandling>
 @end
@@ -62,7 +91,7 @@ static NSDictionary *retrievedAppInfo;
             });
         KGGuestLogf("handler: exit observer status=%u", status);
     }
-    KGGuestLogf("handler: beginRequest appInfo=%@", retrievedAppInfo);
+    KGGuestLogf("handler: beginRequest appInfo: %@", KGAppInfoLogSummary(retrievedAppInfo));
     // Return control to LiveProcessMain
     CFRunLoopStop(CFRunLoopGetMain());
 }
@@ -88,9 +117,31 @@ static NSString *KGSourcePayloadSignature(NSString *source, NSString *appName) {
     NSString *executable = info[@"CFBundleExecutable"] ?: appName.stringByDeletingPathExtension;
     NSString *executablePath = [source stringByAppendingPathComponent:executable ?: @""];
     NSString *infoPath = [source stringByAppendingPathComponent:@"Info.plist"];
-    return [NSString stringWithFormat:@"%@\n%@\n%@", directory,
+    NSString *signature = [NSString stringWithFormat:@"%@\n%@\n%@", directory,
             KGPathSignature(infoPath) ?: @"no-info",
             KGPathSignature(executablePath) ?: @"no-executable"];
+    // The host re-stages preference bundles as packages come and go. Those changes are
+    // nested, so none of the paths above notice them and the guest would keep a stale list.
+    NSString *bundles = [KGGuestSigning contentSignatureOfDirectoryAt:
+        [source stringByAppendingPathComponent:@"PreferenceBundles"]];
+    return bundles ? [signature stringByAppendingFormat:@"\n%@", bundles] : signature;
+}
+
+// iOS 27 raises from -[UIApplication statusBar] / -statusBarWindow, and frameworks a guest
+// uses still reach them (Preferences does on scene changes). Answer with detached, hidden
+// stand-ins, created on first use; the real status bar is unaffected.
+static void KGGuestInstallStatusBarStubs(void) {
+    Class application = NSClassFromString(@"UIApplication");
+    Method status = class_getInstanceMethod(application, NSSelectorFromString(@"statusBar"));
+    Method window = class_getInstanceMethod(application, NSSelectorFromString(@"statusBarWindow"));
+    if (status) method_setImplementation(status, imp_implementationWithBlock(^id(id app) {
+        static UIView *stub; if (!stub) { stub = [[UIView alloc] initWithFrame:CGRectZero]; stub.hidden = YES; }
+        return stub;
+    }));
+    if (window) method_setImplementation(window, imp_implementationWithBlock(^id(id app) {
+        static UIWindow *stub; if (!stub) { stub = [[UIWindow alloc] initWithFrame:CGRectZero]; stub.hidden = YES; }
+        return stub;
+    }));
 }
 
 // Copy the guest payload shipped in the host bundle into this extension's container so the guest
@@ -145,6 +196,9 @@ static NSString *KGInstallGuestPayload(NSString *appName) {
     }
 
     gPayloadReused = NO;
+    // A fresh copy carries its source's signatures, not ours: drop the signing receipt.
+    [fm removeItemAtPath:[appsDir stringByAppendingPathComponent:
+        [NSString stringWithFormat:@".KAGURA-%@.signed", appName]] error:nil];
     [fm removeItemAtPath:appPath error:nil];
     NSError *error = nil;
     if (![fm copyItemAtPath:source toPath:appPath error:&error]) {
@@ -155,6 +209,41 @@ static NSString *KGInstallGuestPayload(NSString *appName) {
         KGGuestLogf("payload: copied %@ -> %@", source, appPath);
     }
     return appPath;
+}
+
+// Team ID this extension is signed with: the one a guest must carry for library validation.
+static NSString *KGProcessIdentifier(void) {
+    NSString *executable = NSBundle.mainBundle.executablePath;
+    NSString *identifier = executable.length ? [KGCSigner identifierOfFileAt:executable] : nil;
+    return identifier.length ? identifier : NSBundle.mainBundle.bundleIdentifier;
+}
+
+static NSString *KGProcessTeamID(void) {
+    NSString *executable = NSBundle.mainBundle.executablePath;
+    return executable.length ? [KGCSigner teamIDOfFileAt:executable] : nil;
+}
+
+// Last gate before the guest runtime dlopens anything from `appPath`: whichever source the
+// copy came from (host Applications, dpkg bindfs, Sileo payload, a cached earlier copy),
+// every Mach-O must verify and carry this process's team, re-signed with the imported
+// identity when needed. Returns NO (with the reason logged) when it cannot be guaranteed.
+static BOOL KGFinalizeGuestSignatures(NSString *appPath, NSString *appName, NSDictionary *appInfo, NSString **reason) {
+    NSData *p12 = [appInfo[@"signingP12"] isKindOfClass:NSData.class] ? appInfo[@"signingP12"] : nil;
+    NSString *pass = [appInfo[@"signingPass"] isKindOfClass:NSString.class] ? appInfo[@"signingPass"] : @"";
+    NSString *stamp = [[appPath stringByDeletingLastPathComponent]
+        stringByAppendingPathComponent:[NSString stringWithFormat:@".KAGURA-%@.signed", appName]];
+    NSString *report = nil; NSError *error = nil;
+    BOOL ok = [KGGuestSigning finalizeGuestAt:appPath stampPath:stamp p12:p12 pass:pass
+                                  processTeam:KGProcessTeamID() processIdentifier:KGProcessIdentifier()
+                                       report:&report error:&error];
+    if (ok) {
+        KGGuestLogf("signing: %@ identity=%d gen=%lu %@", appName, p12.length > 0,
+                    (unsigned long)KGCSigner.signerGeneration, report ?: @"");
+        return YES;
+    }
+    if (reason) *reason = error.localizedDescription ?: @"signing failed";
+    KGGuestLogf("signing: FAILED for %@ identity=%d: %@", appName, p12.length > 0, error.localizedDescription ?: @"-");
+    return NO;
 }
 
 // Guest apps (and the Swift runtime) write diagnostics such as `Fatal error: ...` to stderr. As an
@@ -221,16 +310,18 @@ static void KGInstallWindowProbe(void) {
 
 static NSString *gAppexGuestPath;
 static NSString *gStageReadyNotification;
-static void KGPostStageReady(void) {
+// State 1/2 = ready (reused/copied payload), 3 = the guest cannot be loaded (see the log).
+static void KGPostStageState(uint64_t state) {
     if (!gStageReadyNotification.length) return;
     int token = 0;
     if (notify_register_check(gStageReadyNotification.UTF8String, &token) == NOTIFY_STATUS_OK) {
-        notify_set_state(token, gPayloadReused ? 1ULL : 2ULL);
+        notify_set_state(token, state);
         notify_cancel(token);
     }
     notify_post(gStageReadyNotification.UTF8String);
-    KGGuestLogf("liveprocess: stageReady posted reused=%d", (int)gPayloadReused);
+    KGGuestLogf("liveprocess: stageReady posted state=%llu", (unsigned long long)state);
 }
+static void KGPostStageReady(void) { KGPostStageState(gPayloadReused ? 1ULL : 2ULL); }
 
 // The guest's Foundation reads bypass the C-level bindfs hooks. The appex exports the
 // real bindfs dpkg directory through KAGURA_DPKG_DIR, and also materializes a fallback
@@ -562,7 +653,7 @@ static BOOL KGURLBridgeWritePayload(NSURL *url, NSDictionary *extra) {
     NSData *data = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
     if (!data.length || data.length > 16384) return NO;
     if (KGURLBridgeSendTCP(data)) {
-        KGGuestLogf("url: request %s via tcp port=%u", url.absoluteString.UTF8String,
+        KGGuestLogf("url: request %s via tcp port=%u", KGURLLogSummary(url),
                     (unsigned)gKGURLBridgePort);
         return YES;
     }
@@ -573,7 +664,7 @@ static BOOL KGURLBridgeWritePayload(NSURL *url, NSDictionary *extra) {
         [NSString stringWithFormat:@"%@.json", NSUUID.UUID.UUIDString]];
     if (![data writeToFile:path atomically:YES]) return NO;
     uint32_t status = notify_post("jp.amania.kagura.guest.openURL");
-    KGGuestLogf("url: request %s fallback status=%u", url.absoluteString.UTF8String, status);
+    KGGuestLogf("url: request %s fallback status=%u", KGURLLogSummary(url), status);
     return status == NOTIFY_STATUS_OK;
 }
 
@@ -714,12 +805,12 @@ static void KGURLBridgeDeliver(void) {
             if (!app) return;
             gKGDeliveringURL = YES;
             gKGDeliveredURL = url;
-            KGGuestLogf("url: delivering %s", url.absoluteString.UTF8String);
+            KGGuestLogf("url: delivering %s", KGURLLogSummary(url));
             BOOL handled = KGURLBridgeDeliverToApp(app, url, source);
             if (!handled) {
                 // Never hand the URL to the system automatically: that leaves
                 // KAGURA. Ask the host for an explicit external/cancel choice.
-                KGGuestLogf("url: no delegate accepted %s; asking the host", url.absoluteString.UTF8String);
+                KGGuestLogf("url: no delegate accepted %s; asking the host", KGURLLogSummary(url));
                 KGURLBridgeWritePayload(url, @{@"unhandled": @YES});
             }
             // Some apps deliver asynchronously and never settle; never leave URL
@@ -783,7 +874,7 @@ static IMP gKGOriginalSafariViewConfigInit;
 
 static id hKGSafariViewInit(id self, SEL _cmd, NSURL *url) {
     if (url && !url.isFileURL) {
-        KGGuestLogf("url: safari view controller bridged %s", url.absoluteString.UTF8String);
+        KGGuestLogf("url: safari view controller bridged %s", KGURLLogSummary(url));
         KGURLBridgeWriteRequest(url);
         return nil;
     }
@@ -793,7 +884,7 @@ static id hKGSafariViewInit(id self, SEL _cmd, NSURL *url) {
 
 static id hKGSafariViewConfigInit(id self, SEL _cmd, NSURL *url, id configuration) {
     if (url && !url.isFileURL) {
-        KGGuestLogf("url: safari view controller (configured) bridged %s", url.absoluteString.UTF8String);
+        KGGuestLogf("url: safari view controller (configured) bridged %s", KGURLLogSummary(url));
         KGURLBridgeWriteRequest(url);
         return nil;
     }
@@ -807,7 +898,7 @@ static IMP gKGOriginalWSOpenURLOptions;
 
 static BOOL hKGWSOpenURL(id self, SEL _cmd, NSURL *url) {
     if (url && !url.isFileURL) {
-        KGGuestLogf("url: workspace openURL bridged %s", url.absoluteString.UTF8String);
+        KGGuestLogf("url: workspace openURL bridged %s", KGURLLogSummary(url));
         return KGURLBridgeWriteRequest(url);
     }
     return gKGOriginalWSOpenURL ? ((BOOL(*)(id, SEL, id))gKGOriginalWSOpenURL)(self, _cmd, url) : NO;
@@ -815,7 +906,7 @@ static BOOL hKGWSOpenURL(id self, SEL _cmd, NSURL *url) {
 
 static BOOL hKGWSOpenURLOptions(id self, SEL _cmd, NSURL *url, NSDictionary *options, void *error) {
     if (url && !url.isFileURL) {
-        KGGuestLogf("url: workspace openURL:options bridged %s", url.absoluteString.UTF8String);
+        KGGuestLogf("url: workspace openURL:options bridged %s", KGURLLogSummary(url));
         return KGURLBridgeWriteRequest(url);
     }
     return gKGOriginalWSOpenURLOptions
@@ -912,7 +1003,7 @@ int LiveProcessMain(int argc, char *argv[]) {
         }
     }
 
-    KGGuestLogf("liveprocess: appInfo=%@", appInfo);
+    KGGuestLogf("liveprocess: appInfo: %@", KGAppInfoLogSummary(appInfo));
     {
         void (*setSigning)(NSData *, NSString *) = (void (*)(NSData *, NSString *))KGSetGuestSigningCredentials;
         setSigning(appInfo[@"signingP12"], appInfo[@"signingPass"]);
@@ -964,7 +1055,7 @@ int LiveProcessMain(int argc, char *argv[]) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             NSURL *url = [NSURL URLWithString:urlSelftest];
-            KGGuestLogf("url: selftest opening %s", urlSelftest.UTF8String);
+            KGGuestLogf("url: selftest opening %s", KGURLLogSummary(url));
             id app = [NSClassFromString(@"UIApplication") performSelector:@selector(sharedApplication)];
             ((void(*)(id, SEL, id, id, id))objc_msgSend)(app, @selector(openURL:options:completionHandler:),
                 url, @{}, ^(BOOL ok) { KGGuestLogf("url: selftest result=%d", ok); });
@@ -1017,8 +1108,17 @@ int LiveProcessMain(int argc, char *argv[]) {
     }
     NSString *appName = appInfo[@"selected"];
     if (appName.length) {
+        KGGuestInstallStatusBarStubs();
         NSString *appPath = KGInstallGuestPayload(appName);
         gAppexGuestPath = appPath;
+        {
+            NSString *signingReason = nil;
+            if (!KGFinalizeGuestSignatures(appPath, appName, appInfo, &signingReason)) {
+                KGGuestLogf("liveprocess: not loading %@: %@", appName, signingReason ?: @"signing failed");
+                KGPostStageState(3ULL);
+                return 1;
+            }
+        }
         // From this point the guest runtime must see the extension's local copy and data
         // container; the host container was only the source for the copy.
         setenv("LC_HOME_PATH", getenv("HOME") ?: "/tmp", 1);
