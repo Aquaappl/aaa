@@ -66,6 +66,12 @@ static const char *KGURLLogSummary(NSURL *url) {
     return s.UTF8String;
 }
 
+// KGGuestLogf is printf-family: NSString arguments must be converted here,
+// a %@ in its format string prints a bare "@" and loses the value.
+static const char *KGLogStr(NSString *value) {
+    return value.UTF8String ?: "";
+}
+
 @interface LiveProcessHandler : NSObject<NSExtensionRequestHandling>
 @end
 @implementation LiveProcessHandler
@@ -91,7 +97,7 @@ static NSDictionary *retrievedAppInfo;
             });
         KGGuestLogf("handler: exit observer status=%u", status);
     }
-    KGGuestLogf("handler: beginRequest appInfo: %@", KGAppInfoLogSummary(retrievedAppInfo));
+    KGGuestLogf("handler: beginRequest appInfo: %s", KGLogStr(KGAppInfoLogSummary(retrievedAppInfo)));
     // Return control to LiveProcessMain
     CFRunLoopStop(CFRunLoopGetMain());
 }
@@ -120,11 +126,15 @@ static NSString *KGSourcePayloadSignature(NSString *source, NSString *appName) {
     NSString *signature = [NSString stringWithFormat:@"%@\n%@\n%@", directory,
             KGPathSignature(infoPath) ?: @"no-info",
             KGPathSignature(executablePath) ?: @"no-executable"];
-    // The host re-stages preference bundles as packages come and go. Those changes are
-    // nested, so none of the paths above notice them and the guest would keep a stale list.
+    // The host re-stages preference bundles and their support libraries as
+    // packages come and go. Those changes are nested, so none of the paths above
+    // notice them and the guest would keep a stale copy.
     NSString *bundles = [KGGuestSigning contentSignatureOfDirectoryAt:
         [source stringByAppendingPathComponent:@"PreferenceBundles"]];
-    return bundles ? [signature stringByAppendingFormat:@"\n%@", bundles] : signature;
+    signature = bundles ? [signature stringByAppendingFormat:@"\n%@", bundles] : signature;
+    NSString *support = [KGGuestSigning contentSignatureOfDirectoryAt:
+        [source stringByAppendingPathComponent:@"Support"]];
+    return support ? [signature stringByAppendingFormat:@"\n%@", support] : signature;
 }
 
 // iOS 27 raises from -[UIApplication statusBar] / -statusBarWindow, and frameworks a guest
@@ -176,7 +186,8 @@ static NSString *KGInstallGuestPayload(NSString *appName) {
     else if ([fm fileExistsAtPath:bindfsSourcePath]) source = bindfsSourcePath;
     else if ([fm fileExistsAtPath:payloadPath]) source = payloadPath;
     if (!source) {
-        KGGuestLogf("payload: no guest app at %@, %@ or %@", sourcePath, bindfsSourcePath, payloadPath);
+        KGGuestLogf("payload: no guest app at %s, %s or %s", KGLogStr(sourcePath),
+            KGLogStr(bindfsSourcePath), KGLogStr(payloadPath));
         return appPath;
     }
     NSString *stampPath = [appsDir stringByAppendingPathComponent:
@@ -191,7 +202,7 @@ static NSString *KGInstallGuestPayload(NSString *appName) {
         [fm fileExistsAtPath:[appPath stringByAppendingPathComponent:destinationExecutable]];
     if (signature.length && [existingSignature isEqualToString:signature] && destinationReady) {
         gPayloadReused = YES;
-        KGGuestLogf("payload: reused cached %@ (%@)", appPath, source);
+        KGGuestLogf("payload: reused cached %s (%s)", KGLogStr(appPath), KGLogStr(source));
         return appPath;
     }
 
@@ -202,11 +213,12 @@ static NSString *KGInstallGuestPayload(NSString *appName) {
     [fm removeItemAtPath:appPath error:nil];
     NSError *error = nil;
     if (![fm copyItemAtPath:source toPath:appPath error:&error]) {
-        KGGuestLogf("payload: copy failed %@ -> %@: %@", source, appPath, error.localizedDescription);
+        KGGuestLogf("payload: copy failed %s -> %s: %s", KGLogStr(source), KGLogStr(appPath),
+            KGLogStr(error.localizedDescription));
         [fm removeItemAtPath:stampPath error:nil];
     } else {
         if (signature.length) [signature writeToFile:stampPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
-        KGGuestLogf("payload: copied %@ -> %@", source, appPath);
+        KGGuestLogf("payload: copied %s -> %s", KGLogStr(source), KGLogStr(appPath));
     }
     return appPath;
 }
@@ -237,12 +249,13 @@ static BOOL KGFinalizeGuestSignatures(NSString *appPath, NSString *appName, NSDi
                                   processTeam:KGProcessTeamID() processIdentifier:KGProcessIdentifier()
                                        report:&report error:&error];
     if (ok) {
-        KGGuestLogf("signing: %@ identity=%d gen=%lu %@", appName, p12.length > 0,
-                    (unsigned long)KGCSigner.signerGeneration, report ?: @"");
+        KGGuestLogf("signing: %s identity=%d gen=%lu %s", KGLogStr(appName), p12.length > 0,
+                    (unsigned long)KGCSigner.signerGeneration, KGLogStr(report ?: @""));
         return YES;
     }
     if (reason) *reason = error.localizedDescription ?: @"signing failed";
-    KGGuestLogf("signing: FAILED for %@ identity=%d: %@", appName, p12.length > 0, error.localizedDescription ?: @"-");
+    KGGuestLogf("signing: FAILED for %s identity=%d: %s", KGLogStr(appName), p12.length > 0,
+                KGLogStr(error.localizedDescription ?: @"-"));
     return NO;
 }
 
@@ -1003,7 +1016,7 @@ int LiveProcessMain(int argc, char *argv[]) {
         }
     }
 
-    KGGuestLogf("liveprocess: appInfo: %@", KGAppInfoLogSummary(appInfo));
+    KGGuestLogf("liveprocess: appInfo: %s", KGLogStr(KGAppInfoLogSummary(appInfo)));
     {
         void (*setSigning)(NSData *, NSString *) = (void (*)(NSData *, NSString *))KGSetGuestSigningCredentials;
         setSigning(appInfo[@"signingP12"], appInfo[@"signingPass"]);
@@ -1026,7 +1039,7 @@ int LiveProcessMain(int argc, char *argv[]) {
                                   bookmarkDataIsStale:&stale
                                                 error:&bookmarkError];
         if (!url) {
-            KGGuestLogf("bookmark: resolve failed %@", bookmarkError.localizedDescription);
+            KGGuestLogf("bookmark: resolve failed %s", KGLogStr(bookmarkError.localizedDescription));
             continue;
         }
         BOOL accessed = [url startAccessingSecurityScopedResource];
@@ -1114,7 +1127,8 @@ int LiveProcessMain(int argc, char *argv[]) {
         {
             NSString *signingReason = nil;
             if (!KGFinalizeGuestSignatures(appPath, appName, appInfo, &signingReason)) {
-                KGGuestLogf("liveprocess: not loading %@: %@", appName, signingReason ?: @"signing failed");
+                KGGuestLogf("liveprocess: not loading %s: %s", KGLogStr(appName),
+                    KGLogStr(signingReason ?: @"signing failed"));
                 KGPostStageState(3ULL);
                 return 1;
             }

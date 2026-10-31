@@ -42,29 +42,6 @@ static NSString *TSBindfsRoot(void) {
     return nil;
 }
 
-static NSString *TSStagedBundlePath(NSString *bundleName);
-
-static void TSLoadSnowBoardSupport(void) {
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        NSString *supportDirectory = [[NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"SnowBoardSupport"] copy];
-        dlopen([[supportDirectory stringByAppendingPathComponent:@"TSImageGuard.dylib"] fileSystemRepresentation],
-               RTLD_NOW | RTLD_GLOBAL);
-        NSString *support = [supportDirectory stringByAppendingPathComponent:@"SnowboardBase.dylib"];
-        void *handle = dlopen(support.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL);
-        if (!handle) return;
-        Class cls = NSClassFromString(@"SnowBoardLocalisation");
-        Method method = class_getClassMethod(cls, sel_registerName("localisedString:"));
-        if (method) {
-            IMP imp = imp_implementationWithBlock(^id(id self, NSString *key) {
-                NSBundle *bundle = [NSBundle bundleWithPath:TSStagedBundlePath(@"SnowboardPrefs")];
-                return [bundle localizedStringForKey:key value:key table:nil];
-            });
-            method_setImplementation(method, imp);
-        }
-    });
-}
-
 static NSString *TSStagedBundlePath(NSString *bundleName) {
     if (!bundleName.length) return nil;
     NSString *root = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"PreferenceBundles"];
@@ -87,7 +64,6 @@ static NSArray<NSString *> *TSPreferenceLoaderDirectories(void) {
 NSArray *SPECIFIERS_FROM_ENTRY(NSDictionary *entry, NSString *sourceBundlePath, NSString *title, PSListController *listController) {
 
     NSString *bundleName = entry[@"bundle"];
-    if ([bundleName.lowercaseString containsString:@"snow"]) TSLoadSnowBoardSupport();
     NSString *bundlePath = entry[@"bundlePath"];
     NSDictionary *specifierPlist = @{ @"items" : @[entry] };
     BOOL isBundle = bundleName != nil;

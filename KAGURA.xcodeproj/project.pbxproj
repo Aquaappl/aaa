@@ -65,7 +65,6 @@
 		4EB40557D12992EB55361830 /* parser.c in Sources */ = {isa = PBXBuildFile; fileRef = 12937868CA44D9A67CF763B3 /* parser.c */; };
 		500AD8924A438DA8EFAC282D /* redir.c in Sources */ = {isa = PBXBuildFile; fileRef = 50F69A8E6E0F977B635FF2EF /* redir.c */; };
 		52FDF3295F2F2138AECB9058 /* KGExecBridge.m in Sources */ = {isa = PBXBuildFile; fileRef = A1D41F1D3E4FB91DF2D3CD90 /* KGExecBridge.m */; };
-		54605FDC158960AC20988893 /* PreferenceBundles in Resources */ = {isa = PBXBuildFile; fileRef = F66EE60E9FBFC52F11600F80 /* PreferenceBundles */; };
 		54E637EE24143E0A4288EC3D /* KGExecBridge.m in Sources */ = {isa = PBXBuildFile; fileRef = A1D41F1D3E4FB91DF2D3CD90 /* KGExecBridge.m */; };
 		56A83A0DBBECF4E7903ACE01 /* KGElfPackager.m in Sources */ = {isa = PBXBuildFile; fileRef = FF744D2AE37CF6C7825D30AA /* KGElfPackager.m */; };
 		579E28F18F3348057E39FA3A /* arith_yacc.c in Sources */ = {isa = PBXBuildFile; fileRef = A341C42284A35B1386A47AD1 /* arith_yacc.c */; };
@@ -378,6 +377,7 @@
 		955F1C10AD4B005D333316C2 /* KGSharedPreferenceDomains.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGSharedPreferenceDomains.h; sourceTree = "<group>"; };
 		96928FA3F43DC0BBDEB42EB0 /* litehook.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = litehook.h; sourceTree = "<group>"; };
 		982C0345780479631B3DDD8F /* error.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = error.h; sourceTree = "<group>"; };
+		983BD9CF5C1F8F30041A20C5 /* KGAppleIntermediates.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGAppleIntermediates.h; sourceTree = "<group>"; };
 		9A436D2A5A9BF14C1D66FEE3 /* KGAPTMethods.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGAPTMethods.h; sourceTree = "<group>"; };
 		9B8149A500D10824ACC0B4DF /* alias.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = alias.c; sourceTree = "<group>"; };
 		9CA9881776E516AC81072663 /* dyld_bypass_validation.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = dyld_bypass_validation.h; sourceTree = "<group>"; };
@@ -445,7 +445,6 @@
 		F5737E8D3A8D7EADB78C1D8C /* show.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = show.h; sourceTree = "<group>"; };
 		F5B41F9BCEA8B0C5F090BC89 /* ProbeTool.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = ProbeTool.c; sourceTree = "<group>"; };
 		F5C5746D10E3C3F9365D4B8B /* libBusyBox.dylib */ = {isa = PBXFileReference; lastKnownFileType = "compiled.mach-o.dylib"; path = libBusyBox.dylib; sourceTree = "<group>"; };
-		F66EE60E9FBFC52F11600F80 /* PreferenceBundles */ = {isa = PBXFileReference; lastKnownFileType = folder; name = PreferenceBundles; path = SettingsApp/PreferenceBundles; sourceTree = SOURCE_ROOT; };
 		F7756DE705B87C1152C78D8C /* LCSharedUtils.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = LCSharedUtils.h; sourceTree = "<group>"; };
 		F84DB42869718E037693FF35 /* minish.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = minish.c; sourceTree = "<group>"; };
 		F95D105A720C675D6163CF78 /* LinuxBinaries */ = {isa = PBXFileReference; lastKnownFileType = folder; name = LinuxBinaries; path = Resources/LinuxBinaries; sourceTree = SOURCE_ROOT; };
@@ -657,7 +656,6 @@
 				BA78BD56BDDD6B283574BC4D /* KGImageGuard.m */,
 				888642701C352FBC65C36C35 /* KGSettingsStyle.m */,
 				610D0F20396FB07C0CF3A572 /* main.m */,
-				F66EE60E9FBFC52F11600F80 /* PreferenceBundles */,
 			);
 			path = SettingsApp;
 			sourceTree = "<group>";
@@ -724,6 +722,7 @@
 				578C1AC0A4B1A2D252B07160 /* GuestHost.h */,
 				5564C4ABA5EF7307359217CF /* GuestHost.m */,
 				74675347A1D295533294008C /* KAGURA-Bridging-Header.h */,
+				983BD9CF5C1F8F30041A20C5 /* KGAppleIntermediates.h */,
 				9A436D2A5A9BF14C1D66FEE3 /* KGAPTMethods.h */,
 				2ECBA855E2D0C19F070CE5B9 /* KGAPTMethods.m */,
 				7FB7320CE38CDE5E8EDF82B9 /* KGAPTPayload.h */,
@@ -1086,7 +1085,6 @@
 			files = (
 				42DC0E5EDBF3937A0D59358B /* AppIcon60x60@2x.png in Resources */,
 				7AFB049257F1CA8BB07DB3DC /* AppIcon60x60@3x.png in Resources */,
-				54605FDC158960AC20988893 /* PreferenceBundles in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1110,7 +1108,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "set -eu\nsource=\"${BUILT_PRODUCTS_DIR}/KAGURASettings.app\"\ndestination=\"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/KAGURASettings.app\"\ntest -f \"$source/KAGURASettings\"\n/usr/bin/ditto \"$source\" \"$destination\"\nif [ \"${CODE_SIGNING_ALLOWED:-NO}\" = YES ] && [ -n \"${EXPANDED_CODE_SIGN_IDENTITY:-}\" ]; then\n  # Sign nested preference-bundle executables before sealing the\n  # Settings guest app. The standard SnowBoard bundle must be inside\n  # an app bundle to be mmap'able by the guest sandbox.\n  for bundle in \"$destination/PreferenceBundles\"/*.bundle; do\n    [ -d \"$bundle\" ] || continue\n    executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' \"$bundle/Info.plist\" 2>/dev/null || true)\n    if [ -n \"$executable\" ] && [ -f \"$bundle/$executable\" ]; then\n      /usr/bin/codesign --force --sign \"$EXPANDED_CODE_SIGN_IDENTITY\" \"$bundle/$executable\"\n    fi\n    /usr/bin/codesign --force --sign \"$EXPANDED_CODE_SIGN_IDENTITY\" \"$bundle\" 2>/dev/null || true\n  done\n  support=\"$destination/PreferenceBundles/SnowBoardSupport\"\n  if [ -d \"$support\" ]; then\n    /usr/bin/codesign --force --sign \"$EXPANDED_CODE_SIGN_IDENTITY\" \"$support/CydiaSubstrate.framework/CydiaSubstrate\"\n    /usr/bin/codesign --force --sign \"$EXPANDED_CODE_SIGN_IDENTITY\" \"$support/CydiaSubstrate.framework\" 2>/dev/null || true\n    /usr/bin/codesign --force --sign \"$EXPANDED_CODE_SIGN_IDENTITY\" \"$support/SnowboardBase.dylib\"\n  fi\n  /usr/bin/codesign --force --sign \"$EXPANDED_CODE_SIGN_IDENTITY\" \"$destination\"\nfi\n";
+			shellScript = "set -eu\nsource=\"${BUILT_PRODUCTS_DIR}/KAGURASettings.app\"\ndestination=\"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/KAGURASettings.app\"\ntest -f \"$source/KAGURASettings\"\n/usr/bin/ditto \"$source\" \"$destination\"\nif [ \"${CODE_SIGNING_ALLOWED:-NO}\" = YES ] && [ -n \"${EXPANDED_CODE_SIGN_IDENTITY:-}\" ]; then\n  /usr/bin/codesign --force --sign \"$EXPANDED_CODE_SIGN_IDENTITY\" \"$destination\"\nfi\n";
 		};
 		7777E8D2BEEE37EF040579D6 /* Sign guest support dependencies */ = {
 			isa = PBXShellScriptBuildPhase;

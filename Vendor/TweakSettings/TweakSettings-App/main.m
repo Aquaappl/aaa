@@ -22,10 +22,19 @@ int main(int argc, char *argv[]) {
         // Setup code that might create autoreleased objects goes here.
         appDelegateClassName = NSStringFromClass([TSAppDelegate class]);
 
-        NSArray *librariesToLoad = ARRAY_WITH_PLIST(ROOT_PATH_NS(@"/Applications/TweakSettings.app/libraries.plist"));
+        // libraries.plist lists libraries to load before the UI builds. Absolute
+        // paths are taken as-is (rootful jailbreak layout); relative entries are
+        // resolved inside the app bundle, which is where a guest payload stages
+        // them.
+        NSArray *librariesToLoad = ARRAY_WITH_PLIST([NSBundle.mainBundle.bundlePath
+            stringByAppendingPathComponent:@"libraries.plist"]);
+        if (!librariesToLoad.count)
+            librariesToLoad = ARRAY_WITH_PLIST(ROOT_PATH_NS(@"/Applications/TweakSettings.app/libraries.plist"));
 
         for (NSString *path in librariesToLoad) {
-            dlopen(ROOT_PATH_NS_VAR(path).UTF8String, RTLD_NOW);
+            // Absolute entries keep the rootless prefix (upstream layout);
+            // relative entries already point inside the app bundle.
+            dlopen([path isAbsolutePath] ? ROOT_PATH_NS_VAR(path).UTF8String : path.UTF8String, RTLD_NOW);
         }
 
     }

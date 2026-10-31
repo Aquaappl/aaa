@@ -426,8 +426,6 @@ static BOOL IPASignWithDevelopmentIdentity(NSString *directory, NSError **error)
 + (BOOL)prepareTweakAtPath:(NSString *)path error:(NSError **)error {
     if (![self thinFatFileAtPath:path error:error]) return NO;
     if (![self rewriteTweakDependenciesAtPath:path error:error]) return NO;
-    NSData *p12 = nil;
-    NSString *password = nil;
     if ([KGEnvironmentStore hasImportedIdentity]) {
         // signGuestAt uses the imported identity and preserves the current path.
         if (![KGEnvironmentStore signGuestAt:path error:error]) return NO;
@@ -440,16 +438,31 @@ static BOOL IPASignWithDevelopmentIdentity(NSString *directory, NSError **error)
         if ([KGCSigner verifyFileAt:path error:&verifyError]) return YES;
         return IPAError(error, verifyError.localizedDescription ?: @"signature verification failed");
     }
+    NSDictionary *fallback = [self debugFallbackSigningCredentials];
+    if (!fallback) return IPAError(error, @"No signing identity is available.");
+    return [KGCSigner signFileAt:path p12:fallback[@"p12"] pass:fallback[@"password"]
+              dynamicRequirements:YES error:error] != nil;
+}
+
++ (NSDictionary *)debugFallbackSigningCredentials {
     NSString *p12Path = [[[NSBundle mainBundle] bundlePath] stringByAppendingPathComponent:@"P12/devidentity.p12"];
-    p12 = [NSData dataWithContentsOfFile:p12Path];
-    password = @"7216";
-    if (!p12) return IPAError(error, @"No signing identity is available.");
-    return [KGCSigner signFileAt:path p12:p12 pass:password dynamicRequirements:YES error:error] != nil;
+    NSData *p12 = [NSData dataWithContentsOfFile:p12Path];
+    if (!p12.length) return nil;
+    NSString *password = @"7216";
+    return @{@"p12": p12, @"password": password};
+}
+
++ (NSString *)inPlaceSigningContext {
+    return [NSString stringWithFormat:@"%@:%lu",
+        [KGEnvironmentStore hasImportedIdentity] ? @"imported" : @"debug",
+        (unsigned long)KGCSigner.signerGeneration];
 }
 + (BOOL)thinFatFileAtPath:(NSString *)path error:(NSError **)error {
     return IPAThinFatFile(path, error);
 }
-+ (BOOL)rewriteTweakDependenciesAtPath:(NSString *)path error:(NSError **)error {
++ (BOOL)rewriteTweakDependenciesAtPath:(NSString *)path
+                          replacements:(NSDictionary<NSString *, NSString *> *)replacements
+                                 error:(NSError **)error {
     NSMutableData *data = [NSMutableData dataWithContentsOfFile:path options:0 error:error];
     if (!data) return NO;
     if (data.length < sizeof(struct mach_header_64)) return IPAError(error, @"Invalid Mach-O header.");
@@ -466,15 +479,21 @@ static BOOL IPASignWithDevelopmentIdentity(NSString *directory, NSError **error)
             if (dylib->dylib.name.offset < command->cmdsize) {
                 char *oldPath = (char *)command + dylib->dylib.name.offset;
                 size_t available = command->cmdsize - dylib->dylib.name.offset;
-                const char *replacement = NULL;
-                if (strstr(oldPath, "CydiaSubstrate.framework/CydiaSubstrate") || strstr(oldPath, "libsubstrate.dylib"))
-                    replacement = "@loader_path/.KGCydiaSubstrate";
-                else if (strstr(oldPath, "libprefs.dylib"))
-                    replacement = "@loader_path/libprefs";
-                if (replacement && strlen(replacement) + 1 <= available) {
+                size_t oldLength = strnlen(oldPath, available);
+                NSString *name = oldLength
+                    ? [[NSString alloc] initWithBytes:oldPath length:oldLength encoding:NSUTF8StringEncoding]
+                    : nil;
+                if (!name) continue;
+                for (NSString *key in replacements) {
+                    // Substring match, so one entry covers "@rpath/CydiaSubstrate…"
+                    // and "/usr/lib/libsubstrate.dylib" style spellings alike.
+                    if (![name containsString:key]) continue;
+                    const char *replacement = [replacements[key] cStringUsingEncoding:NSUTF8StringEncoding];
+                    if (strlen(replacement) + 1 > available) break;
                     memset(oldPath, 0, available);
                     strcpy(oldPath, replacement);
                     changed = YES;
+                    break;
                 }
             }
         }
@@ -482,5 +501,15 @@ static BOOL IPASignWithDevelopmentIdentity(NSString *directory, NSError **error)
     }
     if (!changed) return YES;
     return [data writeToFile:path atomically:YES] ? YES : IPAError(error, @"Could not update tweak dependencies.");
+}
+
++ (BOOL)rewriteTweakDependenciesAtPath:(NSString *)path error:(NSError **)error {
+    // KAGURA's own adapter files sit next to the loading binary under short,
+    // size-constrained names; the guest staging stages those files as siblings.
+    return [self rewriteTweakDependenciesAtPath:path replacements:@{
+        @"CydiaSubstrate.framework/CydiaSubstrate": @"@loader_path/.KGCydiaSubstrate",
+        @"libsubstrate.dylib": @"@loader_path/.KGCydiaSubstrate",
+        @"libprefs.dylib": @"@loader_path/libprefs",
+    } error:error];
 }
 @end

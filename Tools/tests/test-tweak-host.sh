@@ -3,7 +3,7 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 BUILD=$(mktemp -d "${TMPDIR:-/tmp}/kagura-tweak-tests.XXXXXX")
-trap 'rm -f "$BUILD/installed-tweaks" "$BUILD/policy" "$BUILD/hooks" "$BUILD/paths" "$BUILD/support" "$BUILD/support-runtime" "$BUILD/native-input" "$BUILD/FixtureSupport/provider.dylib" "$BUILD/OtherSupport/provider.dylib"; rmdir "$BUILD/OtherSupport" "$BUILD/FixtureSupport" "$BUILD"' EXIT
+trap 'rm -f "$BUILD/installed-tweaks" "$BUILD/policy" "$BUILD/hooks" "$BUILD/paths" "$BUILD/support" "$BUILD/support-runtime" "$BUILD/native-input" "$BUILD/tweak-settings" "$BUILD/in-place-signing" "$BUILD/FixtureSupport/provider.dylib" "$BUILD/OtherSupport/provider.dylib"; rmdir "$BUILD/OtherSupport" "$BUILD/FixtureSupport" "$BUILD"' EXIT
 
 xcrun clang -fobjc-arc -fblocks -framework Foundation -I "$ROOT/Sources" \
   "$ROOT/Sources/KGTweakPolicy.m" "$ROOT/Tools/tests/tweak-policy.m" \
@@ -45,6 +45,18 @@ xcrun clang -fobjc-arc -fblocks -framework Foundation -I "$ROOT/Sources" \
   -Wl,-rpath,/var/jb/usr/lib \
   "$ROOT/Sources/KGInstalledTweaks.m" "$ROOT/Tools/tests/installed-tweaks.m" -o "$BUILD/installed-tweaks"
 "$BUILD/installed-tweaks"
+
+# dpkg-driven settings-guest staging metadata (KGIPAInstaller stubbed out).
+xcrun clang -fobjc-arc -fblocks -framework Foundation -I "$ROOT/Sources" \
+  "$ROOT/Sources/KGInstalledTweaks.m" "$ROOT/Sources/KGTweakSettings.m" \
+  "$ROOT/Tools/tests/tweak-settings.m" -o "$BUILD/tweak-settings"
+"$BUILD/tweak-settings"
+
+# In-place signing of dpkg-owned package files.
+xcrun clang -fobjc-arc -fblocks -framework Foundation -I "$ROOT/Sources" \
+  "$ROOT/Sources/KGInstalledTweaks.m" "$ROOT/Tools/tests/in-place-signing.m" \
+  -o "$BUILD/in-place-signing"
+"$BUILD/in-place-signing"
 
 # URL bridge contract between the host router and the guest hook. Static checks
 # only; device behaviour is verified separately.

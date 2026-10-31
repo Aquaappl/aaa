@@ -9,6 +9,7 @@
 //
 #import "GuestHost.h"
 #import "KGIPAInstaller.h"
+#import "KGInstalledTweaks.h"
 #import "KGRuntime.h"
 #import "KGHostPaths.h"
 #import <mach-o/dyld.h>
@@ -574,12 +575,6 @@ static NSString *KGHostLiveProcessIdentifier(NSError **error) {
     if (home) userInfo[@"lcHomePath"] = home;
     if (home) userInfo[@"bindfsRoot"] = [home stringByAppendingPathComponent:@"Documents/bindfs"];
     userInfo[@"noExecBridge"] = @(KGRGetenv("KAGURA_APEX_NO_EXEC") != NULL);
-    NSMutableDictionary *guestEnvironment = [NSMutableDictionary dictionary];
-    for (NSString *key in @[@"TS_AUTO_SNOWBOARD", @"TS_AUTO_THEME"]) {
-        const char *value = KGRGetenv(key.UTF8String);
-        if (value && value[0]) guestEnvironment[key] = @(value);
-    }
-    if (guestEnvironment.count) userInfo[@"environment"] = guestEnvironment;
     userInfo[@"execProbe"] = @(KGRGetenv("KAGURA_APEX_EXEC_PROBE") != NULL);
     // Explicit opt-in integration test. Only forward this named input, never the
     // host environment wholesale (the extension has its own sandbox and HOME).
@@ -624,21 +619,25 @@ static NSString *KGHostLiveProcessIdentifier(NSError **error) {
         settings[@"ipa"] = @"Available from KAGURA host";
         settings[@"ssh"] = [NSUserDefaults.standardUserDefaults boolForKey:@"KAGURA_SSH_ENABLED"] ? @"Enabled" : @"Disabled";
         settings[@"autoPrefs"] = @(KGRGetenv("KAGURA_SETTINGS_AUTO_PREFS") != NULL);
-        settings[@"autoSnowboard"] = @(KGRGetenv("KAGURA_SETTINGS_AUTO_SNOWBOARD") != NULL);
-        settings[@"autoTheme"] = @(KGRGetenv("KAGURA_SETTINGS_AUTO_THEME") != NULL);
         userInfo[@"settingsConfig"] = settings;
     }
     // The appex patches guest binaries in place (exec→dylib) and must re-sign
     // them with the SAME team the extension itself is signed by. It cannot read
-    // this process's keychain item, so hand over the imported identity.
+    // this process's keychain item, so hand over the imported identity. Debug
+    // builds fall back to the bundled developer identity, which keeps the
+    // identity gate able to re-sign guest trees on developer installs.
     {
         Class environment = NSClassFromString(@"KGEnvironmentStore");
         NSDictionary *signing = nil;
+        BOOL imported = NO;
         if (environment) {
             NSDictionary *creds = ((NSDictionary *(*)(id, SEL))objc_msgSend)
                 (environment, sel_registerName("signingCredentials"));
-            if ([creds isKindOfClass:NSDictionary.class]) signing = creds;
+            if ([creds isKindOfClass:NSDictionary.class]) { signing = creds; imported = YES; }
         }
+        if (!signing) signing = [KGIPAInstaller debugFallbackSigningCredentials];
+        KGHostLogf(@"apex signing handover imported=%d fallback=%d bytes=%lu", imported,
+                   signing != nil, (unsigned long)[signing[@"p12"] length]);
         if (signing) {
             userInfo[@"signingP12"] = signing[@"p12"];
             userInfo[@"signingPass"] = signing[@"password"];
@@ -1296,6 +1295,23 @@ static void KGHideLoadingOverlay(void) {
         dispatch_async(dispatch_get_main_queue(), ^{ [self tearDownGuestWindow]; });
         return;
     }
+    // A guest session may have run dpkg (Sileo installs). Bring the package
+    // tree's signatures in place shortly after the session ends; the pass
+    // skips itself while dpkg still holds its locks.
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSError *error = nil;
+        NSInteger count = KGInPlaceSignInstalledPackages(
+            [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/bindfs/var/jb/var/lib/dpkg"],
+            [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/bindfs/var/jb"],
+            [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/Library/KAGURA/InPlaceSigning/manifest-v1.json"],
+            [KGIPAInstaller inPlaceSigningContext],
+            ^BOOL(NSString *binary, NSError **prepareError) {
+                return [KGIPAInstaller prepareTweakAtPath:binary error:prepareError];
+            },
+            ^(NSString *message) { KGHostLogf(@"[inplace] %@", message); },
+            &error);
+        if (count < 0) KGHostLogf(@"[inplace] pass deferred: %@", error.localizedDescription ?: @"unknown");
+    });
     self.launching = NO;
     self.presenterStarted = NO;
     self.stageReadyReceived = NO;

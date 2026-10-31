@@ -32,3 +32,20 @@ NSArray<NSString *> *KGPrepareDependencyClosure(NSString *binary, NSString *sour
     NSString *bootstrap, NSString *root, BOOL (^systemProvides)(NSString *path),
     NSDictionary *(^inspect)(NSString *path), NSString *(^prepare)(NSString *source, NSError **error),
     void (^log)(NSString *message));
+
+/// YES while dpkg holds its database locks (a transaction is running or was
+/// interrupted); an in-place signing pass must wait for it to finish.
+BOOL KGInstalledPackagesBusy(NSString *dpkgDirectory);
+
+/// Sign dpkg-owned Mach-O files in place so the runtime can load them without
+/// per-tweak staging copies. Files come from the package file lists, every
+/// signed file is recorded in a JSON manifest (path → size, content hash and
+/// signing context), and files whose recorded size, hash and context still
+/// match are skipped, so a pass is resumable and a changed signing identity
+/// re-signs everything. Fat binaries and symlinks are skipped. Returns the
+/// number of files signed this pass, or -1 with error set when the pass could
+/// not run (dpkg busy, database or manifest unwritable). Per-file failures are
+/// logged and do not abort the pass.
+NSInteger KGInPlaceSignInstalledPackages(NSString *dpkgDirectory, NSString *bootstrap,
+    NSString *manifestPath, NSString *signingContext,
+    BOOL (^prepare)(NSString *binary, NSError **error), void (^log)(NSString *message), NSError **error);

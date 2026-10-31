@@ -112,41 +112,9 @@ static BOOL KGLoadPreferencesFramework(void) {
     return handle != NULL;
 }
 
-// SnowBoardBase is loaded into Settings on a normal jailbroken device. The
-// bundle's theme selector asks it for localised strings, so load the same base
-// library here. Its localisation singleton hard-codes the rootful bundle path;
-// point that lookup at the staged app-bundle copy instead.
-static NSString *gSnowBoardBundlePath = nil;
-static void KGLoadSnowBoardSupport(NSString *bundlePath) {
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        KGInstallImageContextGuard();
-        gSnowBoardBundlePath = [bundlePath copy];
-        NSString *support = [[NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"PreferenceBundles"]
-            stringByAppendingPathComponent:@"SnowBoardSupport/SnowboardBase.dylib"];
-        void *handle = dlopen(support.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL);
-        if (!handle) {
-            NSLog(@"[prefs] SnowBoardBase load failed: %s", dlerror());
-            return;
-        }
-        Class localisation = NSClassFromString(@"SnowBoardLocalisation");
-        Method method = class_getClassMethod(localisation, sel_registerName("localisedString:"));
-        if (method) {
-            IMP implementation = imp_implementationWithBlock(^id(id cls, NSString *key) {
-                return [[NSBundle bundleWithPath:gSnowBoardBundlePath] localizedStringForKey:key value:key table:nil];
-            });
-            method_setImplementation(method, implementation);
-        }
-        Method fullMethod = class_getClassMethod(localisation, sel_registerName("localizedStringForKey:value:table:"));
-        if (fullMethod) {
-            IMP implementation = imp_implementationWithBlock(^id(id cls, NSString *key, NSString *value, NSString *table) {
-                return [[NSBundle bundleWithPath:gSnowBoardBundlePath] localizedStringForKey:key value:value ?: key table:table];
-            });
-            method_setImplementation(fullMethod, implementation);
-        }
-    });
-}
-
+// Preference bundles are staged next to this app by the host (the guest sandbox
+// rejects mmap() of package files in the app-data bindfs tree), and the guest
+// runtime resolves their base-library classes from the staged Support directory.
 static NSString *KGStagedPreferenceBundle(NSString *installedPath) {
     NSBundle *installed = [NSBundle bundleWithPath:installedPath];
     NSString *identifier = installed.bundleIdentifier;
@@ -166,7 +134,6 @@ static NSString *KGStagedPreferenceBundle(NSString *installedPath) {
 static UIViewController *KGPreferenceBundleController(NSString *path) {
     NSString *stagedPath = KGStagedPreferenceBundle(path);
     if (stagedPath.length) path = stagedPath;
-    if ([path containsString:@"SnowboardPrefs.bundle"]) KGLoadSnowBoardSupport(path);
     if (!KGLoadPreferencesFramework()) return nil;
     NSBundle *bundle = [NSBundle bundleWithPath:path];
     if (!bundle) return nil;
@@ -605,25 +572,6 @@ static UIViewController *KGPreferenceBundleController(NSString *path) {
     KGPreferenceLoaderController *prefs = [KGPreferenceLoaderController new];
     prefs.config = self.config;
     [self.navigationController pushViewController:prefs animated:NO];
-    if ([self.config[@"autoSnowboard"] boolValue]) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            for (NSDictionary *item in prefs.items) {
-                if (![item[@"path"] containsString:@"SnowboardPrefs.bundle"]) continue;
-                UIViewController *controller = KGPreferenceBundleController(item[@"path"]);
-                if (controller) {
-                    controller.title = item[@"name"];
-                    [prefs.navigationController pushViewController:controller animated:NO];
-                    if ([self.config[@"autoTheme"] boolValue]) {
-                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                            if ([controller respondsToSelector:sel_registerName("showThemeSelector")])
-                                ((void(*)(id,SEL))objc_msgSend)(controller, sel_registerName("showThemeSelector"));
-                        });
-                    }
-                }
-                break;
-            }
-        });
-    }
 }
 - (void)refresh:(NSNotification *)notification { [self reloadConfiguration]; [self.tableView reloadData]; }
 - (void)reloadConfiguration {

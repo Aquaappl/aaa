@@ -49,6 +49,16 @@ for forbidden in P12 ProcursusBootstrap embedded.mobileprovision; do
     fi
 done
 
+# Preference bundles are staged at runtime from the installed package tree
+# (KGTweakSettingsSyncGuestContent); a shipped copy would pin one tweak's
+# version into the IPA and defeat updates through the package manager.
+# Incremental builds can leave stale copies behind, so prune and then verify.
+find "$APP" -path '*/PreferenceBundles/*' -name '*.bundle' -prune -exec rm -rf {} +
+if [ -n "$(find "$APP" -path '*/PreferenceBundles/*' -name '*.bundle' -print -quit)" ]; then
+    echo "release payload still contains staged preference bundles" >&2
+    exit 1
+fi
+
 # The isolated-guest engine loads per-guest copies of KGTools by path from inside
 # the bundle (host and appex each have their own Frameworks directory). Create them
 # here, BEFORE the sideloading tool signs the IPA, so they are covered by its signing.

@@ -1,5 +1,7 @@
 #import "KGTweakSettings.h"
 #import "KGIPAInstaller.h"
+#import "KGInstalledTweaks.h"
+#import <mach-o/dyld.h>
 
 NSString *const KGTweakSettingsBundleIdentifier = @"com.creaturecoding.tweaksettings";
 
@@ -33,22 +35,281 @@ static void KGTSCopyDirectory(NSString *source, NSString *destination) {
         NSLog(@"[tweaksettings] copy failed %@ -> %@: %@", source, destination, error.localizedDescription);
 }
 
-static void KGTSSyncBundles(NSString *appPath, NSString *bindfs) {
+#pragma mark - dpkg metadata
+
+// A dpkg field can wrap onto continuation lines starting with a space; joining
+// with a single space keeps the comma/pipe name separators intact.
+static NSArray<NSString *> *KGTParseDependsNames(NSString *value) {
+    NSMutableArray *names = [NSMutableArray array];
+    for (NSString *piece in [value componentsSeparatedByString:@","]) {
+        for (NSString *alternative in [piece componentsSeparatedByString:@"|"]) {
+            NSString *name = [alternative stringByTrimmingCharactersInSet:
+                NSCharacterSet.whitespaceCharacterSet];
+            NSRange parenthesis = [name rangeOfString:@"("];
+            if (parenthesis.location != NSNotFound && parenthesis.location > 0) {
+                name = [[name substringToIndex:parenthesis.location]
+                    stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+            }
+            if (name.length && [name rangeOfCharacterFromSet:
+                    NSCharacterSet.whitespaceCharacterSet].location == NSNotFound)
+                [names addObject:name];
+        }
+    }
+    return names.copy;
+}
+
+NSDictionary<NSString *, NSArray<NSString *> *> *KGTweakSettingsParseStatus(NSString *statusPath) {
+    NSString *status = [NSString stringWithContentsOfFile:statusPath encoding:NSUTF8StringEncoding error:nil];
+    if (!status.length) return @{};
+    NSMutableDictionary<NSString *, NSArray<NSString *> *> *result = [NSMutableDictionary dictionary];
+    NSString *packageName = nil;
+    NSMutableString *depends = nil;
+    for (NSString *line in [status componentsSeparatedByString:@"\n"]) {
+        if (!line.length) {
+            if (packageName.length) result[packageName] =
+                depends ? KGTParseDependsNames(depends) : @[];
+            packageName = nil;
+            depends = nil;
+            continue;
+        }
+        if ([line hasPrefix:@" "] || [line hasPrefix:@"\t"]) {
+            // Wrapped continuation of the previous field (long Depends lines).
+            if (depends.length) {
+                [depends appendFormat:@" %@", [line stringByTrimmingCharactersInSet:
+                    NSCharacterSet.whitespaceCharacterSet]];
+            }
+            continue;
+        }
+        NSRange separator = [line rangeOfString:@": "];
+        if (separator.location == NSNotFound) continue;
+        NSString *key = [line substringToIndex:separator.location];
+        NSString *value = [line substringFromIndex:NSMaxRange(separator)];
+        if ([key isEqualToString:@"Package"]) packageName = value;
+        else if ([key isEqualToString:@"Depends"]) depends = value.mutableCopy;
+    }
+    if (packageName.length) result[packageName] = depends ? KGTParseDependsNames(depends) : @[];
+    return result;
+}
+
+static NSString *KGTNormalizedListEntry(NSString *entry) {
+    NSString *normalized = [entry stringByTrimmingCharactersInSet:
+        NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if ([normalized hasPrefix:@"./"]) normalized = [normalized substringFromIndex:2];
+    if ([normalized hasPrefix:@"/"]) normalized = [normalized substringFromIndex:1];
+    if ([normalized hasPrefix:@"var/jb/"]) normalized = [normalized substringFromIndex:@"var/jb/".length];
+    return normalized;
+}
+
+static NSArray<NSString *> *KGTInfoEntries(NSString *infoDirectory, NSString *package) {
+    NSString *list = [NSString stringWithContentsOfFile:
+        [infoDirectory stringByAppendingPathComponent:
+            [NSString stringWithFormat:@"%@.list", package]]
+        encoding:NSUTF8StringEncoding error:nil];
+    if (!list.length) return @[];
+    NSMutableArray *entries = [NSMutableArray array];
+    for (NSString *line in [list componentsSeparatedByString:@"\n"]) {
+        NSString *entry = KGTNormalizedListEntry(line);
+        if (entry.length) [entries addObject:entry];
+    }
+    return entries.copy;
+}
+
+NSArray<NSString *> *KGTweakSettingsBundleOwnerPackages(NSString *infoDirectory, NSString *bundleName) {
+    if (!infoDirectory.length || !bundleName.length) return @[];
+    NSString *owned = [NSString stringWithFormat:@"Library/PreferenceBundles/%@.bundle", bundleName];
+    NSMutableArray *owners = [NSMutableArray array];
+    for (NSString *entry in [NSFileManager.defaultManager contentsOfDirectoryAtPath:infoDirectory error:nil]) {
+        if (![entry.pathExtension isEqualToString:@"list"]) continue;
+        NSString *content = [NSString stringWithContentsOfFile:
+            [infoDirectory stringByAppendingPathComponent:entry]
+            encoding:NSUTF8StringEncoding error:nil];
+        if (!content.length) continue;
+        for (NSString *line in [content componentsSeparatedByString:@"\n"]) {
+            if ([KGTNormalizedListEntry(line) isEqualToString:owned]) {
+                [owners addObject:[entry stringByDeletingPathExtension]];
+                break;
+            }
+        }
+    }
+    return owners.copy;
+}
+
+NSArray<NSString *> *KGTweakSettingsPackageClosure(
+    NSDictionary<NSString *, NSArray<NSString *> *> *status, NSString *ownerPackage) {
+    NSMutableArray *order = [NSMutableArray array];
+    NSMutableSet *seen = [NSMutableSet set];
+    NSMutableArray *pending = ownerPackage.length ? [NSMutableArray arrayWithObject:ownerPackage] : [NSMutableArray array];
+    while (pending.count) {
+        NSString *package = pending.firstObject;
+        [pending removeObjectsInArray:@[package]];
+        if (!package.length || [seen containsObject:package]) continue;
+        [seen addObject:package];
+        [order addObject:package];
+        for (NSString *dependency in status[package] ?: @[]) {
+            if (![seen containsObject:dependency]) [pending addObject:dependency];
+        }
+    }
+    return order.copy;
+}
+
+NSArray<NSString *> *KGTweakSettingsPackageBootstrapDylibs(NSString *infoDirectory, NSString *package) {
+    NSMutableArray *dylibs = [NSMutableArray array];
+    for (NSString *entry in KGTInfoEntries(infoDirectory, package)) {
+        if ([entry hasPrefix:@"usr/lib/"] && [entry.pathExtension isEqualToString:@"dylib"])
+            [dylibs addObject:entry];
+    }
+    return dylibs.copy;
+}
+
+NSArray<NSString *> *KGTweakSettingsSupportLibraries(NSString *dpkgDirectory,
+    NSArray<NSString *> *bundleNames) {
+    if (!dpkgDirectory.length || !bundleNames.count) return @[];
+    NSString *infoDirectory = [dpkgDirectory stringByAppendingPathComponent:@"info"];
+    NSDictionary *status = KGTweakSettingsParseStatus(
+        [dpkgDirectory stringByAppendingPathComponent:@"status"]);
+    if (!status.count) return @[];
+    NSMutableArray *libraries = [NSMutableArray array];
+    NSMutableSet *seen = [NSMutableSet set];
+    for (NSString *bundleName in bundleNames) {
+        for (NSString *owner in KGTweakSettingsBundleOwnerPackages(infoDirectory, bundleName)) {
+            for (NSString *package in KGTweakSettingsPackageClosure(status, owner)) {
+                for (NSString *library in KGTweakSettingsPackageBootstrapDylibs(infoDirectory, package)) {
+                    if ([seen containsObject:library]) continue;
+                    [seen addObject:library];
+                    [libraries addObject:library];
+                }
+            }
+        }
+    }
+    return libraries.copy;
+}
+
+#pragma mark - guest app content
+
+// Copy a package-tree file into the guest app, following symlinks so nothing in
+// the guest tree points back into the app-data bindfs (whose executables the
+// guest sandbox may not mmap()).
+static BOOL KGTSStageFileCopy(NSString *source, NSString *destination) {
     NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *real = source.stringByResolvingSymlinksInPath;
+    NSDictionary *sourceAttrs = [fm attributesOfItemAtPath:real error:nil];
+    NSDictionary *destinationAttrs = [fm attributesOfItemAtPath:destination error:nil];
+    if (sourceAttrs && destinationAttrs &&
+        [sourceAttrs[NSFileSize] isEqualToNumber:destinationAttrs[NSFileSize]] &&
+        [sourceAttrs[NSFileModificationDate] compare:destinationAttrs[NSFileModificationDate]] != NSOrderedDescending)
+        return NO;
+    [fm removeItemAtPath:destination error:nil];
+    NSError *error = nil;
+    if (![fm copyItemAtPath:real toPath:destination error:&error]) {
+        NSLog(@"[tweaksettings] support copy failed %@ -> %@: %@", real, destination, error.localizedDescription);
+        return NO;
+    }
+    return YES;
+}
+
+static BOOL KGTSIsSystemProvided(NSString *path) {
+    return _dyld_shared_cache_contains_path(path.fileSystemRepresentation);
+}
+
+// File a rewritten @loader_path/ dependency refers to. Sibling names keep the
+// package file's basename while that fits the load command, otherwise the
+// extension is dropped (the libprefs convention), so both spellings resolve.
+static NSString *KGTSiblingSource(NSString *bootstrap, NSString *wantedName) {
+    NSArray *candidates = @[
+        [bootstrap stringByAppendingPathComponent:
+            [@"usr/lib" stringByAppendingPathComponent:wantedName]],
+        [bootstrap stringByAppendingPathComponent:
+            [@"usr/lib" stringByAppendingPathComponent:
+                [wantedName stringByAppendingPathExtension:@"dylib"] ?: wantedName]],
+    ];
+    if ([wantedName isEqualToString:@".KGCydiaSubstrate"])
+        candidates = [candidates arrayByAddingObject:
+            [bootstrap stringByAppendingPathComponent:@"usr/lib/.KGCydiaSubstrate"]];
+    for (NSString *candidate in candidates) {
+        BOOL directory = NO;
+        if ([NSFileManager.defaultManager fileExistsAtPath:candidate.stringByResolvingSymlinksInPath
+                                                 isDirectory:&directory] && !directory)
+            return candidate;
+    }
+    return nil;
+}
+
+// Stage the sibling adapter files a binary's rewritten dependencies ask for.
+// Always freshness-checked, so a partially staged app completes on the next run.
+static void KGTSStageSiblingFiles(NSString *binary, NSString *bootstrap) {
+    NSString *directory = binary.stringByDeletingLastPathComponent;
+    for (NSString *name in KGMachOLoadInfo(binary)[@"dylibs"]) {
+        if (![name hasPrefix:@"@loader_path/"] || [name isEqualToString:@"@loader_path"]) continue;
+        NSString *wantedName = [name substringFromIndex:@"@loader_path/".length];
+        if (!wantedName.length || [wantedName containsString:@"/"]) continue;
+        NSString *source = KGTSiblingSource(bootstrap, wantedName);
+        if (!source) {
+            NSLog(@"[tweaksettings] no package file for rewritten dependency %@ in %@",
+                name, binary.lastPathComponent);
+            continue;
+        }
+        KGTSStageFileCopy(source, [directory stringByAppendingPathComponent:wantedName]);
+    }
+}
+
+// Make a copied preference-bundle or support binary loadable inside a guest app
+// bundle: dependencies that resolve into the package tree are rewritten to
+// files staged next to the binary, and the binary is thinned and signed. Safe
+// to run again on an already prepared binary.
+static BOOL KGTPrepareGuestBinary(NSString *binary, NSString *bootstrap, NSString *root,
+    NSString *sourceDirectory, NSError **error) {
+    NSDictionary *info = KGMachOLoadInfo(binary);
+    NSMutableDictionary *replacements = [NSMutableDictionary dictionary];
+    for (NSString *name in info[@"dylibs"]) {
+        NSString *source = KGResolveBootstrapLibrary(name, info[@"rpaths"], sourceDirectory,
+            bootstrap, root, ^BOOL(NSString *path) { return KGTSIsSystemProvided(path); });
+        if (!source) continue;
+        NSString *basename = source.lastPathComponent;
+        NSString *shortName = [basename.pathExtension.lowercaseString isEqualToString:@"dylib"]
+            ? basename.stringByDeletingPathExtension : basename;
+        NSString *replacement = [@"@loader_path/" stringByAppendingString:basename];
+        if (strlen(replacement.UTF8String) + 1 > [name length] + 1)
+            replacement = [@"@loader_path/" stringByAppendingString:shortName];
+        if (strlen(replacement.UTF8String) + 1 > [name length] + 1) {
+            NSLog(@"[tweaksettings] dependency %@ of %@ does not fit a guest path", name,
+                binary.lastPathComponent);
+            continue;
+        }
+        replacements[name] = replacement;
+    }
+    if (replacements.count &&
+        ![KGIPAInstaller rewriteTweakDependenciesAtPath:binary replacements:replacements error:error])
+        return NO;
+    if (![KGIPAInstaller prepareTweakAtPath:binary error:error]) return NO;
+    KGTSStageSiblingFiles(binary, bootstrap);
+    return YES;
+}
+
+// Mirror the installed preference bundles and the runtime libraries dpkg gives
+// as their dependencies into a staged settings guest app. The guest sandbox
+// rejects mmap() of package files in the app-data bindfs tree, but permits code
+// inside its own app bundle; the guest runtime's class hook resolves ObjC
+// classes from the staged Support directory, so base libraries such as
+// SnowBoardBase load only when a bundle actually needs them.
+static void KGTSSyncGuestContent(NSString *appPath, NSString *bindfsRoot) {
+    if (!appPath.length || !bindfsRoot.length) return;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *bootstrap = [bindfsRoot stringByAppendingPathComponent:@"var/jb"];
+    NSMutableArray<NSString *> *bundleNames = [NSMutableArray array];
     NSString *destinationRoot = [appPath stringByAppendingPathComponent:@"PreferenceBundles"];
     [fm createDirectoryAtPath:destinationRoot withIntermediateDirectories:YES attributes:nil error:nil];
 
-    NSMutableSet<NSString *> *wanted = [NSMutableSet set];
-    NSArray<NSString *> *roots = @[
-        [bindfs stringByAppendingPathComponent:@"var/jb/Library/PreferenceBundles"],
-        [bindfs stringByAppendingPathComponent:@"Library/PreferenceBundles"],
-    ];
-    for (NSString *root in roots) {
-        for (NSString *entry in [fm contentsOfDirectoryAtPath:root error:nil]) {
+    NSMutableArray<NSString *> *roots = [NSMutableArray array];
+    for (NSString *relative in @[@"Library/PreferenceBundles", @"var/jb/Library/PreferenceBundles"]) {
+        NSString *root = [bindfsRoot stringByAppendingPathComponent:relative];
+        if ([fm fileExistsAtPath:root]) [roots addObject:root];
+    }
+    for (NSString *sourceRoot in roots) {
+        for (NSString *entry in [fm contentsOfDirectoryAtPath:sourceRoot error:nil]) {
             if (![entry.pathExtension.lowercaseString isEqualToString:@"bundle"]) continue;
-            NSString *source = [root stringByAppendingPathComponent:entry];
+            NSString *source = [sourceRoot stringByAppendingPathComponent:entry];
             NSString *destination = [destinationRoot stringByAppendingPathComponent:entry];
-            [wanted addObject:entry];
+            [bundleNames addObject:entry.stringByDeletingPathExtension];
 
             NSDictionary *sourceAttrs = [fm attributesOfItemAtPath:source error:nil];
             NSDictionary *destinationAttrs = [fm attributesOfItemAtPath:destination error:nil];
@@ -60,20 +321,73 @@ static void KGTSSyncBundles(NSString *appPath, NSString *bindfs) {
             NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:
                 [destination stringByAppendingPathComponent:@"Info.plist"]];
             NSString *executable = info[@"CFBundleExecutable"];
-            if (![executable isKindOfClass:NSString.class] || !executable.length) continue;
             NSString *binary = [destination stringByAppendingPathComponent:executable];
-            if (![fm fileExistsAtPath:binary]) continue;
+            if (![executable isKindOfClass:NSString.class] || !executable.length ||
+                ![fm fileExistsAtPath:binary])
+                continue;
             NSError *error = nil;
-            if (![KGIPAInstaller prepareTweakAtPath:binary error:&error])
-                NSLog(@"[tweaksettings] signing failed for %@: %@", binary, error.localizedDescription);
+            if (current) {
+                // The copy is unchanged, but a previous run may have stopped
+                // before its sibling files were staged.
+                KGTSStageSiblingFiles(binary, bootstrap);
+                continue;
+            }
+            if (!KGTPrepareGuestBinary(binary, bootstrap, bindfsRoot, destination, &error))
+                NSLog(@"[tweaksettings] preparing %@ failed: %@", binary,
+                    error.localizedDescription ?: @"unknown");
         }
     }
 
-    // Remove staged copies of packages that are no longer installed.
+    // PreferenceBundles is fully managed: remove staged copies of packages that
+    // are no longer installed.
     for (NSString *entry in [fm contentsOfDirectoryAtPath:destinationRoot error:nil]) {
-        if (![entry.pathExtension.lowercaseString isEqualToString:@"bundle"]) continue;
-        if ([wanted containsObject:entry]) continue;
+        if ([bundleNames containsObject:entry.stringByDeletingPathExtension]) continue;
         [fm removeItemAtPath:[destinationRoot stringByAppendingPathComponent:entry] error:nil];
+    }
+
+    // Runtime libraries (dpkg Depends closure of each bundle's owner package).
+    // The guest runtime resolves classes from <app>/Support lazily, so these are
+    // loaded only when a preference bundle references them.
+    NSString *supportRoot = [appPath stringByAppendingPathComponent:@"Support"];
+    [fm createDirectoryAtPath:supportRoot withIntermediateDirectories:YES attributes:nil error:nil];
+    NSMutableSet<NSString *> *stagedNames = [NSMutableSet set];
+    NSArray *libraries = KGTweakSettingsSupportLibraries(
+        [bootstrap stringByAppendingPathComponent:@"var/lib/dpkg"], bundleNames);
+    for (NSString *library in libraries) {
+        NSString *source = [bootstrap stringByAppendingPathComponent:library];
+        NSString *destination = [supportRoot stringByAppendingPathComponent:source.lastPathComponent];
+        // Re-signing an unchanged file would churn the payload signature, so
+        // full preparation runs only when the copy is actually fresh.
+        BOOL copied = KGTSStageFileCopy(source, destination);
+        if (![fm fileExistsAtPath:destination]) continue;
+        [stagedNames addObject:source.lastPathComponent];
+        if (!copied) {
+            KGTSStageSiblingFiles(destination, bootstrap);
+        } else {
+            NSError *error = nil;
+            if (!KGTPrepareGuestBinary(destination, bootstrap, bindfsRoot, supportRoot, &error))
+                NSLog(@"[tweaksettings] preparing support %@ failed: %@", source.lastPathComponent,
+                    error.localizedDescription ?: @"unknown");
+        }
+        // Siblings staged next to the support library itself count as managed too.
+        for (NSString *name in KGMachOLoadInfo(destination)[@"dylibs"]) {
+            if (![name hasPrefix:@"@loader_path/"] || [name isEqualToString:@"@loader_path"]) continue;
+            NSString *wantedName = [name substringFromIndex:@"@loader_path/".length];
+            if (wantedName.length && ![wantedName containsString:@"/"])
+                [stagedNames addObject:wantedName];
+        }
+    }
+    for (NSString *entry in [fm contentsOfDirectoryAtPath:supportRoot error:nil]) {
+        if ([stagedNames containsObject:entry]) continue;
+        [fm removeItemAtPath:[supportRoot stringByAppendingPathComponent:entry] error:nil];
+    }
+}
+
+void KGTweakSettingsSyncGuestContent(NSString *appPath, NSString *bindfsRoot) {
+    @try {
+        KGTSSyncGuestContent(appPath, bindfsRoot);
+    } @catch (NSException *exception) {
+        NSLog(@"[tweaksettings] guest content sync failed: %@", exception.reason ?: @"unknown");
     }
 }
 
@@ -151,7 +465,7 @@ void KGTweakSettingsStage(void) {
         [signature writeToFile:stampPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
         NSLog(@"[tweaksettings] staged guest %@", guestPath);
     }
-    KGTSSyncBundles(guestPath, bindfs);
+    KGTweakSettingsSyncGuestContent(guestPath, bindfs);
 }
 
 void KGTweakSettingsPlaceOnHome(NSString *statePath) {

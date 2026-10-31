@@ -10,4 +10,19 @@
 + (BOOL)installIPAAtURL:(NSURL *)url progress:(void (^)(double fraction))progress
     installedBundleIdentifier:(NSString **)bundleIdentifier error:(NSError **)error;
 + (BOOL)prepareTweakAtPath:(NSString *)path error:(NSError **)error;
+// Debug-only fallback for developer installs without an imported identity:
+// the bundled P12/devidentity.p12 and its password. Public builds have no
+// P12 directory, so this returns nil there and signing requires an import.
++ (nullable NSDictionary *)debugFallbackSigningCredentials;
+// Context string for the in-place signing pass: which identity kind is active
+// plus the signer generation, so a changed identity re-signs everything.
++ (NSString *)inPlaceSigningContext;
+// Replace load-command library names with the supplied mappings. Each key is
+// matched as a substring of the current name (so "@rpath/CydiaSubstrate..." and
+// "/usr/lib/libsubstrate.dylib" share one entry), and a mapping is applied only
+// when the replacement fits the existing command size; thin 64-bit Mach-O only,
+// other files pass unchanged.
++ (BOOL)rewriteTweakDependenciesAtPath:(NSString *)path
+                          replacements:(NSDictionary<NSString *, NSString *> *)replacements
+                                 error:(NSError **)error;
 @end

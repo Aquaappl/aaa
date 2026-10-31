@@ -83,7 +83,6 @@ static NSArray<NSString *> *KGTendiesValidDescriptorNames(NSURL *store) {
 #import "KGTweakSettings.h"
 #import "KGImagePaths.h"
 #import "KGNativeIconInput.h"
-#import "KGLocalRepo.h"
 #import "KAGURA-Swift.h"
 #import "KGLinuxRuntime.h"
 #import "KGExecBridge.h"
@@ -3187,7 +3186,8 @@ static void sbh_install_substrate_compat(void) {
         NSString *jbrootTarget = [[NSString stringWithUTF8String:home]
             stringByAppendingPathComponent:@"Documents/bindfs/var/jb"];
         if (!KGRefreshHostLink(jbroot, jbrootTarget, &error))
-            CLOG("[compat] root bridge unavailable: %s", error.localizedDescription.UTF8String);
+            CLOG("[compat] root bridge unavailable at %s: %s",
+                 directory.lastPathComponent.UTF8String, error.localizedDescription.UTF8String);
         if (ellekit.length) {
             NSString *bridge = [directory stringByAppendingPathComponent:@".KGEllekit"];
             if (!KGRefreshHostLink(bridge, bridgeTarget, &error))
@@ -3211,6 +3211,91 @@ static void sbh_install_substrate_compat(void) {
     // Library code/signatures are immutable during startup. Installation owns
     // signing; the runtime owns only host compatibility links.
 }
+
+// Diagnostic (KAGURA_LINK_PROBE): in-place signing of package files depends on
+// rename() replacing files and symlinks inside the package tree, and one of the
+// compatibility links above fails with EPERM without saying which path. Probe
+// every directory with the exact operations the signer will need.
+static void sbh_probe_host_links(void) {
+    const char *home = getenv("HOME");
+    if (!home) return;
+    NSString *homePath = [NSString stringWithUTF8String:home];
+    NSString *jbroot = [homePath stringByAppendingPathComponent:@"Documents/bindfs/var/jb"];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSArray *dirs = @[
+        [jbroot stringByAppendingPathComponent:@"Library/MobileSubstrate/DynamicLibraries"],
+        [jbroot stringByAppendingPathComponent:@"Library/TweakInject"],
+        [homePath stringByAppendingPathComponent:@"Documents/tweaks"],
+        [homePath stringByAppendingPathComponent:@"Documents/Tweaks"],
+        [jbroot stringByAppendingPathComponent:@"usr/lib"],
+        [homePath stringByAppendingPathComponent:@"Documents/bindfs/usr/lib"],
+        homePath,
+    ];
+    for (NSString *dir in dirs) {
+        [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString *tag = [dir hasPrefix:jbroot]
+            ? [dir substringFromIndex:jbroot.length] : [@"home/" stringByAppendingString:dir.lastPathComponent];
+        struct statfs fs;
+        const char *fsType = statfs(dir.fileSystemRepresentation, &fs) == 0 ? fs.f_fstypename : "?";
+        // Existing .jbroot state.
+        struct stat info;
+        NSString *existing = [dir stringByAppendingPathComponent:@".jbroot"];
+        const char *kind = lstat(existing.fileSystemRepresentation, &info) == 0
+            ? (S_ISLNK(info.st_mode) ? "symlink" : S_ISDIR(info.st_mode) ? "directory" : "file") : "absent";
+        // 1. plain file renamed over an existing regular file.
+        NSString *alpha = [dir stringByAppendingPathComponent:@".kagura-probe-a"];
+        NSString *beta = [dir stringByAppendingPathComponent:@".kagura-probe-b"];
+        [fm removeItemAtPath:alpha error:nil];
+        [fm removeItemAtPath:beta error:nil];
+        [@"a" writeToFile:alpha atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        [@"b" writeToFile:beta atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        int replaced = rename(beta.fileSystemRepresentation, alpha.fileSystemRepresentation);
+        CLOG("[link-probe] %s (%s, .jbroot=%s) file-over-file: %s", tag.UTF8String, fsType, kind,
+             replaced == 0 ? "ok" : strerror(errno));
+        [fm removeItemAtPath:alpha error:nil];
+        [fm removeItemAtPath:beta error:nil];
+        // 2. symlink renamed over an existing symlink with a different target.
+        NSString *link = [dir stringByAppendingPathComponent:@".kagura-probe-link"];
+        NSString *temp = [dir stringByAppendingPathComponent:@".kagura-probe-link.temp"];
+        [fm removeItemAtPath:link error:nil];
+        [fm removeItemAtPath:temp error:nil];
+        NSString *targetA = [jbroot stringByAppendingPathComponent:@"Library"];
+        NSString *targetB = [jbroot stringByAppendingPathComponent:@"usr/lib"];
+        int created = symlink(targetA.fileSystemRepresentation, link.fileSystemRepresentation);
+        created |= symlink(targetB.fileSystemRepresentation, temp.fileSystemRepresentation);
+        int swapped = created == 0 ? rename(temp.fileSystemRepresentation, link.fileSystemRepresentation) : -1;
+        CLOG("[link-probe] %s symlink-over-symlink: %s", tag.UTF8String,
+             created == 0 && swapped == 0 ? "ok" : strerror(errno));
+        [fm removeItemAtPath:link error:nil];
+        [fm removeItemAtPath:temp error:nil];
+        // 3. regular file renamed over an existing symlink.
+        NSString *file = [dir stringByAppendingPathComponent:@".kagura-probe-f"];
+        [@"x" writeToFile:file atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        NSString *oldLink = [dir stringByAppendingPathComponent:@".kagura-probe-old"];
+        [fm removeItemAtPath:oldLink error:nil];
+        int made = symlink(targetA.fileSystemRepresentation, oldLink.fileSystemRepresentation);
+        int over = made == 0 ? rename(file.fileSystemRepresentation, oldLink.fileSystemRepresentation) : -1;
+        CLOG("[link-probe] %s file-over-symlink: %s", tag.UTF8String,
+             made == 0 && over == 0 ? "ok" : strerror(errno));
+        [fm removeItemAtPath:file error:nil];
+        [fm removeItemAtPath:oldLink error:nil];
+    }
+    // 4. the same file-over-file swap one level deep in the package tree, where
+    // the in-place signer will actually work.
+    NSString *scratch = [jbroot stringByAppendingPathComponent:@".kagura-probe"];
+    [fm createDirectoryAtPath:scratch withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *keep = [scratch stringByAppendingPathComponent:@"keep"];
+    NSString *fresh = [scratch stringByAppendingPathComponent:@"fresh"];
+    [@"old" writeToFile:keep atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [@"new" writeToFile:fresh atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    int swapped = rename(fresh.fileSystemRepresentation, keep.fileSystemRepresentation);
+    NSString *content = [NSString stringWithContentsOfFile:keep encoding:NSUTF8StringEncoding error:nil];
+    CLOG("[link-probe] var/jb/.kagura-probe file-over-file: %s (content=%s)",
+         swapped == 0 ? "ok" : strerror(errno), content.UTF8String ?: "?");
+    [fm removeItemAtPath:scratch error:nil];
+    CLOG("[link-probe] done");
+}
+
 static void sbh_load_kgellekit(void) {
     if (NSClassFromString(@"KGEllekitLoaded")) return;
     NSString *path = [[NSBundle mainBundle] pathForResource:@"KGEllekit" ofType:@"dylib" inDirectory:@"Fonts"];
@@ -3412,6 +3497,7 @@ static int sbh_load_tweaks(void) {
     }
     sbh_load_kgellekit();
     sbh_install_substrate_compat();
+    if (KGRGetenv("KAGURA_LINK_PROBE")) sbh_probe_host_links();
     sbh_share_installed_preference_domains();
     NSString *home = NSHomeDirectory();
     NSString *documents = [home stringByAppendingPathComponent:@"Documents"];
@@ -3546,6 +3632,24 @@ static int sbh_load_tweaks(void) {
         }
     }
     CLOG("[tw] loaded %d tweak(s), hooks=%d missing=%d", loaded, g_tweak_hook_count, g_tweak_hook_missing);
+    // Package files may carry stale or missing signatures (dpkg does not sign).
+    // Bring the installed tree in place on a background queue; per-file failures
+    // never block the home.
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSError *error = nil;
+        NSInteger count = KGInPlaceSignInstalledPackages(
+            [sbh_jailbreak_root() stringByAppendingPathComponent:@"var/jb/var/lib/dpkg"],
+            [sbh_jailbreak_root() stringByAppendingPathComponent:@"var/jb"],
+            [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/Library/KAGURA/InPlaceSigning/manifest-v1.json"],
+            [KGIPAInstaller inPlaceSigningContext],
+            ^BOOL(NSString *binary, NSError **prepareError) {
+                return [KGIPAInstaller prepareTweakAtPath:binary error:prepareError];
+            },
+            ^(NSString *message) { CLOG("[inplace] %s", message.UTF8String); },
+            &error);
+        if (count >= 0) CLOG("[inplace] pass signed %ld package file(s)", (long)count);
+        else CLOG("[inplace] pass deferred: %s", error.localizedDescription.UTF8String ?: "unknown");
+    });
     return loaded;
 }
 
@@ -6795,13 +6899,17 @@ static void sbh_stage_embedded_settings(void) {
     if (!srcAttrs) { CLOG("[settings] embedded app missing at %s", source.UTF8String); return; }
     NSDate *srcDate = srcAttrs[NSFileModificationDate];
     NSDate *dstDate = dstAttrs[NSFileModificationDate];
-    if (dstAttrs && dstDate && [dstDate compare:srcDate] != NSOrderedAscending) return;
-    [fm createDirectoryAtPath:destination.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
-    [fm removeItemAtPath:destination error:nil];
-    NSError *error = nil;
-    if (![fm copyItemAtPath:source toPath:destination error:&error])
-        CLOG("[settings] stage failed: %s", error.localizedDescription.UTF8String);
-    else CLOG("[settings] staged %s", destination.UTF8String);
+    if (!(dstAttrs && dstDate && [dstDate compare:srcDate] != NSOrderedAscending)) {
+        [fm createDirectoryAtPath:destination.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+        [fm removeItemAtPath:destination error:nil];
+        NSError *error = nil;
+        if (![fm copyItemAtPath:source toPath:destination error:&error])
+            CLOG("[settings] stage failed: %s", error.localizedDescription.UTF8String);
+        else CLOG("[settings] staged %s", destination.UTF8String);
+    }
+    // Installed preference bundles and their runtime libraries are mirrored into
+    // the staged app on every boot; dpkg may have changed them since.
+    KGTweakSettingsSyncGuestContent(destination, [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/bindfs"]);
 }
 
 static NSURL* sbh_install_sileo_bindfs_bundle(void) {
@@ -10818,7 +10926,18 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
                sbh_stage_embedded_settings();
                KGTweakSettingsStage();
                sbh_catalog_icon_cache_reset();
-               KGLocalRepoStage();
+               {
+                   // The bundled local repository was removed: packages come from
+                   // repos the user adds. Clear staged copies and the apt source
+                   // left by earlier installs.
+                   NSString *local = [NSHomeDirectory()
+                       stringByAppendingPathComponent:@"Documents/bindfs/var/jb/var/local"];
+                   NSFileManager *repoFM = NSFileManager.defaultManager;
+                   [repoFM removeItemAtPath:[local stringByAppendingPathComponent:@"kagura-repo"] error:nil];
+                   [repoFM removeItemAtPath:[local stringByAppendingPathComponent:@".kagura-repo-stamp"] error:nil];
+                   [repoFM removeItemAtPath:[NSHomeDirectory()
+                       stringByAppendingPathComponent:@"Documents/bindfs/var/jb/etc/apt/sources.list.d/kagura-local.sources"] error:nil];
+               }
                {
                    NSError *capabilityError = nil;
                    if (![KGEnvironmentStore ensureRuntimeCapabilityPackages:&capabilityError])
