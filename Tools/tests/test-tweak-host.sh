@@ -3,7 +3,7 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 BUILD=$(mktemp -d "${TMPDIR:-/tmp}/kagura-tweak-tests.XXXXXX")
-trap 'rm -f "$BUILD/installed-tweaks" "$BUILD/policy" "$BUILD/hooks" "$BUILD/paths" "$BUILD/support" "$BUILD/support-runtime" "$BUILD/native-input" "$BUILD/tweak-settings" "$BUILD/in-place-signing" "$BUILD/FixtureSupport/provider.dylib" "$BUILD/OtherSupport/provider.dylib"; rmdir "$BUILD/OtherSupport" "$BUILD/FixtureSupport" "$BUILD"' EXIT
+trap 'rm -f "$BUILD/installed-tweaks" "$BUILD/policy" "$BUILD/hooks" "$BUILD/paths" "$BUILD/support" "$BUILD/support-runtime" "$BUILD/native-input" "$BUILD/tweak-settings" "$BUILD/in-place-signing" "$BUILD/extensions" "$BUILD/FixtureSupport/provider.dylib" "$BUILD/OtherSupport/provider.dylib"; rmdir "$BUILD/OtherSupport" "$BUILD/FixtureSupport" "$BUILD"' EXIT
 
 xcrun clang -fobjc-arc -fblocks -framework Foundation -I "$ROOT/Sources" \
   "$ROOT/Sources/KGTweakPolicy.m" "$ROOT/Tools/tests/tweak-policy.m" \
@@ -56,6 +56,11 @@ xcrun clang -fobjc-arc -fblocks -framework Foundation -I "$ROOT/Sources" \
 xcrun clang -fobjc-arc -fblocks -framework Foundation -I "$ROOT/Sources" \
   "$ROOT/Sources/KGInstalledTweaks.m" "$ROOT/Tools/tests/in-place-signing.m" \
   -o "$BUILD/in-place-signing"
+
+xcrun clang -fobjc-arc -fblocks -framework Foundation -I "$ROOT/Sources" \
+  "$ROOT/Sources/KGExtension.m" "$ROOT/Tools/tests/extensions.m" \
+  -o "$BUILD/extensions"
+"$BUILD/extensions"
 "$BUILD/in-place-signing"
 
 # URL bridge contract between the host router and the guest hook. Static checks

@@ -14,6 +14,7 @@
 		0871E98983D5CB7C101D38CB /* KGStatusBar.m in Sources */ = {isa = PBXBuildFile; fileRef = 43AB3F016C94C88F5EC082DE /* KGStatusBar.m */; };
 		08CCCC351F0A8EA7A0F07ABC /* KGSupportLibrary.m in Sources */ = {isa = PBXBuildFile; fileRef = 75204CC4F1A9C71FA5B82272 /* KGSupportLibrary.m */; };
 		0C6AA88DEDB0FA2A97C41B99 /* KGFirmwareArchive.m in Sources */ = {isa = PBXBuildFile; fileRef = 92E9244EED0A48B157FCAE53 /* KGFirmwareArchive.m */; };
+		0D65C4E4736E80F1EAD1C19B /* KGExtension.m in Sources */ = {isa = PBXBuildFile; fileRef = 2A95E04883EA6850324CC4A1 /* KGExtension.m */; };
 		0E355BC1ADC924FCE3E50561 /* expand.c in Sources */ = {isa = PBXBuildFile; fileRef = 2A613F2B4A75F5687DF9800C /* expand.c */; };
 		0EBD596A8FA82904E6E74C2D /* show.c in Sources */ = {isa = PBXBuildFile; fileRef = 811BF879B91C7E75045189BF /* show.c */; };
 		120A41761F9ABDC5A8D0635B /* arith_yacc.h in Headers */ = {isa = PBXBuildFile; fileRef = FC219A46370BA2CD448311EA /* arith_yacc.h */; settings = {ATTRIBUTES = (Public, ); }; };
@@ -63,6 +64,7 @@
 		4E9BB1B0DA37E653CF61AAE5 /* md5.c in Sources */ = {isa = PBXBuildFile; fileRef = 18CC2BDACE020D36D7A91F6F /* md5.c */; };
 		4EB40557D12992EB55361830 /* parser.c in Sources */ = {isa = PBXBuildFile; fileRef = 12937868CA44D9A67CF763B3 /* parser.c */; };
 		500AD8924A438DA8EFAC282D /* redir.c in Sources */ = {isa = PBXBuildFile; fileRef = 50F69A8E6E0F977B635FF2EF /* redir.c */; };
+		5087739C9994F85D3A23E56F /* Extensions in Resources */ = {isa = PBXBuildFile; fileRef = 4F2CC862700829F9A94992E5 /* Extensions */; };
 		52FDF3295F2F2138AECB9058 /* KGExecBridge.m in Sources */ = {isa = PBXBuildFile; fileRef = A1D41F1D3E4FB91DF2D3CD90 /* KGExecBridge.m */; };
 		54E637EE24143E0A4288EC3D /* KGExecBridge.m in Sources */ = {isa = PBXBuildFile; fileRef = A1D41F1D3E4FB91DF2D3CD90 /* KGExecBridge.m */; };
 		56A83A0DBBECF4E7903ACE01 /* KGElfPackager.m in Sources */ = {isa = PBXBuildFile; fileRef = FF744D2AE37CF6C7825D30AA /* KGElfPackager.m */; };
@@ -163,7 +165,6 @@
 		ECC5676046E42E16D8B90926 /* SileoPayload in Resources */ = {isa = PBXBuildFile; fileRef = 64E76A6A9CAA7D049360D0F4 /* SileoPayload */; };
 		F118F41FAA30467EE5C901CA /* BashPayload in Resources */ = {isa = PBXBuildFile; fileRef = C062BEB403AAD98AC06401F1 /* BashPayload */; };
 		F23F6E67C3210C5F1DB1BBAA /* GuestHost.m in Sources */ = {isa = PBXBuildFile; fileRef = 5564C4ABA5EF7307359217CF /* GuestHost.m */; };
-		F3E3F0DA310DF62C760E4DD6 /* CompatLibraries in Resources */ = {isa = PBXBuildFile; fileRef = 6BEFF730070F10688465ECDC /* CompatLibraries */; };
 		F415EDED86ED84E6B94A3F66 /* KGGuestDyldHooks.m in Sources */ = {isa = PBXBuildFile; fileRef = AB1AAD65A309879FD7D7E056 /* KGGuestDyldHooks.m */; };
 		F49D9719F16AF26CDBE7CDBC /* config.h in Headers */ = {isa = PBXBuildFile; fileRef = A9DB78421A179641766AD4EF /* config.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		F4E03D05B59726197176A7D4 /* output.h in Headers */ = {isa = PBXBuildFile; fileRef = B73EA74DC7E16F519AA243A9 /* output.h */; settings = {ATTRIBUTES = (Public, ); }; };
@@ -279,6 +280,7 @@
 		25DAF62E561F086AC6BF0B55 /* KGAppexBindfsBridge.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGAppexBindfsBridge.m; sourceTree = "<group>"; };
 		27D86BD852DB440B4BE5E3CE /* system.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = system.c; sourceTree = "<group>"; };
 		2A613F2B4A75F5687DF9800C /* expand.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = expand.c; sourceTree = "<group>"; };
+		2A95E04883EA6850324CC4A1 /* KGExtension.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGExtension.m; sourceTree = "<group>"; };
 		2DAD8685569B3D50142415AF /* KGObjCHook.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGObjCHook.m; sourceTree = "<group>"; };
 		2DD0B94E69E3FC900F7ED54D /* FoundationPrivate.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = FoundationPrivate.h; sourceTree = "<group>"; };
 		2ECBA855E2D0C19F070CE5B9 /* KGAPTMethods.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGAPTMethods.m; sourceTree = "<group>"; };
@@ -296,11 +298,13 @@
 		40842CEEDC5320E710C0B975 /* eval.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = eval.c; sourceTree = "<group>"; };
 		43AB3F016C94C88F5EC082DE /* KGStatusBar.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGStatusBar.m; sourceTree = "<group>"; };
 		4545F38CEA9BF4A90A51E247 /* input.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = input.h; sourceTree = "<group>"; };
+		4610569BA7E48418BF8907EA /* KGExtension.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGExtension.h; sourceTree = "<group>"; };
 		483DDFD9BA76EBD0E50D3084 /* expand.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = expand.h; sourceTree = "<group>"; };
 		48C16B76EF2B1A0E17AE9DCC /* KGTendiesImporter.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGTendiesImporter.m; sourceTree = "<group>"; };
 		4AD57B6D467D0EFE2F820DA7 /* KGCoverSheetHost.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGCoverSheetHost.h; sourceTree = "<group>"; };
 		4B846976DFDF08DB394BB2CD /* LCGuestUI.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = LCGuestUI.m; sourceTree = "<group>"; };
 		4CE77E4E6DB1F5F283DDE8C0 /* KGAppexBindfs.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGAppexBindfs.h; sourceTree = "<group>"; };
+		4F2CC862700829F9A94992E5 /* Extensions */ = {isa = PBXFileReference; lastKnownFileType = folder; name = Extensions; path = Resources/Extensions; sourceTree = SOURCE_ROOT; };
 		50377D9974BE8A3EA1332CF3 /* KGAppexEnvironmentStore.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGAppexEnvironmentStore.m; sourceTree = "<group>"; };
 		50F69A8E6E0F977B635FF2EF /* redir.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = redir.c; sourceTree = "<group>"; };
 		5111EF10314C63BC71F8F638 /* AppIcon60x60@3x.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = "AppIcon60x60@3x.png"; sourceTree = "<group>"; };
@@ -329,7 +333,6 @@
 		6B33E020D163CD2CF94E5991 /* token.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = token.h; sourceTree = "<group>"; };
 		6B507CB036A404558E3DFB2A /* KGTweakPolicy.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGTweakPolicy.m; sourceTree = "<group>"; };
 		6B66D4FF0605A1A049F35353 /* KGImagePaths.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGImagePaths.h; sourceTree = "<group>"; };
-		6BEFF730070F10688465ECDC /* CompatLibraries */ = {isa = PBXFileReference; lastKnownFileType = folder; name = CompatLibraries; path = Resources/CompatLibraries; sourceTree = SOURCE_ROOT; };
 		6D67BF45E165EBB956C6F521 /* KGEnvironmentStore.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGEnvironmentStore.m; sourceTree = "<group>"; };
 		6D9F535103F4E9CE8988B094 /* tools.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = tools.c; sourceTree = "<group>"; };
 		6EFAC283E13DBD06DCE6DD43 /* KGBootloader.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGBootloader.m; sourceTree = "<group>"; };
@@ -493,7 +496,7 @@
 				8FE3F22665894381700EA798 /* APTPayload */,
 				CBA838C86F0FC214B6D1C44E /* Assets.xcassets */,
 				C062BEB403AAD98AC06401F1 /* BashPayload */,
-				6BEFF730070F10688465ECDC /* CompatLibraries */,
+				4F2CC862700829F9A94992E5 /* Extensions */,
 				75FB8709CBD2624A56058F72 /* Fonts */,
 				F5C5746D10E3C3F9365D4B8B /* libBusyBox.dylib */,
 				F95D105A720C675D6163CF78 /* LinuxBinaries */,
@@ -739,6 +742,8 @@
 				6D67BF45E165EBB956C6F521 /* KGEnvironmentStore.m */,
 				78D5FEEA845DEB1A2C7417CC /* KGExecBridge.h */,
 				A1D41F1D3E4FB91DF2D3CD90 /* KGExecBridge.m */,
+				4610569BA7E48418BF8907EA /* KGExtension.h */,
+				2A95E04883EA6850324CC4A1 /* KGExtension.m */,
 				C21CEDD196D561840E6F954F /* KGFirmwareArchive.h */,
 				92E9244EED0A48B157FCAE53 /* KGFirmwareArchive.m */,
 				EC613180C65705DE17A50841 /* KGGpgvVerify.c */,
@@ -1042,7 +1047,7 @@
 			files = (
 				7B0F398626C81F4734A7D819 /* Assets.xcassets in Resources */,
 				F118F41FAA30467EE5C901CA /* BashPayload in Resources */,
-				F3E3F0DA310DF62C760E4DD6 /* CompatLibraries in Resources */,
+				5087739C9994F85D3A23E56F /* Extensions in Resources */,
 				77114334AF2F437C2FFED350 /* Fonts in Resources */,
 				BD80B95A43CE329ABE0CC963 /* LinuxBinaries in Resources */,
 				856A8E17B3D27760C52E1AC0 /* P12 in Resources */,
@@ -1258,6 +1263,7 @@
 				56A83A0DBBECF4E7903ACE01 /* KGElfPackager.m in Sources */,
 				15E2B45BE448993B89681132 /* KGEnvironmentStore.m in Sources */,
 				52FDF3295F2F2138AECB9058 /* KGExecBridge.m in Sources */,
+				0D65C4E4736E80F1EAD1C19B /* KGExtension.m in Sources */,
 				0C6AA88DEDB0FA2A97C41B99 /* KGFirmwareArchive.m in Sources */,
 				57A68A5FFDAF719DF93F2B69 /* KGGpgvVerify.c in Sources */,
 				F415EDED86ED84E6B94A3F66 /* KGGuestDyldHooks.m in Sources */,

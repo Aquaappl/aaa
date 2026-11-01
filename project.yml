@@ -50,8 +50,8 @@ targets:
       - path: Resources/Fonts
         type: folder
         buildPhase: resources
-      # Manifest-driven compatibility libraries (e.g. Cephei), bridged into /var/jb.
-      - path: Resources/CompatLibraries
+      # KAGURA Extensions: libraries loaded before the tweak loader.
+      - path: Resources/Extensions
         type: folder
         buildPhase: resources
       - path: Resources/Setup

@@ -41,7 +41,7 @@ if [ -d "$APPEX" ]; then
     fi
 fi
 
-for dylib in "$APP/Fonts/KGEllekit.dylib" "$APP/Fonts/KGCydiaSubstrate.dylib"; do
+for dylib in "$APP/Extensions/ellekit/KGEllekit.dylib" "$APP/Extensions/substrate/KGCydiaSubstrate.dylib"; do
     if [ -f "$dylib" ]; then
         codesign -f -s "$IDENT" "$dylib" >/dev/null 2>&1 || true
         echo "$(basename "$dylib") signed"

@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "id": "ellekit",
+  "version": "1.0.0",
+  "minHost": 1,
+  "binary": "KGEllekit.dylib",
+  "load": "eager",
+  "required": true,
+  "after": [],
+  "provides": []
+}

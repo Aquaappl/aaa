@@ -5,6 +5,7 @@
 #import "KGSharedPreferencesPath.h"
 #import "KGSharedPreferenceDomains.h"
 #import "KGInstalledTweaks.h"
+#import "KGExtension.h"
 #import "KGHomeGridPolicy.h"
 #import "KGHomeBackgroundPolicy.h"
 #import "KGCoverSheetHost.h"
@@ -2747,7 +2748,7 @@ __attribute__((visibility("default"))) void* KGHookGetImageByName(const char* pa
 }
 
 
-// Public Substrate entry points. The CydiaSubstrate shim in Fonts/ calls the KGHook*
+// Public Substrate entry points. The CydiaSubstrate shim (KAGURA Extension "substrate") calls the KGHook*
 // variants so every tweak hook is visible to the guard/logger regardless of how the
 // tweak linked substrate.
 __attribute__((visibility("default"))) void MSHookFunction(void* symbol, void* hook, void** old) {
@@ -3164,25 +3165,77 @@ static void sbh_remove_retired_compat_links(const char *home) {
     }
 }
 
+static NSArray<KGExtension *> *g_extensions;
+
+static NSArray<KGExtension *> *sbh_extensions(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSError *error = nil;
+        // The user area stays off until distributed extensions are signature-checked.
+        g_extensions = KGExtensionsDiscover(
+            [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"Extensions"], nil,
+            KGExtensionHostVersion, &error);
+        if (!g_extensions) CLOG("[ext] discovery failed: %s", error.localizedDescription.UTF8String);
+    });
+    return g_extensions;
+}
+
+// Links the extensions provide for tweaks: ".name" entries live in each tweak
+// directory (they are reached through @loader_path), the rest under the emulated root.
+static void sbh_link_extension_names(NSString *directory) {
+    for (KGExtension *extension in sbh_extensions())
+        for (NSString *name in extension.provides)
+            if ([name hasPrefix:@"."])
+                KGRefreshHostLink([directory stringByAppendingPathComponent:name], extension.binaryPath, nil);
+}
+
+static void sbh_link_extension_root_paths(NSError **error) {
+    NSString *root = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/bindfs/var/jb"];
+    for (KGExtension *extension in sbh_extensions())
+        for (NSString *name in extension.provides) {
+            if ([name hasPrefix:@"."]) continue;
+            NSString *link = [root stringByAppendingPathComponent:name];
+            [NSFileManager.defaultManager createDirectoryAtPath:link.stringByDeletingLastPathComponent
+                withIntermediateDirectories:YES attributes:nil error:nil];
+            // Never copy a hook engine here: a second copy registers duplicate Swift
+            // classes and crashes. A symlink makes dyld reuse the loaded image.
+            if (!KGRefreshHostLink(link, extension.binaryPath, error))
+                CLOG("[ext] link %s unavailable: %s", name.UTF8String, (*error).localizedDescription.UTF8String);
+        }
+}
+
+// Loads the extensions in dependency order. NO means a required one failed and the
+// tweak loader must not run.
+static BOOL sbh_start_extensions(void) {
+    NSArray<KGExtension *> *extensions = sbh_extensions();
+    if (!extensions) return NO;
+    NSString *blocked = nil;
+    KGExtensionsLoad(extensions, ^BOOL(KGExtension *extension) {
+        if ([extension.identifier isEqualToString:@"ellekit"] && NSClassFromString(@"KGEllekitLoaded")) return YES;
+        void *handle = dlopen(extension.binaryPath.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL);
+        CLOG("[ext] dlopen %s => %p %s", extension.identifier.UTF8String, handle, handle ? "" : dlerror());
+        if (!handle) return NO;
+        if ([extension.identifier isEqualToString:@"ellekit"]) {
+            g_ek_MSHookFunction = dlsym(handle, "MSHookFunction");
+            g_ek_MSHookMessageEx = dlsym(handle, "MSHookMessageEx");
+            g_ek_MSFindSymbol = dlsym(handle, "MSFindSymbol");
+            g_ek_MSGetImageByName = dlsym(handle, "MSGetImageByName");
+            CLOG("[ellekit] MSHookFunction=%p MSHookMessageEx=%p", g_ek_MSHookFunction, g_ek_MSHookMessageEx);
+            Class marker = objc_allocateClassPair(NSObject.class, "KGEllekitLoaded", 0);
+            if (marker) objc_registerClassPair(marker);
+        }
+        return YES;
+    }, &blocked, ^(NSString *message) { CLOG("[ext] %s", message.UTF8String); });
+    if (blocked) CLOG("[ext] required extension %s failed; tweaks are not loaded", blocked.UTF8String);
+    return blocked == nil;
+}
+
 static void sbh_install_substrate_compat(void) {
     const char *home = getenv("HOME");
     if (!home) return;
     NSFileManager *fm = NSFileManager.defaultManager;
-    NSString *frameworkDir = [[NSString stringWithUTF8String:home]
-        stringByAppendingPathComponent:@"Documents/bindfs/var/jb/Library/Frameworks/CydiaSubstrate.framework"];
-    NSString *substrate = [frameworkDir stringByAppendingPathComponent:@"CydiaSubstrate"];
-    NSString *ellekit = [[NSBundle mainBundle] pathForResource:@"KGEllekit" ofType:@"dylib" inDirectory:@"Fonts"];
-    NSString *shim = [[NSBundle mainBundle] pathForResource:@"KGCydiaSubstrate" ofType:@"dylib" inDirectory:@"Fonts"];
-    NSString *bridgeTarget = shim.length ? shim : ellekit;
     NSError *error = nil;
-    if (ellekit.length) {
-        [fm createDirectoryAtPath:frameworkDir withIntermediateDirectories:YES attributes:nil error:&error];
-        // Do not copy KGEllekit here: loading a second copy registers duplicate Swift
-        // classes and crashes. A symlink makes dyld reuse the already-loaded image.
-        if (!KGRefreshHostLink(substrate, bridgeTarget, &error))
-            CLOG("[compat] substrate bridge unavailable: %s", error.localizedDescription.UTF8String);
-    }
-
+    sbh_link_extension_root_paths(&error);
     sbh_remove_retired_compat_links(home);
     NSArray *tweakDirs = @[
         [[NSString stringWithUTF8String:home] stringByAppendingPathComponent:@"Documents/bindfs/var/jb/Library/MobileSubstrate/DynamicLibraries"],
@@ -3203,14 +3256,7 @@ static void sbh_install_substrate_compat(void) {
         if (!KGRefreshHostLink(jbroot, jbrootTarget, &error))
             CLOG("[compat] root bridge unavailable at %s: %s",
                  directory.lastPathComponent.UTF8String, error.localizedDescription.UTF8String);
-        if (ellekit.length) {
-            NSString *bridge = [directory stringByAppendingPathComponent:@".KGEllekit"];
-            if (!KGRefreshHostLink(bridge, bridgeTarget, &error))
-                CLOG("[compat] hook bridge unavailable: %s", error.localizedDescription.UTF8String);
-            NSString *substrateBridge = [directory stringByAppendingPathComponent:@".KGCydiaSubstrate"];
-            if (!KGRefreshHostLink(substrateBridge, bridgeTarget, &error))
-                CLOG("[compat] substrate bridge unavailable: %s", error.localizedDescription.UTF8String);
-        }
+        sbh_link_extension_names(directory);
         NSString *libprefsLink = [directory stringByAppendingPathComponent:@"libprefs"];
         NSString *libprefsTarget = [[NSString stringWithUTF8String:home] stringByAppendingPathComponent:@"Documents/bindfs/var/jb/usr/lib/libprefs.dylib"];
         if ([fm fileExistsAtPath:libprefsTarget] && !KGRefreshHostLink(libprefsLink, libprefsTarget, &error))
@@ -3304,23 +3350,6 @@ static void sbh_probe_host_links(void) {
     CLOG("[link-probe] done");
 }
 
-static void sbh_load_kgellekit(void) {
-    if (NSClassFromString(@"KGEllekitLoaded")) return;
-    NSString *path = [[NSBundle mainBundle] pathForResource:@"KGEllekit" ofType:@"dylib" inDirectory:@"Fonts"];
-    if (!path.length) { CLOG("[ellekit] KGEllekit.dylib missing"); return; }
-    void *handle = dlopen(path.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL);
-    CLOG("[ellekit] dlopen %s => %p %s", path.UTF8String, handle, handle ? "" : dlerror());
-    if (handle) {
-        g_ek_MSHookFunction = dlsym(handle, "MSHookFunction");
-        g_ek_MSHookMessageEx = dlsym(handle, "MSHookMessageEx");
-        g_ek_MSFindSymbol = dlsym(handle, "MSFindSymbol");
-        g_ek_MSGetImageByName = dlsym(handle, "MSGetImageByName");
-        CLOG("[ellekit] MSHookFunction=%p MSHookMessageEx=%p", g_ek_MSHookFunction, g_ek_MSHookMessageEx);
-        Class marker = objc_allocateClassPair(NSObject.class, "KGEllekitLoaded", 0);
-        if (marker) objc_registerClassPair(marker);
-    }
-}
-
 // ---- tweak loader: dlopen every dylib in Documents/tweaks and run its constructors ------------
 static NSString *sbh_icon_bundle_id(id icon);
 static void sbh_apply_icon_treatment(id iv);
@@ -3399,8 +3428,7 @@ static NSString *sbh_tweak_signing_context(void) {
 // targets move whenever the app is reinstalled.
 static void sbh_refresh_tweak_links(NSString *directory) {
     NSString *bootstrap = [sbh_jailbreak_root() stringByAppendingPathComponent:@"var/jb"];
-    NSString *shim = [NSBundle.mainBundle pathForResource:@"KGCydiaSubstrate" ofType:@"dylib" inDirectory:@"Fonts"];
-    if (shim) KGRefreshHostLink([directory stringByAppendingPathComponent:@".KGCydiaSubstrate"], shim, nil);
+    sbh_link_extension_names(directory);
     KGRefreshHostLink([directory stringByAppendingPathComponent:@".jbroot"], bootstrap, nil);
     KGRefreshHostLink([directory stringByAppendingPathComponent:@"libprefs"],
         [bootstrap stringByAppendingPathComponent:@"usr/lib/libprefs.dylib"], nil);
@@ -3503,7 +3531,7 @@ static int sbh_load_tweaks(void) {
         CLOG("[tw] diagnostic mode: all tweak injection disabled");
         return 0;
     }
-    sbh_load_kgellekit();
+    if (!sbh_start_extensions()) return 0;
     sbh_install_substrate_compat();
     if (KGRGetenv("KAGURA_LINK_PROBE")) sbh_probe_host_links();
     sbh_share_installed_preference_domains();

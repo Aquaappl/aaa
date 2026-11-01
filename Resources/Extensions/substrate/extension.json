@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "id": "substrate",
+  "version": "1.0.0",
+  "minHost": 1,
+  "binary": "KGCydiaSubstrate.dylib",
+  "load": "link",
+  "required": true,
+  "after": ["ellekit"],
+  "provides": [
+    ".KGEllekit",
+    ".KGCydiaSubstrate",
+    "Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate"
+  ]
+}
