@@ -30,7 +30,6 @@
 		18DE6BB65CB2C8A1FCF8C483 /* KGSupportLibrary.m in Sources */ = {isa = PBXBuildFile; fileRef = 75204CC4F1A9C71FA5B82272 /* KGSupportLibrary.m */; };
 		1917263A96F5E6217AF76215 /* signames.c in Sources */ = {isa = PBXBuildFile; fileRef = A1C446A6C003BBDEC7B0218A /* signames.c */; };
 		1943CE11D31B916700B52FC7 /* syntax.c in Sources */ = {isa = PBXBuildFile; fileRef = 8955CB5BC10D49B998F0EE26 /* syntax.c */; };
-		196E705D47A46637269B2C31 /* KaguraRepo in Resources */ = {isa = PBXBuildFile; fileRef = EC663C472F940D85E015CC81 /* KaguraRepo */; };
 		1BC5EFF5DC38575A70E621BB /* mail.h in Headers */ = {isa = PBXBuildFile; fileRef = 77933000A0486A349459E821 /* mail.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		1DB5C5171A19161FDF5F01C1 /* shell.h in Headers */ = {isa = PBXBuildFile; fileRef = 550D3E470162BDA33CBB2F58 /* shell.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		1E3B1B648DB94CA948269FB7 /* system.h in Headers */ = {isa = PBXBuildFile; fileRef = 681BB3B23EFBD6C0045C7DC7 /* system.h */; settings = {ATTRIBUTES = (Public, ); }; };
@@ -137,7 +136,6 @@
 		C6C4CC75092F1936B9189325 /* KGTweakPolicy.m in Sources */ = {isa = PBXBuildFile; fileRef = 6B507CB036A404558E3DFB2A /* KGTweakPolicy.m */; };
 		C7B92C7E8626BEED849F3DDD /* entry.c in Sources */ = {isa = PBXBuildFile; fileRef = 14EE23BC292DB39322303B0C /* entry.c */; };
 		C8B709C32F9746F93A418387 /* KGTendiesImporter.m in Sources */ = {isa = PBXBuildFile; fileRef = 48C16B76EF2B1A0E17AE9DCC /* KGTendiesImporter.m */; };
-		CAFFA2A469E34DE9EC15E016 /* KGCepheiShim.m in Sources */ = {isa = PBXBuildFile; fileRef = D44F5E663E754DB6CCD87E04 /* KGCepheiShim.m */; };
 		CBBBA614BCC0DAE1D88BC85B /* main.m in Sources */ = {isa = PBXBuildFile; fileRef = D84EBDFFC7B60E2262D676B0 /* main.m */; };
 		CE33D7B0777B589FCF50C0F5 /* exec.h in Headers */ = {isa = PBXBuildFile; fileRef = 7C9394624B6563EA0E6A3B4E /* exec.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		CE80BA89F1A8E09718A6FFDB /* mystring.h in Headers */ = {isa = PBXBuildFile; fileRef = C746B086A257DD78E0F188B1 /* mystring.h */; settings = {ATTRIBUTES = (Public, ); }; };
@@ -424,7 +422,6 @@
 		D2F353263BA6B40857D96854 /* LCBootstrap.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = LCBootstrap.m; sourceTree = "<group>"; };
 		D37FA284C89348D6F7CD2D7A /* jobs.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = jobs.h; sourceTree = "<group>"; };
 		D3E730F0D41A5D3302C9CBC7 /* KGInstalledTweaks.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGInstalledTweaks.h; sourceTree = "<group>"; };
-		D44F5E663E754DB6CCD87E04 /* KGCepheiShim.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGCepheiShim.m; sourceTree = "<group>"; };
 		D4AC0C05157600C48479D370 /* KGTools.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = KGTools.framework; sourceTree = BUILT_PRODUCTS_DIR; };
 		D51620B827EB803571FE1E6C /* KGAsyncDisplayKitFallback.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGAsyncDisplayKitFallback.m; sourceTree = "<group>"; };
 		D6EBB72AFE21CB4C7926B1DA /* LCMachOUtils.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = LCMachOUtils.h; sourceTree = "<group>"; };
@@ -437,7 +434,6 @@
 		E62E8A3ECD23FA27B710B48D /* var.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = var.h; sourceTree = "<group>"; };
 		E79793B6BFF0CAFED4DF6335 /* builtins.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = builtins.c; sourceTree = "<group>"; };
 		EC613180C65705DE17A50841 /* KGGpgvVerify.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = KGGpgvVerify.c; sourceTree = "<group>"; };
-		EC663C472F940D85E015CC81 /* KaguraRepo */ = {isa = PBXFileReference; lastKnownFileType = folder; name = KaguraRepo; path = Resources/KaguraRepo; sourceTree = SOURCE_ROOT; };
 		EE8D9A70F6553CEC3818D4DE /* KGLinuxRuntime.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGLinuxRuntime.m; sourceTree = "<group>"; };
 		EF30F4FAAC87404713344F0D /* litehook.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = litehook.c; sourceTree = "<group>"; };
 		F13998CBAC74825CDAF8D684 /* init.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = init.c; sourceTree = "<group>"; };
@@ -499,7 +495,6 @@
 				C062BEB403AAD98AC06401F1 /* BashPayload */,
 				6BEFF730070F10688465ECDC /* CompatLibraries */,
 				75FB8709CBD2624A56058F72 /* Fonts */,
-				EC663C472F940D85E015CC81 /* KaguraRepo */,
 				F5C5746D10E3C3F9365D4B8B /* libBusyBox.dylib */,
 				F95D105A720C675D6163CF78 /* LinuxBinaries */,
 				7272589BAB3F87040F956572 /* P12 */,
@@ -731,7 +726,6 @@
 				FB4293736241FF973995BA08 /* KGBootGate.h */,
 				5228CF15969EBF914C973B4B /* KGBootloader.h */,
 				6EFAC283E13DBD06DCE6DD43 /* KGBootloader.m */,
-				D44F5E663E754DB6CCD87E04 /* KGCepheiShim.m */,
 				4AD57B6D467D0EFE2F820DA7 /* KGCoverSheetHost.h */,
 				D85BB67761FB3D3B135A14E9 /* KGCoverSheetHost.m */,
 				D99D9DD482E9D259DB1313BA /* KGCSigner.h */,
@@ -1050,7 +1044,6 @@
 				F118F41FAA30467EE5C901CA /* BashPayload in Resources */,
 				F3E3F0DA310DF62C760E4DD6 /* CompatLibraries in Resources */,
 				77114334AF2F437C2FFED350 /* Fonts in Resources */,
-				196E705D47A46637269B2C31 /* KaguraRepo in Resources */,
 				BD80B95A43CE329ABE0CC963 /* LinuxBinaries in Resources */,
 				856A8E17B3D27760C52E1AC0 /* P12 in Resources */,
 				A71137DF51A3A9CA9F69A729 /* Setup in Resources */,
@@ -1260,7 +1253,6 @@
 				1882037BD01E48487A0E48D6 /* KGAsyncDisplayKitFallback.m in Sources */,
 				72267372E0AE46B1FB483BF8 /* KGBootloader.m in Sources */,
 				82D326BF50F1AFF81D8E8E05 /* KGCSigner.m in Sources */,
-				CAFFA2A469E34DE9EC15E016 /* KGCepheiShim.m in Sources */,
 				73F6B8D3C8F9A0B35F02679A /* KGCoverSheetHost.m in Sources */,
 				B6344C7E11C98AAE3FAED505 /* KGDpkgDatabase.m in Sources */,
 				56A83A0DBBECF4E7903ACE01 /* KGElfPackager.m in Sources */,

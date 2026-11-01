@@ -3093,6 +3093,77 @@ static void sbh_install_springboard_compat(void) {
     CLOG("[compat] SpringBoard shims installed");
 }
 
+// Earlier builds declared a bundled Cephei as the installed package
+// ws.hbang.common. The library is no longer bundled, so the stanza would stop apt
+// from installing the real package. Drop it unless dpkg owns files for it.
+static NSString *KGDpkgStatusDroppingRetiredStanzas(NSString *status, NSString *infoDirectory) {
+    NSString *package = @"ws.hbang.common";
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if ([fm fileExistsAtPath:[infoDirectory stringByAppendingPathComponent:
+            [package stringByAppendingString:@".list"]]]) return status;
+    NSString *header = [NSString stringWithFormat:@"Package: %@\n", package];
+    NSMutableArray<NSString *> *kept = [NSMutableArray array];
+    for (NSString *block in [status componentsSeparatedByString:@"\n\n"]) {
+        if ([block hasPrefix:header] && [block containsString:@"Maintainer: KAGURA"]) continue;
+        if ([block hasPrefix:header] && ![block containsString:@"Description:"]) continue;
+        [kept addObject:block];
+    }
+    return [kept componentsJoinedByString:@"\n\n"];
+}
+
+static void sbh_retire_bundled_library_stanza(NSString *base) {
+    NSString *dpkg = [base stringByAppendingPathComponent:@"Documents/bindfs/var/jb/var/lib/dpkg"];
+    NSString *statusPath = [dpkg stringByAppendingPathComponent:@"status"];
+    NSString *status = [NSString stringWithContentsOfFile:statusPath encoding:NSUTF8StringEncoding error:nil];
+    if (!status.length || ![status containsString:@"Package: ws.hbang.common\n"]) return;
+    NSString *cleaned = KGDpkgStatusDroppingRetiredStanzas(status, [dpkg stringByAppendingPathComponent:@"info"]);
+    if ([cleaned isEqualToString:status] || KGInstalledPackagesBusy(dpkg)) return;
+    [status writeToFile:[dpkg stringByAppendingPathComponent:@"status.kagura-before-retire"]
+             atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    if ([cleaned writeToFile:statusPath atomically:YES encoding:NSUTF8StringEncoding error:nil])
+        CLOG("[compat] dropped the retired bundled-Cephei package stanza");
+}
+
+// Earlier builds bridged a bundled Cephei into the emulated root. Cephei now comes
+// from the user's package sources, so remove only the links that still point into
+// this app bundle; real package files and links to other targets stay untouched.
+static BOOL sbh_link_targets_retired_compat(NSString *path) {
+    NSString *target = [NSFileManager.defaultManager destinationOfSymbolicLinkAtPath:path error:nil];
+    return target.length && ([target containsString:@"/CompatLibraries/"] || [target containsString:@"KGCephei"]);
+}
+
+static void sbh_remove_retired_compat_links(const char *home) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *base = [NSString stringWithUTF8String:home];
+    sbh_retire_bundled_library_stanza(base);
+    for (NSString *root in @[@"Documents/bindfs/var/jb", @"Documents/bindfs"]) {
+        NSString *prefix = [base stringByAppendingPathComponent:root];
+        NSString *lib = [prefix stringByAppendingPathComponent:@"usr/lib"];
+        for (NSString *name in [fm contentsOfDirectoryAtPath:lib error:nil]) {
+            if (![name hasPrefix:@"libCephei"] && ![name isEqualToString:@".KGCephei"]) continue;
+            NSString *path = [lib stringByAppendingPathComponent:name];
+            if (sbh_link_targets_retired_compat(path)) [fm removeItemAtPath:path error:nil];
+        }
+        NSString *frameworks = [prefix stringByAppendingPathComponent:@"Library/Frameworks"];
+        for (NSString *name in [fm contentsOfDirectoryAtPath:frameworks error:nil]) {
+            if (![name hasPrefix:@"Cephei"] || ![name hasSuffix:@".framework"]) continue;
+            NSString *directory = [frameworks stringByAppendingPathComponent:name];
+            NSString *binary = [directory stringByAppendingPathComponent:[name stringByDeletingPathExtension]];
+            if (!sbh_link_targets_retired_compat(binary)) continue;
+            [fm removeItemAtPath:binary error:nil];
+            // The directory only held the Info.plist this code wrote.
+            NSArray *rest = [fm contentsOfDirectoryAtPath:directory error:nil];
+            if (rest.count == 1 && [rest[0] isEqualToString:@"Info.plist"]) [fm removeItemAtPath:directory error:nil];
+        }
+    }
+    for (NSString *directory in @[@"Documents/bindfs/var/jb/Library/MobileSubstrate/DynamicLibraries",
+                                  @"Documents/bindfs/var/jb/Library/TweakInject",
+                                  @"Documents/tweaks", @"Documents/Tweaks", @""]) {
+        NSString *path = [[base stringByAppendingPathComponent:directory] stringByAppendingPathComponent:@".KGCephei"];
+        if (sbh_link_targets_retired_compat(path)) [fm removeItemAtPath:path error:nil];
+    }
+}
+
 static void sbh_install_substrate_compat(void) {
     const char *home = getenv("HOME");
     if (!home) return;
@@ -3112,63 +3183,7 @@ static void sbh_install_substrate_compat(void) {
             CLOG("[compat] substrate bridge unavailable: %s", error.localizedDescription.UTF8String);
     }
 
-    // Generic compatibility libraries: every folder under Resources/CompatLibraries
-    // carries a manifest.json describing the dylib and the virtual paths tweaks
-    // expect. Adding a new support library is just another folder.
-    NSString *compatRoot = [[NSBundle mainBundle] pathForResource:@"CompatLibraries" ofType:nil];
-    NSString *homePathForCompat = [NSString stringWithUTF8String:home];
-    NSArray<NSString *> *compatRoots = @[
-        [homePathForCompat stringByAppendingPathComponent:@"Documents/bindfs/var/jb"],
-        [homePathForCompat stringByAppendingPathComponent:@"Documents/bindfs"],
-    ];
-    NSMutableArray<NSDictionary *> *compatBridges = [NSMutableArray array];
-    for (NSString *libraryFolder in [fm contentsOfDirectoryAtPath:compatRoot error:nil]) {
-        NSString *folder = [compatRoot stringByAppendingPathComponent:libraryFolder];
-        NSData *manifestData = [NSData dataWithContentsOfFile:
-            [folder stringByAppendingPathComponent:@"manifest.json"]];
-        NSDictionary *manifest = manifestData ? [NSJSONSerialization JSONObjectWithData:manifestData
-                                                                                options:0 error:nil] : nil;
-        if (![manifest isKindOfClass:NSDictionary.class]) continue;
-        NSString *binaryName = manifest[@"binary"];
-        if (![binaryName isKindOfClass:NSString.class] || !binaryName.length) continue;
-        NSString *binaryPath = [folder stringByAppendingPathComponent:binaryName];
-        if (![fm fileExistsAtPath:binaryPath]) continue;
-        for (NSString *root in compatRoots) {
-            for (NSString *library in manifest[@"libraries"] ?: @[]) {
-                if (![library isKindOfClass:NSString.class]) continue;
-                NSString *directory = [root stringByAppendingPathComponent:@"usr/lib"];
-                [fm createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:nil];
-                if (!KGRefreshHostLink([directory stringByAppendingPathComponent:library], binaryPath, &error))
-                    CLOG("[compat] %s/%s bridge unavailable: %s", libraryFolder.UTF8String,
-                         library.UTF8String, error.localizedDescription.UTF8String);
-            }
-            for (NSString *name in manifest[@"frameworks"] ?: @[]) {
-                if (![name isKindOfClass:NSString.class]) continue;
-                NSString *directory = [root stringByAppendingPathComponent:
-                    [NSString pathWithComponents:@[@"Library", @"Frameworks",
-                        [name stringByAppendingPathExtension:@"framework"]]]];
-                [fm createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:nil];
-                if (!KGRefreshHostLink([directory stringByAppendingPathComponent:name], binaryPath, &error))
-                    CLOG("[compat] %s.framework bridge unavailable: %s", name.UTF8String,
-                         error.localizedDescription.UTF8String);
-                NSString *plist = [directory stringByAppendingPathComponent:@"Info.plist"];
-                if (![fm fileExistsAtPath:plist]) {
-                    NSMutableDictionary *info = [@{
-                        @"CFBundleName": name,
-                        @"CFBundleExecutable": name,
-                        @"CFBundlePackageType": @"FMWK",
-                        @"CFBundleVersion": manifest[@"frameworkVersion"] ?: @"1.0",
-                        @"CFBundleShortVersionString": manifest[@"frameworkVersion"] ?: @"1.0",
-                    } mutableCopy];
-                    if (manifest[@"frameworkIdentifier"])
-                        info[@"CFBundleIdentifier"] = manifest[@"frameworkIdentifier"];
-                    [info writeToFile:plist atomically:YES];
-                }
-            }
-        }
-        [compatBridges addObject:@{ @"name": libraryFolder, @"binary": binaryPath }];
-        CLOG("[compat] %s bridged (%s)", libraryFolder.UTF8String, binaryName.UTF8String);
-    }
+    sbh_remove_retired_compat_links(home);
     NSArray *tweakDirs = @[
         [[NSString stringWithUTF8String:home] stringByAppendingPathComponent:@"Documents/bindfs/var/jb/Library/MobileSubstrate/DynamicLibraries"],
         [[NSString stringWithUTF8String:home] stringByAppendingPathComponent:@"Documents/bindfs/var/jb/Library/TweakInject"],
@@ -3195,13 +3210,6 @@ static void sbh_install_substrate_compat(void) {
             NSString *substrateBridge = [directory stringByAppendingPathComponent:@".KGCydiaSubstrate"];
             if (!KGRefreshHostLink(substrateBridge, bridgeTarget, &error))
                 CLOG("[compat] substrate bridge unavailable: %s", error.localizedDescription.UTF8String);
-            for (NSDictionary *compat in compatBridges) {
-                NSString *bridgeName = [@"." stringByAppendingFormat:@"KG%@", compat[@"name"]];
-                NSString *bridgePath = [directory stringByAppendingPathComponent:bridgeName];
-                if (!KGRefreshHostLink(bridgePath, compat[@"binary"], &error))
-                    CLOG("[compat] %s bridge unavailable: %s", bridgeName.UTF8String,
-                         error.localizedDescription.UTF8String);
-            }
         }
         NSString *libprefsLink = [directory stringByAppendingPathComponent:@"libprefs"];
         NSString *libprefsTarget = [[NSString stringWithUTF8String:home] stringByAppendingPathComponent:@"Documents/bindfs/var/jb/usr/lib/libprefs.dylib"];
@@ -8767,52 +8775,6 @@ static NSString *KGDpkgStatusRemovingBrokenPackages(NSString *status,
     return result;
 }
 
-// Some support libraries ship inside KAGURA (Cephei). apt only knows the dpkg
-// package, so without a stanza it keeps trying to install a package whose files
-// we already provide, and tweak dependencies stay unsatisfied. Declare the
-// bundled copy as installed so dependency resolution can finish.
-static NSString *KGDpkgStatusDeclaringBundledLibraries(NSString *status) {
-    NSString *compatRoot = [[NSBundle mainBundle] pathForResource:@"CompatLibraries" ofType:nil];
-    for (NSString *folder in [NSFileManager.defaultManager contentsOfDirectoryAtPath:compatRoot error:nil]) {
-        NSData *data = [NSData dataWithContentsOfFile:[[compatRoot stringByAppendingPathComponent:folder]
-            stringByAppendingPathComponent:@"manifest.json"]];
-        NSDictionary *manifest = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
-        NSString *identifier = manifest[@"frameworkIdentifier"];
-        NSString *version = manifest[@"frameworkVersion"] ?: @"1.0";
-        if (![identifier isKindOfClass:NSString.class] || !identifier.length) continue;
-        if ([status containsString:[NSString stringWithFormat:@"Package: %@\n", identifier]]) {
-            NSMutableArray<NSString *> *blocks = [[status componentsSeparatedByString:@"\n\n"] mutableCopy];
-            for (NSUInteger i = 0; i < blocks.count; i++) {
-                if (![blocks[i] hasPrefix:[NSString stringWithFormat:@"Package: %@\n", identifier]]) continue;
-                NSMutableArray<NSString *> *lines = [[blocks[i] componentsSeparatedByString:@"\n"] mutableCopy];
-                BOOL hasVersion = NO, hasStatus = NO;
-                for (NSUInteger j = 0; j < lines.count; j++) {
-                    if ([lines[j] hasPrefix:@"Status:"]) {
-                        lines[j] = @"Status: install ok installed";
-                        hasStatus = YES;
-                    } else if ([lines[j] hasPrefix:@"Version:"]) {
-                        lines[j] = [NSString stringWithFormat:@"Version: %@", version];
-                        hasVersion = YES;
-                    }
-                }
-                if (!hasStatus) [lines addObject:@"Status: install ok installed"];
-                if (!hasVersion) [lines addObject:[NSString stringWithFormat:@"Version: %@", version]];
-                blocks[i] = [lines componentsJoinedByString:@"\n"];
-                status = [blocks componentsJoinedByString:@"\n\n"];
-            }
-            continue;
-        }
-        NSString *stanza = [NSString stringWithFormat:
-            @"Package: %@\nStatus: install ok installed\nPriority: optional\n"
-             "Section: Development\nMaintainer: KAGURA <noreply@localhost>\n"
-             "Architecture: iphoneos-arm64\nVersion: %@\n"
-             "Description: Bundled compatibility library (%@)\n",
-            identifier, version, folder];
-        status = [status stringByAppendingFormat:@"\n%@", stanza];
-    }
-    return status;
-}
-
 static void sbh_repair_dpkg_state(void) {
     if (KGRGetenv("KAGURA_DPKG_REPAIR_SKIP")) return;
     NSString *home = NSHomeDirectory();
@@ -8824,7 +8786,6 @@ static void sbh_repair_dpkg_state(void) {
     if (!status.length) return;
     NSMutableArray<NSString *> *brokenPackages = [NSMutableArray array];
     NSString *repaired = KGDpkgStatusRemovingBrokenPackages(status, brokenPackages);
-    repaired = KGDpkgStatusDeclaringBundledLibraries(repaired);
     BOOL statusPatched = ![repaired isEqualToString:status];
     NSArray *entries = [fm contentsOfDirectoryAtPath:updates error:nil] ?: @[];
     BOOL hasJournal = NO;
@@ -12351,52 +12312,6 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
             NSString *destination = [NSTemporaryDirectory() stringByAppendingPathComponent:@"kagura-tail.txt"];
             [data writeToFile:destination atomically:YES];
             CLOG("[tailout] %s size=%llu wrote=%lu", source.UTF8String, size, (unsigned long)data.length);
-        });
-    }
-    if (KGRGetenv("KAGURA_CEPHI_PROBE") || KGRGetenv("KAGURA_CEPHEI_PROBE")) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            NSMutableString *report = [NSMutableString string];
-            const char *probeHome = getenv("HOME");
-            NSString *bridge = [NSString stringWithFormat:
-                @"%s/Documents/bindfs/var/jb/usr/lib/libCephei.dylib", probeHome ?: ""];
-            NSString *framework = [NSString stringWithFormat:
-                @"%s/Documents/bindfs/var/jb/Library/Frameworks/Cephei.framework/Cephei", probeHome ?: ""];
-            void *handle = dlopen(framework.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL);
-            [report appendFormat:@"framework=%@\nhandle=%p error=%s\n", framework, handle,
-                handle ? "-" : (dlerror() ?: "unknown")];
-            [report appendFormat:@"implementation=%@\n",
-                NSClassFromString(@"HBPreferencesCore") ? @"upstream" : @"shim"];
-            Class prefsClass = NSClassFromString(@"HBPreferences");
-            [report appendFormat:@"HBPreferences=%@\n", prefsClass ? @"available" : @"missing"];
-            if (prefsClass) {
-                id prefs = ((id (*)(id, SEL, id))objc_msgSend)(prefsClass,
-                    NSSelectorFromString(@"preferencesForIdentifier:"), @"jp.amania.kagura.cephei.test");
-                BOOL flag = NO;
-                ((void (*)(id, SEL, BOOL *, BOOL, id))objc_msgSend)(prefs,
-                    NSSelectorFromString(@"registerBool:default:forKey:"), &flag, YES, @"Enabled");
-                [report appendFormat:@"registerDefault=%d\n", flag];
-                ((void (*)(id, SEL, id, id))objc_msgSend)(prefs,
-                    NSSelectorFromString(@"setObject:forKey:"), @NO, @"Enabled");
-                id stored = ((id (*)(id, SEL, id))objc_msgSend)(prefs,
-                    NSSelectorFromString(@"objectForKey:"), @"Enabled");
-                [report appendFormat:@"afterWrite pointer=%d stored=%@\n", flag, stored];
-                ((void (*)(id, SEL, id, id))objc_msgSend)(prefs,
-                    NSSelectorFromString(@"setObject:forKey:"), @YES, @"Enabled");
-                [report appendFormat:@"restored pointer=%d\n", flag];
-            }
-            NSString *libraryBridge = [NSString stringWithFormat:
-                @"%s/Documents/bindfs/var/jb/usr/lib/libCephei.dylib", probeHome ?: ""];
-            NSString *linkTarget = [NSString stringWithContentsOfFile:libraryBridge
-                encoding:NSUTF8StringEncoding error:nil];
-            [report appendFormat:@"libBridge=%@ exists=%d target=%@\n", libraryBridge,
-                [[NSFileManager defaultManager] fileExistsAtPath:libraryBridge], linkTarget ?: @"-"];
-            [report appendFormat:@"bundleCompat=%@\ntweaksDirBridge=%d\n",
-                [[NSBundle mainBundle] pathForResource:@"CompatLibraries" ofType:nil],
-                [[NSFileManager defaultManager] fileExistsAtPath:[NSString stringWithFormat:
-                    @"%s/Documents/tweaks/.KGEllekit", probeHome ?: ""]]];
-            [report writeToFile:[NSTemporaryDirectory() stringByAppendingPathComponent:@"kagura-cephei.txt"]
-                     atomically:YES encoding:NSUTF8StringEncoding error:nil];
-            CLOG("[cephei] probe written");
         });
     }
     if (KGRGetenv("KAGURA_COVERSHEET_PROBE")) {
