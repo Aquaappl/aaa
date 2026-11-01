@@ -1295,23 +1295,7 @@ static void KGHideLoadingOverlay(void) {
         dispatch_async(dispatch_get_main_queue(), ^{ [self tearDownGuestWindow]; });
         return;
     }
-    // A guest session may have run dpkg (Sileo installs). Bring the package
-    // tree's signatures in place shortly after the session ends; the pass
-    // skips itself while dpkg still holds its locks.
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        NSError *error = nil;
-        NSInteger count = KGInPlaceSignInstalledPackages(
-            [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/bindfs/var/jb/var/lib/dpkg"],
-            [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/bindfs/var/jb"],
-            [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/Library/KAGURA/InPlaceSigning/manifest-v1.json"],
-            [KGIPAInstaller inPlaceSigningContext],
-            ^BOOL(NSString *binary, NSError **prepareError) {
-                return [KGIPAInstaller prepareTweakAtPath:binary error:prepareError];
-            },
-            ^(NSString *message) { KGHostLogf(@"[inplace] %@", message); },
-            &error);
-        if (count < 0) KGHostLogf(@"[inplace] pass deferred: %@", error.localizedDescription ?: @"unknown");
-    });
+    [KGIPAInstaller requestInPlaceSigningWithLog:^(NSString *message) { KGHostLogf(@"[inplace] %@", message); }];
     self.launching = NO;
     self.presenterStarted = NO;
     self.stageReadyReceived = NO;

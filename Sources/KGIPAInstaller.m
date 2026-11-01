@@ -2,6 +2,7 @@
 #import "KGFirmwareArchive.h"
 #import "KGEnvironmentStore.h"
 #import "KGCSigner.h"
+#import "KGInstalledTweaks.h"
 #import "LCMachOUtils.h"
 #import <mach-o/loader.h>
 #include <fcntl.h>
@@ -450,6 +451,30 @@ static BOOL IPASignWithDevelopmentIdentity(NSString *directory, NSError **error)
     if (!p12.length) return nil;
     NSString *password = @"7216";
     return @{@"p12": p12, @"password": password};
+}
+
++ (void)requestInPlaceSigningWithLog:(void (^)(NSString *))log {
+    if (!getenv("KAGURA_INPLACE_SIGN")) return;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSString *home = NSHomeDirectory();
+        NSString *bootstrap = [home stringByAppendingPathComponent:@"Documents/bindfs/var/jb"];
+        NSString *state = [home stringByAppendingPathComponent:@"Documents/Library/KAGURA/InPlaceSigning"];
+        NSError *error = nil;
+        NSInteger count = KGInPlaceSignInstalledPackages(
+            [bootstrap stringByAppendingPathComponent:@"var/lib/dpkg"], bootstrap,
+            @[@"Library/MobileSubstrate/DynamicLibraries", @"Library/TweakInject"],
+            [state stringByAppendingPathComponent:@"work"],
+            [state stringByAppendingPathComponent:@"manifest-v2.json"],
+            [self inPlaceSigningContext],
+            ^BOOL(NSString *candidate, NSError **prepareError) {
+                return [self prepareTweakAtPath:candidate error:prepareError];
+            },
+            ^BOOL(NSString *candidate, NSError **verifyError) {
+                return [KGCSigner verifyFileAt:candidate error:verifyError];
+            }, log, &error);
+        if (count < 0 && log) log([NSString stringWithFormat:@"pass deferred: %@",
+            error.localizedDescription ?: @"unknown"]);
+    });
 }
 
 + (NSString *)inPlaceSigningContext {

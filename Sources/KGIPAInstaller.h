@@ -17,6 +17,11 @@
 // Context string for the in-place signing pass: which identity kind is active
 // plus the signer generation, so a changed identity re-signs everything.
 + (NSString *)inPlaceSigningContext;
+// Runs one in-place signing pass over the installed tweak libraries on a utility
+// queue. Opt-in while the loader still uses the prepared copies:
+// KAGURA_INPLACE_SIGN=1. Safe to call often; passes coalesce and defer while dpkg
+// holds its database locks.
++ (void)requestInPlaceSigningWithLog:(void (^)(NSString *message))log;
 // Replace load-command library names with the supplied mappings. Each key is
 // matched as a substring of the current name (so "@rpath/CydiaSubstrate..." and
 // "/usr/lib/libsubstrate.dylib" share one entry), and a mapping is applied only

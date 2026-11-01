@@ -37,15 +37,18 @@ NSArray<NSString *> *KGPrepareDependencyClosure(NSString *binary, NSString *sour
 /// interrupted); an in-place signing pass must wait for it to finish.
 BOOL KGInstalledPackagesBusy(NSString *dpkgDirectory);
 
-/// Sign dpkg-owned Mach-O files in place so the runtime can load them without
-/// per-tweak staging copies. Files come from the package file lists, every
-/// signed file is recorded in a JSON manifest (path → size, content hash and
-/// signing context), and files whose recorded size, hash and context still
-/// match are skipped, so a pass is resumable and a changed signing identity
-/// re-signs everything. Fat binaries and symlinks are skipped. Returns the
-/// number of files signed this pass, or -1 with error set when the pass could
-/// not run (dpkg busy, database or manifest unwritable). Per-file failures are
-/// logged and do not abort the pass.
-NSInteger KGInPlaceSignInstalledPackages(NSString *dpkgDirectory, NSString *bootstrap,
-    NSString *manifestPath, NSString *signingContext,
-    BOOL (^prepare)(NSString *binary, NSError **error), void (^log)(NSString *message), NSError **error);
+/// Sign the loadable libraries (.dylib under roots, bootstrap-relative) of completely
+/// installed dpkg packages so they can be loaded in place. Originals are never written
+/// to: each file is copied into workDirectory under its final name, prepared and
+/// verified there, and only then renamed over the original while this process holds
+/// dpkg's database locks (open file description locks). A file that changed after
+/// planning is left for the next pass. Results are recorded per file in a versioned
+/// JSON manifest (state, content hash, source hash, signing context), so passes are
+/// resumable, a changed identity re-signs everything, and a failure is not retried
+/// until the file or the context changes. Only one pass runs at a time; a request made
+/// during a pass queues one rerun. Returns the number of files signed, or -1 with error
+/// set when the pass could not complete (dpkg busy, manifest unwritable, pass running).
+NSInteger KGInPlaceSignInstalledPackages(NSString *dpkgDirectory, NSString *bootstrap, NSArray<NSString *> *roots,
+    NSString *workDirectory, NSString *manifestPath, NSString *signingContext,
+    BOOL (^prepare)(NSString *candidate, NSError **error), BOOL (^verify)(NSString *candidate, NSError **error),
+    void (^log)(NSString *message), NSError **error);

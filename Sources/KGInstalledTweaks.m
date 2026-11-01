@@ -229,24 +229,72 @@ NSArray<NSString *> *KGPrepareDependencyClosure(NSString *binary, NSString *sour
     return order;
 }
 
-BOOL KGInstalledPackagesBusy(NSString *dpkgDirectory) {
-    if (!dpkgDirectory.length) return NO;
-    // dpkg guards its database with fcntl write locks; try to take the same
-    // locks without blocking to learn whether a transaction is in flight.
+#ifndef F_OFD_SETLK
+#define F_OFD_SETLK 90
+#endif
+
+static NSError *KGInPlaceError(NSInteger code, NSString *message) {
+    return [NSError errorWithDomain:@"KGInstalledTweaks" code:code
+        userInfo:@{NSLocalizedDescriptionKey: message}];
+}
+
+static void KGUnlockDpkg(NSArray<NSNumber *> *held) {
+    for (NSNumber *fd in held) close(fd.intValue);
+}
+
+// Take dpkg's database locks without blocking and keep them until KGUnlockDpkg.
+// Open file description locks are used so that closing another descriptor for
+// the same file in this process cannot drop them silently. nil means a
+// transaction owns the database (or the locks cannot be taken at all).
+static NSArray<NSNumber *> *KGLockDpkg(NSString *dpkgDirectory) {
+    NSMutableArray<NSNumber *> *held = [NSMutableArray array];
     for (NSString *name in @[@"lock-frontend", @"lock"]) {
         NSString *path = [dpkgDirectory stringByAppendingPathComponent:name];
         int fd = open(path.fileSystemRepresentation, O_RDWR | O_CREAT, 0644);
-        if (fd < 0) return errno != ENOENT;
         struct flock lock;
         memset(&lock, 0, sizeof(lock));
         lock.l_type = F_WRLCK;
         lock.l_whence = SEEK_SET;
-        int status = fcntl(fd, F_SETLK, &lock);
-        int savedError = errno;
-        close(fd);
-        if (status != 0 && (savedError == EAGAIN || savedError == EACCES)) return YES;
+        if (fd < 0 || fcntl(fd, F_OFD_SETLK, &lock) != 0) {
+            if (fd >= 0) close(fd);
+            KGUnlockDpkg(held);
+            return nil;
+        }
+        [held addObject:@(fd)];
     }
+    return held;
+}
+
+BOOL KGInstalledPackagesBusy(NSString *dpkgDirectory) {
+    if (!dpkgDirectory.length) return NO;
+    // A non-empty updates directory is an interrupted transaction.
+    NSArray *pending = [NSFileManager.defaultManager contentsOfDirectoryAtPath:
+        [dpkgDirectory stringByAppendingPathComponent:@"updates"] error:nil];
+    if (pending.count) return YES;
+    NSArray *held = KGLockDpkg(dpkgDirectory);
+    if (!held) return YES;
+    KGUnlockDpkg(held);
     return NO;
+}
+
+// Packages dpkg considers completely installed ("install ok installed").
+static NSSet<NSString *> *KGInstalledPackageNames(NSString *dpkgDirectory) {
+    NSString *status = [NSString stringWithContentsOfFile:
+        [dpkgDirectory stringByAppendingPathComponent:@"status"] encoding:NSUTF8StringEncoding error:nil];
+    NSMutableSet *names = [NSMutableSet set];
+    for (NSString *block in [status componentsSeparatedByString:@"\n\n"]) {
+        NSString *name = nil;
+        BOOL installed = NO;
+        for (NSString *line in [block componentsSeparatedByString:@"\n"]) {
+            if ([line hasPrefix:@"Package:"])
+                name = [[line substringFromIndex:8] stringByTrimmingCharactersInSet:
+                    NSCharacterSet.whitespaceCharacterSet];
+            else if ([line hasPrefix:@"Status:"])
+                installed = [line hasSuffix:@"install ok installed"];
+        }
+        if (name.length && installed) [names addObject:name];
+    }
+    return names;
 }
 
 // dpkg list files spell paths as ./usr/lib/x.dylib, /var/jb/usr/lib/x.dylib or
@@ -265,92 +313,204 @@ static NSString *KGInPlaceFileDigest(NSString *path) {
     return KGInstalledDigest(data);
 }
 
-NSInteger KGInPlaceSignInstalledPackages(NSString *dpkgDirectory, NSString *bootstrap,
-    NSString *manifestPath, NSString *signingContext,
-    BOOL (^prepare)(NSString *binary, NSError **error), void (^log)(NSString *message), NSError **error) {
-    if (!dpkgDirectory.length || !bootstrap.length || !manifestPath.length || !prepare) {
-        if (error) *error = [NSError errorWithDomain:@"KGInstalledTweaks" code:1
-            userInfo:@{NSLocalizedDescriptionKey: @"incomplete in-place signing arguments"}];
-        return -1;
+// YES for an arm64 thin image or a fat container; anything else is not ours to sign.
+static BOOL KGInPlaceIsMachO(NSString *path) {
+    FILE *fp = fopen(path.fileSystemRepresentation, "rb");
+    if (!fp) return NO;
+    uint32_t magic = 0;
+    size_t got = fread(&magic, 1, 4, fp);
+    fclose(fp);
+    return got == 4 && (magic == MH_MAGIC_64 || magic == 0xbebafecau);
+}
+
+static BOOL KGInPlaceWriteManifest(NSString *manifestPath, NSDictionary *files, NSError **error) {
+    NSData *json = [NSJSONSerialization dataWithJSONObject:@{@"version": @2, @"files": files}
+        options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys error:error];
+    if (!json) return NO;
+    if (![NSFileManager.defaultManager createDirectoryAtPath:manifestPath.stringByDeletingLastPathComponent
+        withIntermediateDirectories:YES attributes:nil error:error]) return NO;
+    if (![json writeToFile:manifestPath atomically:YES]) {
+        if (error) *error = KGInPlaceError(3, @"cannot write the in-place signing manifest");
+        return NO;
     }
-    if (KGInstalledPackagesBusy(dpkgDirectory)) {
-        if (error) *error = [NSError errorWithDomain:@"KGInstalledTweaks" code:2
-            userInfo:@{NSLocalizedDescriptionKey: @"dpkg is busy"}];
-        return -1;
+    return YES;
+}
+
+// Replace path with candidate. The original is untouched until rename(2) succeeds.
+static BOOL KGInPlacePublish(NSString *candidate, NSString *path, mode_t mode, NSString **failure) {
+    if (chmod(candidate.fileSystemRepresentation, mode & 07777) != 0) {
+        *failure = @"cannot restore file mode";
+        return NO;
     }
+    if (rename(candidate.fileSystemRepresentation, path.fileSystemRepresentation) == 0) return YES;
+    int direct = errno;
+    // The work area may be on another volume; stage a sibling and swap that in.
+    NSString *sibling = [path.stringByDeletingLastPathComponent stringByAppendingPathComponent:
+        [NSString stringWithFormat:@".kgsign-%@", NSUUID.UUID.UUIDString]];
+    if ([NSFileManager.defaultManager copyItemAtPath:candidate toPath:sibling error:nil] &&
+        chmod(sibling.fileSystemRepresentation, mode & 07777) == 0 &&
+        rename(sibling.fileSystemRepresentation, path.fileSystemRepresentation) == 0) return YES;
+    int fallback = errno;
+    unlink(sibling.fileSystemRepresentation);
+    *failure = [NSString stringWithFormat:@"cannot replace file (errno %d, sibling errno %d)", direct, fallback];
+    return NO;
+}
+
+static NSInteger KGInPlacePass(NSString *dpkgDirectory, NSString *bootstrap, NSArray<NSString *> *roots,
+    NSString *workDirectory, NSString *manifestPath, NSString *signingContext,
+    BOOL (^prepare)(NSString *, NSError **), BOOL (^verify)(NSString *, NSError **),
+    void (^log)(NSString *), NSError **error) {
     NSFileManager *fm = NSFileManager.defaultManager;
-    NSString *infoDirectory = [dpkgDirectory stringByAppendingPathComponent:@"info"];
+    if (KGInstalledPackagesBusy(dpkgDirectory)) {
+        if (error) *error = KGInPlaceError(2, @"dpkg is busy");
+        return -1;
+    }
+    // Candidates from an interrupted pass are never reused.
+    [fm removeItemAtPath:workDirectory error:nil];
+
     NSData *manifestData = [NSData dataWithContentsOfFile:manifestPath];
-    NSDictionary *loaded = manifestData ? [NSJSONSerialization JSONObjectWithData:manifestData options:0 error:nil] : nil;
-    NSMutableDictionary *manifest = [loaded isKindOfClass:NSDictionary.class] ? [loaded mutableCopy]
-        : [NSMutableDictionary dictionary];
-    NSMutableDictionary *updated = [NSMutableDictionary dictionary];
+    id loaded = manifestData ? [NSJSONSerialization JSONObjectWithData:manifestData options:0 error:nil] : nil;
+    NSDictionary *recorded = [loaded isKindOfClass:NSDictionary.class] && [loaded[@"version"] integerValue] == 2 &&
+        [loaded[@"files"] isKindOfClass:NSDictionary.class] ? loaded[@"files"] : @{};
+    NSMutableDictionary *files = [NSMutableDictionary dictionary];
+
+    // 1. Plan: completely installed packages' loadable libraries that need signing.
+    NSSet *installed = KGInstalledPackageNames(dpkgDirectory);
+    NSString *infoDirectory = [dpkgDirectory stringByAppendingPathComponent:@"info"];
     NSMutableSet *seen = [NSMutableSet set];
-    NSInteger signedCount = 0, skippedCount = 0, failedCount = 0;
+    NSMutableArray<NSDictionary *> *planned = [NSMutableArray array];
+    NSInteger currentCount = 0, failedCount = 0;
     for (NSString *list in [[fm contentsOfDirectoryAtPath:infoDirectory error:nil]
                               sortedArrayUsingSelector:@selector(compare:)]) {
         if (![list.pathExtension isEqualToString:@"list"]) continue;
-        NSString *content = [NSString stringWithContentsOfFile:
-            [infoDirectory stringByAppendingPathComponent:list]
+        NSString *package = list.stringByDeletingPathExtension;
+        NSRange arch = [package rangeOfString:@":"];
+        if (arch.location != NSNotFound) package = [package substringToIndex:arch.location];
+        if (![installed containsObject:package]) continue;
+        NSString *content = [NSString stringWithContentsOfFile:[infoDirectory stringByAppendingPathComponent:list]
             encoding:NSUTF8StringEncoding error:nil];
-        if (!content.length) continue;
         for (NSString *line in [content componentsSeparatedByString:@"\n"]) {
             NSString *relative = KGInPlaceListEntry(line);
-            if (!relative.length || [seen containsObject:relative]) continue;
-            [seen addObject:relative];
+            if (!relative.length || ![relative.pathExtension isEqualToString:@"dylib"] || [seen containsObject:relative])
+                continue;
+            BOOL inRoot = NO;
+            for (NSString *root in roots)
+                if ([relative hasPrefix:[root stringByAppendingString:@"/"]]) { inRoot = YES; break; }
+            if (!inRoot) continue;
             NSString *path = [bootstrap stringByAppendingPathComponent:relative];
-            NSDictionary *attributes = [fm attributesOfItemAtPath:path error:nil];
-            if (!attributes) continue;
-            if ([attributes[NSFileType] isEqualToString:NSFileTypeSymbolicLink]) continue;
             struct stat info;
-            if (lstat(path.fileSystemRepresentation, &info) != 0 || !S_ISREG(info.st_mode)) continue;
-            FILE *fp = fopen(path.fileSystemRepresentation, "rb");
-            if (!fp) continue;
-            uint32_t magic = 0;
-            size_t got = fread(&magic, 1, 4, fp);
-            fclose(fp);
-            if (got < 4 || magic != MH_MAGIC_64) {
-                if (magic == 0xbebafecau || magic == 0xcafebabeu || magic == MH_MAGIC || magic == MH_CIGAM || magic == MH_CIGAM_64)
-                    if (log) log([NSString stringWithFormat:@"%@ is a fat binary; not signed in place", relative]);
+            if (lstat(path.fileSystemRepresentation, &info) != 0 || !S_ISREG(info.st_mode) || !KGInPlaceIsMachO(path))
                 continue;
-            }
-            unsigned long long size = [attributes[NSFileSize] unsignedLongLongValue];
-            NSDictionary *record = manifest[relative];
-            if (record && [record[@"size"] unsignedLongLongValue] == size &&
-                [record[@"context"] isEqualToString:signingContext] &&
-                [record[@"hash"] isEqualToString:KGInPlaceFileDigest(path)]) {
-                skippedCount++;
-                updated[relative] = record;
-                continue;
-            }
-            NSError *fileError = nil;
-            if (!prepare(path, &fileError)) {
-                failedCount++;
-                if (log) log([NSString stringWithFormat:@"%@ not signed: %@", relative,
-                    fileError.localizedDescription ?: @"unknown"]);
-                continue;
-            }
+            [seen addObject:relative];
             NSString *digest = KGInPlaceFileDigest(path);
-            NSDictionary *newAttributes = [fm attributesOfItemAtPath:path error:nil];
-            updated[relative] = @{
-                @"size": newAttributes[NSFileSize] ?: @(size),
-                @"hash": digest ?: @"",
-                @"context": signingContext,
-            };
-            signedCount++;
+            NSDictionary *record = recorded[relative];
+            BOOL sameContext = [record[@"context"] isEqual:signingContext];
+            if (sameContext && [record[@"state"] isEqual:@"signed"] && [record[@"hash"] isEqual:digest]) {
+                files[relative] = record;
+                currentCount++;
+            } else if (sameContext && [record[@"state"] isEqual:@"failed"] && [record[@"source"] isEqual:digest]) {
+                files[relative] = record;
+                failedCount++;
+            } else {
+                [planned addObject:@{@"relative": relative, @"path": path, @"digest": digest ?: @"",
+                                     @"mode": @(info.st_mode)}];
+            }
         }
     }
-    (void)skippedCount;
-    NSData *json = [NSJSONSerialization dataWithJSONObject:updated options:NSJSONWritingPrettyPrinted error:error];
-    if (!json) return -1;
-    if (![fm createDirectoryAtPath:manifestPath.stringByDeletingLastPathComponent
-        withIntermediateDirectories:YES attributes:nil error:error]) return -1;
-    if (![json writeToFile:manifestPath atomically:YES]) {
-        if (error) *error = [NSError errorWithDomain:@"KGInstalledTweaks" code:3
-            userInfo:@{NSLocalizedDescriptionKey: @"cannot write the in-place signing manifest"}];
+
+    // 2. Build: sign candidates in the work area; originals are not touched.
+    NSMutableArray<NSDictionary *> *ready = [NSMutableArray array];
+    for (NSDictionary *item in planned) {
+        NSString *relative = item[@"relative"];
+        NSString *directory = [workDirectory stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+        NSString *candidate = [directory stringByAppendingPathComponent:[item[@"path"] lastPathComponent]];
+        NSError *step = nil;
+        NSString *failure = nil;
+        if (![fm createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:&step] ||
+            ![fm copyItemAtPath:item[@"path"] toPath:candidate error:&step])
+            failure = [NSString stringWithFormat:@"cannot create candidate (%@)", step.localizedDescription];
+        else if (!prepare(candidate, &step))
+            failure = step.localizedDescription ?: @"signing failed";
+        else if (verify && !verify(candidate, &step))
+            failure = [NSString stringWithFormat:@"verification failed (%@)", step.localizedDescription ?: @"unknown"];
+        if (failure) {
+            failedCount++;
+            if (log) log([NSString stringWithFormat:@"%@ not signed: %@", relative, failure]);
+            files[relative] = @{@"state": @"failed", @"source": item[@"digest"], @"context": signingContext};
+            [fm removeItemAtPath:directory error:nil];
+            continue;
+        }
+        [ready addObject:@{@"relative": relative, @"path": item[@"path"], @"digest": item[@"digest"],
+                           @"mode": item[@"mode"], @"candidate": candidate, @"directory": directory}];
+    }
+
+    // 3. Publish under dpkg's locks; skip anything that changed since planning.
+    NSInteger signedCount = 0, deferredCount = 0;
+    NSArray *held = ready.count ? KGLockDpkg(dpkgDirectory) : @[];
+    for (NSDictionary *item in ready) {
+        NSString *relative = item[@"relative"], *path = item[@"path"], *failure = nil;
+        if (!held) {
+            deferredCount++;
+        } else if (![KGInPlaceFileDigest(path) isEqual:item[@"digest"]]) {
+            deferredCount++;
+            if (log) log([NSString stringWithFormat:@"%@ changed while signing; deferred", relative]);
+        } else if (!KGInPlacePublish(item[@"candidate"], path, (mode_t)[item[@"mode"] unsignedShortValue], &failure)) {
+            deferredCount++;
+            if (log) log([NSString stringWithFormat:@"%@ not published: %@", relative, failure]);
+        } else {
+            NSDictionary *attributes = [fm attributesOfItemAtPath:path error:nil];
+            files[relative] = @{@"state": @"signed", @"hash": KGInPlaceFileDigest(path) ?: @"",
+                                @"source": item[@"digest"], @"size": attributes[NSFileSize] ?: @0,
+                                @"context": signingContext};
+            signedCount++;
+            KGInPlaceWriteManifest(manifestPath, files, nil);
+        }
+    }
+    KGUnlockDpkg(held);
+    [fm removeItemAtPath:workDirectory error:nil];
+    if (!KGInPlaceWriteManifest(manifestPath, files, error)) return -1;
+    if (log) log([NSString stringWithFormat:@"signed %ld, current %ld, failed %ld, deferred %ld of %ld package libraries",
+        (long)signedCount, (long)currentCount, (long)failedCount, (long)deferredCount, (long)seen.count]);
+    if (!held && deferredCount) {
+        if (error) *error = KGInPlaceError(2, @"dpkg is busy");
         return -1;
     }
-    if (log) log([NSString stringWithFormat:@"signed %ld, current %ld, failed %ld of %ld package files",
-        (long)signedCount, (long)skippedCount, (long)failedCount, (long)seen.count]);
     return signedCount;
+}
+
+NSInteger KGInPlaceSignInstalledPackages(NSString *dpkgDirectory, NSString *bootstrap, NSArray<NSString *> *roots,
+    NSString *workDirectory, NSString *manifestPath, NSString *signingContext,
+    BOOL (^prepare)(NSString *candidate, NSError **error), BOOL (^verify)(NSString *candidate, NSError **error),
+    void (^log)(NSString *message), NSError **error) {
+    if (!dpkgDirectory.length || !bootstrap.length || !roots.count || !workDirectory.length ||
+        !manifestPath.length || !signingContext.length || !prepare) {
+        if (error) *error = KGInPlaceError(1, @"incomplete in-place signing arguments");
+        return -1;
+    }
+    // One pass at a time; a request that arrives mid-pass queues exactly one rerun.
+    static NSObject *gate;
+    static BOOL running, rerun;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ gate = [NSObject new]; });
+    @synchronized (gate) {
+        if (running) {
+            rerun = YES;
+            if (error) *error = KGInPlaceError(4, @"a pass is already running; a rerun is queued");
+            return -1;
+        }
+        running = YES;
+    }
+    NSInteger total = 0, result = 0;
+    BOOL again = NO;
+    do {
+        @synchronized (gate) { rerun = NO; }
+        result = KGInPlacePass(dpkgDirectory, bootstrap, roots, workDirectory, manifestPath, signingContext,
+            prepare, verify, log, error);
+        if (result > 0) total += result;
+        @synchronized (gate) {
+            again = rerun && result >= 0;
+            if (!again) running = NO;
+        }
+    } while (again);
+    return result < 0 ? result : total;
 }

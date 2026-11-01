@@ -3632,24 +3632,7 @@ static int sbh_load_tweaks(void) {
         }
     }
     CLOG("[tw] loaded %d tweak(s), hooks=%d missing=%d", loaded, g_tweak_hook_count, g_tweak_hook_missing);
-    // Package files may carry stale or missing signatures (dpkg does not sign).
-    // Bring the installed tree in place on a background queue; per-file failures
-    // never block the home.
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        NSError *error = nil;
-        NSInteger count = KGInPlaceSignInstalledPackages(
-            [sbh_jailbreak_root() stringByAppendingPathComponent:@"var/jb/var/lib/dpkg"],
-            [sbh_jailbreak_root() stringByAppendingPathComponent:@"var/jb"],
-            [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/Library/KAGURA/InPlaceSigning/manifest-v1.json"],
-            [KGIPAInstaller inPlaceSigningContext],
-            ^BOOL(NSString *binary, NSError **prepareError) {
-                return [KGIPAInstaller prepareTweakAtPath:binary error:prepareError];
-            },
-            ^(NSString *message) { CLOG("[inplace] %s", message.UTF8String); },
-            &error);
-        if (count >= 0) CLOG("[inplace] pass signed %ld package file(s)", (long)count);
-        else CLOG("[inplace] pass deferred: %s", error.localizedDescription.UTF8String ?: "unknown");
-    });
+    [KGIPAInstaller requestInPlaceSigningWithLog:^(NSString *message) { CLOG("[inplace] %s", message.UTF8String); }];
     return loaded;
 }
 
