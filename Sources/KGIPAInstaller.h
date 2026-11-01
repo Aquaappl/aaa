@@ -17,6 +17,10 @@
 // Context string for the in-place signing pass: which identity kind is active
 // plus the signer generation, so a changed identity re-signs everything.
 + (NSString *)inPlaceSigningContext;
+// On by default; KAGURA_INPLACE_OFF or Documents/Library/KAGURA/inplace-disabled turns them off.
++ (BOOL)inPlaceSigningEnabled;
++ (BOOL)inPlaceLoadingEnabled;
++ (NSString *)inPlaceManifestPath;
 // Runs one in-place signing pass over the installed tweak libraries on a utility
 // queue. Opt-in while the loader still uses the prepared copies:
 // KAGURA_INPLACE_SIGN=1. Safe to call often; passes coalesce and defer while dpkg

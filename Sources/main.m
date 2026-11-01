@@ -3433,6 +3433,7 @@ static void sbh_refresh_tweak_links(NSString *directory) {
     KGRefreshHostLink([directory stringByAppendingPathComponent:@"libprefs"],
         [bootstrap stringByAppendingPathComponent:@"usr/lib/libprefs.dylib"], nil);
 }
+void KGHostRefreshTweakLinks(NSString *directory) { sbh_refresh_tweak_links(directory); }
 static BOOL sbh_system_provides_library(NSString *path) {
     return _dyld_shared_cache_contains_path(path.fileSystemRepresentation);
 }
@@ -3441,6 +3442,19 @@ static NSString *sbh_prepare_tweak_library(NSString *source, NSError **error) {
     // Links into the app bundle, such as bridged compatibility libraries, carry the app's signature.
     if ([real hasPrefix:[NSBundle.mainBundle.bundlePath.stringByResolvingSymlinksInPath stringByAppendingString:@"/"]])
         return real;
+    // A package library signed in place is loaded where it is; anything else falls
+    // back to a prepared copy and is remembered for the next in-place pass.
+    if ([KGIPAInstaller inPlaceLoadingEnabled]) {
+        NSString *bootstrap = [sbh_jailbreak_root() stringByAppendingPathComponent:@"var/jb"];
+        NSString *direct = KGInPlaceLoadablePath([KGIPAInstaller inPlaceManifestPath], bootstrap, real,
+            [KGIPAInstaller inPlaceSigningContext]);
+        if (direct) {
+            sbh_refresh_tweak_links(direct.stringByDeletingLastPathComponent);
+            g_tweak_source_directories[direct] = direct.stringByDeletingLastPathComponent;
+            return direct;
+        }
+        KGInPlaceRecordRuntimeTarget([KGIPAInstaller inPlaceManifestPath], bootstrap, real);
+    }
     NSString *prepared = KGPrepareInstalledSupportLibrary(real, sbh_tweak_cache(), sbh_tweak_signing_context(),
         ^BOOL(NSString *binary, NSError **prepareError) {
             return [KGIPAInstaller prepareTweakAtPath:binary error:prepareError];
@@ -3628,6 +3642,22 @@ static int sbh_load_tweaks(void) {
                 g_tweak_source_directories[binary] = root;
                 break;
             }
+    }
+    // Tweaks the in-place pass has signed (and whose bytes still match) load straight from
+    // the package tree; the filter plist sits beside the original just as in the copy.
+    if ([KGIPAInstaller inPlaceLoadingEnabled]) {
+        NSString *bootstrap = [sbh_jailbreak_root() stringByAppendingPathComponent:@"var/jb"];
+        for (NSString *binary in installed[@"paths"]) {
+            NSString *source = g_tweak_source_directories[binary];
+            NSString *original = source ? [source stringByAppendingPathComponent:binary.lastPathComponent] : nil;
+            NSString *direct = original ? KGInPlaceLoadablePath([KGIPAInstaller inPlaceManifestPath], bootstrap,
+                original, [KGIPAInstaller inPlaceSigningContext]) : nil;
+            NSUInteger index = [loadPaths indexOfObject:binary];
+            if (!direct || index == NSNotFound) continue;
+            loadPaths[index] = direct;
+            g_tweak_source_directories[direct] = direct.stringByDeletingLastPathComponent;
+            CLOG("[installed-tweaks] loading in place=%s", direct.lastPathComponent.UTF8String);
+        }
     }
     // PreferenceBundles are UI plugins, not injection directories.
     int loaded = 0;

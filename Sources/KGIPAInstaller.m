@@ -257,6 +257,9 @@ static BOOL IPASignWithDevelopmentIdentity(NSString *directory, NSError **error)
     return YES;
 }
 
+// Defined by the host: refreshes the bridge links tweaks reach the host shims through.
+extern void KGHostRefreshTweakLinks(NSString *directory);
+
 @implementation KGIPAInstaller
 + (BOOL)prepareInstalledAppAtPath:(NSString *)appPath error:(NSError **)error {
     NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[appPath stringByAppendingPathComponent:@"Info.plist"]];
@@ -454,7 +457,7 @@ static BOOL IPASignWithDevelopmentIdentity(NSString *directory, NSError **error)
 }
 
 + (void)requestInPlaceSigningWithLog:(void (^)(NSString *))log {
-    if (!getenv("KAGURA_INPLACE_SIGN")) return;
+    if (![self inPlaceSigningEnabled]) return;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         NSString *home = NSHomeDirectory();
         NSString *bootstrap = [home stringByAppendingPathComponent:@"Documents/bindfs/var/jb"];
@@ -464,23 +467,44 @@ static BOOL IPASignWithDevelopmentIdentity(NSString *directory, NSError **error)
             [bootstrap stringByAppendingPathComponent:@"var/lib/dpkg"], bootstrap,
             @[@"Library/MobileSubstrate/DynamicLibraries", @"Library/TweakInject"],
             [state stringByAppendingPathComponent:@"work"],
-            [state stringByAppendingPathComponent:@"manifest-v2.json"],
+            [self inPlaceManifestPath],
             [self inPlaceSigningContext],
             ^BOOL(NSString *candidate, NSError **prepareError) {
                 return [self prepareTweakAtPath:candidate error:prepareError];
             },
             ^BOOL(NSString *candidate, NSError **verifyError) {
                 return [KGCSigner verifyFileAt:candidate error:verifyError];
-            }, log, &error);
+            }, ^(NSString *directory) { KGHostRefreshTweakLinks(directory); }, log, &error);
         if (count < 0 && log) log([NSString stringWithFormat:@"pass deferred: %@",
             error.localizedDescription ?: @"unknown"]);
     });
 }
 
 + (NSString *)inPlaceSigningContext {
-    return [NSString stringWithFormat:@"%@:%lu",
+    return [NSString stringWithFormat:@"%@:%lu:%@",
         [KGEnvironmentStore hasImportedIdentity] ? @"imported" : @"debug",
-        (unsigned long)KGCSigner.signerGeneration];
+        (unsigned long)KGCSigner.signerGeneration,
+        [KGEnvironmentStore signingInfo][@"fingerprint"] ?: @"bundled"];
+}
+
+// In-place signing and loading are on by default. KAGURA_INPLACE_OFF in the environment,
+// or the file Documents/Library/KAGURA/inplace-disabled, turns them off and returns to
+// prepared copies (apps installed through AltStore cannot be given environment variables).
++ (BOOL)inPlaceDisabled {
+    return getenv("KAGURA_INPLACE_OFF") || [NSFileManager.defaultManager fileExistsAtPath:[NSHomeDirectory()
+        stringByAppendingPathComponent:@"Documents/Library/KAGURA/inplace-disabled"]];
+}
+
++ (BOOL)inPlaceSigningEnabled {
+    return ![self inPlaceDisabled];
+}
+
++ (BOOL)inPlaceLoadingEnabled {
+    return ![self inPlaceDisabled];
+}
+
++ (NSString *)inPlaceManifestPath {
+    return [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/Library/KAGURA/InPlaceSigning/manifest-v2.json"];
 }
 + (BOOL)thinFatFileAtPath:(NSString *)path error:(NSError **)error {
     return IPAThinFatFile(path, error);

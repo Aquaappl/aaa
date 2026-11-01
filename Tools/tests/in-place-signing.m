@@ -42,12 +42,14 @@ static NSString *FixtureDylib(NSString *source, NSString *destination) {
 static NSString *gWork, *gDpkg, *gJb, *gManifest, *gArea;
 static int gPrepared;
 static BOOL (^gAppend)(NSString *, NSError **);
+static NSArray<NSString *> *gRoots;
+static NSMutableArray<NSString *> *gLinked;
 
 static NSInteger RunPass(NSString *context, BOOL (^prepare)(NSString *, NSError **)) {
     gPrepared = 0;
     NSError *error = nil;
-    NSInteger count = KGInPlaceSignInstalledPackages(gDpkg, gJb, @[@"usr/lib"], gArea, gManifest, context,
-        prepare ?: gAppend, nil, nil, &error);
+    NSInteger count = KGInPlaceSignInstalledPackages(gDpkg, gJb, gRoots, gArea, gManifest, context,
+        prepare ?: gAppend, nil, ^(NSString *directory) { [gLinked addObject:directory.lastPathComponent]; }, nil, &error);
     if (count < 0 && error) printf("      pass error: %s\n", error.localizedDescription.UTF8String);
     return count;
 }
@@ -80,6 +82,8 @@ int main(void) {
         gJb = [gWork stringByAppendingPathComponent:@"jb"];
         gManifest = [gWork stringByAppendingPathComponent:@"state/manifest-v2.json"];
         gArea = [gWork stringByAppendingPathComponent:@"state/work"];
+        gRoots = @[@"usr/lib"];
+        gLinked = [NSMutableArray array];
         NSString *info = [gDpkg stringByAppendingPathComponent:@"info"];
         NSString *source = [gWork stringByAppendingPathComponent:@"fixture.m"];
         WriteFile(source, @"#import <Foundation/Foundation.h>\nint kaguraFixtureSymbol = 7;\n");
@@ -193,6 +197,82 @@ int main(void) {
         Check([manifest[@"version"] integerValue] == 2, "manifest is version 2");
         Check(files[@"usr/lib/Other.dylib"] == nil, "manifest prunes removed files");
         Check([files[@"usr/lib/Fixture.dylib"][@"state"] isEqual:@"signed"], "manifest keeps surviving files");
+
+        // Direct loading: only a file recorded as signed in this context with unchanged bytes.
+        NSString *fixture = Lib(@"Fixture.dylib");
+        Check([KGInPlaceLoadablePath(gManifest, gJb, fixture, @"imported:4") isEqual:fixture.stringByResolvingSymlinksInPath],
+              "a signed, unchanged file is loadable in place");
+        Check(KGInPlaceLoadablePath(gManifest, gJb, fixture, @"imported:5") == nil, "another signing context is not");
+        Check(KGInPlaceLoadablePath(gManifest, gJb, Lib(@"Missing.dylib"), @"imported:4") == nil, "an unrecorded file is not");
+        Check(KGInPlaceLoadablePath(gManifest, gJb, outside, @"imported:4") == nil, "a file outside the tree is not");
+        NSData *signedBytes = [NSData dataWithContentsOfFile:fixture];
+        NSMutableData *tampered = [signedBytes mutableCopy];
+        [tampered appendBytes:"!" length:1];
+        [tampered writeToFile:fixture atomically:YES];
+        Check(KGInPlaceLoadablePath(gManifest, gJb, fixture, @"imported:4") == nil, "a file changed after signing is not");
+        [signedBytes writeToFile:fixture atomically:YES];
+        Check(KGInPlaceLoadablePath(gManifest, gJb, fixture, @"imported:4") != nil, "restoring the signed bytes makes it loadable again");
+
+        // A library the loader needed at run time joins the next pass once a package owns it.
+        KGInPlaceRecordRuntimeTarget(gManifest, gJb, Lib(@"Runtime.dylib"));
+        KGInPlaceRecordRuntimeTarget(gManifest, gJb, Lib(@"Runtime.dylib"));
+        [NSFileManager.defaultManager copyItemAtPath:pristine toPath:Lib(@"Runtime.dylib") error:nil];
+        WriteFile([info stringByAppendingPathComponent:@"runtime.list"], @"/usr/lib/Runtime.dylib\n");
+        NSString *statusPath = [gDpkg stringByAppendingPathComponent:@"status"];
+        WriteFile(statusPath, [[NSString stringWithContentsOfFile:statusPath encoding:NSUTF8StringEncoding error:nil]
+            stringByAppendingString:@"\nPackage: runtime\nStatus: install ok installed\n"]);
+        Check(RunPass(@"imported:4", nil) == 1, "a recorded run-time library is signed by the next pass");
+
+        // Dependencies: a tweak's package-owned library is signed with it, anything the
+        // packages do not own is not, and a library that reaches a host shim gets links.
+        gWork = [NSTemporaryDirectory() stringByAppendingPathComponent:
+            [@"kagura-in-place-deps-" stringByAppendingString:NSUUID.UUID.UUIDString]];
+        gDpkg = [gWork stringByAppendingPathComponent:@"var/lib/dpkg"];
+        gJb = [gWork stringByAppendingPathComponent:@"var/jb"];
+        gManifest = [gWork stringByAppendingPathComponent:@"state/manifest-v2.json"];
+        gArea = [gWork stringByAppendingPathComponent:@"state/work"];
+        gRoots = @[@"Library/MobileSubstrate/DynamicLibraries"];
+        NSString *stubSource = [gWork stringByAppendingPathComponent:@"stub.m"];
+        WriteFile(stubSource, @"int stub = 1;\n");
+        NSString *tools = [gWork stringByAppendingPathComponent:@"tools"];
+        [NSFileManager.defaultManager createDirectoryAtPath:tools withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString *lib = [gJb stringByAppendingPathComponent:@"usr/lib"];
+        NSString *shimStub = [tools stringByAppendingPathComponent:@".KGCydiaSubstrate"];
+        NSString *(^Build)(NSString *, NSString *, NSString *) = ^NSString *(NSString *output, NSString *name, NSString *extra) {
+            [NSFileManager.defaultManager createDirectoryAtPath:output.stringByDeletingLastPathComponent
+                withIntermediateDirectories:YES attributes:nil error:nil];
+            NSString *command = [NSString stringWithFormat:
+                @"/usr/bin/xcrun clang -arch arm64 -dynamiclib -install_name '%@' -o '%@' '%@' %@ 2>/dev/null",
+                name, output, stubSource, extra];
+            FILE *pipe = popen(command.fileSystemRepresentation, "r");
+            if (pipe) pclose(pipe);
+            return [NSFileManager.defaultManager fileExistsAtPath:output] ? output : nil;
+        };
+        Check(Build(shimStub, @"@loader_path/.KGCydiaSubstrate", @"") != nil, "shim stub builds");
+        NSString *deep = Build([lib stringByAppendingPathComponent:@"libdeep.dylib"], @"/var/jb/usr/lib/libdeep.dylib", @"");
+        NSString *needy = Build([lib stringByAppendingPathComponent:@"libneedy.dylib"], @"/var/jb/usr/lib/libneedy.dylib",
+            [NSString stringWithFormat:@"'%@'", shimStub]);
+        NSString *stranger = Build([lib stringByAppendingPathComponent:@"libstranger.dylib"], @"/var/jb/usr/lib/libstranger.dylib", @"");
+        NSString *tweakDir = [gJb stringByAppendingPathComponent:@"Library/MobileSubstrate/DynamicLibraries"];
+        Check(Build([tweakDir stringByAppendingPathComponent:@"T.dylib"], @"/var/jb/Library/MobileSubstrate/DynamicLibraries/T.dylib",
+            [NSString stringWithFormat:@"'%@' '%@' '%@'", needy, deep, stranger]) != nil, "tweak linking dependencies builds");
+        WriteFile([gDpkg stringByAppendingPathComponent:@"status"],
+            @"Package: tweak\nStatus: install ok installed\n\nPackage: libs\nStatus: install ok installed\n");
+        WriteFile([gDpkg stringByAppendingPathComponent:@"info/tweak.list"],
+            @"/var/jb/Library/MobileSubstrate/DynamicLibraries/T.dylib\n");
+        WriteFile([gDpkg stringByAppendingPathComponent:@"info/libs.list"],
+            @"/var/jb/usr/lib/libdeep.dylib\n/var/jb/usr/lib/libneedy.dylib\n");
+        NSMutableArray *touched = [NSMutableArray array];
+        NSInteger deps = RunPass(@"imported:1", ^BOOL(NSString *binary, NSError **error) {
+            [touched addObject:binary.lastPathComponent];
+            return gAppend(binary, nil);
+        });
+        NSArray *sorted = [touched sortedArrayUsingSelector:@selector(compare:)];
+        Check(deps == 3 && [sorted isEqual:(@[@"T.dylib", @"libdeep.dylib", @"libneedy.dylib"])],
+              "owned dependencies are signed with the tweak, unowned ones are not");
+        Check(stranger != nil && ![touched containsObject:@"libstranger.dylib"], "unowned dependency is left alone");
+        Check([gLinked containsObject:@"lib"], "a dependency that reaches a host shim gets links beside it");
+        Check(RunPass(@"imported:1", nil) == 0, "dependencies resume as current");
 
         [[NSFileManager defaultManager] removeItemAtPath:gWork error:nil];
         printf("%s\n", gFailures ? "FAIL: in-place signing" : "PASS: in-place signing");

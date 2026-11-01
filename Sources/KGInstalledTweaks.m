@@ -1,4 +1,5 @@
 #import "KGInstalledTweaks.h"
+#import <mach-o/dyld.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <fcntl.h>
 #import <mach-o/loader.h>
@@ -323,6 +324,46 @@ static BOOL KGInPlaceIsMachO(NSString *path) {
     return got == 4 && (magic == MH_MAGIC_64 || magic == 0xbebafecau);
 }
 
+// Bootstrap-relative form of an absolute path inside the package tree, or nil.
+static NSString *KGInPlaceRelative(NSString *bootstrap, NSString *absolutePath) {
+    NSString *base = bootstrap.stringByResolvingSymlinksInPath;
+    NSString *real = absolutePath.stringByResolvingSymlinksInPath;
+    NSString *prefix = [base stringByAppendingString:@"/"];
+    return [real hasPrefix:prefix] ? [real substringFromIndex:prefix.length] : nil;
+}
+
+static NSString *KGInPlaceRuntimeTargetsPath(NSString *manifestPath) {
+    return [manifestPath.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"runtime-targets.json"];
+}
+
+NSString *KGInPlaceLoadablePath(NSString *manifestPath, NSString *bootstrap, NSString *absolutePath,
+    NSString *signingContext) {
+    NSString *relative = KGInPlaceRelative(bootstrap, absolutePath);
+    NSData *data = relative.length && signingContext.length ? [NSData dataWithContentsOfFile:manifestPath] : nil;
+    id loaded = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    if (![loaded isKindOfClass:NSDictionary.class] || [loaded[@"version"] integerValue] != 2) return nil;
+    NSDictionary *record = [loaded[@"files"] isKindOfClass:NSDictionary.class] ? loaded[@"files"][relative] : nil;
+    if (![record isKindOfClass:NSDictionary.class] || ![record[@"state"] isEqual:@"signed"] ||
+        ![record[@"context"] isEqual:signingContext]) return nil;
+    NSString *real = absolutePath.stringByResolvingSymlinksInPath;
+    return [record[@"hash"] isEqual:KGInPlaceFileDigest(real)] ? real : nil;
+}
+
+void KGInPlaceRecordRuntimeTarget(NSString *manifestPath, NSString *bootstrap, NSString *absolutePath) {
+    NSString *relative = KGInPlaceRelative(bootstrap, absolutePath);
+    if (!relative.length) return;
+    NSString *path = KGInPlaceRuntimeTargetsPath(manifestPath);
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    id existing = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    NSMutableOrderedSet *targets = [NSMutableOrderedSet orderedSetWithArray:
+        [existing isKindOfClass:NSArray.class] ? existing : @[]];
+    if ([targets containsObject:relative]) return;
+    [targets addObject:relative];
+    [NSFileManager.defaultManager createDirectoryAtPath:path.stringByDeletingLastPathComponent
+        withIntermediateDirectories:YES attributes:nil error:nil];
+    [[NSJSONSerialization dataWithJSONObject:targets.array options:0 error:nil] writeToFile:path atomically:YES];
+}
+
 static BOOL KGInPlaceWriteManifest(NSString *manifestPath, NSDictionary *files, NSError **error) {
     NSData *json = [NSJSONSerialization dataWithJSONObject:@{@"version": @2, @"files": files}
         options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys error:error];
@@ -359,7 +400,7 @@ static BOOL KGInPlacePublish(NSString *candidate, NSString *path, mode_t mode, N
 static NSInteger KGInPlacePass(NSString *dpkgDirectory, NSString *bootstrap, NSArray<NSString *> *roots,
     NSString *workDirectory, NSString *manifestPath, NSString *signingContext,
     BOOL (^prepare)(NSString *, NSError **), BOOL (^verify)(NSString *, NSError **),
-    void (^log)(NSString *), NSError **error) {
+    void (^linkDirectory)(NSString *), void (^log)(NSString *), NSError **error) {
     NSFileManager *fm = NSFileManager.defaultManager;
     if (KGInstalledPackagesBusy(dpkgDirectory)) {
         if (error) *error = KGInPlaceError(2, @"dpkg is busy");
@@ -374,9 +415,12 @@ static NSInteger KGInPlacePass(NSString *dpkgDirectory, NSString *bootstrap, NSA
         [loaded[@"files"] isKindOfClass:NSDictionary.class] ? loaded[@"files"] : @{};
     NSMutableDictionary *files = [NSMutableDictionary dictionary];
 
-    // 1. Plan: completely installed packages' loadable libraries that need signing.
+    // 1. Plan: completely installed packages' loadable libraries, plus the libraries
+    // they depend on inside the package tree, that need signing.
     NSSet *installed = KGInstalledPackageNames(dpkgDirectory);
     NSString *infoDirectory = [dpkgDirectory stringByAppendingPathComponent:@"info"];
+    NSMutableSet *owned = [NSMutableSet set];
+    NSMutableArray<NSString *> *candidates = [NSMutableArray array];
     NSMutableSet *seen = [NSMutableSet set];
     NSMutableArray<NSDictionary *> *planned = [NSMutableArray array];
     NSInteger currentCount = 0, failedCount = 0;
@@ -391,30 +435,58 @@ static NSInteger KGInPlacePass(NSString *dpkgDirectory, NSString *bootstrap, NSA
             encoding:NSUTF8StringEncoding error:nil];
         for (NSString *line in [content componentsSeparatedByString:@"\n"]) {
             NSString *relative = KGInPlaceListEntry(line);
-            if (!relative.length || ![relative.pathExtension isEqualToString:@"dylib"] || [seen containsObject:relative])
-                continue;
-            BOOL inRoot = NO;
+            if (!relative.length) continue;
+            [owned addObject:relative];
+            if (![relative.pathExtension isEqualToString:@"dylib"]) continue;
             for (NSString *root in roots)
-                if ([relative hasPrefix:[root stringByAppendingString:@"/"]]) { inRoot = YES; break; }
-            if (!inRoot) continue;
-            NSString *path = [bootstrap stringByAppendingPathComponent:relative];
-            struct stat info;
-            if (lstat(path.fileSystemRepresentation, &info) != 0 || !S_ISREG(info.st_mode) || !KGInPlaceIsMachO(path))
-                continue;
-            [seen addObject:relative];
-            NSString *digest = KGInPlaceFileDigest(path);
-            NSDictionary *record = recorded[relative];
-            BOOL sameContext = [record[@"context"] isEqual:signingContext];
-            if (sameContext && [record[@"state"] isEqual:@"signed"] && [record[@"hash"] isEqual:digest]) {
-                files[relative] = record;
-                currentCount++;
-            } else if (sameContext && [record[@"state"] isEqual:@"failed"] && [record[@"source"] isEqual:digest]) {
-                files[relative] = record;
-                failedCount++;
-            } else {
-                [planned addObject:@{@"relative": relative, @"path": path, @"digest": digest ?: @"",
-                                     @"mode": @(info.st_mode)}];
-            }
+                if ([relative hasPrefix:[root stringByAppendingString:@"/"]]) { [candidates addObject:relative]; break; }
+        }
+    }
+    // Dependencies of those tweaks. Only files a completely installed package owns
+    // are added; the system and the shared cache are left to the system.
+    NSString *realBootstrap = bootstrap.stringByResolvingSymlinksInPath;
+    NSString *emulatedRoot = bootstrap.stringByDeletingLastPathComponent.stringByDeletingLastPathComponent;
+    NSMutableArray<NSString *> *dependencies = [NSMutableArray array];
+    for (NSString *relative in [candidates copy]) {
+        NSString *path = [bootstrap stringByAppendingPathComponent:relative];
+        for (NSString *found in KGPrepareDependencyClosure(path, path.stringByDeletingLastPathComponent, bootstrap,
+                emulatedRoot, ^BOOL(NSString *candidate) { return _dyld_shared_cache_contains_path(candidate.fileSystemRepresentation); },
+                nil, ^NSString *(NSString *source, NSError **e) { return source; }, nil)) {
+            NSString *real = found.stringByResolvingSymlinksInPath;
+            if (![real hasPrefix:[realBootstrap stringByAppendingString:@"/"]]) continue;
+            NSString *inTree = [real substringFromIndex:realBootstrap.length + 1];
+            NSString *viaLink = [found hasPrefix:[bootstrap stringByAppendingString:@"/"]] ?
+                [found substringFromIndex:bootstrap.length + 1] : inTree;
+            if ([owned containsObject:inTree]) [dependencies addObject:inTree];
+            else if ([owned containsObject:viaLink]) [dependencies addObject:inTree];
+        }
+    }
+    [candidates addObjectsFromArray:dependencies];
+    // Libraries the loader needed at run time, when a package owns them.
+    NSData *runtimeData = [NSData dataWithContentsOfFile:KGInPlaceRuntimeTargetsPath(manifestPath)];
+    id runtimeTargets = runtimeData ? [NSJSONSerialization JSONObjectWithData:runtimeData options:0 error:nil] : nil;
+    if ([runtimeTargets isKindOfClass:NSArray.class])
+        for (id target in runtimeTargets)
+            if ([target isKindOfClass:NSString.class] && [owned containsObject:target]) [candidates addObject:target];
+    for (NSString *relative in candidates) {
+        if ([seen containsObject:relative]) continue;
+        NSString *path = [bootstrap stringByAppendingPathComponent:relative];
+        struct stat info;
+        if (lstat(path.fileSystemRepresentation, &info) != 0 || !S_ISREG(info.st_mode) || !KGInPlaceIsMachO(path))
+            continue;
+        [seen addObject:relative];
+        NSString *digest = KGInPlaceFileDigest(path);
+        NSDictionary *record = recorded[relative];
+        BOOL sameContext = [record[@"context"] isEqual:signingContext];
+        if (sameContext && [record[@"state"] isEqual:@"signed"] && [record[@"hash"] isEqual:digest]) {
+            files[relative] = record;
+            currentCount++;
+        } else if (sameContext && [record[@"state"] isEqual:@"failed"] && [record[@"source"] isEqual:digest]) {
+            files[relative] = record;
+            failedCount++;
+        } else {
+            [planned addObject:@{@"relative": relative, @"path": path, @"digest": digest ?: @"",
+                                 @"mode": @(info.st_mode)}];
         }
     }
 
@@ -463,6 +535,14 @@ static NSInteger KGInPlacePass(NSString *dpkgDirectory, NSString *bootstrap, NSA
                                 @"source": item[@"digest"], @"size": attributes[NSFileSize] ?: @0,
                                 @"context": signingContext};
             signedCount++;
+            // A rewritten library reaches the host shims through links beside it.
+            if (linkDirectory) {
+                for (NSString *name in KGMachOLoadInfo(path)[@"dylibs"])
+                    if ([name hasPrefix:@"@loader_path/.KG"] || [name isEqualToString:@"@loader_path/libprefs"]) {
+                        linkDirectory(path.stringByDeletingLastPathComponent);
+                        break;
+                    }
+            }
             KGInPlaceWriteManifest(manifestPath, files, nil);
         }
     }
@@ -481,7 +561,7 @@ static NSInteger KGInPlacePass(NSString *dpkgDirectory, NSString *bootstrap, NSA
 NSInteger KGInPlaceSignInstalledPackages(NSString *dpkgDirectory, NSString *bootstrap, NSArray<NSString *> *roots,
     NSString *workDirectory, NSString *manifestPath, NSString *signingContext,
     BOOL (^prepare)(NSString *candidate, NSError **error), BOOL (^verify)(NSString *candidate, NSError **error),
-    void (^log)(NSString *message), NSError **error) {
+    void (^linkDirectory)(NSString *directory), void (^log)(NSString *message), NSError **error) {
     if (!dpkgDirectory.length || !bootstrap.length || !roots.count || !workDirectory.length ||
         !manifestPath.length || !signingContext.length || !prepare) {
         if (error) *error = KGInPlaceError(1, @"incomplete in-place signing arguments");
@@ -505,7 +585,7 @@ NSInteger KGInPlaceSignInstalledPackages(NSString *dpkgDirectory, NSString *boot
     do {
         @synchronized (gate) { rerun = NO; }
         result = KGInPlacePass(dpkgDirectory, bootstrap, roots, workDirectory, manifestPath, signingContext,
-            prepare, verify, log, error);
+            prepare, verify, linkDirectory, log, error);
         if (result > 0) total += result;
         @synchronized (gate) {
             again = rerun && result >= 0;

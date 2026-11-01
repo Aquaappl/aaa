@@ -33,12 +33,25 @@ NSArray<NSString *> *KGPrepareDependencyClosure(NSString *binary, NSString *sour
     NSDictionary *(^inspect)(NSString *path), NSString *(^prepare)(NSString *source, NSError **error),
     void (^log)(NSString *message));
 
+/// The package file at absolutePath when the in-place manifest records it as signed
+/// in the current context and its bytes still match what was signed, else nil (the
+/// caller then falls back to a prepared copy).
+NSString *KGInPlaceLoadablePath(NSString *manifestPath, NSString *bootstrap, NSString *absolutePath,
+    NSString *signingContext);
+
+/// Remembers a package library that was needed at run time (loaded by dlopen rather than
+/// by a load command) so the next in-place pass signs it too.
+void KGInPlaceRecordRuntimeTarget(NSString *manifestPath, NSString *bootstrap, NSString *absolutePath);
+
 /// YES while dpkg holds its database locks (a transaction is running or was
 /// interrupted); an in-place signing pass must wait for it to finish.
 BOOL KGInstalledPackagesBusy(NSString *dpkgDirectory);
 
 /// Sign the loadable libraries (.dylib under roots, bootstrap-relative) of completely
-/// installed dpkg packages so they can be loaded in place. Originals are never written
+/// installed dpkg packages, and the package-owned libraries they depend on inside the
+/// package tree, so they can be loaded in place. linkDirectory is called for the
+/// directory of every published library that reaches a host shim through an
+/// @loader_path link, so the links exist beside it. Originals are never written
 /// to: each file is copied into workDirectory under its final name, prepared and
 /// verified there, and only then renamed over the original while this process holds
 /// dpkg's database locks (open file description locks). A file that changed after
@@ -51,4 +64,4 @@ BOOL KGInstalledPackagesBusy(NSString *dpkgDirectory);
 NSInteger KGInPlaceSignInstalledPackages(NSString *dpkgDirectory, NSString *bootstrap, NSArray<NSString *> *roots,
     NSString *workDirectory, NSString *manifestPath, NSString *signingContext,
     BOOL (^prepare)(NSString *candidate, NSError **error), BOOL (^verify)(NSString *candidate, NSError **error),
-    void (^log)(NSString *message), NSError **error);
+    void (^linkDirectory)(NSString *directory), void (^log)(NSString *message), NSError **error);
