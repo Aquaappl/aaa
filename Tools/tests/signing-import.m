@@ -1,6 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
-#import "../../Sources/KGCSigner.h"
+#import "../../Sources/Signing/KGCSigner.h"
 
 @interface KGCSigner (Testing)
 + (NSData *)requirementsForIdentifier:(NSString *)identifier certificate:(NSData *)certificate;

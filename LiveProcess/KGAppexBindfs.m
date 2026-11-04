@@ -14,8 +14,8 @@
 //    /var[/private]/mobile/... -> the extension's simulated data container
 //
 #import "KGAppexBindfs.h"
-#import "../Sources/KGSharedPreferencesPath.h"
-#import "../Sources/KGSharedPreferenceDomains.h"
+#import "../Sources/Runtime/KGSharedPreferencesPath.h"
+#import "../Sources/Runtime/KGSharedPreferenceDomains.h"
 
 #import <dirent.h>
 #import <dlfcn.h>

@@ -2,7 +2,7 @@
 // argv: leaf.der ca.der other-ca.der selfsigned.der
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
-#import "../../Sources/KGCSigner.h"
+#import "../../Sources/Signing/KGCSigner.h"
 
 static int failures = 0;
 #define CHECK(c, m) do { if (!(c)) { fprintf(stderr, "FAIL: %s\n", m); failures++; } } while (0)

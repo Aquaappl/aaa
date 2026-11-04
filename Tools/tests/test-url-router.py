@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-HOST = (ROOT / "Sources/main.m").read_text()
+HOST = (ROOT / "Sources/App/main.m").read_text()
 GUEST = (ROOT / "LiveProcess/main.m").read_text()
 
 
@@ -84,7 +84,7 @@ class GuestHook(unittest.TestCase):
         # must defend against replaying an already-consumed delivery.
         deliver = block(GUEST, "static void KGURLBridgeDeliver(void)", "static void hKGOpenURL")
         self.assertIn("[consumed containsObject:name]", deliver)
-        guesthost = (ROOT / "Sources/GuestHost.m").read_text()
+        guesthost = (ROOT / "Sources/Guest/GuestHost.m").read_text()
         self.assertIn("timeIntervalSinceNow > 10.0", guesthost)
 
     def test_delivery_uses_the_app_delegate_before_the_system(self):
@@ -158,8 +158,8 @@ class HostPolicy(unittest.TestCase):
         self.assertIn("importIdentity:", settings)
         # '+' can arrive as a form-encoded space from the store's substitution.
         self.assertIn('stringByReplacingOccurrencesOfString:@" " withString:@"+"', settings)
-        bootloader = (ROOT / "Sources/KGBootloader.m").read_text()
-        bootloader = (ROOT / "Sources/KGBootloader.m").read_text()
+        bootloader = (ROOT / "Sources/Runtime/KGBootloader.m").read_text()
+        bootloader = (ROOT / "Sources/Runtime/KGBootloader.m").read_text()
         self.assertIn("callback_template=", bootloader)
         # Both store schemes are offered; the URL is built from the scheme argument.
         self.assertIn('importIdentityFromStoreScheme:@"sidestore"', bootloader)
@@ -186,9 +186,9 @@ class HostPolicy(unittest.TestCase):
         self.assertIn("htonl(INADDR_LOOPBACK)", listener)
         self.assertIn("g_sbh_url_port = ntohs(addr.sin_port)", listener)
         # The port has to reach each guest request, or the guest cannot connect.
-        header = (ROOT / "Sources/GuestHost.h").read_text()
+        header = (ROOT / "Sources/Guest/GuestHost.h").read_text()
         self.assertIn("uint16_t KGHostURLBridgePort(void);", header)
-        guesthost = (ROOT / "Sources/GuestHost.m").read_text()
+        guesthost = (ROOT / "Sources/Guest/GuestHost.m").read_text()
         self.assertIn('userInfo[@"urlBridgePort"]', guesthost)
 
 

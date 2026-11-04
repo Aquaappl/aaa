@@ -28,9 +28,9 @@ targets:
         excludes:
           - "mach_excServer.c"
           - "fishhook.c"
-          - "KGPosterCAML.m"
-          - "KGPosterCAML.h"
-          - "KGCydiaSubstrateShim.m"
+          - "Poster/KGPosterCAML.m"
+          - "Poster/KGPosterCAML.h"
+          - "Tweaks/KGCydiaSubstrateShim.m"
           - "LC/Tweaks"
           - "LC/dyld_bypass_validation.m"
       # Firmware is imported separately, never embedded (including Debug).
@@ -134,7 +134,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: jp.amania.kagura
         PRODUCT_NAME: KAGURA
         INFOPLIST_FILE: AppInfo.plist
-        SWIFT_OBJC_BRIDGING_HEADER: Sources/KAGURA-Bridging-Header.h
+        SWIFT_OBJC_BRIDGING_HEADER: Sources/App/KAGURA-Bridging-Header.h
         OTHER_LDFLAGS: "-lz -Wl,-export_dynamic -Wl,-u,_MSHookFunction -Wl,-u,_MSHookMessageEx -Wl,-u,_MSFindSymbol -Wl,-u,_MSGetImageByName"
         TARGETED_DEVICE_FAMILY: "1"
         CODE_SIGN_ENTITLEMENTS: entitlements_device.plist
@@ -185,20 +185,20 @@ targets:
           - "Tweaks"
           - "dyld_bypass_validation.m"
           - "LCGuestUI.m"
-      - path: Sources/KGAsyncDisplayKitFallback.m
-      - path: Sources/KGSupportLibrary.m
-      - path: Sources/KGImagePaths.m
+      - path: Sources/Home/KGAsyncDisplayKitFallback.m
+      - path: Sources/Runtime/KGSupportLibrary.m
+      - path: Sources/Home/KGImagePaths.m
       # In-process tool execution for Sileo inside the appex. iOS denies real
       # posix_spawn, so dpkg/apt run as dylibs in this process just as they do
       # in the host (see KGExecBridge.m).
-      - path: Sources/KGExecBridge.m
-      - path: Sources/KGAPTPayload.m
-      - path: Sources/KGAPTMethods.m
-      - path: Sources/KGGpgvVerify.c
+      - path: Sources/Guest/KGExecBridge.m
+      - path: Sources/Environment/KGAPTPayload.m
+      - path: Sources/Environment/KGAPTMethods.m
+      - path: Sources/Environment/KGGpgvVerify.c
       # In-app signer: the appex re-signs guest binaries after its own
       # exec→dylib patching, using the identity passed in the launch request.
-      - path: Sources/KGCSigner.m
-      - path: Sources/KGGuestSigning.m
+      - path: Sources/Signing/KGCSigner.m
+      - path: Sources/Signing/KGGuestSigning.m
       - path: Sources/litehook/src
       - path: Resources/APTPayload
         type: folder

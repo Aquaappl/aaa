@@ -15,8 +15,8 @@
 //
 #import <dlfcn.h>
 #import "KGRuntime.h"
-#import "../Sources/KGGuestSigning.h"
-#import "../Sources/KGCSigner.h"
+#import "../Sources/Signing/KGGuestSigning.h"
+#import "../Sources/Signing/KGCSigner.h"
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -35,9 +35,9 @@
 #import "../Sources/LC/FoundationPrivate.h"
 #import "KGAppexBindfs.h"
 #import "KGGuestSupportLoader.h"
-#import "../Sources/KGImagePaths.h"
-#import "../Sources/KGAPTPayload.h"
-#import "../Sources/KGExecBridge.h"
+#import "../Sources/Home/KGImagePaths.h"
+#import "../Sources/Environment/KGAPTPayload.h"
+#import "../Sources/Guest/KGExecBridge.h"
 
 // Logging helpers. The launch request carries signing credentials (signingP12 /
 // signingPass) and URLs can carry callback tokens, so NEVER log those containers whole:

@@ -7,7 +7,7 @@
 #import <Security/Security.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <mach-o/loader.h>
-#import "../../Sources/KGCSigner.h"
+#import "../../Sources/Signing/KGCSigner.h"
 
 @interface KGCSigner (Testing)
 + (NSData *)requirementsForIdentifier:(NSString *)identifier certificate:(NSData *)certificate;

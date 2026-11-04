@@ -8,7 +8,7 @@ Objective-C coverage includes NSData file/URL reads and writes (including URL
 initializers), NSString reads, FileHandle path/URL factories, FileManager and URL
 symlink resolution. Swift Foundation can bypass those Objective-C methods.
 
-`Sources/KGSwiftFileIO.swift` therefore provides Swift-ABI replacements for the
+`Sources/App/KGSwiftFileIO.swift` therefore provides Swift-ABI replacements for the
 SDK entry points of Data URL reads/writes, String URL reads (explicit or detected
 encoding), and URL symlink resolution. Each replacement keeps the original
 Foundation type, argument ownership and signature. A dyld image callback rebinds

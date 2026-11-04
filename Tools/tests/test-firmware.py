@@ -11,13 +11,16 @@ import zipfile
 root = pathlib.Path(__file__).resolve().parents[2]
 build = root / "build" / "firmware-tests"
 build.mkdir(parents=True, exist_ok=True)
+includes = []
+for d in ['App', 'Guest', 'CoverSheet', 'Poster', 'Signing', 'Environment', 'Home', 'Runtime', 'Tweaks', 'BindFS', 'LC']:
+    includes += ["-I", str(root / "Sources" / d)]
 binary = build / "firmware-test"
 subprocess.run(["clang", "-fobjc-arc", "-g", "-fsanitize=address,undefined",
-                "-Wno-deprecated-declarations", "-framework", "Foundation", "-framework", "Security", "-lz",
-                str(root / "Tools/tests/firmware-import.m"), str(root / "Sources/KGFirmwareArchive.m"),
-                str(root / "Sources/KGEnvironmentStore.m"), str(root / "Sources/KGCSigner.m"),
-                str(root / "Sources/KGDpkgDatabase.m"),
-                str(root / "Sources/KGSetupRunner.m"), str(root / "Tools/minish/minish.c"), "-o", str(binary)], check=True)
+                "-Wno-deprecated-declarations", "-framework", "Foundation", "-framework", "Security", "-lz", *includes,
+                str(root / "Tools/tests/firmware-import.m"), str(root / "Sources/Environment/KGFirmwareArchive.m"),
+                str(root / "Sources/Environment/KGEnvironmentStore.m"), str(root / "Sources/Signing/KGCSigner.m"),
+                str(root / "Sources/Environment/KGDpkgDatabase.m"),
+                str(root / "Sources/Environment/KGSetupRunner.m"), str(root / "Tools/minish/minish.c"), "-o", str(binary)], check=True)
 
 files = {"ProcursusBootstrap/usr/bin/dpkg": b"test-dpkg", "SileoPayload/Sileo": b"test-sileo",
          "SileoPayload/Info.plist": plistlib.dumps({"CFBundleExecutable": "Sileo"}),
@@ -212,11 +215,20 @@ with tempfile.TemporaryDirectory(prefix="setup with spaces-", dir=build) as temp
     assert modified in (prefix / "var/lib/dpkg/status").read_bytes()
     assert not (prefix / "etc/apt/sources.list.d/kagura-havoc.sources").exists()
     previous_selection = (store / "active.json").read_bytes()
+    # The script operates on a candidate copy. Even a script that mutates that
+    # copy before failing must not change the live runtime or package database.
+    live_marker = prefix / "etc/kagura-rollback-test"
+    live_marker.write_text("original\n")
+    status_before_failure = (prefix / "var/lib/dpkg/status").read_bytes()
     broken_script = home / "failure.sh"
-    broken_script.write_text("echo failed\nexit 23\n")
+    broken_script.write_text('echo changed > "$1/etc/kagura-rollback-test"\nexit 23\n')
     failed = subprocess.run(command[:-1] + [str(broken_script)], capture_output=True, timeout=30)
     assert failed.returncode == 1 and b"exit 23" in failed.stderr, failed.stderr
     assert (store / "active.json").read_bytes() == previous_selection
+    assert live_marker.read_text() == "original\n"
+    assert (prefix / "var/lib/dpkg/status").read_bytes() == status_before_failure
+    assert (prefix / "Library/dpkg").is_symlink()
+    assert (prefix / "Library/dpkg/status").samefile(prefix / "var/lib/dpkg/status")
     # Merely returning success must not bypass native checks.
     lying_script = home / "no-op.sh"
     lying_script.write_text("exit 0\n")

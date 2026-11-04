@@ -18,8 +18,8 @@
 #include <stdlib.h>
 #include "../litehook/src/litehook.h"
 #import "Tweaks.h"
-#import "../KGGuestSigning.h"
-#import "../KGCSigner.h"
+#import "KGGuestSigning.h"
+#import "KGCSigner.h"
 #include <mach-o/ldsyms.h>
 
 extern char **environ;

@@ -1,7 +1,7 @@
 #import <Foundation/Foundation.h>
-#import "../../Sources/KGFirmwareArchive.h"
-#import "../../Sources/KGEnvironmentStore.h"
-#import "../../Sources/KGDpkgDatabase.h"
+#import "../../Sources/Environment/KGFirmwareArchive.h"
+#import "../../Sources/Environment/KGEnvironmentStore.h"
+#import "../../Sources/Environment/KGDpkgDatabase.h"
 
 // Run only against caller-provided disposable paths; never touch the active environment.
 @interface KGEnvironmentStore (Testing)

@@ -15,11 +15,11 @@ class TendiesImportContract(unittest.TestCase):
                             for x in info["CFBundleDocumentTypes"]))
 
     def test_archive_extraction_rejects_symlinks(self):
-        source = (ROOT / "Sources/KGTendiesImporter.m").read_text()
+        source = (ROOT / "Sources/Poster/KGTendiesImporter.m").read_text()
         self.assertIn("extractZIP:url toDirectory:stageURL allowSymlinks:NO", source)
 
     def test_import_does_not_rewrite_descriptor_identifiers(self):
-        source = (ROOT / "Sources/KGTendiesImporter.m").read_text()
+        source = (ROOT / "Sources/Poster/KGTendiesImporter.m").read_text()
         entry = source[source.index("+ (void)importTendiesAtURL:"):]
         self.assertNotIn("randomizeIdentifierInDescriptor:", entry)
         self.assertIn("isDirectory.boolValue", entry)

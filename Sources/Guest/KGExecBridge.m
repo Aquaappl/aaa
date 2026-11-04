@@ -54,7 +54,7 @@
 #import <unistd.h>
 
 #import "KGExecBridge.h"
-#import "litehook/src/litehook.h"
+#import "../litehook/src/litehook.h"
 
 extern char **environ;
 

@@ -18,10 +18,13 @@ import tempfile
 root = pathlib.Path(__file__).resolve().parents[2]
 build = root / "build" / "signing-tests"
 build.mkdir(parents=True, exist_ok=True)
-sources = [str(root / "Sources/KGCSigner.m")]
-guest_sources = sources + [str(root / "Sources/KGGuestSigning.m")]
+sources = [str(root / "Sources/Signing/KGCSigner.m")]
+guest_sources = sources + [str(root / "Sources/Signing/KGGuestSigning.m")]
+includes = []
+for d in ['App', 'Guest', 'CoverSheet', 'Poster', 'Signing', 'Environment', 'Home', 'Runtime', 'Tweaks', 'BindFS', 'LC']:
+    includes += ["-I", str(root / "Sources" / d)]
 cflags = ["clang", "-fobjc-arc", "-g", "-fsanitize=address,undefined", "-Wno-deprecated-declarations",
-          "-framework", "Foundation", "-framework", "Security"]
+          "-framework", "Foundation", "-framework", "Security", *includes]
 
 
 def run(*args, **kw):
@@ -130,9 +133,9 @@ boot = (root / "Sources/LC/LCBootstrap.m").read_text()
 assert boot.index("KGFinalizeStagedGuest(appPath, appsDir, appNameStr") < boot.index("invokeAppMain(appNameStr, uuid, argc, argv)"), \
     "in-process route must gate before invokeAppMain"
 assert "staged re-sign failed" not in boot, "the dpkg branch must not log-and-continue after a signing failure"
-mainsrc = (root / "Sources/main.m").read_text()
+mainsrc = (root / "Sources/App/main.m").read_text()
 assert "signMachOFilesAt" not in mainsrc, "launch must not re-sign staged guests; the appex gate does that before dlopen"
-store = (root / "Sources/KGEnvironmentStore.m").read_text()
+store = (root / "Sources/Environment/KGEnvironmentStore.m").read_text()
 assert store.count("identifier:KGLoadingProcessIdentifier() error:") == 2, "host signing must use the loading process's identifier"
 assert 'password"] dynamicRequirements:YES' not in store, "host signing must not derive a guest identifier"
 print("PASS: signature gate wired before the guest runtime on both routes")

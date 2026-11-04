@@ -1,5 +1,5 @@
 #import "KGGuestSupportLoader.h"
-#import "../Sources/KGSupportLibrary.h"
+#import "../Sources/Runtime/KGSupportLibrary.h"
 #import <objc/runtime.h>
 #import <dlfcn.h>
 #import <stdlib.h>

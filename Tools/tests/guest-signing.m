@@ -12,8 +12,8 @@
 #import <sys/stat.h>
 #import <sys/mman.h>
 #import <fcntl.h>
-#import "../../Sources/KGCSigner.h"
-#import "../../Sources/KGGuestSigning.h"
+#import "../../Sources/Signing/KGCSigner.h"
+#import "../../Sources/Signing/KGGuestSigning.h"
 
 static int failures = 0, checks = 0;
 #define CHECK(cond, ...) do { checks++; if (!(cond)) { failures++; \

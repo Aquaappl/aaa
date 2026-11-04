@@ -27,9 +27,9 @@
 #import <objc/message.h>
 #import "Tweaks.h"
 #import "fishhook.h"
-#import "../KGExecBridge.h"
-#import "../KGAPTPayload.h"
-#import "../GuestHost.h"
+#import "KGExecBridge.h"
+#import "KGAPTPayload.h"
+#import "GuestHost.h"
 #include <spawn.h>
 #include <sys/stat.h>
 #include <dlfcn.h>
