@@ -323,48 +323,232 @@ static UIViewController *KGPreferenceBundleController(NSString *path) {
 }
 @end
 
+@interface KGWallpaperCropController : UIViewController <UIScrollViewDelegate>
+@property(nonatomic, strong) UIImage *image;
+@property(nonatomic, copy) void (^completion)(UIImage *cropped);
+@property(nonatomic, strong) UIScrollView *scrollView;
+@property(nonatomic, strong) UIImageView *imageView;
+@property(nonatomic, strong) UIView *frameView;
+@property(nonatomic, assign) BOOL contentPrepared;
+@end
+@implementation KGWallpaperCropController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"Adjust Wallpaper";
+    self.view.backgroundColor = UIColor.blackColor;
+    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemCancel
+        target:self action:@selector(cancel)];
+    UIBarButtonItem *use = [[UIBarButtonItem alloc] initWithTitle:@"Use Photo"
+        style:UIBarButtonItemStyleDone target:self action:@selector(use)];
+    use.tintColor = UIColor.systemYellowColor;
+    self.navigationItem.rightBarButtonItem = use;
+
+    self.frameView = [[UIView alloc] init];
+    self.frameView.backgroundColor = UIColor.blackColor;
+    self.frameView.clipsToBounds = YES;
+    [self.view addSubview:self.frameView];
+
+    self.scrollView = [[UIScrollView alloc] init];
+    self.scrollView.delegate = self;
+    self.scrollView.minimumZoomScale = 1.0;
+    self.scrollView.maximumZoomScale = 5.0;
+    self.scrollView.showsHorizontalScrollIndicator = NO;
+    self.scrollView.showsVerticalScrollIndicator = NO;
+    self.scrollView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+    self.scrollView.clipsToBounds = YES;
+    [self.frameView addSubview:self.scrollView];
+
+    self.imageView = [[UIImageView alloc] initWithImage:self.image];
+    self.imageView.contentMode = UIViewContentModeScaleToFill;
+    [self.scrollView addSubview:self.imageView];
+
+    UILabel *hint = [[UILabel alloc] init];
+    hint.text = @"Pinch to zoom, drag to reposition";
+    hint.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    hint.textColor = UIColor.secondaryLabelColor;
+    hint.textAlignment = NSTextAlignmentCenter;
+    hint.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:hint];
+    [NSLayoutConstraint activateConstraints:@[
+        [hint.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:20],
+        [hint.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-20],
+        [hint.bottomAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.bottomAnchor constant:-16],
+    ]];
+}
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    if (!self.image.size.width || !self.image.size.height) return;
+    UIEdgeInsets safe = self.view.safeAreaInsets;
+    CGFloat availableWidth = self.view.bounds.size.width - 32;
+    CGFloat availableHeight = self.view.bounds.size.height - safe.top - safe.bottom - 96;
+    CGSize screen = UIScreen.mainScreen.bounds.size;
+    // Show the crop in the shape of the home screen so the preview matches the
+    // result instead of guessing at a generic aspect ratio.
+    CGFloat aspect = screen.width > 0 ? screen.height / screen.width : 1.7;
+    CGFloat width = availableWidth;
+    CGFloat height = width * aspect;
+    if (height > availableHeight) { height = availableHeight; width = height / aspect; }
+    CGFloat top = safe.top + 12 + MAX(0, (availableHeight - height) / 2);
+    self.frameView.frame = CGRectMake((self.view.bounds.size.width - width) / 2, top, width, height);
+    self.scrollView.frame = self.frameView.bounds;
+    if (self.contentPrepared) {
+        // Keep the zoom and position when the layout is recomputed.
+        return;
+    }
+    [self prepareContent];
+}
+- (void)prepareContent {
+    CGSize target = self.scrollView.bounds.size;
+    if (target.width < 1 || target.height < 1) return;
+    CGSize image = self.image.size;
+    CGFloat fill = MAX(target.width / image.width, target.height / image.height);
+    CGSize size = CGSizeMake(image.width * fill, image.height * fill);
+    self.imageView.frame = CGRectMake(0, 0, size.width, size.height);
+    self.scrollView.contentSize = size;
+    self.scrollView.zoomScale = 1.0;
+    // Start centered so the middle of the photo is visible, not its top-left.
+    self.scrollView.contentOffset = CGPointMake((size.width - target.width) / 2.0,
+                                                (size.height - target.height) / 2.0);
+    self.contentPrepared = YES;
+}
+- (UIView *)viewForZoomingInScrollView:(UIScrollView *)scrollView {
+    return self.imageView;
+}
+- (void)cancel {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+- (void)use {
+    UIImage *cropped = [self croppedImage];
+    void (^completion)(UIImage *) = self.completion;
+    [self dismissViewControllerAnimated:YES completion:^{
+        if (completion) completion(cropped);
+    }];
+}
+- (UIImage *)croppedImage {
+    if (!self.image || self.imageView.bounds.size.width < 1) return self.image;
+    // Convert what the frame currently shows into image coordinates. The scroll
+    // view's transform is part of the conversion, so pinch and pan both count.
+    CGRect visible = [self.scrollView convertRect:self.scrollView.bounds toView:self.imageView];
+    CGFloat ratio = self.image.size.width / self.imageView.bounds.size.width;
+    CGRect pixels = CGRectMake(visible.origin.x * ratio, visible.origin.y * ratio,
+                               visible.size.width * ratio, visible.size.height * ratio);
+    CGRect bounds = CGRectMake(0, 0, self.image.size.width, self.image.size.height);
+    pixels = CGRectIntersection(pixels, bounds);
+    if (CGRectIsEmpty(pixels) || pixels.size.width < 1 || pixels.size.height < 1) return self.image;
+    // Cap the long side so a 48MP photo does not become a 20MB wallpaper.
+    CGFloat maxSide = MAX(pixels.size.width, pixels.size.height);
+    CGFloat outputScale = MIN(1.0, 3000.0 / MAX(maxSide, 1.0));
+    CGSize output = CGSizeMake(round(pixels.size.width * outputScale),
+                               round(pixels.size.height * outputScale));
+    UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat defaultFormat];
+    format.scale = 1.0;
+    format.opaque = YES;
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:output format:format];
+    return [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+        CGContextRef cg = context.CGContext;
+        CGContextSetFillColorWithColor(cg, UIColor.blackColor.CGColor);
+        CGContextFillRect(cg, CGRectMake(0, 0, output.width, output.height));
+        [self.image drawInRect:CGRectMake(-pixels.origin.x * outputScale, -pixels.origin.y * outputScale,
+                                          self.image.size.width * outputScale,
+                                          self.image.size.height * outputScale)];
+    }];
+}
+@end
+
 @interface KGWallpaperController : UIViewController <PHPickerViewControllerDelegate>
 @property(nonatomic, copy) NSDictionary *config;
 @property(nonatomic, strong) UIImageView *preview;
+@property(nonatomic, strong) UIButton *adjust;
 @end
 @implementation KGWallpaperController
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"Wallpaper";
     self.view.backgroundColor = UIColor.systemBackgroundColor;
+
+    // The preview keeps the shape of the home screen, which is taller than the
+    // space left by the nav bar and the buttons. Put the page in a scroll view so
+    // the actions stay reachable on every screen size.
+    UIScrollView *scroll = [[UIScrollView alloc] init];
+    scroll.translatesAutoresizingMaskIntoConstraints = NO;
+    scroll.alwaysBounceVertical = YES;
+    [self.view addSubview:scroll];
+    UIView *content = [[UIView alloc] init];
+    content.translatesAutoresizingMaskIntoConstraints = NO;
+    [scroll addSubview:content];
+
     self.preview = [[UIImageView alloc] init];
     self.preview.contentMode = UIViewContentModeScaleAspectFill;
     self.preview.clipsToBounds = YES;
     self.preview.layer.cornerRadius = 16;
+    self.preview.layer.borderWidth = 1.0 / UIScreen.mainScreen.scale;
+    self.preview.layer.borderColor = UIColor.separatorColor.CGColor;
     self.preview.translatesAutoresizingMaskIntoConstraints = NO;
     NSString *path = KGConfigString(self.config, @"wallpaperPath");
     self.preview.image = path.length ? [UIImage imageWithContentsOfFile:path] : nil;
-    [self.view addSubview:self.preview];
+    [content addSubview:self.preview];
     UIButton *choose = [UIButton buttonWithType:UIButtonTypeSystem];
     [choose setTitle:@"Choose Image" forState:UIControlStateNormal];
     choose.titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
     choose.translatesAutoresizingMaskIntoConstraints = NO;
     [choose addTarget:self action:@selector(chooseImage) forControlEvents:UIControlEventTouchUpInside];
-    [self.view addSubview:choose];
+    [content addSubview:choose];
+    self.adjust = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.adjust setTitle:@"Adjust Position" forState:UIControlStateNormal];
+    self.adjust.titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+    self.adjust.translatesAutoresizingMaskIntoConstraints = NO;
+    self.adjust.enabled = self.preview.image != nil;
+    [self.adjust addTarget:self action:@selector(adjustWallpaper) forControlEvents:UIControlEventTouchUpInside];
+    [content addSubview:self.adjust];
     UIButton *reset = [UIButton buttonWithType:UIButtonTypeSystem];
     [reset setTitle:@"Remove Custom Wallpaper" forState:UIControlStateNormal];
     reset.titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
     reset.translatesAutoresizingMaskIntoConstraints = NO;
     [reset addTarget:self action:@selector(resetWallpaper) forControlEvents:UIControlEventTouchUpInside];
-    [self.view addSubview:reset];
+    [content addSubview:reset];
+    CGSize screen = UIScreen.mainScreen.bounds.size;
+    CGFloat aspect = screen.width > 0 ? screen.height / screen.width : 1.7;
+    NSLayoutConstraint *preferredWidth =
+        [self.preview.widthAnchor constraintEqualToAnchor:content.widthAnchor constant:-32];
+    preferredWidth.priority = 750;
     [NSLayoutConstraint activateConstraints:@[
-        [self.preview.leadingAnchor constraintEqualToAnchor:self.view.layoutMarginsGuide.leadingAnchor],
-        [self.preview.trailingAnchor constraintEqualToAnchor:self.view.layoutMarginsGuide.trailingAnchor],
-        [self.preview.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:20],
-        [self.preview.heightAnchor constraintEqualToAnchor:self.preview.widthAnchor multiplier:1.7],
-        [choose.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
-        [choose.topAnchor constraintEqualToAnchor:self.preview.bottomAnchor constant:24],
-        [reset.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
-        [reset.topAnchor constraintEqualToAnchor:choose.bottomAnchor constant:16],
+        [scroll.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [scroll.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [scroll.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+        [scroll.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+        [content.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor],
+        [content.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor],
+        [content.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor],
+        [content.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor],
+        [content.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor],
+
+        [self.preview.topAnchor constraintEqualToAnchor:content.topAnchor constant:20],
+        [self.preview.centerXAnchor constraintEqualToAnchor:content.centerXAnchor],
+        [self.preview.heightAnchor constraintEqualToAnchor:self.preview.widthAnchor multiplier:aspect],
+        [self.preview.widthAnchor constraintLessThanOrEqualToAnchor:content.widthAnchor constant:-32],
+        // Keep the buttons visible without a scroll on a normal phone, and let
+        // this cap win over the preferred width when the screen is short.
+        [self.preview.heightAnchor constraintLessThanOrEqualToAnchor:self.view.heightAnchor multiplier:0.55],
+        preferredWidth,
+
+        [choose.centerXAnchor constraintEqualToAnchor:content.centerXAnchor],
+        [choose.topAnchor constraintEqualToAnchor:self.preview.bottomAnchor constant:20],
+        [self.adjust.centerXAnchor constraintEqualToAnchor:content.centerXAnchor],
+        [self.adjust.topAnchor constraintEqualToAnchor:choose.bottomAnchor constant:12],
+        [reset.centerXAnchor constraintEqualToAnchor:content.centerXAnchor],
+        [reset.topAnchor constraintEqualToAnchor:self.adjust.bottomAnchor constant:12],
+        [reset.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-24],
     ]];
+}
+- (void)adjustWallpaper {
+    NSString *path = KGConfigString(self.config, @"wallpaperPath");
+    UIImage *image = path.length ? [UIImage imageWithContentsOfFile:path] : nil;
+    if (!image) { KGAlert(self, @"Wallpaper", @"There is no custom wallpaper to adjust."); return; }
+    [self presentCropForImage:image];
 }
 - (void)resetWallpaper {
     self.preview.image = nil;
+    self.adjust.enabled = NO;
     KGOpenHostCommand(self, @"wallpaper-reset");
     KGAlert(self, @"Wallpaper", @"Custom wallpaper removed.");
 }
@@ -387,23 +571,70 @@ static UIViewController *KGPreferenceBundleController(NSString *path) {
                 KGAlert(self, @"Wallpaper", loadError.localizedDescription ?: @"Could not read the selected photo.");
                 return;
             }
-            [self applyWallpaperImage:(UIImage *)object];
+            [self presentCropForImage:(UIImage *)object];
         });
     }];
+}
+- (void)presentCropForImage:(UIImage *)image {
+    if (!image.size.width || !image.size.height) {
+        KGAlert(self, @"Wallpaper", @"Could not read the selected photo.");
+        return;
+    }
+    KGWallpaperCropController *crop = [[KGWallpaperCropController alloc] init];
+    crop.image = image;
+    __weak typeof(self) weakSelf = self;
+    crop.completion = ^(UIImage *cropped) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf applyWallpaperImage:cropped]; });
+    };
+    UINavigationController *navigation = [[UINavigationController alloc] initWithRootViewController:crop];
+    navigation.modalPresentationStyle = UIModalPresentationFullScreen;
+    [self presentViewController:navigation animated:YES completion:nil];
 }
 - (void)applyWallpaperImage:(UIImage *)image {
     NSString *destination = KGConfigString(self.config, @"wallpaperPath");
     NSData *data = image ? UIImageJPEGRepresentation(image, 0.92) : nil;
     NSError *error = nil;
     if (!data || !destination.length) error = [NSError errorWithDomain:@"KAGURA" code:1 userInfo:@{NSLocalizedDescriptionKey: @"Could not prepare the wallpaper."}];
+    // This app runs inside the host's extension, so the app container itself is
+    // read-only here. Stage the JPEG in a tree the extension can write (the
+    // package bootstrap, then Tweaks) and let the host move it into place.
+    NSString *staged = nil;
     if (!error) {
-        [[NSFileManager defaultManager] createDirectoryAtPath:destination.stringByDeletingLastPathComponent
-                                  withIntermediateDirectories:YES attributes:nil error:&error];
-        if (!error) [data writeToFile:destination atomically:YES];
+        NSMutableArray<NSString *> *candidates = [NSMutableArray array];
+        id imports = self.config[@"wallpaperImportPaths"];
+        if ([imports isKindOfClass:NSArray.class])
+            for (id candidate in imports)
+                if ([candidate isKindOfClass:NSString.class] && [candidate length]) [candidates addObject:candidate];
+        [candidates addObject:destination];
+        for (NSString *candidate in candidates) {
+            NSError *writeError = nil;
+            [[NSFileManager defaultManager] createDirectoryAtPath:candidate.stringByDeletingLastPathComponent
+                                      withIntermediateDirectories:YES attributes:nil error:nil];
+            if ([data writeToFile:candidate options:NSDataWritingAtomic error:&writeError]) {
+                staged = candidate;
+                error = nil;
+                break;
+            }
+            // Report a refused write instead of telling the user it worked. The
+            // old code only checked the directory creation.
+            error = writeError ?: [NSError errorWithDomain:@"KAGURA" code:2
+                userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:
+                    @"Could not save the wallpaper to %@.", candidate]}];
+        }
     }
-    if (error) { KGAlert(self, @"Wallpaper", error.localizedDescription); return; }
+    if (!staged) {
+        KGAlert(self, @"Wallpaper", error.localizedDescription ?: @"Could not save the wallpaper.");
+        return;
+    }
     self.preview.image = image;
-    KGOpenHostCommand(self, @"wallpaper");
+    self.adjust.enabled = YES;
+    if ([staged isEqualToString:destination]) {
+        KGOpenHostCommand(self, @"wallpaper");
+    } else {
+        NSString *encoded = [staged stringByAddingPercentEncodingWithAllowedCharacters:
+            NSCharacterSet.URLQueryAllowedCharacterSet];
+        KGOpenHostCommand(self, [NSString stringWithFormat:@"wallpaper?source=%@", encoded ?: @""]);
+    }
     KGAlert(self, @"Wallpaper", @"Wallpaper updated. It will be visible on the KAGURA home screen.");
 }
 @end

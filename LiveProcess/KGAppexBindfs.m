@@ -37,6 +37,7 @@ extern void KGGuestLogf(const char *format, ...) NS_FORMAT_FUNCTION(1, 2);
 static char g_root[PATH_MAX];
 static char g_home[PATH_MAX];
 static char g_data_root[PATH_MAX];
+static char g_host_home[PATH_MAX];
 static int  g_ready = 0;
 
 static void ab_install_libc_hooks(void);
@@ -66,6 +67,15 @@ static int ab_exists(const char *path) {
 
 // ---- path mapping ---------------------------------------------------------------------------
 
+// Collapse /var/jb/var/mobile... and /private/var/mobile... to /var/mobile... so
+// comparisons against a container path work whatever prefix the caller used.
+static const char *ab_normalize_mobile(const char *path) {
+    const char *p = path;
+    if (ab_prefix(p, "/var/jb")) p += 7;
+    if (ab_prefix(p, "/private")) p += 8;
+    return p;
+}
+
 // Sileo computes paths relative to its (simulated) HOME. In this process HOME is an
 // extension container, while the guest expects a /var/mobile/... or /var/jb/var/mobile/...
 // data path. Collapse both forms into <home>/Documents/Data/Application/<uuid>.
@@ -76,6 +86,17 @@ static const char *ab_data_map(const char *path, char *buf, size_t n) {
     // read into the extension container (where the tree does not exist).
     if (strstr(path, "/Documents/bindfs/") || strstr(path, "/Documents/aptpayload/"))
         return NULL;
+    // The KAGURA host's own container is a real, bookmark-granted path. Settings
+    // writes the wallpaper and the home layout there; remapping those writes into
+    // the extension's simulated container made them invisible to the host (the
+    // wallpaper preview updated, the home screen never did).
+    if (g_host_home[0]) {
+        const char *homePath = ab_normalize_mobile(g_host_home);
+        const char *target = ab_normalize_mobile(path);
+        size_t homeLength = strlen(homePath);
+        if (homeLength && strncmp(target, homePath, homeLength) == 0 &&
+            (target[homeLength] == '/' || target[homeLength] == '\0')) return NULL;
+    }
     const char *p = path;
     if (ab_prefix(p, "/var/jb")) p += 7;          // "/var/jb/var/mobile..."
     if (ab_prefix(p, "/private")) p += 8;         // "/private/var/mobile..."
@@ -1018,6 +1039,11 @@ static void ab_share_preference_domains(NSString *root, NSString *home) {
         KGGuestLogf("preferences: shared readback domain=%s matches=%d keys=%lu", domain.UTF8String,
             matches, (unsigned long)saved.count);
     }
+}
+
+void KGAppexBindfsSetHostHome(NSString *hostHome) {
+    if (!hostHome.length) return;
+    strlcpy(g_host_home, hostHome.fileSystemRepresentation, sizeof(g_host_home));
 }
 
 void KGAppexBindfsStart(NSString *root, NSString *home, NSString *dataUUID) {

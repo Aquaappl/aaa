@@ -691,6 +691,13 @@ static NSString *KGHostLiveProcessIdentifier(NSError **error) {
         settings[@"bindfsPath"] = home ? [home stringByAppendingPathComponent:@"Documents/bindfs"] : @"";
         settings[@"kaguraLibraryPath"] = home ? [home stringByAppendingPathComponent:@"Documents/Library/KAGURA"] : @"";
         settings[@"wallpaperPath"] = home ? [home stringByAppendingPathComponent:@"Documents/Library/KAGURA/Settings/wallpaper.jpg"] : @"";
+        // The settings guest cannot write the host container directly, so it
+        // stages the chosen image in a tree both sides can access and the host
+        // moves it into wallpaperPath.
+        settings[@"wallpaperImportPaths"] = home ? @[
+            [home stringByAppendingPathComponent:@"Documents/bindfs/var/jb/var/tmp/kagura-wallpaper.jpg"],
+            [home stringByAppendingPathComponent:@"Documents/Tweaks/kagura-wallpaper.jpg"],
+        ] : @[];
         settings[@"inboxPath"] = home ? [home stringByAppendingPathComponent:@"Documents/Library/KAGURAInbox"] : @"";
         settings[@"homeStatePath"] = home ? [home stringByAppendingPathComponent:@"Documents/Library/KAGURAHome/UserApps-v2/IconState.plist"] : @"";
         Class environment = NSClassFromString(@"KGEnvironmentStore");

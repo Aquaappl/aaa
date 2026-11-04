@@ -4451,6 +4451,36 @@ static CALayer *KGTendiesPosterCompositeLayer(NSURL *descriptorURL, CGSize canva
     composite.transform = CATransform3DIdentity;
     return composite;
 }
+// The settings guest runs in the host's extension, where the app container is
+// read-only. It stages the chosen image in a shared tree (the package bootstrap
+// or Documents/Tweaks) and passes that path; move it into the canonical
+// wallpaper location here, where the file is writable and the home reads it.
+static BOOL sbh_import_wallpaper(NSString *source) {
+    if (!source.length) return NO;
+    NSString *directory = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/Library/KAGURA/Settings"];
+    NSString *destination = [directory stringByAppendingPathComponent:@"wallpaper.jpg"];
+    NSError *error = nil;
+    NSData *data = [NSData dataWithContentsOfFile:source options:0 error:&error];
+    if (!data.length) {
+        CLOG("[wallpaper] import read failed %s: %s", source.UTF8String,
+             (error.localizedDescription ?: @"empty file").UTF8String);
+        return NO;
+    }
+    [[NSFileManager defaultManager] createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:nil];
+    if (![data writeToFile:destination options:NSDataWritingAtomic error:&error]) {
+        CLOG("[wallpaper] import write failed %s: %s", destination.UTF8String,
+             (error.localizedDescription ?: @"unknown").UTF8String);
+        return NO;
+    }
+    // A stale PNG would win over the new JPEG only if the host looked for it
+    // first; keep the pair unambiguous.
+    [[NSFileManager defaultManager] removeItemAtPath:
+        [directory stringByAppendingPathComponent:@"wallpaper.png"] error:nil];
+    if (![source isEqualToString:destination])
+        [[NSFileManager defaultManager] removeItemAtPath:source error:nil];
+    CLOG("[wallpaper] imported %lu bytes from %s", (unsigned long)data.length, source.UTF8String);
+    return YES;
+}
 static void sbh_reload_wallpaper(void) {
     [[KGGuestHost shared] returnHome];
     UIView *host = g_sbh_homeView.window.rootViewController.view ?: g_sbh_homeView;
@@ -5413,6 +5443,10 @@ static BOOL KGHandleIPAURL(NSURL *url) {
         CLOG("[ipa] settings action=%s", action.UTF8String ?: "-");
         if (!action.length) action = routeHost;
         if ([action isEqualToString:@"wallpaper"]) {
+            NSString *source = nil;
+            for (NSURLQueryItem *item in components.queryItems)
+                if ([item.name isEqualToString:@"source"]) source = item.value;
+            if (source.length) sbh_import_wallpaper(source);
             sbh_reload_wallpaper();
             return YES;
         }

@@ -1234,6 +1234,8 @@ int LiveProcessMain(int argc, char *argv[]) {
         KGGuestLogf("dpkg env=%s", physicalDpkg.UTF8String);
     }
     KGSyncDpkgIntoSileoBundle(gAppexGuestPath, bindfsRoot);
+    if ([appInfo[@"lcHomePath"] isKindOfClass:NSString.class])
+        KGAppexBindfsSetHostHome(appInfo[@"lcHomePath"]);
     KGAppexBindfsStart(bindfsRoot,
                        @(getenv("HOME") ?: "/tmp"),
                        appInfo[@"selectedContainer"] ?: @"SileoData");

@@ -16,6 +16,11 @@ NS_ASSUME_NONNULL_BEGIN
 // dataUUID: simulated guest data container name (e.g. SileoData).
 void KGAppexBindfsStart(NSString *root, NSString *home, NSString *dataUUID);
 
+// hostHome: the host app's container (the one behind "lcHomePath"). Paths inside
+// it are never remapped into the simulated guest container, so settings writes
+// (wallpaper, home layout) land where the host reads them.
+void KGAppexBindfsSetHostHome(NSString *hostHome);
+
 // Diagnostics / explicit mapping for the extension-side exec path.
 const char *KGAppexBindfsMapPath(const char *path, char *buf, size_t n, int forceCreate);
 const char *KGAppexBindfsRoot(void);
