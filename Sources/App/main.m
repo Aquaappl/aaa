@@ -3645,6 +3645,8 @@ static void sbh_hide_launch_wait(void) {
     g_sbh_launch_wait_view = nil;
     if (overlay) [overlay removeFromSuperview];
 }
+// GuestHost owns asynchronous failure UI; remove the URL/catalog wait card too.
+void KGHostDismissGuestLaunchWait(void) { sbh_hide_launch_wait(); }
 static void sbh_poll_launch_wait(NSUInteger generation, NSTimeInterval deadline, NSTimeInterval startedAt) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (generation != g_sbh_launch_wait_generation) return;

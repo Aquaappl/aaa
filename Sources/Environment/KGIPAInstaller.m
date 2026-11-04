@@ -2,12 +2,54 @@
 #import "KGFirmwareArchive.h"
 #import "KGEnvironmentStore.h"
 #import "KGCSigner.h"
+#import "KGGuestSigning.h"
 #import "KGInstalledTweaks.h"
 #import "LCMachOUtils.h"
 #import <mach-o/loader.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <TargetConditionals.h>
+#include <stdatomic.h>
+
+static atomic_bool gIPAPreparing;
+
+// Resolve the signed loader, not the host identity or a temporary candidate name.
+static NSDictionary *IPAPreparationContext(void) {
+    NSString *plugins = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"PlugIns"];
+    for (NSString *entry in [NSFileManager.defaultManager contentsOfDirectoryAtPath:plugins error:nil]) {
+        if (![entry.pathExtension isEqual:@"appex"]) continue;
+        NSString *path = [plugins stringByAppendingPathComponent:entry];
+        NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[path stringByAppendingPathComponent:@"Info.plist"]];
+        if (![info[@"NSExtension"][@"NSExtensionPointIdentifier"] isEqual:@"com.apple.live-process"]) {
+            if (![entry isEqual:@"LiveProcess.appex"]) continue;
+        }
+        NSString *exe = info[@"CFBundleExecutable"];
+        if (![exe isKindOfClass:NSString.class] || ![exe.lastPathComponent isEqual:exe]) continue;
+        NSString *binary = [path stringByAppendingPathComponent:exe];
+        NSString *team = [KGCSigner teamIDOfFileAt:binary], *identifier = [KGCSigner identifierOfFileAt:binary];
+        NSDictionary *credentials = [KGEnvironmentStore signingCredentials] ?: [KGIPAInstaller debugFallbackSigningCredentials];
+        NSDictionary *identity = credentials ? [KGCSigner identityInfoForP12:credentials[@"p12"] pass:credentials[@"password"] error:nil] : nil;
+        NSDate *expires = credentials[@"info"][@"expires"];
+        if (!team.length || !identifier.length || ![identity[@"team"] isEqual:team] ||
+            ![identity[@"fingerprint"] length] || (expires && expires.timeIntervalSinceNow <= 0)) return nil;
+        return @{@"team":team, @"identifier":identifier, @"fingerprint":identity[@"fingerprint"], @"credentials":credentials};
+    }
+    return nil;
+}
+
+static BOOL IPASignPreparedTree(NSString *path, NSError **error) {
+    NSDictionary *context = IPAPreparationContext();
+    if (!context) {
+        if (error) *error = [NSError errorWithDomain:@"KAGURA.IPA" code:2 userInfo:@{NSLocalizedDescriptionKey:
+            @"署名設定を確認してください。有効な証明書とLiveProcessのTeamが一致する必要があります。"}];
+        return NO;
+    }
+    NSDictionary *credentials = context[@"credentials"];
+    if (![KGCSigner ensureSignedTreeAt:path p12:credentials[@"p12"] pass:credentials[@"password"]
+        expectedTeam:context[@"team"] identifier:context[@"identifier"] force:YES summary:nil error:error]) return NO;
+    return [KGGuestSigning writePreparedReceiptAt:path team:context[@"team"] identifier:context[@"identifier"]
+        fingerprint:context[@"fingerprint"] error:error];
+}
 
 static BOOL IPAError(NSError **error, NSString *message) {
     if (error) *error = [NSError errorWithDomain:@"KAGURA.IPA" code:1
@@ -237,30 +279,53 @@ static uint32_t IPASDKVersion(NSString *executable) {
     return result;
 }
 
-static BOOL IPASignWithDevelopmentIdentity(NSString *directory, NSError **error) {
-    NSString *p12Path = [[[NSBundle mainBundle] bundlePath] stringByAppendingPathComponent:@"P12/devidentity.p12"];
-    NSData *p12 = [NSData dataWithContentsOfFile:p12Path];
-    if (!p12) return IPAError(error, @"Import a signing identity in Bootloader → Signing first.");
-    NSDirectoryEnumerator *enumerator = [NSFileManager.defaultManager enumeratorAtURL:[NSURL fileURLWithPath:directory]
-        includingPropertiesForKeys:@[NSURLIsRegularFileKey, NSURLIsSymbolicLinkKey] options:0 errorHandler:nil];
-    for (NSURL *url in enumerator) {
-        NSNumber *regular = nil, *link = nil;
-        [url getResourceValue:&regular forKey:NSURLIsRegularFileKey error:nil];
-        [url getResourceValue:&link forKey:NSURLIsSymbolicLinkKey error:nil];
-        if (!regular.boolValue || link.boolValue) continue;
-        NSFileHandle *file = [NSFileHandle fileHandleForReadingAtPath:url.path];
-        NSData *header = [file readDataOfLength:4]; [file closeFile];
-        uint32_t magic = 0; if (header.length == 4) memcpy(&magic, header.bytes, 4);
-        if (magic != MH_MAGIC_64) continue;
-        if (![KGCSigner signFileAt:url.path p12:p12 pass:@"7216" dynamicRequirements:YES error:error]) return NO;
-    }
-    return YES;
-}
-
 // Defined by the host: refreshes the bridge links tweaks reach the host shims through.
 extern void KGHostRefreshTweakLinks(NSString *directory);
 
 @implementation KGIPAInstaller
++ (BOOL)isPreparingApps { return atomic_load(&gIPAPreparing); }
+
++ (BOOL)installedAppIsPreparedAtPath:(NSString *)appPath {
+    NSDictionary *c = IPAPreparationContext();
+    return c && [KGGuestSigning preparedReceiptAt:appPath team:c[@"team"] identifier:c[@"identifier"] fingerprint:c[@"fingerprint"]] != nil;
+}
+
++ (BOOL)repairInstalledAppAtPath:(NSString *)appPath error:(NSError **)error {
+    @synchronized(self) {
+        atomic_store(&gIPAPreparing, true);
+        @try {
+            NSFileManager *fm = NSFileManager.defaultManager;
+            NSString *apps = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/Applications"];
+            if (![[appPath stringByDeletingLastPathComponent] isEqual:apps] || ![appPath.pathExtension isEqual:@"app"])
+                return IPAError(error, @"このアプリはIPAの再インストールが必要です。");
+            NSString *candidate = [apps stringByAppendingPathComponent:[@".kagura-repair-" stringByAppendingString:NSUUID.UUID.UUIDString]];
+            if (![fm copyItemAtPath:appPath toPath:candidate error:error]) { [fm removeItemAtPath:candidate error:nil]; return NO; }
+            BOOL ok = NO;
+            @try {
+                NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[candidate stringByAppendingPathComponent:@"Info.plist"]];
+                NSString *exe = info[@"CFBundleExecutable"];
+                if (![exe isKindOfClass:NSString.class] || !exe.length || ![exe.lastPathComponent isEqual:exe])
+                    return IPAError(error, @"実行ファイル情報が不正です。IPAを再インストールしてください。");
+                NSString *binary = [candidate stringByAppendingPathComponent:exe];
+                struct mach_header_64 header = {0};
+                int fd = open(binary.fileSystemRepresentation, O_RDONLY);
+                BOOL valid = fd >= 0 && read(fd, &header, sizeof(header)) == sizeof(header) && header.magic == MH_MAGIC_64;
+                if (fd >= 0) close(fd);
+                if (!valid) return IPAError(error, @"実行ファイルが破損しています。IPAを再インストールしてください。");
+                // exec conversion is not blindly repeated on already patched dylibs.
+                if (header.filetype == MH_EXECUTE) {
+                    if (!IPAPatchMainExecutable(binary, NULL, error)) return NO;
+                } else if (header.filetype != MH_DYLIB || !IPARewriteExecutableRPaths(binary, error)) return NO;
+                if (!IPAThinFatFiles(candidate, error) || !IPAAddLoaderRPaths(candidate, error) || !IPASignPreparedTree(candidate, error)) return NO;
+                ok = [KGGuestSigning publishCandidate:candidate atPath:appPath keepPrevious:YES error:error];
+                return ok;
+            } @finally { if (!ok) [fm removeItemAtPath:candidate error:nil]; }
+        } @catch (NSException *exception) {
+            return IPAError(error, @"修復を完了できませんでした。元のアプリは保持されています。");
+        } @finally { atomic_store(&gIPAPreparing, false); }
+    }
+}
+
 + (BOOL)prepareInstalledAppAtPath:(NSString *)appPath error:(NSError **)error {
     NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[appPath stringByAppendingPathComponent:@"Info.plist"]];
     NSString *name = info[@"CFBundleExecutable"];
@@ -287,6 +352,15 @@ extern void KGHostRefreshTweakLinks(NSString *directory);
     return [self installIPAAtURL:url progress:nil installedBundleIdentifier:NULL error:error];
 }
 + (BOOL)installIPAAtURL:(NSURL *)url progress:(void (^)(double))progress
+    installedBundleIdentifier:(NSString **)bundleIdentifier error:(NSError **)error {
+    @synchronized(self) {
+        atomic_store(&gIPAPreparing, true);
+        @try { return [self installPreparedIPAAtURL:url progress:progress installedBundleIdentifier:bundleIdentifier error:error]; }
+        @finally { atomic_store(&gIPAPreparing, false); }
+    }
+}
+
++ (BOOL)installPreparedIPAAtURL:(NSURL *)url progress:(void (^)(double))progress
     installedBundleIdentifier:(NSString **)bundleIdentifier error:(NSError **)error {
     void (^report)(double) = ^(double fraction) { if (progress) progress(fraction); };
     report(0.02);
@@ -343,11 +417,7 @@ extern void KGHostRefreshTweakLinks(NSString *directory);
     }
     report(0.45);
 
-    if ([KGEnvironmentStore hasImportedIdentity]) {
-        if (![KGEnvironmentStore signMachOFilesAt:source error:error]) {
-            [fm removeItemAtPath:stage error:nil]; return NO;
-        }
-    } else if (!IPASignWithDevelopmentIdentity(source, error)) {
+    if (!IPASignPreparedTree(source, error)) {
         [fm removeItemAtPath:stage error:nil]; return NO;
     }
     report(0.85);
@@ -411,10 +481,7 @@ extern void KGHostRefreshTweakLinks(NSString *directory);
     }
     BOOL installed = NO;
     if (existing) {
-        NSURL *result = nil;
-        NSString *backupName = [@".kagura-backup-" stringByAppendingString:NSUUID.UUID.UUIDString];
-        installed = [fm replaceItemAtURL:[NSURL fileURLWithPath:destination] withItemAtURL:[NSURL fileURLWithPath:incoming]
-            backupItemName:backupName options:NSFileManagerItemReplacementWithoutDeletingBackupItem resultingItemURL:&result error:error];
+        installed = [KGGuestSigning publishCandidate:incoming atPath:destination keepPrevious:YES error:error];
     } else {
         installed = [fm moveItemAtPath:incoming toPath:destination error:error];
     }

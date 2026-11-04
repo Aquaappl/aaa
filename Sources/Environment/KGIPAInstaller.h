@@ -2,6 +2,9 @@
 
 @interface KGIPAInstaller : NSObject
 + (BOOL)prepareInstalledAppAtPath:(NSString *)appPath error:(NSError **)error;
++ (BOOL)repairInstalledAppAtPath:(NSString *)appPath error:(NSError **)error;
++ (BOOL)installedAppIsPreparedAtPath:(NSString *)appPath;
++ (BOOL)isPreparingApps;
 // Extracts Payload/*.app, re-signs it with the imported identity (or the Debug
 // development identity), and stages it under Documents/Applications.
 + (BOOL)installIPAAtURL:(NSURL *)url error:(NSError **)error;

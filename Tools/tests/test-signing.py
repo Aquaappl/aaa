@@ -39,9 +39,14 @@ chain_test = build / "chain-completion"
 run(*cflags, root / "Tools/tests/chain-completion.m", *sources, "-o", chain_test)
 guest_test = build / "guest-signing"
 run(*cflags, root / "Tools/tests/guest-signing.m", *guest_sources, "-o", guest_test)
+preparation_test = build / "guest-preparation"
+run(*cflags, root / "Tools/tests/guest-preparation.m", *guest_sources, "-o", preparation_test)
 
 with tempfile.TemporaryDirectory(dir=build) as temporary:
     d = pathlib.Path(temporary)
+    preparation_work = d / "preparation"
+    preparation_work.mkdir()
+    run(preparation_test, preparation_work, timeout=60)
 
     # --- legacy import test: self-signed identity
     run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",

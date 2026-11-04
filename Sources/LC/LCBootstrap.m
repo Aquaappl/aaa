@@ -602,6 +602,7 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
     BOOL is27up = false;
     if(@available(iOS 27, *)) { is27up = true; }
     KGGuestLogf("lc: dlopen begin path=%s segMismatch=%d is27=%d", appExecPath, [guestAppInfo[@"segCountMismatch"] boolValue], is27up);
+    [KGGuestSigning reportLaunchStage:@"loadStarted" code:0];
     if(is27up && [guestAppInfo[@"segCountMismatch"] boolValue]) {
         bypass_seg_count_check(dlopenBlock);
     } else {
@@ -615,6 +616,7 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
     KGGuestLogf("lc: dlopen returned handle=%p error=%s", appHandle, loadError.UTF8String ?: "(none)");
     
     if (!appHandle || (uint64_t)appHandle > 0xf00000000000) {
+        [KGGuestSigning reportLaunchStage:@"failed" code:3];
         if (loadError) {
             appError = loadError;
         } else {
@@ -652,6 +654,7 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
 
     // Attempt to load the bundle. 32-bit bundle will always fail because of 32-bit main executable, so ignore it
     if (!is32bit && ![appBundle loadAndReturnError:&error]) {
+        [KGGuestSigning reportLaunchStage:@"failed" code:4];
         appError = error.localizedDescription;
         NSLog(@"[LCBootstrap] loading bundle failed: %@", error);
         *path = oldPath;
@@ -675,6 +678,7 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
     appMain = getAppEntryPoint(appHandle);
     KGGuestLogf("lc: entry=%p", appMain);
     if (!appMain) {
+        [KGGuestSigning reportLaunchStage:@"failed" code:5];
         appError = @"Could not find the main entry point";
         NSLog(@"[LCBootstrap] %@", appError);
         *path = oldPath;
@@ -694,6 +698,8 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
         return [NSString stringWithFormat:@"guest UI driver returned %d", rc];
     }
     int ret;
+    [KGGuestSigning reportLaunchStage:@"loadCompleted" code:0];
+    [KGGuestSigning reportLaunchStage:@"mainEntered" code:0];
     if(!is32bit) {
         argv[0] = (char *)appExecPath;
         ret = appMain(argc, argv, environ);
@@ -705,6 +711,7 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
 }
 
 static void exceptionHandler(NSException *exception) {
+    [KGGuestSigning reportLaunchStage:@"failed" code:7];
     NSString *error = [NSString stringWithFormat:@"%@\nCall stack: %@", exception.reason, exception.callStackSymbols];
     if(isLiveProcess) {
         NSExtensionContext *context = [NSClassFromString(@"LiveProcessHandler") extensionContext];
@@ -859,6 +866,7 @@ int LiveContainerMain(int argc, char *argv[]) {
         }
         NSString *appError = invokeAppMain(selectedApp, selectedContainer, argc, argv);
         if (appError) {
+            [KGGuestSigning reportLaunchStage:@"failed" code:6];
             if(isLiveProcess) {
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(100 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
                     NSExtensionContext *context = [NSClassFromString(@"LiveProcessHandler") extensionContext];

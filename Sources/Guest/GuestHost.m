@@ -213,16 +213,44 @@ static void KGHostLogf(NSString *format, ...) {
 @property (nonatomic) int stageReadyToken;
 @property (nonatomic) BOOL stageReadyReceived;
 @property (nonatomic) BOOL presenterStarted;
+@property (nonatomic, copy) NSString *launchReportPath;
+@property (nonatomic, copy) NSString *launchReportID;
+@property (nonatomic, copy) NSString *launchReportNotification;
+@property (nonatomic) int launchReportToken;
+@property (nonatomic) BOOL hasLaunchReportObserver;
+@property (nonatomic) BOOL failureHandled;
+@property (nonatomic) BOOL repairRetry;
+@property (nonatomic) BOOL repairing;
+@property (nonatomic) BOOL launchTiming;
+@property (nonatomic) NSTimeInterval launchStarted;
+@property (nonatomic, strong) dispatch_source_t launchMonitor;
+- (void)handleLaunchFailure:(NSInteger)code;
+- (void)presentLaunchFailure:(NSInteger)code generation:(NSUInteger)generation scene:(UIWindowScene *)scene url:(NSURL *)url;
+- (void)startLaunchMonitor:(NSUInteger)generation;
+- (void)presentLaunchTimeout:(NSUInteger)generation;
+- (void)finishRepair:(BOOL)ok generation:(NSUInteger)generation scene:(UIWindowScene *)scene
+                 url:(NSURL *)url presenter:(UIViewController *)presenter;
 // The singleton coordinates independent per-app host instances. Each child
 // owns its own extension request, process, window, and callback generation.
 @property (nonatomic, strong) NSMutableDictionary<NSString *, KGGuestHost *> *guestSessions;
 @property (nonatomic, strong) KGGuestHost *activeSession;
 @end
 
-// Set once the hosted scene is on screen; the watchdog below only dumps threads when it is not.
+// Treat even our small status files as fallible input; ignore stale/malformed reports.
+static NSDictionary *KGHostLaunchReport(NSString *path, NSString *requestID) {
+    if (!path.length || !requestID.length) return nil;
+    NSDictionary *state = [NSDictionary dictionaryWithContentsOfFile:path];
+    if (![state[@"request"] isEqual:requestID] || ![state[@"stage"] isKindOfClass:NSString.class] ||
+        ![state[@"code"] isKindOfClass:NSNumber.class] || ![state[@"sequence"] isKindOfClass:NSNumber.class] ||
+        [state[@"sequence"] unsignedLongLongValue] == 0) return nil;
+    return state;
+}
+
+// Scene attachment, not a first-frame acknowledgement.
 static BOOL g_guestScenePresented = NO;
 // Implemented in main.m: PC + frame-pointer walk of every thread, written to stderr/kagura.log.
 extern void dump_threads_pc(void);
+extern void KGHostDismissGuestLaunchWait(void);
 
 // Identifier of the LiveProcess extension embedded in THIS host app (developer build and re-signed
 // copies carry different ids). Anchored on the executable path, resolved once, no fallback.
@@ -309,6 +337,16 @@ static NSString *KGHostLiveProcessIdentifier(NSError **error) {
         if (errorMessage) *errorMessage = @"Invalid app target";
         return NO;
     }
+    for (KGGuestHost *session in [KGGuestHost shared].guestSessions.allValues) {
+        if (session.repairing) {
+            if (errorMessage) *errorMessage = @"アプリの修復中です。完了までお待ちください。";
+            return NO;
+        }
+    }
+    if ([KGIPAInstaller isPreparingApps]) {
+        if (errorMessage) *errorMessage = @"アプリの準備中です。完了までお待ちください。";
+        return NO;
+    }
     if (self != [KGGuestHost shared])
         return [self launchApp:parts[0] container:parts[1] name:parts.count > 2 ? parts[2] : [parts[0] stringByDeletingPathExtension] scene:scene error:errorMessage];
     NSString *key = [NSString stringWithFormat:@"%@:%@", parts[0], parts[1]];
@@ -337,6 +375,11 @@ static NSString *KGHostLiveProcessIdentifier(NSError **error) {
         self.activeSession = next;
     }
     if (url) next.pendingURL = url;
+    if (next.repairing || [KGIPAInstaller isPreparingApps]) {
+        if (errorMessage) *errorMessage = @"アプリの準備中です。完了後にもう一度お試しください。";
+        return NO;
+    }
+    next.repairRetry = NO;
     BOOL ok = [next launchApp:parts[0] container:parts[1] name:parts.count > 2 ? parts[2] : [parts[0] stringByDeletingPathExtension] scene:scene error:errorMessage];
     // launchApp tears down the previous request, which also clears pendingURL.
     // Restore the URL that this launch was asked to deliver.
@@ -453,6 +496,12 @@ static NSString *KGHostLiveProcessIdentifier(NSError **error) {
 }
 
 - (BOOL)launchApp:(NSString *)wantedApp container:(NSString *)wantedContainer name:(NSString *)name scene:(UIWindowScene *)windowScene error:(NSString **)errorMessage {
+    self.launchTiming = KGRGetenv("KAGURA_LAUNCH_TIMING") != NULL;
+    self.launchStarted = NSProcessInfo.processInfo.systemUptime;
+    if ([KGIPAInstaller isPreparingApps]) {
+        if (errorMessage) *errorMessage = @"アプリの準備中です。";
+        return NO;
+    }
     if (!windowScene) {
         if (errorMessage) *errorMessage = @"No window scene to host the guest in";
         return NO;
@@ -486,18 +535,25 @@ static NSString *KGHostLiveProcessIdentifier(NSError **error) {
     else recent = [@{@"app": wantedApp, @"container": wantedContainer, @"name": name} mutableCopy];
     NSString *bundlePath = [NSHomeDirectory() stringByAppendingPathComponent:
         [NSString stringWithFormat:@"Documents/Applications/%@", wantedApp]];
-    NSError *prepareError = nil;
-    if ([NSFileManager.defaultManager fileExistsAtPath:[bundlePath stringByAppendingPathComponent:@"LCAppInfo.plist"]] &&
-        ![KGIPAInstaller prepareInstalledAppAtPath:bundlePath error:&prepareError]) {
-        if (errorMessage) *errorMessage = prepareError.localizedDescription;
-        return NO;
-    }
+    BOOL ipa = [NSFileManager.defaultManager fileExistsAtPath:[bundlePath stringByAppendingPathComponent:@"LCAppInfo.plist"]];
+    if ([wantedApp hasPrefix:@"Sileo"] && [NSFileManager.defaultManager fileExistsAtPath:
+        [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"SileoPayload"]]) ipa = NO;
+    BOOL preparedIPA = ipa && [KGIPAInstaller installedAppIsPreparedAtPath:bundlePath];
+    if (self.launchTiming) KGHostLogf(@"[launch-timing] host preparation=%.3f preparedIPA=%d",
+        NSProcessInfo.processInfo.systemUptime - self.launchStarted, preparedIPA);
     NSDictionary *bundleInfo = [NSDictionary dictionaryWithContentsOfFile:
         [bundlePath stringByAppendingPathComponent:@"Info.plist"]];
     if (bundleInfo[@"CFBundleIdentifier"]) recent[@"bundle"] = bundleInfo[@"CFBundleIdentifier"];
     [self.recents insertObject:recent atIndex:0];
     NSUInteger generation = ++self.generation;
     self.pendingScene = windowScene;
+    self.failureHandled = NO;
+    if (ipa && !preparedIPA) {
+        // Legacy installs migrate explicitly off-main; never copy a binary on tap.
+        self.launching = YES;
+        dispatch_async(dispatch_get_main_queue(), ^{ [self handleLaunchFailure:1]; });
+        return YES;
+    }
     g_guestScenePresented = NO;
     self.launching = YES;
     [self cancelStageReadyObserver];
@@ -508,7 +564,20 @@ static NSString *KGHostLiveProcessIdentifier(NSError **error) {
     self.urlNotification = [NSString stringWithFormat:@"jp.amania.kagura.guest.url.%@", NSUUID.UUID.UUIDString];
     self.urlDeliveryDirectory = [[NSHomeDirectory() stringByAppendingPathComponent:@"Documents/Library/KAGURA/URLDelivery"]
         stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    self.launchReportID = NSUUID.UUID.UUIDString;
+    NSString *reports = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/Library/KAGURA/LaunchReports"];
+    [NSFileManager.defaultManager createDirectoryAtPath:reports withIntermediateDirectories:YES attributes:nil error:nil];
+    self.launchReportPath = [reports stringByAppendingPathComponent:[self.launchReportID stringByAppendingPathExtension:@"plist"]];
+    self.launchReportNotification = [@"jp.amania.kagura.launch." stringByAppendingString:self.launchReportID];
     __weak typeof(self) weakSelf = self;
+    int reportToken = 0;
+    if (notify_register_dispatch(self.launchReportNotification.UTF8String, &reportToken, dispatch_get_main_queue(), ^(int token) {
+        KGGuestHost *session = weakSelf;
+        if (!session || session.generation != generation) return;
+        NSDictionary *state = KGHostLaunchReport(session.launchReportPath, session.launchReportID);
+        if ([state[@"request"] isEqual:session.launchReportID] && [state[@"stage"] isEqual:@"failed"])
+            [session handleLaunchFailure:[state[@"code"] integerValue]];
+    }) == NOTIFY_STATUS_OK) { self.launchReportToken = reportToken; self.hasLaunchReportObserver = YES; }
     int stageToken = 0;
     notify_register_dispatch(self.stageReadyNotification.UTF8String, &stageToken, dispatch_get_main_queue(), ^(int token) {
         __strong typeof(self) self = weakSelf;
@@ -522,9 +591,9 @@ static NSString *KGHostLiveProcessIdentifier(NSError **error) {
             // The extension refused to load the guest (signing could not be guaranteed).
             // Do not attach an empty scene; the reason is in the extension log.
             KGHostLogf(@"guest launch aborted by the extension (signature gate)");
-            if (self.guestPid > 0) kill(self.guestPid, SIGKILL);
-            self.launching = NO;
-            [self tearDownGuestWindow];
+            NSDictionary *state = KGHostLaunchReport(self.launchReportPath, self.launchReportID);
+            NSInteger code = [state[@"request"] isEqual:self.launchReportID] ? [state[@"code"] integerValue] : 0;
+            [self handleLaunchFailure:code];
             return;
         }
         if (self.guestPid > 0 && !self.presenterStarted) [self setUpAppPresenter];
@@ -538,7 +607,8 @@ static NSString *KGHostLiveProcessIdentifier(NSError **error) {
         self.launching = NO;
         if (errorMessage) *errorMessage = error.localizedDescription ?: @"Extension not found";
         KGHostLogf(@"extension lookup failed: %@", error);
-        return NO;
+        [self handleLaunchFailure:0];
+        return YES;
     }
     self.extension = extension;
     extension.preferredLanguages = @[];
@@ -570,6 +640,15 @@ static NSString *KGHostLiveProcessIdentifier(NSError **error) {
     NSExtensionItem *item = [NSExtensionItem new];
     NSMutableDictionary *userInfo = [NSMutableDictionary dictionary];
     if (self.selectedApp) userInfo[@"selected"] = self.selectedApp;
+    userInfo[@"preparedIPA"] = @(preparedIPA);
+    if (preparedIPA) {
+        NSDictionary *receipt = [NSDictionary dictionaryWithContentsOfFile:[bundlePath stringByAppendingPathComponent:@".kagura-prepared.plist"]];
+        userInfo[@"preparedGeneration"] = receipt[@"generation"];
+    }
+    userInfo[@"launchTiming"] = @(KGRGetenv("KAGURA_LAUNCH_TIMING") != NULL);
+    userInfo[@"launchReportID"] = self.launchReportID;
+    userInfo[@"launchReportPath"] = self.launchReportPath;
+    userInfo[@"launchReportNotification"] = self.launchReportNotification;
     if (self.selectedContainer) userInfo[@"selectedContainer"] = self.selectedContainer;
     userInfo[@"hostUrlScheme"] = @"sbhost";
     if (home) userInfo[@"lcHomePath"] = home;
@@ -641,6 +720,7 @@ static NSString *KGHostLiveProcessIdentifier(NSError **error) {
         if (signing) {
             userInfo[@"signingP12"] = signing[@"p12"];
             userInfo[@"signingPass"] = signing[@"password"];
+            if (signing[@"info"][@"expires"]) userInfo[@"signingExpires"] = signing[@"info"][@"expires"];
         }
     }
     userInfo[@"bookmarks"] = bookmarks ?: @[];
@@ -656,11 +736,19 @@ static NSString *KGHostLiveProcessIdentifier(NSError **error) {
 
     [extension setRequestCancellationBlock:^(NSUUID *uuid, NSError *error) {
         KGHostLogf(@"extension request cancelled: %@", error);
-        dispatch_async(dispatch_get_main_queue(), ^{ if (weakSelf.generation == generation && [weakSelf.requestIdentifier isEqual:uuid]) [weakSelf tearDownGuestWindow]; });
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (weakSelf.generation != generation) return;
+            if (weakSelf.launching || weakSelf.launchMonitor) [weakSelf handleLaunchFailure:0];
+            else [weakSelf tearDownGuestWindow];
+        });
     }];
     [extension setRequestInterruptionBlock:^(NSUUID *uuid) {
         KGHostLogf(@"extension request interrupted");
-        dispatch_async(dispatch_get_main_queue(), ^{ if (weakSelf.generation == generation && [weakSelf.requestIdentifier isEqual:uuid]) [weakSelf tearDownGuestWindow]; });
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (weakSelf.generation != generation) return;
+            if (weakSelf.launching || weakSelf.launchMonitor) [weakSelf handleLaunchFailure:0];
+            else [weakSelf tearDownGuestWindow];
+        });
     }];
 
     [extension beginExtensionRequestWithInputItems:@[item] completion:^(NSUUID *identifier) {
@@ -674,12 +762,15 @@ static NSString *KGHostLiveProcessIdentifier(NSError **error) {
         self.launching = NO;
         if (!identifier) {
             KGHostLogf(@"beginExtensionRequest failed (nil identifier)");
-            [self tearDownGuestWindow];
+            [self handleLaunchFailure:0];
             return;
         }
         self.requestIdentifier = identifier;
         self.guestPid = [extension pidForRequestIdentifier:identifier];
+        if (self.guestPid <= 0) { [self handleLaunchFailure:0]; return; }
+        [self startLaunchMonitor:generation];
         KGHostLogf(@"guest spawned pid=%d stageReady=%d", self.guestPid, (int)self.stageReadyReceived);
+        if (self.launchTiming) KGHostLogf(@"[launch-timing] pid acquired=%.3f", NSProcessInfo.processInfo.systemUptime - self.launchStarted);
         if (self.stageReadyReceived && !self.presenterStarted) {
             [self setUpAppPresenter];
             return;
@@ -1192,6 +1283,7 @@ static void KGHideLoadingOverlay(void) {
     KGHideLoadingOverlay();
     KGHideLaunchPlaceholder();
     g_guestScenePresented = YES;
+    if (self.launchTiming) KGHostLogf(@"[launch-timing] scene attached=%.3f (not first paint)", NSProcessInfo.processInfo.systemUptime - self.launchStarted);
     if (self.pendingURL) {
         NSURL *url = self.pendingURL;
         self.pendingURL = nil;
@@ -1287,6 +1379,149 @@ static void KGHideLoadingOverlay(void) {
     KGHostLogf(@"returned home; guest pid=%d still alive=%d", self.guestPid, self.guestRunning);
 }
 
+- (void)startLaunchMonitor:(NSUInteger)generation {
+    if (self.launchMonitor) dispatch_source_cancel(self.launchMonitor);
+    dispatch_source_t monitor = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    self.launchMonitor = monitor;
+    __weak KGGuestHost *weakSelf = self;
+    __block NSUInteger checks = 0;
+    dispatch_source_set_timer(monitor, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), NSEC_PER_SEC / 2, NSEC_PER_SEC / 10);
+    dispatch_source_set_event_handler(monitor, ^{
+        KGGuestHost *session = weakSelf;
+        if (!session || session.generation != generation) return;
+        if (!session.guestRunning && session.wantsVisible) { [session handleLaunchFailure:0]; return; }
+        if (++checks >= 60) {
+            dispatch_source_cancel(session.launchMonitor); session.launchMonitor = nil;
+            NSDictionary *state = KGHostLaunchReport(session.launchReportPath, session.launchReportID);
+            if (![state[@"stage"] isEqual:@"mainEntered"] || !session.hostingController)
+                [session presentLaunchTimeout:generation];
+        }
+    });
+    dispatch_resume(monitor);
+}
+
+- (void)presentLaunchTimeout:(NSUInteger)generation {
+    if (self.generation != generation || !self.wantsVisible || [KGGuestHost shared].activeSession != self) return;
+    NSDictionary *state = KGHostLaunchReport(self.launchReportPath, self.launchReportID);
+    if ([state[@"stage"] isEqual:@"mainEntered"] && self.hostingController) return;
+    UIViewController *presenter = self.guestWindow.hidden ? nil : self.guestWindow.rootViewController;
+    if (!presenter) for (UIWindow *window in self.pendingScene.windows)
+        if (!window.hidden && window.windowLevel == UIWindowLevelNormal) { presenter = window.rootViewController; break; }
+    if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive || !presenter || presenter.presentedViewController) {
+        __weak KGGuestHost *weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [weakSelf presentLaunchTimeout:generation]; });
+        return;
+    }
+    KGHostDismissGuestLaunchWait();
+    KGGuestEndLaunchZoom(); KGHideLoadingOverlay(); KGHideLaunchPlaceholder();
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"起動に時間がかかっています"
+        message:@"準備またはロードの完了を確認できません。署名が原因とは限りません。" preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"待機する" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) {
+        if (self.generation == generation) [self startLaunchMonitor:generation];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"終了する" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+        if (self.generation == generation) {
+            [self terminateGuest]; KGGuestEndLaunchZoom(); KGHideLoadingOverlay(); KGHideLaunchPlaceholder();
+        }
+    }]];
+    [presenter presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)handleLaunchFailure:(NSInteger)code {
+    if (self.failureHandled) return;
+    if (!self.wantsVisible || [KGGuestHost shared].activeSession != self) { [self terminateGuest]; return; }
+    self.failureHandled = YES;
+    NSDictionary *state = KGHostLaunchReport(self.launchReportPath, self.launchReportID);
+    if (!code && [state[@"request"] isEqual:self.launchReportID] && [state[@"stage"] isEqual:@"failed"])
+        code = [state[@"code"] integerValue];
+    UIWindowScene *scene = self.pendingScene;
+    NSURL *url = self.pendingURL;
+    [self terminateGuest];
+    KGHostDismissGuestLaunchWait();
+    KGGuestEndLaunchZoom(); KGHideLoadingOverlay(); KGHideLaunchPlaceholder();
+    [self presentLaunchFailure:code generation:self.generation scene:scene url:url];
+}
+
+- (void)presentLaunchFailure:(NSInteger)code generation:(NSUInteger)generation scene:(UIWindowScene *)scene url:(NSURL *)url {
+    if (self.generation != generation || !self.wantsVisible || [KGGuestHost shared].activeSession != self) return;
+    UIViewController *presenter = nil;
+    for (UIWindow *window in scene.windows) {
+        if (!window.hidden && window.rootViewController && window.windowLevel == UIWindowLevelNormal) {
+            presenter = window.rootViewController; break;
+        }
+    }
+    // Use native alerts: Dynamic Type, VoiceOver labels and system touch targets.
+    if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive || !presenter || presenter.presentedViewController) {
+        __weak KGGuestHost *weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), dispatch_get_main_queue(), ^{
+            [weakSelf presentLaunchFailure:code generation:generation scene:scene url:url];
+        });
+        return;
+    }
+    NSString *message = code == 1 ? @"アプリの準備または署名の更新が必要です。署名設定に有効な証明書があることを確認してください。" :
+        @"修復・再署名で改善する場合があります。署名以外の原因でも起動に失敗することがあります。";
+    if (self.repairRetry) message = @"修復後も起動できませんでした。IPAの再インストールやアプリの互換性を確認してください。";
+    NSString *stage = @{@1:@"準備・署名", @2:@"アプリのコピー", @3:@"実行ファイルのロード", @4:@"Bundleのロード", @5:@"エントリポイント", @6:@"ゲストの初期化またはmain終了", @7:@"ゲストの例外"}[@(code)] ?: @"原因不明の終了または起動要求の失敗";
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"アプリを起動できませんでした"
+        message:[message stringByAppendingFormat:@"\n\n段階: %@", stage] preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"閉じる" style:UIAlertActionStyleCancel handler:nil]];
+    NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:[@"Documents/Applications/" stringByAppendingString:self.selectedApp]];
+    BOOL ipa = [NSFileManager.defaultManager fileExistsAtPath:[path stringByAppendingPathComponent:@"LCAppInfo.plist"]];
+    if (!self.repairRetry && ipa) {
+        [alert addAction:[UIAlertAction actionWithTitle:@"修復・再署名" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            if (self.generation != generation || self.repairing) return;
+            self.repairing = YES;
+            [presenter dismissViewControllerAnimated:YES completion:^{
+                // Other containers must not keep the executable mapped during replacement.
+                for (KGGuestHost *session in [[KGGuestHost shared].guestSessions.allValues copy])
+                    if (session != self && [session.selectedApp isEqual:self.selectedApp]) [session terminateGuest];
+                UIAlertController *progress = [UIAlertController alertControllerWithTitle:@"修復・再署名中"
+                    message:@"アプリのデータは保持されます。完了までお待ちください。" preferredStyle:UIAlertControllerStyleAlert];
+                [presenter presentViewController:progress animated:YES completion:^{
+                    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                        NSError *error = nil;
+                        BOOL ok = [KGIPAInstaller repairInstalledAppAtPath:path error:&error];
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            self.repairing = NO;
+                            [progress dismissViewControllerAnimated:YES completion:^{
+                                [self finishRepair:ok generation:generation scene:scene url:url presenter:presenter];
+                            }];
+                        });
+                    });
+                }];
+            }];
+        }]];
+    }
+    [presenter presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)finishRepair:(BOOL)ok generation:(NSUInteger)generation scene:(UIWindowScene *)scene
+                 url:(NSURL *)url presenter:(UIViewController *)presenter {
+    if (self.generation != generation || !self.wantsVisible || [KGGuestHost shared].activeSession != self) return;
+    if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive || presenter.presentedViewController) {
+        __weak KGGuestHost *weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), dispatch_get_main_queue(), ^{
+            [weakSelf finishRepair:ok generation:generation scene:scene url:url presenter:presenter];
+        });
+        return;
+    }
+    if (!ok) {
+        UIAlertController *failed = [UIAlertController alertControllerWithTitle:@"修復できませんでした"
+            message:@"元のアプリとデータは保持されています。Bootloader → Signing の証明書を確認してください。破損したIPAは再インストールが必要です。"
+            preferredStyle:UIAlertControllerStyleAlert];
+        [failed addAction:[UIAlertAction actionWithTitle:@"閉じる" style:UIAlertActionStyleCancel handler:nil]];
+        [presenter presentViewController:failed animated:YES completion:nil];
+        return;
+    }
+    self.repairRetry = YES;
+    self.failureHandled = NO;
+    NSString *reason = nil;
+    self.pendingURL = url;
+    if (![self launchApp:self.selectedApp container:self.selectedContainer name:self.selectedApp.stringByDeletingPathExtension scene:scene error:&reason])
+        [self handleLaunchFailure:0];
+    else if (url) self.pendingURL = url;
+}
+
 - (void)tearDownGuestWindow {
     if (!NSThread.isMainThread) {
         // FrontBoard scene teardown must run on the main thread. Calling
@@ -1299,6 +1534,10 @@ static void KGHideLoadingOverlay(void) {
     self.launching = NO;
     self.presenterStarted = NO;
     self.stageReadyReceived = NO;
+    if (self.launchMonitor) { dispatch_source_cancel(self.launchMonitor); self.launchMonitor = nil; }
+    if (self.hasLaunchReportObserver) { notify_cancel(self.launchReportToken); self.hasLaunchReportObserver = NO; }
+    if (self.launchReportPath) [NSFileManager.defaultManager removeItemAtPath:self.launchReportPath error:nil];
+    self.launchReportPath = nil;
     [self cancelStageReadyObserver];
     if (self.hostingController) {
         [self.hostingController invalidate];

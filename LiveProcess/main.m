@@ -126,6 +126,9 @@ static NSString *KGSourcePayloadSignature(NSString *source, NSString *appName) {
     NSString *signature = [NSString stringWithFormat:@"%@\n%@\n%@", directory,
             KGPathSignature(infoPath) ?: @"no-info",
             KGPathSignature(executablePath) ?: @"no-executable"];
+    NSDictionary *prepared = [NSDictionary dictionaryWithContentsOfFile:[source stringByAppendingPathComponent:@".kagura-prepared.plist"]];
+    if ([prepared[@"generation"] isKindOfClass:NSString.class])
+        signature = [signature stringByAppendingFormat:@"\nprepared=%@", prepared[@"generation"]];
     // The host re-stages preference bundles and their support libraries as
     // packages come and go. Those changes are nested, so none of the paths above
     // notice them and the guest would keep a stale copy.
@@ -210,12 +213,18 @@ static NSString *KGInstallGuestPayload(NSString *appName) {
     // A fresh copy carries its source's signatures, not ours: drop the signing receipt.
     [fm removeItemAtPath:[appsDir stringByAppendingPathComponent:
         [NSString stringWithFormat:@".KAGURA-%@.signed", appName]] error:nil];
-    [fm removeItemAtPath:appPath error:nil];
     NSError *error = nil;
-    if (![fm copyItemAtPath:source toPath:appPath error:&error]) {
+    NSString *candidate = [appsDir stringByAppendingPathComponent:[@".kagura-copy-" stringByAppendingString:NSUUID.UUID.UUIDString]];
+    BOOL copied = [fm copyItemAtPath:source toPath:candidate error:&error];
+    if (copied) {
+        copied = [KGGuestSigning publishCandidate:candidate atPath:appPath keepPrevious:NO error:&error];
+    }
+    if (!copied) {
         KGGuestLogf("payload: copy failed %s -> %s: %s", KGLogStr(source), KGLogStr(appPath),
             KGLogStr(error.localizedDescription));
         [fm removeItemAtPath:stampPath error:nil];
+        [fm removeItemAtPath:candidate error:nil];
+        return nil; // Never load an old generation after a failed refresh.
     } else {
         if (signature.length) [signature writeToFile:stampPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
         KGGuestLogf("payload: copied %s -> %s", KGLogStr(source), KGLogStr(appPath));
@@ -242,6 +251,18 @@ static NSString *KGProcessTeamID(void) {
 static BOOL KGFinalizeGuestSignatures(NSString *appPath, NSString *appName, NSDictionary *appInfo, NSString **reason) {
     NSData *p12 = [appInfo[@"signingP12"] isKindOfClass:NSData.class] ? appInfo[@"signingP12"] : nil;
     NSString *pass = [appInfo[@"signingPass"] isKindOfClass:NSString.class] ? appInfo[@"signingPass"] : @"";
+    if ([appInfo[@"preparedIPA"] boolValue]) {
+        NSDictionary *identity = p12.length ? [KGCSigner identityInfoForP12:p12 pass:pass error:nil] : nil;
+        NSDate *expires = [appInfo[@"signingExpires"] isKindOfClass:NSDate.class] ? appInfo[@"signingExpires"] : nil;
+        NSDictionary *receipt = appPath ? [KGGuestSigning preparedReceiptAt:appPath team:KGProcessTeamID()
+            identifier:KGProcessIdentifier() fingerprint:identity[@"fingerprint"] ?: @""] : nil;
+        if (!receipt || ![receipt[@"generation"] isEqual:appInfo[@"preparedGeneration"]] || (expires && expires.timeIntervalSinceNow <= 0)) {
+            if (reason) *reason = @"Prepared IPA metadata or signing identity changed; repair required";
+            return NO;
+        }
+        KGGuestLogf("signing: prepared IPA generation reused (no integrity scan)");
+        return YES;
+    }
     NSString *stamp = [[appPath stringByDeletingLastPathComponent]
         stringByAppendingPathComponent:[NSString stringWithFormat:@".KAGURA-%@.signed", appName]];
     NSString *report = nil; NSError *error = nil;
@@ -1048,6 +1069,8 @@ int LiveProcessMain(int argc, char *argv[]) {
         if ([url.lastPathComponent isEqualToString:@"bindfs"]) resolvedBindfsRoot = url.path;
         if (accessed) [accessedURLs addObject:url];
     }
+    [KGGuestSigning configureLaunchReport:appInfo];
+    [KGGuestSigning reportLaunchStage:@"requestReceived" code:0];
     // Install URL interception before the guest's main runs. The host Documents
     // bookmark is active at this point, so requests and deliveries can use it.
     KGURLBridgeInstall(appInfo);
@@ -1123,16 +1146,24 @@ int LiveProcessMain(int argc, char *argv[]) {
     if (appName.length) {
         KGGuestInstallStatusBarStubs();
         NSString *appPath = KGInstallGuestPayload(appName);
+        if (!appPath) {
+            [KGGuestSigning reportLaunchStage:@"failed" code:2];
+            KGPostStageState(3ULL);
+            return 1;
+        }
         gAppexGuestPath = appPath;
+        [KGGuestSigning reportLaunchStage:@"payloadCopied" code:0];
         {
             NSString *signingReason = nil;
             if (!KGFinalizeGuestSignatures(appPath, appName, appInfo, &signingReason)) {
+                [KGGuestSigning reportLaunchStage:@"failed" code:1];
                 KGGuestLogf("liveprocess: not loading %s: %s", KGLogStr(appName),
                     KGLogStr(signingReason ?: @"signing failed"));
                 KGPostStageState(3ULL);
                 return 1;
             }
         }
+        [KGGuestSigning reportLaunchStage:@"payloadReady" code:0];
         // From this point the guest runtime must see the extension's local copy and data
         // container; the host container was only the source for the copy.
         setenv("LC_HOME_PATH", getenv("HOME") ?: "/tmp", 1);
@@ -1192,10 +1223,12 @@ int LiveProcessMain(int argc, char *argv[]) {
     KGAppexBindfsStart(bindfsRoot,
                        @(getenv("HOME") ?: "/tmp"),
                        appInfo[@"selectedContainer"] ?: @"SileoData");
+    [KGGuestSigning reportLaunchStage:@"bindfsReady" code:0];
 
     if (!getenv("KAGURA_APEX_NO_EXEC") && ![appInfo[@"noExecBridge"] boolValue]) {
         KGAPTPayloadInstall();
         KGGuestLogf("liveprocess: exec bridge/apt payload ready");
+        [KGGuestSigning reportLaunchStage:@"aptReady" code:0];
         if ([appInfo[@"execProbe"] boolValue]) {
             KGProbeAptInstallOnly();
             KGProbeAppexExec();
@@ -1203,6 +1236,7 @@ int LiveProcessMain(int argc, char *argv[]) {
         }
     }
     if (gStageReadyNotification.length) {
+        [KGGuestSigning reportLaunchStage:@"stageReady" code:0];
         KGPostStageReady();
         gStageReadyNotification = nil;
     }
@@ -1236,6 +1270,7 @@ int LiveProcessMain(int argc, char *argv[]) {
     // now; the in-app home strip was removed with it in place.
     KGImagePathsStart(gAppexGuestPath, KGAppexBindfsMapPath);
     KGGuestSupportLoaderStart(gAppexGuestPath);
+    [KGGuestSigning reportLaunchStage:@"supportReady" code:0];
     int guestResult = LiveContainerMain(argc, argv);
     KGGuestLogf("liveprocess: LiveContainerMain returned %d", guestResult);
     // Some guests return from main without keeping a run loop (YouTube). Build

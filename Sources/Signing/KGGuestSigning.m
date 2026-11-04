@@ -7,12 +7,104 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <mach-o/loader.h>
 #import <sys/stat.h>
+#import <notify.h>
+#include <stdio.h>
+#include <fcntl.h>
+#include <errno.h>
 
 static NSError *GuestSigningError(NSString *what) {
     return [NSError errorWithDomain:@"KGGuestSigning" code:1 userInfo:@{NSLocalizedDescriptionKey: what}];
 }
 
 @implementation KGGuestSigning
+
++ (BOOL)publishCandidate:(NSString *)candidate atPath:(NSString *)destination
+            keepPrevious:(BOOL)keepPrevious error:(NSError **)error {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if ([candidate isEqual:destination] || ![candidate.stringByDeletingLastPathComponent isEqual:destination.stringByDeletingLastPathComponent]) {
+        if (error) *error = GuestSigningError(@"Candidate must be a distinct sibling");
+        return NO;
+    }
+    if (![fm fileExistsAtPath:destination]) return [fm moveItemAtPath:candidate toPath:destination error:error];
+    // Unlike a remove-then-move, a failed exchange cannot lose the active bundle.
+    if (renameatx_np(AT_FDCWD, candidate.fileSystemRepresentation, AT_FDCWD,
+                     destination.fileSystemRepresentation, RENAME_SWAP) != 0) {
+        if (error) *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil];
+        return NO;
+    }
+    if (!keepPrevious) [fm removeItemAtPath:candidate error:nil];
+    return YES;
+}
+
+static NSString *gLaunchReportPath, *gLaunchReportNotification, *gLaunchReportID;
+static NSUInteger gLaunchReportSequence;
+static NSString *gLaunchLastStage;
+static BOOL gLaunchTiming;
+static NSTimeInterval gLaunchStarted;
+
++ (void)configureLaunchReport:(NSDictionary *)request {
+    NSString *path = request[@"launchReportPath"], *notification = request[@"launchReportNotification"];
+    NSString *requestID = request[@"launchReportID"];
+    if (![path isKindOfClass:NSString.class] || !path.isAbsolutePath ||
+        ![notification isKindOfClass:NSString.class] || ![requestID isKindOfClass:NSString.class]) return;
+    gLaunchReportPath = [path copy]; gLaunchReportNotification = [notification copy];
+    gLaunchReportID = [requestID copy]; gLaunchReportSequence = 0;
+    gLaunchLastStage = nil;
+    gLaunchTiming = [request[@"launchTiming"] boolValue];
+    gLaunchStarted = NSProcessInfo.processInfo.systemUptime;
+}
+
++ (void)reportLaunchStage:(NSString *)stage code:(NSInteger)code {
+    if (!gLaunchReportPath) return;
+    if (![@[@"requestReceived", @"payloadCopied", @"payloadReady", @"bindfsReady", @"aptReady", @"supportReady", @"loadStarted", @"loadCompleted", @"mainEntered", @"failed", @"stageReady"] containsObject:stage]) return;
+    @synchronized(self) {
+        if ([gLaunchLastStage isEqual:@"failed"]) return;
+        gLaunchLastStage = stage;
+        NSDictionary *state = @{@"request":gLaunchReportID, @"sequence":@(++gLaunchReportSequence),
+                                @"stage":stage, @"code":@(code)};
+        if ([state writeToFile:gLaunchReportPath atomically:YES])
+            notify_post(gLaunchReportNotification.UTF8String);
+        if (gLaunchTiming) NSLog(@"[guest-timing] stage=%@ elapsed=%.3f code=%ld", stage,
+            NSProcessInfo.processInfo.systemUptime - gLaunchStarted, (long)code);
+    }
+}
+
++ (BOOL)writePreparedReceiptAt:(NSString *)appPath team:(NSString *)team identifier:(NSString *)identifier
+                  fingerprint:(NSString *)fingerprint error:(NSError **)error {
+    NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[appPath stringByAppendingPathComponent:@"Info.plist"]];
+    NSString *exe = info[@"CFBundleExecutable"];
+    if (!team.length || !identifier.length || !fingerprint.length || ![exe isKindOfClass:NSString.class] ||
+        !exe.length || ![exe.lastPathComponent isEqual:exe]) {
+        if (error) *error = GuestSigningError(@"Invalid preparation metadata");
+        return NO;
+    }
+    NSDictionary *receipt = @{@"schema":@1, @"preparation":@1, @"signer":@(KGCSigner.signerGeneration),
+        @"generation":NSUUID.UUID.UUIDString, @"team":team, @"identifier":identifier,
+        @"fingerprint":fingerprint, @"executable":exe,
+        @"bundles":[self contentSignatureOfDirectoryAt:[appPath stringByAppendingPathComponent:@"PreferenceBundles"]] ?: @"",
+        @"support":[self contentSignatureOfDirectoryAt:[appPath stringByAppendingPathComponent:@"Support"]] ?: @""};
+    NSData *data = [NSPropertyListSerialization dataWithPropertyList:receipt format:NSPropertyListBinaryFormat_v1_0 options:0 error:error];
+    return data && [data writeToFile:[appPath stringByAppendingPathComponent:@".kagura-prepared.plist"] options:NSDataWritingAtomic error:error];
+}
+
++ (NSDictionary *)preparedReceiptAt:(NSString *)appPath team:(NSString *)team
+                         identifier:(NSString *)identifier fingerprint:(NSString *)fingerprint {
+    NSDictionary *r = [NSDictionary dictionaryWithContentsOfFile:[appPath stringByAppendingPathComponent:@".kagura-prepared.plist"]];
+    NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[appPath stringByAppendingPathComponent:@"Info.plist"]];
+    NSString *exe = info[@"CFBundleExecutable"];
+    if (![r[@"schema"] isEqual:@1] || ![r[@"preparation"] isEqual:@1] ||
+        ![r[@"signer"] isEqual:@(KGCSigner.signerGeneration)] ||
+        ![r[@"generation"] isKindOfClass:NSString.class] || ![r[@"generation"] length] ||
+        !team.length || !identifier.length || !fingerprint.length ||
+        ![r[@"team"] isEqual:team] || ![r[@"identifier"] isEqual:identifier] ||
+        ![r[@"fingerprint"] isEqual:fingerprint] || ![exe isKindOfClass:NSString.class] ||
+        !exe.length || ![exe.lastPathComponent isEqual:exe] || ![r[@"executable"] isEqual:exe] ||
+        ![NSFileManager.defaultManager fileExistsAtPath:[appPath stringByAppendingPathComponent:exe]]) return nil;
+    // Keep existing nested-content detection until all package writers publish generations.
+    if (![r[@"bundles"] isEqual:([self contentSignatureOfDirectoryAt:[appPath stringByAppendingPathComponent:@"PreferenceBundles"]] ?: @"")] ||
+        ![r[@"support"] isEqual:([self contentSignatureOfDirectoryAt:[appPath stringByAppendingPathComponent:@"Support"]] ?: @"")]) return nil;
+    return r;
+}
 
 + (NSString *)machOFingerprintOfTreeAt:(NSString *)directory {
     NSFileManager *fm = NSFileManager.defaultManager;

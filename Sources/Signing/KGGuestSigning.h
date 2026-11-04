@@ -12,6 +12,20 @@ NS_ASSUME_NONNULL_BEGIN
 
 @interface KGGuestSigning : NSObject
 
+// Install-owned metadata, NOT an integrity proof. Used only by the IPA/apex route.
++ (BOOL)writePreparedReceiptAt:(NSString *)appPath team:(NSString *)team identifier:(NSString *)identifier
+                  fingerprint:(NSString *)fingerprint error:(NSError **)error;
++ (nullable NSDictionary *)preparedReceiptAt:(NSString *)appPath team:(NSString *)team
+                                 identifier:(NSString *)identifier fingerprint:(NSString *)fingerprint;
+// Process-local reporter; unconfigured (host/inproc) calls are no-ops. Messages are
+// fixed categories, never raw dlerror, URLs, credentials or caller-provided text.
++ (void)configureLaunchReport:(NSDictionary *)request;
++ (void)reportLaunchStage:(NSString *)stage code:(NSInteger)code;
+// Same-volume atomic directory publication. On failure both trees stay intact.
+// With keepPrevious, the candidate path becomes the retained old bundle.
++ (BOOL)publishCandidate:(NSString *)candidate atPath:(NSString *)destination
+            keepPrevious:(BOOL)keepPrevious error:(NSError **)error;
+
 // Verifies/re-signs every Mach-O below appPath.
 //  * p12/pass: the imported identity (nil when none was handed over: verify only).
 //  * processTeam: Team ID the loading process is signed with (nil/empty = unknown). It wins
