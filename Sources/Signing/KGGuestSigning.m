@@ -69,6 +69,13 @@ static NSTimeInterval gLaunchStarted;
     }
 }
 
+static NSString *KGFileIdentity(NSString *path) {
+    struct stat st;
+    if (lstat(path.fileSystemRepresentation, &st) != 0) return nil;
+    return [NSString stringWithFormat:@"%lld|%lld.%09ld", (long long)st.st_size,
+            (long long)st.st_mtimespec.tv_sec, (long)st.st_mtimespec.tv_nsec];
+}
+
 + (BOOL)writePreparedReceiptAt:(NSString *)appPath team:(NSString *)team identifier:(NSString *)identifier
                   fingerprint:(NSString *)fingerprint error:(NSError **)error {
     NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[appPath stringByAppendingPathComponent:@"Info.plist"]];
@@ -81,6 +88,10 @@ static NSTimeInterval gLaunchStarted;
     NSDictionary *receipt = @{@"schema":@1, @"preparation":@1, @"signer":@(KGCSigner.signerGeneration),
         @"generation":NSUUID.UUID.UUIDString, @"team":team, @"identifier":identifier,
         @"fingerprint":fingerprint, @"executable":exe,
+        // Content identity: an app updated by another tool (AltStore, Sileo)
+        // keeps its path and generation but changes these.
+        @"exeIdentity":KGFileIdentity([appPath stringByAppendingPathComponent:exe]) ?: @"",
+        @"infoIdentity":KGFileIdentity([appPath stringByAppendingPathComponent:@"Info.plist"]) ?: @"",
         @"bundles":[self contentSignatureOfDirectoryAt:[appPath stringByAppendingPathComponent:@"PreferenceBundles"]] ?: @"",
         @"support":[self contentSignatureOfDirectoryAt:[appPath stringByAppendingPathComponent:@"Support"]] ?: @""};
     NSData *data = [NSPropertyListSerialization dataWithPropertyList:receipt format:NSPropertyListBinaryFormat_v1_0 options:0 error:error];
@@ -99,6 +110,9 @@ static NSTimeInterval gLaunchStarted;
         ![r[@"team"] isEqual:team] || ![r[@"identifier"] isEqual:identifier] ||
         ![r[@"fingerprint"] isEqual:fingerprint] || ![exe isKindOfClass:NSString.class] ||
         !exe.length || ![exe.lastPathComponent isEqual:exe] || ![r[@"executable"] isEqual:exe] ||
+        ![r[@"exeIdentity"] isKindOfClass:NSString.class] || ![r[@"infoIdentity"] isKindOfClass:NSString.class] ||
+        ![r[@"exeIdentity"] isEqual:(KGFileIdentity([appPath stringByAppendingPathComponent:exe]) ?: @"")] ||
+        ![r[@"infoIdentity"] isEqual:(KGFileIdentity([appPath stringByAppendingPathComponent:@"Info.plist"]) ?: @"")] ||
         ![NSFileManager.defaultManager fileExistsAtPath:[appPath stringByAppendingPathComponent:exe]]) return nil;
     // Keep existing nested-content detection until all package writers publish generations.
     if (![r[@"bundles"] isEqual:([self contentSignatureOfDirectoryAt:[appPath stringByAppendingPathComponent:@"PreferenceBundles"]] ?: @"")] ||

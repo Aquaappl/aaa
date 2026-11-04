@@ -70,3 +70,6 @@ xcrun clang -fobjc-arc -fblocks -framework Foundation -I "$ROOT/Sources" "${INCL
 python3 "$ROOT/Tools/tests/test-url-router.py" > /dev/null
 echo "PASS: url router contract (18 assertions)"
 bash "$ROOT/Tools/tests/test-packaging.sh"
+python3 "$ROOT/Tools/tests/test-virtual-fd.py"
+python3 "$ROOT/Tools/tests/test-virtual-session.py"
+python3 "$ROOT/Tools/tests/test-ssh-input.py"

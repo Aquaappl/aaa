@@ -2,6 +2,8 @@
 #import "KGIPAInstaller.h"
 #import "KGInstalledTweaks.h"
 #import <mach-o/dyld.h>
+#import <mach-o/loader.h>
+#import "LCMachOUtils.h"
 
 NSString *const KGTweakSettingsBundleIdentifier = @"com.creaturecoding.tweaksettings";
 
@@ -462,6 +464,26 @@ void KGTweakSettingsStage(void) {
     BOOL ready = [fm fileExistsAtPath:[guestPath stringByAppendingPathComponent:@"TweakSettings"]];
     if (!ready || ![signature isEqualToString:oldSignature]) {
         KGTSCopyDirectory(guestSource, guestPath);
+        // The shipped payload is MH_EXECUTE; the guest runs inside LiveProcess,
+        // which can only dlopen a dylib. Convert the staged copy (never the
+        // bundled resource) and re-sign it before it is published.
+        NSString *guestExecutable = [guestPath stringByAppendingPathComponent:@"TweakSettings"];
+        struct mach_header_64 header = {0};
+        NSData *head = [NSData dataWithContentsOfFile:guestExecutable options:NSDataReadingMappedIfSafe error:nil];
+        if (head.length >= sizeof(header)) [head getBytes:&header length:sizeof(header)];
+        if (header.magic == MH_MAGIC_64 && header.filetype == MH_EXECUTE) {
+            NSString *patchError = LCParseMachO(guestExecutable.fileSystemRepresentation, false,
+                ^(const char *path, struct mach_header_64 *mh, int fd, void *filePtr) {
+                    LCPatchExecSlice(path, mh, false);
+                });
+            if (patchError) {
+                NSLog(@"[tweaksettings] exec conversion failed: %@", patchError);
+            } else {
+                NSError *signError = nil;
+                if (![KGIPAInstaller prepareTweakAtPath:guestExecutable error:&signError])
+                    NSLog(@"[tweaksettings] guest signing failed: %@", signError.localizedDescription);
+            }
+        }
         [signature writeToFile:stampPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
         NSLog(@"[tweaksettings] staged guest %@", guestPath);
     }

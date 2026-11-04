@@ -190,6 +190,16 @@ static void KGHostLogf(NSString *format, ...) {
 - (id)displayConfiguration;
 @end
 
+// Diagnostic: name the function that asked to leave/show a guest, so a URL-route
+// regression can be traced from kagura.log without a debugger.
+static NSString *KGCallerTag(void *address) {
+    Dl_info info = {0};
+    if (address && dladdr(address, &info) && info.dli_sname)
+        return [NSString stringWithFormat:@"%s+%ld", info.dli_sname,
+                info.dli_fbase ? (long)((char *)address - (char *)info.dli_fbase) : -1L];
+    return @"?";
+}
+
 // ---------------------------------------------------------------------------------------------
 @interface KGGuestHost ()
 @property (nonatomic, strong) NSExtension *extension;
@@ -361,8 +371,7 @@ static NSString *KGHostLiveProcessIdentifier(NSError **error) {
         // The target is already hosted: bring it forward and hand the URL to the
         // live process instead of restarting it.
         if (previous != next) {
-            [previous captureGuestSnapshot];
-            [previous returnHome];
+            [previous prepareForDirectSwitch];
             self.activeSession = next;
         }
         [next showGuestWindow];
@@ -370,8 +379,7 @@ static NSString *KGHostLiveProcessIdentifier(NSError **error) {
         return YES;
     }
     if (previous != next) {
-        [previous captureGuestSnapshot];
-        [previous returnHome];
+        [previous prepareForDirectSwitch];
         self.activeSession = next;
     }
     if (url) next.pendingURL = url;
@@ -654,6 +662,9 @@ static NSString *KGHostLiveProcessIdentifier(NSError **error) {
     if (home) userInfo[@"lcHomePath"] = home;
     if (home) userInfo[@"bindfsRoot"] = [home stringByAppendingPathComponent:@"Documents/bindfs"];
     userInfo[@"noExecBridge"] = @(KGRGetenv("KAGURA_APEX_NO_EXEC") != NULL);
+    // A/B diagnostic: disable the launch fast path (payload reuse and the
+    // signing receipt) to compare against the pre-optimisation behaviour.
+    userInfo[@"guestReset"] = @(KGRGetenv("KAGURA_GUEST_RESET") != NULL);
     userInfo[@"execProbe"] = @(KGRGetenv("KAGURA_APEX_EXEC_PROBE") != NULL);
     // Explicit opt-in integration test. Only forward this named input, never the
     // host environment wholesale (the extension has its own sandbox and HOME).
@@ -963,6 +974,7 @@ static void KGHideLoadingOverlay(void) {
 
 - (void)showGuestWindow {
     if (!self.guestWindow) return;
+    KGHostLogf(@"showGuestWindow app=%@ caller=%@", self.selectedApp, KGCallerTag(__builtin_return_address(0)));
     self.wantsVisible = YES;
     UIWindow *guest = self.guestWindow;
     guest.hidden = NO;
@@ -1105,6 +1117,9 @@ static void KGHideLoadingOverlay(void) {
 - (void)setUpAppPresenter {
     if (self.presenterStarted) return;
     self.presenterStarted = YES;
+    // The launch is attached; the slow-start watchdog must not fire later and
+    // claim the app "did not start" while it is on screen.
+    if (self.launchMonitor) { dispatch_source_cancel(self.launchMonitor); self.launchMonitor = nil; }
     [self cancelStageReadyObserver];
     KGHostLogf(@"setUpAppPresenter from %@", self.stageReadyReceived ? @"stageReady" : @"fallback");
     // LiveContainer performs this on the main thread: _UISceneHostingController's
@@ -1317,8 +1332,48 @@ static void KGHideLoadingOverlay(void) {
     [self returnHome];
 }
 
+// Dismiss any keyboard that outlives the guest: the host's own first responder,
+// and the guest process (its scene owns the keyboard while the guest is up).
+static void KGDismissGuestKeyboard(void) {
+    UIApplication *app = UIApplication.sharedApplication;
+    [app sendAction:@selector(resignFirstResponder) to:nil from:nil forEvent:nil];
+    for (UIWindow *window in app.windows) [window endEditing:YES];
+    notify_post("jp.amania.kagura.guest.dismissKeyboard");
+}
+
+// Switching straight from one guest to another must not animate through the
+// home screen: that animation outlived the new guest's presentation and then
+// raised the home window over it. Do the same work immediately, but still give
+// the key window back, so the previous hosted scene leaves the foreground
+// instead of staying active while the next guest is presented.
+- (void)prepareForDirectSwitch {
+    self.wantsVisible = NO;
+    KGDismissGuestKeyboard();
+    [self captureGuestSnapshot];
+    UIView *content = self.guestWindow.rootViewController.view;
+    if (content) {
+        CGSize screen = [UIScreen mainScreen].bounds.size;
+        content.transform = CGAffineTransformIdentity;
+        content.center = CGPointMake(screen.width / 2.0, screen.height / 2.0);
+        content.layer.masksToBounds = NO;
+        content.layer.cornerRadius = 0;
+    }
+    self.guestWindow.hidden = YES;
+    for (UIWindow *window in self.guestWindow.windowScene.windows) {
+        if (![window isKindOfClass:UIWindow.class] || window == self.guestWindow || window.hidden) continue;
+        [window makeKeyAndVisible];
+        break;
+    }
+    KGGuestEndLaunchZoom();
+    KGHideLoadingOverlay();
+    KGHideLaunchPlaceholder();
+}
+
 - (void)returnHome {
     if (self == [KGGuestHost shared]) { [self.activeSession returnHome]; return; }
+    KGHostLogf(@"returnHome app=%@ caller=%@ wantsVisible=%d", self.selectedApp,
+               KGCallerTag(__builtin_return_address(0)), (int)self.wantsVisible);
+    KGDismissGuestKeyboard();
     KGSBHSetCatalogVisible(1);
     self.wantsVisible = NO;
     [self captureGuestSnapshot];
@@ -1368,6 +1423,10 @@ static void KGHideLoadingOverlay(void) {
         [window makeKeyAndVisible];
         break;
     }
+    // Another guest may have been presented while this close animation ran; in
+    // that case leave the home window alone so it cannot cover the new guest.
+    KGGuestHost *active = [KGGuestHost shared].activeSession;
+    if (active && active != self && active.wantsVisible) return;
     if (bounceIcon && g_returnIconValid) {
         CGRect iconRect = g_returnIconRect;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.02 * NSEC_PER_SEC)),
@@ -1402,6 +1461,9 @@ static void KGHideLoadingOverlay(void) {
 
 - (void)presentLaunchTimeout:(NSUInteger)generation {
     if (self.generation != generation || !self.wantsVisible || [KGGuestHost shared].activeSession != self) return;
+    // Already attached (or the process is alive with a hosted scene): the slow
+    // start is over, whatever the report's last stage says.
+    if (self.presenterStarted || self.hostingController) return;
     NSDictionary *state = KGHostLaunchReport(self.launchReportPath, self.launchReportID);
     if ([state[@"stage"] isEqual:@"mainEntered"] && self.hostingController) return;
     UIViewController *presenter = self.guestWindow.hidden ? nil : self.guestWindow.rootViewController;

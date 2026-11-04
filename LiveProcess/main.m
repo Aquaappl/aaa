@@ -196,7 +196,8 @@ static NSString *KGInstallGuestPayload(NSString *appName) {
     NSString *stampPath = [appsDir stringByAppendingPathComponent:
         [NSString stringWithFormat:@".KAGURA-%@.stamp", appName]];
     NSString *signature = KGSourcePayloadSignature(source, appName);
-    NSString *existingSignature = [NSString stringWithContentsOfFile:stampPath
+    BOOL forceCopy = [retrievedAppInfo[@"guestReset"] boolValue];
+    NSString *existingSignature = forceCopy ? nil : [NSString stringWithContentsOfFile:stampPath
                                                            encoding:NSUTF8StringEncoding error:nil];
     NSDictionary *destinationInfo = [NSDictionary dictionaryWithContentsOfFile:
         [appPath stringByAppendingPathComponent:@"Info.plist"]];
@@ -251,7 +252,7 @@ static NSString *KGProcessTeamID(void) {
 static BOOL KGFinalizeGuestSignatures(NSString *appPath, NSString *appName, NSDictionary *appInfo, NSString **reason) {
     NSData *p12 = [appInfo[@"signingP12"] isKindOfClass:NSData.class] ? appInfo[@"signingP12"] : nil;
     NSString *pass = [appInfo[@"signingPass"] isKindOfClass:NSString.class] ? appInfo[@"signingPass"] : @"";
-    if ([appInfo[@"preparedIPA"] boolValue]) {
+    if ([appInfo[@"preparedIPA"] boolValue] && ![appInfo[@"guestReset"] boolValue]) {
         NSDictionary *identity = p12.length ? [KGCSigner identityInfoForP12:p12 pass:pass error:nil] : nil;
         NSDate *expires = [appInfo[@"signingExpires"] isKindOfClass:NSDate.class] ? appInfo[@"signingExpires"] : nil;
         NSDictionary *receipt = appPath ? [KGGuestSigning preparedReceiptAt:appPath team:KGProcessTeamID()
@@ -1039,6 +1040,19 @@ int LiveProcessMain(int argc, char *argv[]) {
 
     KGGuestLogf("liveprocess: appInfo: %s", KGLogStr(KGAppInfoLogSummary(appInfo)));
     {
+        // The host asks the guest process to drop its keyboard when it leaves the
+        // screen; the host's own resign cannot reach a remote scene's responder.
+        int keyboardToken = 0;
+        notify_register_dispatch("jp.amania.kagura.guest.dismissKeyboard", &keyboardToken,
+            dispatch_get_main_queue(), ^(int token) {
+                (void)token;
+                UIApplication *app = [NSClassFromString(@"UIApplication") performSelector:@selector(sharedApplication)];
+                [app sendAction:@selector(resignFirstResponder) to:nil from:nil forEvent:nil];
+                for (UIWindow *window in [app performSelector:@selector(windows)]) [window endEditing:YES];
+                KGGuestLogf("keyboard: dismissed on host request");
+            });
+    }
+    {
         void (*setSigning)(NSData *, NSString *) = (void (*)(NSData *, NSString *))KGSetGuestSigningCredentials;
         setSigning(appInfo[@"signingP12"], appInfo[@"signingPass"]);
     }
@@ -1268,6 +1282,90 @@ int LiveProcessMain(int argc, char *argv[]) {
 
     // The floating home button (host process) is the only navigation affordance
     // now; the in-app home strip was removed with it in place.
+    // iOS 27 raises "Cannot display a nested UINavigationController with zero
+    // viewControllers" when such a controller is nested. Tweak Settings builds
+    // its root that way and dies during startup. Apply the workaround to that
+    // guest ONLY: apps commonly treat "no view controllers yet" as "load the
+    // first screen", and a placeholder would suppress that.
+    if ([appInfo[@"selected"] hasPrefix:@"TweakSettings"]) {
+        void (^fill)(UINavigationController *) = ^(UINavigationController *controller) {
+            if (![controller isKindOfClass:UINavigationController.class]) return;
+            if (controller.viewControllers.count != 0) return;
+            UIViewController *placeholder = [UIViewController new];
+            placeholder.view.backgroundColor = UIColor.systemBackgroundColor;
+            [controller setViewControllers:@[placeholder] animated:NO];
+            KGGuestLogf("navigation: added placeholder for empty UINavigationController");
+        };
+        NSArray *(^sanitize)(NSArray *) = ^NSArray *(NSArray *controllers) {
+            if (![controllers isKindOfClass:NSArray.class]) return controllers;
+            BOOL touched = NO;
+            for (UIViewController *candidate in controllers)
+                if ([candidate isKindOfClass:UINavigationController.class] &&
+                    ((UINavigationController *)candidate).viewControllers.count == 0) { touched = YES; break; }
+            if (!touched) return controllers;
+            NSMutableArray *fixed = [controllers mutableCopy];
+            for (NSUInteger i = 0; i < fixed.count; i++) {
+                UIViewController *candidate = fixed[i];
+                if (![candidate isKindOfClass:UINavigationController.class]) continue;
+                UINavigationController *nav = (UINavigationController *)candidate;
+                if (nav.viewControllers.count) continue;
+                fill(nav);
+                fixed[i] = nav;
+            }
+            return fixed;
+        };
+        // Hook every route a zero-VC navigation controller can be displayed by:
+        // explicit viewControllers (also zero on self), tab-bar children, and
+        // child-controller insertion.
+        SEL setAnimated = @selector(setViewControllers:animated:);
+        Class navigation = NSClassFromString(@"UINavigationController");
+        Method m = navigation ? class_getInstanceMethod(navigation, setAnimated) : NULL;
+        if (m) {
+            IMP original = method_getImplementation(m);
+            method_setImplementation(m, imp_implementationWithBlock(^(UINavigationController *self, NSArray *controllers, BOOL animated) {
+                NSArray *fixed = sanitize(controllers);
+                if (fixed.count == 0) { fill(self); fixed = self.viewControllers; }
+                ((void (*)(id, SEL, NSArray *, BOOL))original)(self, setAnimated, fixed, animated);
+            }));
+        }
+        SEL setPlain = @selector(setViewControllers:);
+        for (Class cls in @[navigation ?: [NSNull null], NSClassFromString(@"UITabBarController") ?: [NSNull null]]) {
+            if ((id)cls == [NSNull null]) continue;
+            Method pm = class_getInstanceMethod(cls, setPlain);
+            if (!pm) continue;
+            IMP original = method_getImplementation(pm);
+            method_setImplementation(pm, imp_implementationWithBlock(^(UIViewController *self, NSArray *controllers) {
+                NSArray *fixed = sanitize(controllers);
+                if (fixed.count == 0 && [self isKindOfClass:UINavigationController.class]) {
+                    fill((UINavigationController *)self);
+                    fixed = ((UINavigationController *)self).viewControllers;
+                }
+                ((void (*)(id, SEL, NSArray *))original)(self, setPlain, fixed);
+            }));
+        }
+        // A freshly created navigation controller is empty until its first push;
+        // UIKit may display it before that.
+        SEL initSel = @selector(init);
+        Method initm = navigation ? class_getInstanceMethod(navigation, initSel) : NULL;
+        if (initm) {
+            IMP original = method_getImplementation(initm);
+            method_setImplementation(initm, imp_implementationWithBlock(^(UINavigationController *self) {
+                id result = ((id (*)(id, SEL))original)(self, initSel);
+                fill(self);
+                return result;
+            }));
+        }
+        Class plain = NSClassFromString(@"UIViewController");
+        SEL addSel = @selector(addChildViewController:);
+        Method addMethod = plain ? class_getInstanceMethod(plain, addSel) : NULL;
+        if (addMethod) {
+            IMP original = method_getImplementation(addMethod);
+            method_setImplementation(addMethod, imp_implementationWithBlock(^(UIViewController *parent, UIViewController *child) {
+                if ([child isKindOfClass:UINavigationController.class]) fill((UINavigationController *)child);
+                ((void (*)(id, SEL, UIViewController *))original)(parent, addSel, child);
+            }));
+        }
+    }
     KGImagePathsStart(gAppexGuestPath, KGAppexBindfsMapPath);
     KGGuestSupportLoaderStart(gAppexGuestPath);
     [KGGuestSigning reportLaunchStage:@"supportReady" code:0];

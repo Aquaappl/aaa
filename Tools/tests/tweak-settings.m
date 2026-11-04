@@ -17,6 +17,15 @@ static BOOL WriteFile(NSString *path, NSString *content) {
 }
 
 // Minimal stand-ins for the signing plumbing the sync code links against.
+// Mach-O helpers are stubbed too: staging only copies files in this test.
+#import "../../Sources/LC/LCMachOUtils.h"
+NSString *LCParseMachO(const char *path, bool readOnly, NS_NOESCAPE LCParseMachOCallback callback) {
+    (void)path; (void)readOnly; (void)callback; return nil;
+}
+int LCPatchExecSlice(const char *path, struct mach_header_64 *header, bool doInject) {
+    (void)path; (void)header; (void)doInject; return 0;
+}
+
 @interface KGIPAInstaller : NSObject
 + (BOOL)prepareTweakAtPath:(NSString *)path error:(NSError **)error;
 + (BOOL)rewriteTweakDependenciesAtPath:(NSString *)path
