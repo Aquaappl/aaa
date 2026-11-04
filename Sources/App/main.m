@@ -125,6 +125,19 @@ static void trap_handler(int sig, siginfo_t* info, void* uap) {
     if (uc) { uc->uc_mcontext->__ss.__pc += 4; }
 }
 
+// Keep kagura.log small enough to pull off the device: transfers cut off around
+// 30 MB, which silently dropped the newest (most useful) lines.
+static void KGTrimLogIfLarge(int fd) {
+    static int counter;
+    if (++counter % 256) return;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 16 * 1024 * 1024) return;
+    ftruncate(fd, 0);
+    lseek(fd, 0, SEEK_END);
+    const char *mark = "==== kagura.log rotated (exceeded 16 MB) ====\n";
+    write(fd, mark, strlen(mark));
+}
+
 static void WW(const char* msg) {
     size_t n = strlen(msg);
     write(2, msg, n);
@@ -134,7 +147,7 @@ static void WW(const char* msg) {
         snprintf(p, sizeof(p), "%s/kagura.log", t);
         fd = open(p, O_WRONLY|O_CREAT|O_APPEND, 0644);
     }
-    if (fd >= 0) write(fd, msg, n);
+    if (fd >= 0) { write(fd, msg, n); KGTrimLogIfLarge(fd); }
 }
 static void sbh_log_main_pc(void);
 static BOOL sbh_guest_backend_is_apex(void);
@@ -245,7 +258,11 @@ void CLOG(const char* fmt, ...) {    char line[768];
         snprintf(p, sizeof(p), "%s/kagura.log", t);
         fd = open(p, O_WRONLY|O_CREAT|O_APPEND, 0644);
     }
-    if (fd >= 0) { write(fd, line, strlen(line)); write(fd, "\n", 1); }
+    if (fd >= 0) {
+        write(fd, line, strlen(line));
+        write(fd, "\n", 1);
+        KGTrimLogIfLarge(fd);
+    }
 }
 
 // ---------- ignore NSAssert ----------

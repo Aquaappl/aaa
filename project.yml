@@ -192,6 +192,11 @@ targets:
       # posix_spawn, so dpkg/apt run as dylibs in this process just as they do
       # in the host (see KGExecBridge.m).
       - path: Sources/Guest/KGExecBridge.m
+      # Explicit virtual-FD core; legacy tool runners are not switched implicitly.
+      - path: Sources/Guest/KGVirtualFD.c
+      - path: Sources/Guest/KGVirtualSession.c
+      - path: Sources/Guest/KGVirtualCommand.c
+      - path: Sources/Guest/KGStdioRedirect.mm
       - path: Sources/Environment/KGAPTPayload.m
       - path: Sources/Environment/KGAPTMethods.m
       - path: Sources/Environment/KGGpgvVerify.c

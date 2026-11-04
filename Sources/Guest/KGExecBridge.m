@@ -54,6 +54,9 @@
 #import <unistd.h>
 
 #import "KGExecBridge.h"
+#import "KGExecutionLease.h"
+#import "KGVirtualCommand.h"
+#import "KGExecArguments.h"
 #import "../litehook/src/litehook.h"
 
 extern char **environ;
@@ -382,12 +385,21 @@ static void ebResetPtyTranslation(void) {
     atomic_store_explicit(&g_ptyPendingLF, 0, memory_order_relaxed);
 }
 
+// Any-child waiters must wake for whichever child finishes FIRST. The per-proc
+// cond only covers a specific pid, so finishProc also broadcasts here. Only
+// used to sleep/wake: never held while scanning g_procs (no lock inversion).
+static pthread_mutex_t g_procExitLock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_procExitCond = PTHREAD_COND_INITIALIZER;
+
 static void finishProc(EBProc *p, int status) {
     pthread_mutex_lock(&p->lock);
     p->status = status;
     p->done = 1;
     pthread_cond_broadcast(&p->cond);
     pthread_mutex_unlock(&p->lock);
+    pthread_mutex_lock(&g_procExitLock);
+    pthread_cond_broadcast(&g_procExitCond);
+    pthread_mutex_unlock(&g_procExitLock);
     atomic_fetch_sub_explicit(&g_activeProcCount, 1, memory_order_relaxed);
     (void)pthread_setspecific(g_tlsProc, NULL);
     signalVirtualProcSources(p->vpid);
@@ -800,13 +812,11 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
         ebRepairIdenticalDpkgDuplicates();
     }
     if (bridgeIsAptKeyVerify(path, argv)) {
-        char *rewritten[32];
-        int count = 0;
-        rewritten[count++] = (char *)"kagura-gpgv-verify";
-        for (int i = 3; argv[i] && count < 31; i++) rewritten[count++] = argv[i];
-        rewritten[count] = NULL;
-        EBLOG(@"apt-key verify routed to in-process verifier (%d args)", count - 1);
-        return bridgeSpawn(pid, "/var/jb/usr/bin/kagura-gpgv-verify", fa, attr, rewritten, envp);
+        char *prefix[] = {(char *)"kagura-gpgv-verify"};
+        char **rewritten = KGExecArgumentsPrepend(prefix, 1, argv, 3);
+        if (!rewritten) return errno;
+        int result = bridgeSpawn(pid, "/var/jb/usr/bin/kagura-gpgv-verify", fa, attr, rewritten, envp);
+        int saved = errno; free(rewritten); errno = saved; return result;
     }
     if (bridgeIsDpkgArchQuery(path, argv)) {
         EBLOG(@"dpkg architecture query %s -> iphoneos-arm64", argv[1]);
@@ -854,21 +864,13 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
         }
         BOOL hasStatusFd = NO;
         for (int i = 1; argv[i]; i++)
-            if (!strncmp(argv[i], "--status-fd", 11)) { hasStatusFd = YES; break; }
+            if (KGExecArgumentIsOption(argv[i], "--status-fd")) { hasStatusFd = YES; break; }
         if (hasStatusFd) {
-            char *rewritten[32];
-            int n = 0;
-            rewritten[n++] = argv[0];
-            for (int i = 1; argv[i] && n < 31; i++) {
-                if (!strncmp(argv[i], "--status-fd", 11)) {
-                    if (!strchr(argv[i], '=') && argv[i + 1]) i++;
-                    continue;
-                }
-                rewritten[n++] = argv[i];
-            }
-            rewritten[n] = NULL;
+            char **rewritten = KGExecArgumentsWithoutOption(argv, "--status-fd");
+            if (!rewritten) return errno;
             EBLOG(@"stripped dpkg --status-fd for in-process install");
-            return bridgeSpawn(pid, path, fa, attr, rewritten, envp);
+            int result = bridgeSpawn(pid, path, fa, attr, rewritten, envp);
+            int saved = errno; free(rewritten); errno = saved; return result;
         }
     }
     // Sileo asks apt for fd 5 progress and passes fd 6 through to dpkg. Apt's
@@ -1001,12 +1003,20 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
     // Fallback: registered under the bindfs-absolute path.
     if (!isolatedSym && !fn) {
         // Bare-name fallback: dpkg spawns its helpers ("dpkg-query", "tar", ...) with a
-        // bare command name. Resolve it against the registered bootstrap paths.
+        // bare command name. Resolve it against the registered bootstrap paths, and
+        // against the isolated (per-epoch) registry as well.
         if (!strchr(path ?: "", '/')) {
             static const char *cands[] = { "/var/jb/usr/bin/", "/var/jb/bin/", "/usr/bin/", "/bin/", NULL };
             for (int i = 0; !fn && cands[i]; i++) {
                 char cand[512]; snprintf(cand, sizeof(cand), "%s%s", cands[i], path ?: "");
-                fn = [g_registered objectForKey:[NSString stringWithUTF8String:cand]];
+                NSString *full = [NSString stringWithUTF8String:cand];
+                fn = [g_registered objectForKey:full];
+                if (!fn && g_isolated[full]) {
+                    // Isolated-only tool (dpkg-query etc.): adopt the full path so the
+                    // isolated branch below resolves its symbol and epoch image.
+                    key = full;
+                    isolatedSym = g_isolated[full];
+                }
             }
         }
         const char *root = KGBindfsRoot();
@@ -1135,16 +1145,14 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
         // shell entry instead; this is the same shell used by /bin/sh and it
         // supports the commands used by postinst/prerm scripts.
         if (path && strstr(path, "/var/lib/dpkg/info/")) {
-            char *shArgv[32];
-            int sn = 0;
-            shArgv[sn++] = (char *)"/bin/sh";
+            char *prefix[] = {(char *)"/bin/sh", (char *)path};
             // dpkg calls the maintainer script with argv[0] = "postinst" (basename),
             // not the full path. minish treats argv[1] as the script to open.
-            shArgv[sn++] = (char *)path;
-            for (int i = 1; argv && argv[i] && sn < 31; i++) shArgv[sn++] = argv[i];
-            shArgv[sn] = NULL;
+            char **shArgv = KGExecArgumentsPrepend(prefix, 2, argv, 1);
+            if (!shArgv) return errno;
             EBLOG(@"maintainer script %s -> /bin/sh", path);
-            return bridgeSpawn(pid, "/bin/sh", fa, attr, shArgv, envp);
+            int result = bridgeSpawn(pid, "/bin/sh", fa, attr, shArgv, envp);
+            int saved = errno; free(shArgv); errno = saved; return result;
         }
         // Not converted (yet). If the caller exec'd a #!/bin/sh script (dpkg maintainer
         // scripts), rewrite to the registered interpreter and retry the lookup once.
@@ -1430,11 +1438,45 @@ typedef struct {
     // sees EOF.
     int sourceFds[16];
     int nSourceFds;
+    int session;    // child branch runs inside a virtual session: never touch real fds
 } EBChild;
 
 static int h_fa_open(posix_spawn_file_actions_t *a, int fd, const char *path, int oflag, mode_t mode);
 static __thread EBChild *g_child;
 static _Atomic uint64_t g_forkHookHits = 0;
+
+// Session children started from this thread (dpkg's fork/exec). Kept per thread
+// because the parent waits on the same thread that forked.
+typedef struct {
+    pid_t vpid;
+    KGVirtualSessionJob *job;
+    int status;
+    int ready;
+} KGSessionChild;
+static _Thread_local KGSessionChild g_sessionKids[16];
+static _Thread_local int g_sessionKidCount;
+static _Atomic int g_nextSessionVpid = 900000;
+
+static pid_t kgSessionNextVpid(void) { return (pid_t)atomic_fetch_add(&g_nextSessionVpid, 1); }
+static int kgSessionAddJob(pid_t vpid, KGVirtualSessionJob *job) {
+    if (g_sessionKidCount >= 16) { KGVirtualSessionJobWait(job, NULL); errno = EAGAIN; return -1; }
+    g_sessionKids[g_sessionKidCount++] = (KGSessionChild){vpid, job, 0, 0};
+    return 0;
+}
+static int kgSessionAddStatus(pid_t vpid, int status) {
+    if (g_sessionKidCount >= 16) { errno = EAGAIN; return -1; }
+    g_sessionKids[g_sessionKidCount++] = (KGSessionChild){vpid, NULL, status, 1};
+    return 0;
+}
+static KGSessionChild *kgSessionFind(pid_t vpid, int *index) {
+    for (int i = 0; i < g_sessionKidCount; i++)
+        if (g_sessionKids[i].vpid == vpid) { if (index) *index = i; return &g_sessionKids[i]; }
+    return NULL;
+}
+static void kgSessionRemove(int index) {
+    if (index < 0 || index >= g_sessionKidCount) return;
+    g_sessionKids[index] = g_sessionKids[--g_sessionKidCount];
+}
 
 // ExecFork takes its keep-fd std::set by value. Both branches destroy that
 // temporary, but our child shares the parent's heap: deleting its tree nodes
@@ -1581,6 +1623,7 @@ static int ebStartForkChild(EBChild *c, const char *path, char *const argv[],
         r = bridgeSpawn(&pid, path, &fa, NULL, argv, envp ? envp : environ);
     }
     EBLOG(@"forkChild: bridged %s pid=%d r=%d errno=%d", path ?: "-", pid, r, errno);
+    if (r != 0 && errno == 0) errno = ENOENT; // never report a stale errno to fork()
     KGExecBridgeFaDestroy(&fa);
     // The spawned proc holds its own private dups (ebAdoptStdio), so the child's temporary
     // dup2 sources are no longer referenced by anyone: a real exec would have closed them.
@@ -1604,7 +1647,13 @@ static pid_t h_fork(void) {
     EBProc *p = tlsProc();
     EBChild *c = ebChildSlot();
     if (c->active) { EBLOG(@"fork: nested child (proc %d)", p ? p->vpid : -1); errno = EAGAIN; return -1; }
-    if (!p || !p->jmpArmed || !o_fork) {
+    // Session runs have no legacy EBProc; the session child path handles exec and
+    // wait itself, so fork emulation is still available there. Tool-owned worker
+    // threads (apt's acquire/solver threads) have no proc record at all: the child
+    // branch still runs inline and execs through the legacy bridge, which is what
+    // apt's ExecFork expects.
+    int sessionMode = KGVirtualSessionTLSIsActive();
+    if (!o_fork || (!sessionMode && p && !p->jmpArmed)) {
         EBLOG(@"fork: no emulation (proc=%p armed=%d o_fork=%p)", p, p ? p->jmpArmed : -1, (void *)o_fork);
         errno = EPERM;
         return -1;
@@ -1612,9 +1661,11 @@ static pid_t h_fork(void) {
 
     c->vpid = -1;
     c->fd_in = c->fd_out = c->fd_err = -1;
+    c->session = 0;
     volatile char stackMarker = 0;
     if (setjmp(c->jmp) == 0) {
         c->active = 1;
+        c->session = KGVirtualSessionTLSIsActive();
         ebStackSave(c, (const void *)__builtin_frame_address(0));
         return 0;
     }
@@ -1636,6 +1687,14 @@ static int h_dup2(int oldfd, int newfd) {
     if (c && c->active) {
         if (oldfd == newfd) return newfd;
         int source = ebChildFd(oldfd);
+        if (c->session) {
+            // Session children own a private descriptor table: record the wiring
+            // and let the spawn translate it into virtual descriptors.
+            if (newfd == 0) c->fd_in = source;
+            else if (newfd == 1) c->fd_out = source;
+            else if (newfd == 2) c->fd_err = source;
+            return newfd;
+        }
         int d = dup(source);
         if (d < 0) return -1;
         if (source > 2) {
@@ -2060,6 +2119,67 @@ static int waitStatus(EBProc *p, int *status, int options) {
 }
 
 static pid_t h_waitpid(pid_t pid, int *status, int options) {
+    if (KGVirtualSessionTLSIsActive() && g_sessionKidCount > 0) {
+        // Children started by this session run are virtual jobs, not EBProc
+        // records; a missing pid is ECHILD rather than a real-host wait.
+        if (pid > 0) {
+            int index = -1;
+            KGSessionChild *child = kgSessionFind(pid, &index);
+            if (!child) goto legacy_wait; // may be a legacy child started above
+            if (!child->ready) {
+                if (options & WNOHANG) {
+                    if (KGVirtualSessionJobPoll(child->job, &child->status, 1) == 1) {
+                        if (status) *status = 0;
+                        return 0;
+                    }
+                    child->ready = 1;
+                } else {
+                    int value = 0;
+                    KGVirtualSessionJobWait(child->job, &value);
+                    child->job = NULL;
+                    child->status = value;
+                    child->ready = 1;
+                }
+            }
+            if (status) *status = child->status;
+            kgSessionRemove(index);
+            return pid;
+        }
+        if (pid == -1) {
+            for (int i = 0; i < g_sessionKidCount; i++) {
+                KGSessionChild *child = &g_sessionKids[i];
+                if (child->ready) {
+                    if (child->job) { KGVirtualSessionJobWait(child->job, NULL); child->job = NULL; }
+                    if (status) *status = child->status;
+                    pid_t result = child->vpid;
+                    kgSessionRemove(i);
+                    return result;
+                }
+                if (KGVirtualSessionJobPoll(child->job, &child->status, 1) == 0) {
+                    KGVirtualSessionJobWait(child->job, NULL);
+                    child->job = NULL;
+                    child->ready = 1;
+                    if (status) *status = child->status;
+                    pid_t result = child->vpid;
+                    kgSessionRemove(i);
+                    return result;
+                }
+            }
+            if (options & WNOHANG) { if (status) *status = 0; return 0; }
+            KGSessionChild *child = &g_sessionKids[0];
+            int value = 0;
+            KGVirtualSessionJobWait(child->job, &value);
+            child->job = NULL;
+            child->status = value;
+            if (status) *status = value;
+            pid_t result = child->vpid;
+            kgSessionRemove(0);
+            return result;
+        }
+        errno = EINVAL;
+        return -1;
+    }
+legacy_wait:
     uint64_t hit = atomic_fetch_add_explicit(&g_waitpidHookHits, 1, memory_order_relaxed) + 1;
     if (hit <= 32)
         EBLOG(@"hit waitpid count=%llu pid=%d options=%#x virtual=%d",
@@ -2073,28 +2193,57 @@ static pid_t h_waitpid(pid_t pid, int *status, int options) {
             return pid;
         }
     } else if (pid == -1) {
-        EBProc *p = NULL;
         // A guest calling waitpid(-1) must never select its own runner. A shell
         // (bash in particular) forks a child and calls waitpid(-1) before the
         // child has finished; including the caller in this scan made the shell
         // wait for itself forever. That is what stalled dpkg's maintainer
         // scripts at the first mkdir/chmod and made `dpkg --configure -a` hang.
+        //
+        // Any-child semantics: return whichever child finished first, not the
+        // arbitrary candidate that was running when the scan happened. Without
+        // this a later `waitpid(-1)` (pipelines, command substitution) could
+        // block on a still-running sibling while another child was reapable.
         EBProc *self = tlsProc();
-        pthread_mutex_lock(&g_procsLock);
-        for (NSValue *v in g_procs) {
-            EBProc *q = (EBProc *)[v pointerValue];
-            if (q == self || q->reaped) continue;
-            if (self && q->parentVpid != self->vpid) continue;
-            if (!p || q->done) p = q;
-            if (q->done) break;
-        }
-        pthread_mutex_unlock(&g_procsLock);
-        if (p) {
-            int consumed = waitStatus(p, status, options);
-            if (!consumed) return 0;            // WNOHANG, still running
-            pid_t resultPid = p->vpid;
-            removeAndFreeProc(p);
-            return resultPid;
+        for (;;) {
+            EBProc *chosen = NULL;
+            int children = 0;
+            pthread_mutex_lock(&g_procsLock);
+            for (NSValue *v in g_procs) {
+                EBProc *q = (EBProc *)[v pointerValue];
+                if (q == self || q->reaped) continue;
+                if (self && q->parentVpid != self->vpid) continue;
+                children++;
+                if (q->done) { chosen = q; break; }
+            }
+            pthread_mutex_unlock(&g_procsLock);
+            if (chosen) {
+                // Re-resolve by pid: another waiter may have reaped and freed
+                // the record between the scan and this point.
+                pid_t chosenPid = chosen->vpid;
+                EBProc *current = findProc(chosenPid);
+                if (current != chosen) continue;
+                int consumed = waitStatus(chosen, status, options);
+                if (!consumed) return 0;        // reaped by another waiter meanwhile
+                pid_t resultPid = chosen->vpid;
+                removeAndFreeProc(chosen);
+                return resultPid;
+            }
+            if (!children) break;               // only real OS children are left
+            if (options & WNOHANG) { if (status) *status = 0; return 0; }
+            // Arm the wait before re-checking so a finish between scan and
+            // sleep cannot be lost. finishProc broadcasts after setting `done`.
+            pthread_mutex_lock(&g_procExitLock);
+            int finished = 0;
+            pthread_mutex_lock(&g_procsLock);
+            for (NSValue *v in g_procs) {
+                EBProc *q = (EBProc *)[v pointerValue];
+                if (q == self || q->reaped) continue;
+                if (self && q->parentVpid != self->vpid) continue;
+                if (q->done) { finished = 1; break; }
+            }
+            pthread_mutex_unlock(&g_procsLock);
+            if (!finished) pthread_cond_wait(&g_procExitCond, &g_procExitLock);
+            pthread_mutex_unlock(&g_procExitLock);
         }
     }
     return o_waitpid ? o_waitpid(pid, status, options) : -1;
@@ -2103,6 +2252,11 @@ static pid_t h_waitpid(pid_t pid, int *status, int options) {
 static pid_t h_wait(int *status) { return h_waitpid(-1, status, 0); }
 
 static int h_kill(pid_t pid, int sig) {
+    if (KGVirtualSessionTLSIsActive() && kgSessionFind(pid, NULL)) {
+        // Native session mains cannot be signalled safely.
+        errno = ENOTSUP;
+        return -1;
+    }
     pid_t ptyPid = atomic_load_explicit(&g_fakePtyVirtualPid, memory_order_relaxed);
     if (pid == ptyPid && ptyPid > 0 && findProc(ptyPid)) {
         EBLOG(@"virtual shell kill pid=%d signal=%d", (int)pid, sig);
@@ -2156,12 +2310,23 @@ static void h_exit(int code) {
         // The child is a thread, not a process: it shares stdio buffers with the parent.
         // Flush them into the child's redirected fds before tearing the redirection down.
         fflush(NULL);
+        if (ch->session) {
+            // No virtual process was started; publish a completed child with this
+            // exit code so the parent's waitpid still observes it.
+            pid_t vpid = kgSessionNextVpid();
+            if (kgSessionAddStatus(vpid, (code & 0xff) << 8) < 0) vpid = -1;
+            ch->vpid = vpid;
+            ch->active = 0;
+            longjmp(ch->jmp, 1);
+        }
         closeForkChildFds(ch);
         restoreChildFds(ch);
         ch->vpid = finishForkChildWithoutExec(code);
         ch->active = 0;
         longjmp(ch->jmp, 1);
     }
+    // A tool running inside a session ends only its own run; the host must live.
+    if (KGVirtualSessionTLSExit(code)) return;
     EBProc *p = tlsProc();
     {
         Dl_info di = {0};
@@ -2187,10 +2352,17 @@ static void h_exit(int code) {
         guestFinishFromHook(p, code << 8);
         return;
     }
-    EBLOG(@"HOST exit(%d) with no active guest", code);
+    EBLOG(@"HOST exit(%d) with no active guest (thread_main=%d)", code, pthread_main_np());
     {
         extern int KGGuestUIHandleExit(int code);
         if (KGGuestUIHandleExit(code)) return;
+    }
+    // A tool's stray exit() on a worker thread must not terminate KAGURA. Only
+    // the real main thread may end the process.
+    if (!pthread_main_np()) pthread_exit((void *)(intptr_t)code);
+    {
+        void (*dumpThreads)(void) = (void (*)(void))dlsym(RTLD_DEFAULT, "dump_threads_pc");
+        if (dumpThreads) dumpThreads(); // main thread is about to end the process
     }
     if (o_exit) o_exit(code);
     _exit(code);
@@ -2232,11 +2404,12 @@ static void h__exit(int code) {
         guestFinishFromHook(p, code << 8);
         return;
     }
-    EBLOG(@"_exit(%d) with no active guest", code);
+    EBLOG(@"_exit(%d) with no active guest (thread_main=%d)", code, pthread_main_np());
     {
         extern int KGGuestUIHandleExit(int code);
         if (KGGuestUIHandleExit(code)) return;
     }
+    if (!pthread_main_np()) pthread_exit((void *)(intptr_t)code);
     if (o__exit) o__exit(code);
 }
 
@@ -2318,7 +2491,27 @@ static int shebangResolve(const char *path, char *const argv[], char **interpPat
 
 static int h_execve(const char *path, char *const argv[], char *const envp[]) {
     EBChild *ch = g_child;
-    if (ch && ch->active) {
+    if (ch && ch->active) {        if (ch->session) {
+            // Session child: start the tool in its own virtual table with the
+            // descriptors the child branch wired, then resume the parent.
+            KGVirtualSessionJob *job = NULL;
+            int r = KGVirtualSessionSpawnWithNativeStdio(argv, ch->fd_in, ch->fd_out, ch->fd_err, &job);
+            pid_t vpid = -1;
+            if (r == 0 && job) {
+                vpid = kgSessionNextVpid();
+                if (kgSessionAddJob(vpid, job) < 0) { vpid = -1; }
+            } else if (r < 0 && (errno == ENOENT || errno == ENOTSUP)) {
+                // Not session-capable (apt method helpers, tar, ...): use the
+                // legacy in-process child, keeping the parent's wait semantics.
+                int legacy = ebStartForkChild(ch, path, argv, envp, &vpid);
+                if (legacy != 0 || vpid <= 0) vpid = -1;
+            }
+            EBLOG(@"session child exec %s -> vpid %d (r=%d errno=%d)", path ?: "-", vpid, r, errno);
+            ch->vpid = vpid;
+            fflush(NULL);
+            ch->active = 0;
+            longjmp(ch->jmp, 1);
+        }
         pid_t pid = -1;
         int r = ebStartForkChild(ch, path, argv, envp, &pid);
         EBLOG(@"fork child exec %s argv0=%s -> pid %d (r=%d errno=%d)", path ?: "-",
@@ -2329,6 +2522,19 @@ static int h_execve(const char *path, char *const argv[], char *const envp[]) {
         restoreChildFds(ch);
         ch->active = 0;
         longjmp(ch->jmp, 1);
+    }
+    if (KGVirtualSessionTLSIsActive()) {
+        // Some dpkg builds call execvp() from the parent instead of a fork child.
+        // Emulate exec by running the replacement to completion and ending this
+        // run with its status; the old program must never continue.
+        KGVirtualSessionJob *job = NULL;
+        int spawned = KGVirtualSessionSpawnWithNativeStdio(argv, -1, -1, -1, &job);
+        if (spawned < 0) return -1;
+        int status = 0;
+        KGVirtualSessionJobWait(job, &status);
+        fflush(NULL);
+        (void)KGVirtualSessionTLSExit((status >> 8) & 0xff);
+        return -1; // no run armed (should not happen inside a session)
     }
     EBProc *p = tlsProc();
     NSValue *fn = path ? [g_registered objectForKey:[NSString stringWithUTF8String:path]] : nil;
@@ -3132,7 +3338,9 @@ static const char *ebToolBase(const char *p) {
 
 static const char *ebToolMap(const char *path, char *buf, size_t n) {
     if (!path) return path;
-    return KGBindfsMapPath(path, buf, n, 1);
+    char relative[PATH_MAX];
+    const char *resolved = KGVirtualSessionResolvePath(path, relative, sizeof(relative));
+    return resolved ? KGBindfsMapPath(resolved, buf, n, KGVirtualSessionTLSIsActive() ? 0 : 1) : NULL;
 }
 
 static int ebMkdirChain(const char *mp) {
@@ -3303,11 +3511,11 @@ static int ebNameCmp(const void *a, const void *b) {
     return strcmp(*(char *const *)a, *(char *const *)b);
 }
 
-static int ebToolMain(int argc, char **argv, char **envp) {
+static int ebToolMain(int argc, char *const argv[], char *const envp[]) {
     (void)envp;
     const char *tool = ebToolBase(argc > 0 ? argv[0] : "");
-    EBLOG(@"builtin tool: %@ argc=%d", @(tool), argc);
-    {
+    if (!KGVirtualSessionTLSIsActive()) {
+        EBLOG(@"builtin tool: %@ argc=%d", @(tool), argc);
         NSMutableString *ms = [NSMutableString string];
         for (int i = 0; i < argc; i++) [ms appendFormat:@"[%s]", argv[i] ? argv[i] : ""];
         EBLOG(@"  argv=%@", ms);
@@ -3331,16 +3539,21 @@ static int ebToolMain(int argc, char **argv, char **envp) {
         for (int pi = 0; pi < npaths; pi++) {
             const char *arg = argv[first + pi];
             char mapped[2048];
-            const char *path = KGBindfsMapPath(arg, mapped, sizeof(mapped), 0);
+            char relative[PATH_MAX];
+            const char *resolved = KGVirtualSessionResolvePath(arg, relative, sizeof(relative));
+            if (!resolved) return 1;
+            const char *path = KGBindfsMapPath(resolved, mapped, sizeof(mapped), 0);
             struct stat st;
-            if (lstat(path, &st) != 0) { dprintf(2, "ls: %s: %s\n", arg, strerror(errno)); rc = 1; continue; }
+            if (lstat(path, &st) != 0) { KGVirtualSessionTLSDprintf(2, "ls: %s: %s\n", arg, strerror(errno)); rc = 1; continue; }
             if (!S_ISDIR(st.st_mode)) {
-                if (longFmt) dprintf(1, "%o %lld %s\n", (unsigned)(st.st_mode & 07777), (long long)st.st_size, arg);
-                else dprintf(1, "%s\n", arg);
+                int written = longFmt
+                    ? KGVirtualSessionTLSDprintf(1, "%o %lld %s\n", (unsigned)(st.st_mode & 07777), (long long)st.st_size, arg)
+                    : KGVirtualSessionTLSDprintf(1, "%s\n", arg);
+                if (written < 0) rc = 1;
                 continue;
             }
             DIR *dir = opendir(path);
-            if (!dir) { dprintf(2, "ls: %s: %s\n", arg, strerror(errno)); rc = 1; continue; }
+            if (!dir) { KGVirtualSessionTLSDprintf(2, "ls: %s: %s\n", arg, strerror(errno)); rc = 1; continue; }
             char **names = NULL; size_t count = 0, cap = 0;
             struct dirent *entry;
             while ((entry = readdir(dir))) {
@@ -3351,13 +3564,15 @@ static int ebToolMain(int argc, char **argv, char **envp) {
             closedir(dir);
             qsort(names, count, sizeof(char *), ebNameCmp);
             for (size_t i = 0; i < count; i++) {
+                int written;
                 if (longFmt) {
                     char full[4096];
                     snprintf(full, sizeof(full), "%s/%s", path, names[i]);
                     struct stat es;
-                    if (lstat(full, &es) == 0) dprintf(1, "%o %lld %s\n", (unsigned)(es.st_mode & 07777), (long long)es.st_size, names[i]);
-                    else dprintf(1, "? ? %s\n", names[i]);
-                } else dprintf(1, "%s\n", names[i]);
+                    if (lstat(full, &es) == 0) written = KGVirtualSessionTLSDprintf(1, "%o %lld %s\n", (unsigned)(es.st_mode & 07777), (long long)es.st_size, names[i]);
+                    else written = KGVirtualSessionTLSDprintf(1, "? ? %s\n", names[i]);
+                } else written = KGVirtualSessionTLSDprintf(1, "%s\n", names[i]);
+                if (written < 0) rc = 1;
                 free(names[i]);
             }
             free(names);
@@ -3683,23 +3898,35 @@ static int ebToolMain(int argc, char **argv, char **envp) {
         for (; i < argc && argv[i][0] == '-' && argv[i][1]; i++) { if (!strcmp(argv[i], "--")) { i++; break; } }
         if (i >= argc) { // cat stdin
             char buf[65536]; ssize_t r;
-            while ((r = read(0, buf, sizeof(buf))) > 0) {
+            for (;;) {
+                r = KGVirtualSessionTLSRead(0, buf, sizeof(buf));
+                if (r < 0 && errno == EINTR) continue;
+                if (r <= 0) break;
                 ssize_t off = 0;
-                while (off < r) { ssize_t w = write(1, buf + off, (size_t)(r - off)); if (w <= 0) break; off += w; }
+                while (off < r) { ssize_t w = KGVirtualSessionTLSWrite(1, buf + off, (size_t)(r - off)); if (w < 0 && errno == EINTR) continue; if (w <= 0) return 1; off += w; }
             }
-            return 0;
+            return r < 0 ? 1 : 0;
         }
         int rc = 0;
         for (; i < argc; i++) {
             char mp[2048];
             const char *m = ebToolMap(argv[i], mp, sizeof(mp));
+            if (!m) return 1;
             int fd = open(m, O_RDONLY);
-            if (fd < 0) { EBLOG(@"cat: %s: %s", argv[i], strerror(errno)); rc = 1; continue; }
-            char buf[65536]; ssize_t r;
-            while ((r = read(fd, buf, sizeof(buf))) > 0) {
-                ssize_t off = 0;
-                while (off < r) { ssize_t w = write(1, buf + off, (size_t)(r - off)); if (w <= 0) break; off += w; }
+            if (fd < 0) {
+                if (KGVirtualSessionTLSIsActive()) KGVirtualSessionTLSDprintf(2, "cat: %s: %s\n", argv[i], strerror(errno));
+                else EBLOG(@"cat: %s: %s", argv[i], strerror(errno));
+                rc = 1; continue;
             }
+            char buf[65536]; ssize_t r;
+            for (;;) {
+                r = read(fd, buf, sizeof(buf));
+                if (r < 0 && errno == EINTR) continue;
+                if (r <= 0) break;
+                ssize_t off = 0;
+                while (off < r) { ssize_t w = KGVirtualSessionTLSWrite(1, buf + off, (size_t)(r - off)); if (w < 0 && errno == EINTR) continue; if (w <= 0) { close(fd); return 1; } off += w; }
+            }
+            if (r < 0) rc = 1;
             close(fd);
         }
         return rc;
@@ -3712,17 +3939,25 @@ static int ebToolMain(int argc, char **argv, char **envp) {
         if (i >= argc) return 1;
         char mp[2048], tgt[2048];
         const char *m = ebToolMap(argv[i], mp, sizeof(mp));
+        if (!m) return 1;
         ssize_t n = readlink(m, tgt, sizeof(tgt) - 1);
         if (n < 0) return 1;
         tgt[n] = 0;
-        write(1, tgt, (size_t)n);
-        write(1, "\n", 1);
-        return 0;
+        return KGVirtualSessionTLSDprintf(1, "%.*s\n", (int)n, tgt) < 0 ? 1 : 0;
     }
 
     // ---- true / false / sleep / uname / whoami / id / env ----
     if (!strcmp(tool, "true")) return 0;
     if (!strcmp(tool, "false")) return 1;
+    if (!strcmp(tool, "echo")) {
+        int newline = 1, first = 1;
+        for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "-n")) { newline = 0; first = i + 1; break; } else break;
+        for (int i = first; i < argc; i++) {
+            if (KGVirtualSessionTLSDprintf(1, "%s%s", first == i ? "" : " ", argv[i]) < 0) return 1;
+        }
+        if (newline && KGVirtualSessionTLSDprintf(1, "\n") < 0) return 1;
+        return 0;
+    }
     if (!strcmp(tool, "sleep")) {
         double secs = (argc > 1) ? atof(argv[1]) : 0;
         if (secs > 0) usleep((useconds_t)(secs * 1e6));
@@ -3734,15 +3969,12 @@ static int ebToolMain(int argc, char **argv, char **envp) {
             if (strchr(argv[1], 'm')) s = "arm64\n";
             else if (strchr(argv[1], 's')) s = "Darwin\n";
         }
-        write(1, s, strlen(s));
-        return 0;
+        return KGVirtualSessionTLSDprintf(1, "%s", s) < 0 ? 1 : 0;
     }
     if (!strcmp(tool, "whoami") || !strcmp(tool, "id")) {
-        const char *u = getenv("USER");
+        const char *u = KGVirtualSessionTLSGetEnv("USER");
         if (!u || !u[0]) u = "mobile";
-        write(1, u, strlen(u));
-        write(1, "\n", 1);
-        return 0;
+        return KGVirtualSessionTLSDprintf(1, "%s\n", u) < 0 ? 1 : 0;
     }
     if (!strcmp(tool, "env")) {
         for (int i = 1; i < argc; i++) {
@@ -3766,12 +3998,145 @@ static int ebToolMain(int argc, char **argv, char **envp) {
     return 127;
 }
 
+static int ebResolveSessionTool(void *context, const char *path, KGVirtualSessionMain **main, int *capabilities) {
+    (void)context;
+    if (!path) return -1;
+    const char *name = path;
+    if (strchr(path, '/')) {
+        static const char *directories[] = {"/var/jb/usr/bin/", "/var/jb/bin/", "/usr/bin/", "/bin/", NULL};
+        name = NULL;
+        for (int i = 0; directories[i]; i++) {
+            size_t length = strlen(directories[i]);
+            if (!strncmp(path, directories[i], length) && !strchr(path + length, '/')) { name = path + length; break; }
+        }
+        if (!name) return -1;
+    }
+    // mkdir/rmdir/rm/chmod/chown/chgrp/ln/cp/mv/touch/install use only native
+    // file operations plus EBLOG diagnostics and never touch stdio, environ or
+    // the process cwd (paths go through ebToolMap -> session cwd). sleep and
+    // the killall no-op are side-effect-free in a stage thread. `env` mutates
+    // the PROCESS environ, so it is deliberately not runnable in a session.
+    static const char *audited[] = {
+        "cat", "ls", "readlink", "uname", "id", "whoami", "true", "false", "echo",
+        "mkdir", "rmdir", "rm", "chmod", "chown", "chgrp", "ln", "cp", "mv",
+        "touch", "install", "sleep", "killall", NULL,
+    };
+    for (int i = 0; audited[i]; i++) if (!strcmp(name, audited[i])) {
+        *main = ebToolMain; *capabilities = KGVirtualSessionCapSessionIO; return 0;
+    }
+    // The POSIX shell (minish/dash, in the main KGTools image) is session-capable:
+    // its stdio imports were rebound to the session shims at resolver install.
+    if (!strcmp(name, "sh")) {
+        NSValue *entry = g_registered[@"/bin/sh"];
+        if (entry) { *main = (KGVirtualSessionMain *)[entry pointerValue]; *capabilities = KGVirtualSessionCapSessionIO; return 0; }
+    }
+    if (!strcmp(name, "apt-get") || !strcmp(name, "apt") || !strcmp(name, "apt-config")) {
+        void *entry = ((void *(*)(void))dlsym(RTLD_DEFAULT, "KGAPTPayloadSessionEntry"))();
+        if (entry) { *main = (KGVirtualSessionMain *)entry; *capabilities = KGVirtualSessionCapSessionIO; return 0; }
+    }
+    if (!strcmp(name, "dash")) {
+        NSValue *entry = g_registered[@"/var/jb/usr/bin/dash"];
+        if (entry) { *main = (KGVirtualSessionMain *)[entry pointerValue]; *capabilities = KGVirtualSessionCapSessionIO; return 0; }
+    }
+    // Explicit refusal rather than falling back into a shared libc/fork runner.
+    *main = NULL; *capabilities = 0;
+    return 0;
+}
+// Rebind one image's libSystem stdio imports to the KGTools session shims.
+void KGExecBridgeRebindSessionStdio(void *anyAddrInImage) {
+    Dl_info info = {0};
+    if (!anyAddrInImage || !dladdr(anyAddrInImage, &info) || !info.dli_fbase) return;
+    void *(*hookFor)(const char *) = (void *(*)(const char *))dlsym(RTLD_DEFAULT, "sbh_session_io_hook");
+    if (!hookFor) return;
+    static const char *names[] = {"printf", "fprintf", "vprintf", "vfprintf", "fputs",
+                                  "puts", "fputc", "putchar", "fwrite", NULL};
+    for (int i = 0; names[i]; i++) {
+        void *original = dlsym(RTLD_DEFAULT, names[i]);
+        void *replacement = hookFor(names[i]);
+        if (!original || !replacement || original == replacement) continue;
+        litehook_rebind_symbol((const mach_header_u *)info.dli_fbase, original, replacement, NULL);
+    }
+}
+
+static void ebInstallSessionResolvers(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        KGVirtualSessionSetResolver(ebResolveSessionTool, NULL);
+        // The KGTools image (minish, bundled tools) links libSystem with a two-level
+        // namespace, so defining stdio shims in the same image does not capture its
+        // own calls. Rebind its imports to the session-aware shims once; outside a
+        // session the shims forward to libc unchanged.
+        void *minish = dlsym(RTLD_DEFAULT, "minish_main");
+        if (minish) KGExecBridgeRebindSessionStdio(minish);
+    });
+}
+
+KGVirtualSession *KGExecBridgeCreateVirtualSession(char *const envp[]) {
+    ebInstallSessionResolvers();
+    return KGVirtualSessionCreate(envp);
+}
+
+// dpkg-family tools must run from a fresh epoch image (their globals are not
+// reentrant). The session engine releases the handle after the main returns.
+static int ebResolveSessionImage(void *context, const char *path,
+                                 KGVirtualSessionMain **main, int *capabilities, void **handle) {
+    (void)context;
+    if (!path || !g_isolated) return -1;
+    // Commands may arrive as bare names ("dpkg", "dpkg-query"); resolve them the
+    // same way the legacy spawner does before consulting the isolated registry.
+    char resolved[512];
+    if (!strchr(path, '/')) {
+        static const char *directories[] = {"/var/jb/usr/bin/", "/var/jb/bin/", "/usr/bin/", "/bin/", NULL};
+        const char *hit = NULL;
+        for (int i = 0; directories[i] && !hit; i++) {
+            snprintf(resolved, sizeof(resolved), "%s%s", directories[i], path);
+            if (g_isolated[[NSString stringWithUTF8String:resolved]]) hit = resolved;
+        }
+        if (!hit) return -1;
+        path = hit;
+    }
+    NSString *key = [NSString stringWithUTF8String:path];
+    NSString *symbol = g_isolated[key];
+    if (!symbol) return -1;
+    static _Atomic int epochSlot;
+    int slot = 1 + (int)(atomic_fetch_add_explicit(&epochSlot, 1, memory_order_relaxed) % 6);
+    NSString *copy = [[[KGToolsFrameworkPath() stringByDeletingLastPathComponent]
+        stringByDeletingLastPathComponent]
+        stringByAppendingPathComponent:[NSString stringWithFormat:@"KGToolsEpoch%d.dylib", slot]];
+    void *image = dlopen(copy.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
+    if (!image) { EBLOG(@"session image %@ dlopen failed: %s", copy.lastPathComponent, dlerror() ?: "-"); return -1; }
+    void *entry = dlsym(image, symbol.UTF8String);
+    if (!entry) { dlclose(image); EBLOG(@"session image %@ missing %@", copy.lastPathComponent, symbol); return -1; }
+    // The fresh image has no bindfs/spawn rebinds yet; do it before its main runs.
+    KGExecBridgeRebindGuestImage(entry);
+    extern void KGBindfsRebindCNow(void);
+    KGBindfsRebindCNow();
+    KGExecBridgeRebindSessionStdio(entry);
+    *main = (KGVirtualSessionMain *)entry;
+    *capabilities = KGVirtualSessionCapSessionIO;
+    if (handle) *handle = image;
+    return 0;
+}
+
+static void ebReleaseSessionImage(void *image) {
+    if (image) dlclose(image);
+}
+
+KGVirtualSession *KGExecBridgeCreateVirtualSessionWithDpkg(char *const envp[]) {
+    ebInstallSessionResolvers();
+    static dispatch_once_t imageOnce;
+    dispatch_once(&imageOnce, ^{
+        KGVirtualSessionSetImageResolver(ebResolveSessionImage, NULL, ebReleaseSessionImage);
+    });
+    return KGVirtualSessionCreate(envp);
+}
+
 static void KGExecBridgeRegisterBuiltinTools(void) {
     KGExecBridgeRegister("/kagura/dpkg-arch", (void *)ebDpkgArchMain);
     const char *names[] = {
         "mkdir", "rmdir", "rm", "chmod", "chown", "chgrp", "ln", "cp", "mv",
         "touch", "install", "cat", "ls", "readlink", "true", "false", "sleep",
-        "uname", "whoami", "id", "env", "killall", NULL
+        "uname", "whoami", "id", "env", "echo", "killall", NULL
     };
     const char *dirs[] = { "/var/jb/usr/bin/", "/var/jb/bin/", "/usr/bin/", "/bin/" };
     for (int i = 0; names[i]; i++) {
@@ -3799,7 +4164,9 @@ static void KGExecBridgeLoadBundledTools(void) {
     // The in-process guests read the PROCESS environ (their envp only reaches the
     // exec-environment emulation), so make sure dpkg's fs config is visible to getenv.
     setenv("DPKG_ADMINDIR", "/var/jb/var/lib/dpkg", 0);
-    setenv("DPKG_DEBUG", "2047", 0);
+    // dpkg's verbose debug trace is a diagnostic, not a default: it printed raw
+    // D000001 lines into every guest's output.
+    if (KGRGetenv("KAGURA_DPKG_DEBUG")) setenv("DPKG_DEBUG", "2047", 0);
     // In-process dpkg reads these through libc getenv (the process environ),
     // not through the envp handed to main. apt holds the frontend lock and dpkg
     // is its child, so it must not try to take it again; maintainer scripts must
@@ -3989,17 +4356,34 @@ int KGExecBridgeRunSync(const char *path, char *const argv[], char *const envp[]
 
 // File actions are process-wide (the in-process "child" is a thread), so captured runs
 // must be serialized and the host's stdio restored when the guest exits.
-static pthread_mutex_t g_capturedRunLock = PTHREAD_MUTEX_INITIALIZER;
+static KGExecutionLease g_capturedRunLease = KG_EXECUTION_LEASE_INITIALIZER;
+// Human-readable description of the job holding the lease, for diagnostics only.
+static char g_capturedRunOwner[256];
+static pthread_mutex_t g_capturedShellLock = PTHREAD_MUTEX_INITIALIZER;
+static pid_t g_capturedShellPid = -1;
+static uint64_t g_capturedShellToken;
 
-int KGExecBridgeRunCaptured(const char *path, char *const argv[], char *const envp[],
-                            int outFd, int errFd) {
+static int ebRunCaptured(const char *path, char *const argv[], char *const envp[],
+                         int inFd, int outFd, int errFd, int waitForLease) {
     KGExecBridgeStart();
     if (outFd < 0 || errFd < 0) { errno = EBADF; return -1; }
-    pthread_mutex_lock(&g_capturedRunLock);
+    uint64_t token = KGExecutionLeaseAcquire(&g_capturedRunLease, waitForLease);
+    if (!token) {
+        EBLOG(@"captured run busy: owner=%s (requested %s)", g_capturedRunOwner, path ?: "-");
+        return -1;
+    }
+    snprintf(g_capturedRunOwner, sizeof(g_capturedRunOwner), "run:%s", path ?: "-");
     int savedOut = dup(1), savedErr = dup(2);
+    if (savedOut < 0 || savedErr < 0) {
+        int saved = errno;
+        if (savedOut >= 0) close(savedOut);
+        if (savedErr >= 0) close(savedErr);
+        KGExecutionLeaseRelease(&g_capturedRunLease, token); errno = saved; return -1;
+    }
     posix_spawn_file_actions_t fa;
     KGExecBridgeFaInit(&fa);
-    KGExecBridgeFaAddOpen(&fa, 0, "/dev/null", O_RDONLY, 0);
+    if (inFd >= 0) KGExecBridgeFaAddDup2(&fa, inFd, 0);
+    else KGExecBridgeFaAddOpen(&fa, 0, "/dev/null", O_RDONLY, 0);
     KGExecBridgeFaAddDup2(&fa, outFd, 1);
     KGExecBridgeFaAddDup2(&fa, errFd, 2);
     KGExecBridgeFaAddClose(&fa, outFd);
@@ -4008,33 +4392,51 @@ int KGExecBridgeRunCaptured(const char *path, char *const argv[], char *const en
     int r = KGExecBridgePosixSpawn(&pid, path, &fa, NULL, argv, envp);
     KGExecBridgeFaDestroy(&fa);
     int status = 0;
-    if (r == 0) KGExecBridgeWaitPid(pid, &status, 0);
+    int waited = -1, waitError = 0;
+    if (r == 0) {
+        do { waited = KGExecBridgeWaitPid(pid, &status, 0); } while (waited < 0 && errno == EINTR);
+        if (waited < 0) waitError = errno;
+    }
     if (savedOut >= 0) { dup2(savedOut, 1); close(savedOut); }
     if (savedErr >= 0) { dup2(savedErr, 2); close(savedErr); }
-    pthread_mutex_unlock(&g_capturedRunLock);
+    KGExecutionLeaseRelease(&g_capturedRunLease, token);
+    g_capturedRunOwner[0] = 0;
     if (r != 0) { errno = r; return -1; }
+    if (waited < 0) { errno = waitError; return -1; }
     if (WIFEXITED(status)) return WEXITSTATUS(status);
     if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
     return -1;
+}
+
+int KGExecBridgeRunCaptured(const char *path, char *const argv[], char *const envp[], int outFd, int errFd) {
+    return ebRunCaptured(path, argv, envp, -1, outFd, errFd, 1);
 }
 
 int KGExecBridgeSpawnShell(const char *path, char *const argv[], char *const envp[],
                            int *inFd, int *outFd, int *errFd, pid_t *pid) {
     KGExecBridgeStart();
     if (!path || !pid || !inFd || !outFd || !errFd) { errno = EINVAL; return EINVAL; }
-    if (pthread_mutex_trylock(&g_capturedRunLock) != 0) { errno = EBUSY; return EBUSY; }
+    *inFd = *outFd = *errFd = -1; *pid = -1;
+    uint64_t token = KGExecutionLeaseAcquire(&g_capturedRunLease, 0);
+    if (!token) {
+        EBLOG(@"shell start busy: owner=%s", g_capturedRunOwner);
+        errno = EBUSY;
+        return EBUSY;
+    }
+    snprintf(g_capturedRunOwner, sizeof(g_capturedRunOwner), "shell");
     int pin[2] = {-1, -1}, pout[2] = {-1, -1}, perr[2] = {-1, -1};
     if (pipe(pin) || pipe(pout) || pipe(perr)) {
+        int saved = errno;
         if (pin[0] >= 0) { close(pin[0]); close(pin[1]); }
         if (pout[0] >= 0) { close(pout[0]); close(pout[1]); }
         if (perr[0] >= 0) { close(perr[0]); close(perr[1]); }
-        pthread_mutex_unlock(&g_capturedRunLock);
-        errno = EMFILE;
-        return EMFILE;
+        KGExecutionLeaseRelease(&g_capturedRunLease, token);
+        errno = saved;
+        return saved;
     }
-    // Keep private handles: the spawn's shadow close actions are skipped for in-process
-    // fds, but a real close of these descriptors would make bash see stdin EOF before
-    // the first command.
+    // Keep private handles: the spawn's shadow close actions are skipped for
+    // in-process fds, but handing the caller the same descriptor the runner may
+    // close would make bash see stdin EOF before the first command.
     int holdIn = dup(pin[1]), holdOut = dup(pout[0]), holdErr = dup(perr[0]);
     posix_spawn_file_actions_t fa;
     KGExecBridgeFaInit(&fa);
@@ -4047,21 +4449,25 @@ int KGExecBridgeSpawnShell(const char *path, char *const argv[], char *const env
     pid_t child = -1;
     int r = KGExecBridgePosixSpawn(&child, path, &fa, NULL, argv, envp);
     KGExecBridgeFaDestroy(&fa);
+    if (r == 0 && child <= 0) r = ECHILD;
     close(pin[0]); close(pout[1]); close(perr[1]);
     close(pin[1]); close(pout[0]); close(perr[0]);
     if (r != 0) {
         if (holdIn >= 0) close(holdIn);
         if (holdOut >= 0) close(holdOut);
         if (holdErr >= 0) close(holdErr);
-        pthread_mutex_unlock(&g_capturedRunLock);
+        KGExecutionLeaseRelease(&g_capturedRunLease, token);
         errno = r;
         return r;
     }
+    pthread_mutex_lock(&g_capturedShellLock);
+    g_capturedShellPid = child; g_capturedShellToken = token;
+    pthread_mutex_unlock(&g_capturedShellLock);
     *inFd = holdIn;
     *outFd = holdOut;
     *errFd = holdErr;
     *pid = child;
-    EBLOG(@"shell spawn pid=%d in=%d out=%d err=%d", child, holdIn, holdOut, holdErr);
+    EBLOG(@"shell spawn pid=%d in=%d out=%d err=%d", child, *inFd, *outFd, *errFd);
     return 0;
 }
 
@@ -4069,6 +4475,8 @@ int KGExecBridgeSpawnBashShell(int *inFd, int *outFd, int *errFd, pid_t *pid) {
     KGExecBridgeStart();
     if (!g_bashMain) { errno = ENOEXEC; return ENOEXEC; }
     const char *shell = "/var/jb/bin/bash";
+    // Not interactive: with a pipe bash would echo the line again on top of the
+    // SSH layer's own echo. The SSH layer prints its own prompt instead.
     char *argv[] = { (char *)"bash", (char *)"--noprofile", (char *)"--norc", NULL };
     char *envp[] = {
         (char *)"PATH=/var/jb/usr/bin:/var/jb/usr/local/bin:/var/jb/bin:/var/jb/usr/sbin",
@@ -4083,14 +4491,80 @@ int KGExecBridgeSpawnBashShell(int *inFd, int *outFd, int *errFd, pid_t *pid) {
 }
 
 void KGExecBridgeShellClose(pid_t pid) {
-    if (pid > 0) {
-        int status = 0;
-        KGExecBridgeWaitPid(pid, &status, 0);
-    }
-    pthread_mutex_unlock(&g_capturedRunLock);
+    (void)KGExecBridgeShellWait(pid);
+}
+
+int KGExecBridgeShellWait(pid_t pid) {
+    pthread_mutex_lock(&g_capturedShellLock);
+    uint64_t token = pid > 0 && pid == g_capturedShellPid ? g_capturedShellToken : 0;
+    if (token) { g_capturedShellToken = 0; g_capturedShellPid = -1; }
+    pthread_mutex_unlock(&g_capturedShellLock);
+    if (!token) { errno = ECHILD; return -1; } // Stale cleanup must not release a new shell.
+    int status = 0;
+    int result;
+    do { result = KGExecBridgeWaitPid(pid, &status, 0); } while (result < 0 && errno == EINTR);
+    int saved = errno;
+    KGExecutionLeaseRelease(&g_capturedRunLease, token);
+    g_capturedRunOwner[0] = 0;
+    if (result < 0) { errno = saved; return -1; }
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    errno = ECHILD; return -1;
 }
 
 int KGSSHRunShellCommand(const char *command, int outFd, int errFd) {
+    return KGSSHRunShellCommandWithInput(command, -1, outFd, errFd);
+}
+
+static const char *ebSessionMapPath(void *context, const char *guestPath, int create,
+                                    char *buffer, size_t size) {
+    (void)context;
+    return guestPath ? KGBindfsMapPath(guestPath, buffer, size, create) : NULL;
+}
+
+int KGExecBridgeRunVirtualCommand(const char *commandLine, const char *currentDirectory,
+                                  int inFd, int outFd, int errFd, int *exitStatus) {
+    KGExecBridgeStart();
+    ebInstallSessionResolvers();
+    static dispatch_once_t imageOnce;
+    dispatch_once(&imageOnce, ^{ KGVirtualSessionSetImageResolver(ebResolveSessionImage, NULL, ebReleaseSessionImage); });
+    // Mirror the legacy guest environment: apt reads its config through
+    // APT_CONFIG (written by KGAPTPayloadInstall) and dpkg needs the rootless DB.
+    const char *aptConfig = getenv("APT_CONFIG");
+    char aptConfigEntry[2048];
+    aptConfigEntry[0] = 0;
+    if (aptConfig && aptConfig[0]) snprintf(aptConfigEntry, sizeof(aptConfigEntry), "APT_CONFIG=%s", aptConfig);
+    char *envp[] = {
+        (char *)"PATH=/var/jb/usr/bin:/var/jb/usr/local/bin:/var/jb/bin:/var/jb/usr/sbin",
+        (char *)"HOME=/var/mobile",
+        (char *)"TERM=xterm-256color",
+        (char *)"DPKG_ADMINDIR=/var/jb/var/lib/dpkg",
+        (char *)"DEBIAN_FRONTEND=noninteractive",
+        aptConfigEntry[0] ? aptConfigEntry : (char *)"APT_CONFIG=",
+        NULL
+    };
+    KGVirtualSession *session = KGVirtualSessionCreate(envp);
+    if (!session) return -1;
+    KGVirtualSessionSetPathMapper(session, ebSessionMapPath, NULL);
+    if (currentDirectory && currentDirectory[0] &&
+        KGVirtualSessionSetCwd(session, currentDirectory) < 0) {
+        int saved = errno; KGVirtualSessionDestroy(session); errno = saved; return -1;
+    }
+    int result = KGVirtualCommandRun(session, commandLine, inFd, outFd, errFd, exitStatus);
+    int saved = errno;
+    KGVirtualSessionDestroy(session);
+    errno = saved;
+    // Opt-in diagnostics only: classify the outcome, never log the command text
+    // (it can contain paths or user data).
+    if (KGRGetenv("KAGURA_VCMD_LOG")) {
+        const char *outcome = result == 0 ? "session"
+            : (saved == EINVAL || saved == ENOENT || saved == ENOTSUP) ? "fallback" : "error";
+        NSLog(@"[vcmd] %s errno=%d", outcome, saved);
+    }
+    return result;
+}
+
+int KGSSHRunShellCommandWithInput(const char *command, int inFd, int outFd, int errFd) {
     KGExecBridgeStart();
     if (!g_bashMain) { errno = ENOEXEC; return -1; }
     const char *shell = "/var/jb/bin/bash";
@@ -4114,5 +4588,5 @@ int KGSSHRunShellCommand(const char *command, int outFd, int errFd) {
         tmpdir,
         NULL
     };
-    return KGExecBridgeRunCaptured(shell, argv, envp, outFd, errFd);
+    return ebRunCaptured(shell, argv, envp, inFd, outFd, errFd, 0);
 }

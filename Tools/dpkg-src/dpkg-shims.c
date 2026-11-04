@@ -335,7 +335,7 @@ int mkdir(const char *p, mode_t m) {
     const char *q = sh_map(p, b, sizeof(b), 1);
     errno = 0;
     int res = r(q, m);
-    if (res && (errno != EEXIST || kg_minish_debug()))
+    if (res && errno != EEXIST && kg_minish_debug())
         fprintf(stderr, "KGDBG shfail mkdir %s -> %s errno=%d (%s)\n", p, q, errno, strerror(errno));
     return res;
 }
@@ -469,4 +469,129 @@ void sbh_shims_selftest(void) {
         fclose(lg);
     }
     if (getenv("KAGURA_SHIM_DEBUG")) fprintf(stderr, "SHIMTEST done t2=%p\n", (void *)t2);
+}
+
+// ------------------------------------------------------------------------------------------
+// Session-aware stdio (M1).
+//
+// dpkg writes with printf/fprintf and libc turns that into an internal write() that no
+// interposition can see. Defining the stdio entry points here binds dpkg's (and minish's)
+// calls inside this image to these shims, so a tool running inside a virtual session writes
+// into ITS descriptor table instead of the process-global fd 1/2. Outside a session the
+// shims forward to the real libc functions and behave exactly as before.
+// ------------------------------------------------------------------------------------------
+#include "KGVirtualSession.h"
+#include <stdarg.h>
+
+static int kgShimStreamFD(FILE *stream) {
+    if (!stream || !KGVirtualSessionTLSIsActive()) return -1;
+    if (stream == stdout) return 1;
+    if (stream == stderr) return 2;
+    return -1;
+}
+static int kgShimWriteAll(int fd, const char *data, size_t length) {
+    size_t offset = 0;
+    while (offset < length) {
+        ssize_t written = KGVirtualSessionTLSWrite(fd, data + offset, length - offset);
+        if (written < 0 && errno == EINTR) continue;
+        if (written <= 0) return -1;
+        offset += (size_t)written;
+    }
+    return (int)length;
+}
+static int kgShimVFprintf(FILE *stream, const char *format, va_list arguments) {
+    int fd = kgShimStreamFD(stream);
+    if (fd < 0) {
+        static int (*real)(FILE *, const char *, va_list);
+        if (!real) real = (int (*)(FILE *, const char *, va_list))sh_real("vfprintf");
+        return real ? real(stream, format, arguments) : -1;
+    }
+    char *text = NULL;
+    int length = vasprintf(&text, format, arguments);
+    if (length < 0) return -1;
+    int result = kgShimWriteAll(fd, text, (size_t)length);
+    free(text);
+    return result;
+}
+__attribute__((visibility("default")))
+int printf(const char *format, ...) {
+    va_list arguments; va_start(arguments, format);
+    int result = kgShimVFprintf(stdout, format, arguments);
+    va_end(arguments); return result;
+}
+__attribute__((visibility("default")))
+int fprintf(FILE *stream, const char *format, ...) {
+    va_list arguments; va_start(arguments, format);
+    int result = kgShimVFprintf(stream, format, arguments);
+    va_end(arguments); return result;
+}
+__attribute__((visibility("default")))
+int vprintf(const char *format, va_list arguments) { return kgShimVFprintf(stdout, format, arguments); }
+__attribute__((visibility("default")))
+int vfprintf(FILE *stream, const char *format, va_list arguments) {
+    return kgShimVFprintf(stream, format, arguments);
+}
+__attribute__((visibility("default")))
+int fputs(const char *text, FILE *stream) {
+    int fd = kgShimStreamFD(stream);
+    if (fd < 0) {
+        static int (*real)(const char *, FILE *);
+        if (!real) real = (int (*)(const char *, FILE *))sh_real("fputs");
+        return real ? real(text, stream) : -1;
+    }
+    return kgShimWriteAll(fd, text, strlen(text)) < 0 ? EOF : 0;
+}
+__attribute__((visibility("default")))
+int puts(const char *text) {
+    int fd = kgShimStreamFD(stdout);
+    if (fd < 0) {
+        static int (*real)(const char *);
+        if (!real) real = (int (*)(const char *))sh_real("puts");
+        return real ? real(text) : -1;
+    }
+    if (kgShimWriteAll(fd, text, strlen(text)) < 0) return EOF;
+    return kgShimWriteAll(fd, "\n", 1) < 0 ? EOF : 0;
+}
+__attribute__((visibility("default")))
+int fputc(int character, FILE *stream) {
+    int fd = kgShimStreamFD(stream);
+    char byte = (char)character;
+    if (fd < 0) {
+        static int (*real)(int, FILE *);
+        if (!real) real = (int (*)(int, FILE *))sh_real("fputc");
+        return real ? real(character, stream) : EOF;
+    }
+    return kgShimWriteAll(fd, &byte, 1) < 0 ? EOF : character;
+}
+__attribute__((visibility("default")))
+int putchar(int character) { return fputc(character, stdout); }
+__attribute__((visibility("default")))
+size_t fwrite(const void *data, size_t size, size_t count, FILE *stream) {
+    int fd = kgShimStreamFD(stream);
+    if (fd < 0) {
+        static size_t (*real)(const void *, size_t, size_t, FILE *);
+        if (!real) real = (size_t (*)(const void *, size_t, size_t, FILE *))sh_real("fwrite");
+        return real ? real(data, size, count, stream) : 0;
+    }
+    if (!size || !count) return 0;
+    size_t bytes = size * count;
+    if (bytes / size != count) return 0;
+    return kgShimWriteAll(fd, (const char *)data, bytes) < 0 ? 0 : count;
+}
+
+// Addresses for the exec bridge's symbol rebinding (two-level namespace means a
+// definition in this image alone does not capture this image's own calls).
+__attribute__((visibility("default")))
+void *sbh_session_io_hook(const char *name) {
+    if (!name) return NULL;
+    if (!strcmp(name, "printf")) return (void *)printf;
+    if (!strcmp(name, "fprintf")) return (void *)fprintf;
+    if (!strcmp(name, "vprintf")) return (void *)vprintf;
+    if (!strcmp(name, "vfprintf")) return (void *)vfprintf;
+    if (!strcmp(name, "fputs")) return (void *)fputs;
+    if (!strcmp(name, "puts")) return (void *)puts;
+    if (!strcmp(name, "fputc")) return (void *)fputc;
+    if (!strcmp(name, "putchar")) return (void *)putchar;
+    if (!strcmp(name, "fwrite")) return (void *)fwrite;
+    return NULL;
 }

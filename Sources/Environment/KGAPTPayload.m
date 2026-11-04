@@ -131,6 +131,8 @@ static void *KGAptLoadMain(const char *name) {
     extern void KGBindfsRebindCNow(void);
     KGBindfsRebindCNow();
     KGAptRebindImages();
+    extern void KGExecBridgeRebindSessionStdio(void *anyAddrInImage);
+    KGExecBridgeRebindSessionStdio(m);
     return m;
 }
 
@@ -158,6 +160,41 @@ static int KGAptEntry(int argc, char **argv, char **envp) {
         g_aptClearConfiguration(*g_aptConfiguration);
     return g_aptMain(argc, argv, envp);
 }
+
+// Session entry: libapt keeps process-global state (config, caches, error stack),
+// so invocations are serialized; std::cout/cerr are redirected to the calling
+// session's fd 1/2 for the duration (see KGStdioRedirect).
+extern int KGStdioRedirectBegin(void);
+extern void KGStdioRedirectEnd(void);
+extern int KGAptRunLock(void);
+extern void KGAptRunUnlock(void);
+static int KGAptConfigEntry(int argc, char **argv, char **envp);
+static void KGAptSessionCleanup(void *context) {
+    (void)context;
+    KGStdioRedirectEnd();
+    KGAptRunUnlock();
+}
+static int KGAptSessionEntry(int argc, char **argv, char **envp) {
+    const char *base = argv && argv[0] ? strrchr(argv[0], '/') : NULL;
+    base = base ? base + 1 : (argv && argv[0] ? argv[0] : "");
+    extern void KGVirtualSessionTLSSetCleanup(void (*)(void *), void *);
+    KGAptRunLock();
+    KGStdioRedirectBegin();
+    // apt calls exit() on fatal errors; the session turns that into a longjmp,
+    // so release the lock/redirect through the runtime's cleanup hook.
+    KGVirtualSessionTLSSetCleanup(KGAptSessionCleanup, NULL);
+    int status = 100;
+    if (!strcmp(base, "apt-get")) status = KGAptGetEntry(argc, argv, envp);
+    else if (!strcmp(base, "apt")) status = KGAptEntry(argc, argv, envp);
+    else if (!strcmp(base, "apt-config")) status = KGAptConfigEntry(argc, argv, envp);
+    KGVirtualSessionTLSSetCleanup(NULL, NULL);
+    KGStdioRedirectEnd();
+    KGAptRunUnlock();
+    return status;
+}
+
+// Exposed to the session resolver in the exec bridge.
+void *KGAPTPayloadSessionEntry(void) { return (void *)KGAptSessionEntry; }
 
 // Sileo's APT wrapper asks apt-config for the effective configuration before anything else.
 static int KGAptConfigEntry(int argc, char **argv, char **envp) {

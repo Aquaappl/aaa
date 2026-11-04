@@ -21,3 +21,6 @@ dist/KAGURA-Firmware-*/
 dist/Payload/
 
 .vscode/
+
+# Local build trees (xcodebuild -derivedDataPath)
+DerivedData-*/
