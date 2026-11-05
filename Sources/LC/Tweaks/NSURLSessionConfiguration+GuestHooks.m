@@ -9,8 +9,11 @@
 
 @implementation NSURLSessionConfiguration(LiveContainerHook)
 - (void)hook_encodeWithCoder:(NSCoder *)coder {
-    // Fix background download failing in LiveProcess. We always overwrite sharedContainerIdentifier with ours.
-    self.sharedContainerIdentifier = LCSharedUtils.appGroupID;
+    // Fix background download failing in LiveProcess. Only supply a container id
+    // we actually have: KAGURA is re-signed without app groups, so "Unknown"
+    // makes iOS reject the background session and its upload tasks never finish.
+    NSString *group = LCSharedUtils.appGroupID;
+    if ([group hasPrefix:@"group."]) self.sharedContainerIdentifier = group;
     [self hook_encodeWithCoder:coder];
 }
 @end

@@ -8,6 +8,7 @@
 //  _UISceneHostingController API.
 //
 #import "GuestHost.h"
+#import "KGStatusBar.h"
 #import "KGIPAInstaller.h"
 #import "KGInstalledTweaks.h"
 #import "KGRuntime.h"
@@ -201,10 +202,14 @@ static NSString *KGCallerTag(void *address) {
 }
 
 // ---------------------------------------------------------------------------------------------
-@interface KGGuestHost ()
+@interface KGGuestHost () <UIGestureRecognizerDelegate>
 @property (nonatomic, strong) NSExtension *extension;
 @property (nonatomic, strong) UIWindow *guestWindow;
 @property (nonatomic, strong) UIViewController *hostContainer;
+@property (nonatomic, strong) KGSystemStatusBar *statusBar;
+@property (nonatomic, strong) UIPanGestureRecognizer *homeBarPan;
+@property (nonatomic, assign) NSTimeInterval homeBarBegan;
+@property (nonatomic, strong) id hostedScene;
 @property (nonatomic, strong) _UISceneHostingController *hostingController;
 @property (nonatomic, strong) NSUUID *requestIdentifier;
 @property (nonatomic, assign) int guestPid;
@@ -280,6 +285,19 @@ static NSString *KGHostLiveProcessIdentifier(NSError **error) {
     if (!identifier && error) *error = failure;
     return identifier;
 }
+
+// The guest window is key while an app is open, so its root controller must
+// also refuse the system status bar; KAGURA draws its own bar instead.
+@interface KGGuestRootViewController : UIViewController
+@end
+@implementation KGGuestRootViewController
+- (BOOL)prefersStatusBarHidden { return YES; }
+- (UIStatusBarStyle)preferredStatusBarStyle { return UIStatusBarStyleLightContent; }
+// No bottom deferral: iOS swallows the first swipe instead of delivering it, so
+// the gesture zone sits just above the system's home-indicator strip.
+- (UIRectEdge)preferredScreenEdgesDeferringSystemGestures { return UIRectEdgeNone; }
+- (UIViewController *)childForScreenEdgesDeferringSystemGestures { return nil; }
+@end
 
 @implementation KGGuestHost
 
@@ -665,6 +683,8 @@ static NSString *KGHostLiveProcessIdentifier(NSError **error) {
     // A/B diagnostic: disable the launch fast path (payload reuse and the
     // signing receipt) to compare against the pre-optimisation behaviour.
     userInfo[@"guestReset"] = @(KGRGetenv("KAGURA_GUEST_RESET") != NULL);
+    // Opt-in diagnostics for guest-side resource pressure (descriptor counts).
+    userInfo[@"guestDiagnostics"] = @(KGRGetenv("KAGURA_GUEST_DIAG") != NULL);
     userInfo[@"execProbe"] = @(KGRGetenv("KAGURA_APEX_EXEC_PROBE") != NULL);
     // Explicit opt-in integration test. Only forward this named input, never the
     // host environment wholesale (the extension has its own sandbox and HOME).
@@ -822,11 +842,22 @@ static NSString *KGHostLiveProcessIdentifier(NSError **error) {
     // A higher level makes the guest scene stop rendering under this host — the
     // home button overlay lives in the home window and is raised per-launch below.
     window.windowLevel = UIWindowLevelNormal;
-    UIViewController *container = [UIViewController new];
+    UIViewController *container = [KGGuestRootViewController new];
     container.view.backgroundColor = [UIColor blackColor];
     window.rootViewController = container;
     self.hostContainer = container;
     self.guestWindow = window;
+
+    // Home-bar gestures live on the guest window (not on the app's views), so
+    // the hosted app never sees extra recognizers. Only touches that start in
+    // the bottom band are received.
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self
+                                                                        action:@selector(handleHomeBarPan:)];
+    pan.cancelsTouchesInView = NO;
+    pan.delaysTouchesBegan = NO;
+    pan.delegate = self;
+    [window addGestureRecognizer:pan];
+    self.homeBarPan = pan;
 }
 
 static UIView *g_launchZoomOverlay = nil;
@@ -979,6 +1010,24 @@ static void KGHideLoadingOverlay(void) {
     }];
 }
 
+- (void)configureStatusBar {
+    if (!self.statusBar) return;
+    if (self.hostingController) self.statusBar.samplingView = self.hostingController.sceneViewController.view;
+    id scene = self.hostedScene;
+    if (!scene) return;
+    __weak id weakScene = scene;
+    self.statusBar.styleProvider = ^NSInteger {
+        @try {
+            id liveScene = weakScene;
+            id settings = liveScene ? [liveScene valueForKey:@"clientSettings"] : nil;
+            id style = settings ? [settings valueForKey:@"statusBarStyle"] : nil;
+            return [style integerValue] == 1 ? 1 : 0;
+        } @catch (__unused NSException *exception) {
+            return 0;
+        }
+    };
+}
+
 - (void)showGuestWindow {
     if (!self.guestWindow) return;
     KGHostLogf(@"showGuestWindow app=%@ caller=%@", self.selectedApp, KGCallerTag(__builtin_return_address(0)));
@@ -986,7 +1035,20 @@ static void KGHideLoadingOverlay(void) {
     UIWindow *guest = self.guestWindow;
     guest.hidden = NO;
     [guest makeKeyAndVisible];
-    KGHostLogf(@"guest window shown level=%.1f key=%d", guest.windowLevel, guest.isKeyWindow);
+    [guest.rootViewController setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
+    KGHostLogf(@"guest window shown level=%.1f key=%d deferral=%lu root=%@",
+               guest.windowLevel, guest.isKeyWindow,
+               (unsigned long)guest.rootViewController.preferredScreenEdgesDeferringSystemGestures,
+               NSStringFromClass(guest.rootViewController.class));
+    // The home screen's bar is behind this window, so the guest gets its own
+    // copy of the same real status bar. Guest apps declare the default (dark)
+    // style, so the text is dark until an app asks otherwise.
+    if (!self.statusBar) {
+        self.statusBar = [KGSystemStatusBar installInView:guest];
+    }
+    [self configureStatusBar];
+    [self.statusBar refresh];
+    [guest bringSubviewToFront:self.statusBar];
 
     // Always discard the launch screen (and any pending delayed start) the moment
     // the guest window is up; otherwise a resume could leave the black cover with
@@ -1232,6 +1294,14 @@ static void KGHideLoadingOverlay(void) {
     _UIScenePresenter *presenter = [contentView valueForKey:@"_scenePresenter"];
     FBScene *scene = presenter.scene;
     KGHostLogf(@"presenter=%@ scene=%@", presenter, scene);
+    self.hostedScene = scene;
+    @try {
+        id settings = [scene valueForKey:@"clientSettings"];
+        KGHostLogf(@"scene clientSettings=%@ statusBarStyle=%@", settings,
+                   [settings valueForKey:@"statusBarStyle"]);
+    } @catch (NSException *e) {
+        KGHostLogf(@"scene clientSettings unavailable: %@", e.reason);
+    }
 
     CGRect frame = self.guestWindow.bounds;
     [scene configureParameters:^(FBSMutableSceneParameters *parameters) {
@@ -1264,7 +1334,6 @@ static void KGHideLoadingOverlay(void) {
         }];
         [parameters updateClientSettingsWithBlock:^(UIMutableApplicationSceneClientSettings *clientSettings) {
             clientSettings.interfaceOrientation = UIInterfaceOrientationPortrait;
-            clientSettings.statusBarStyle = 0;
         }];
     }];
 
@@ -1302,6 +1371,20 @@ static void KGHideLoadingOverlay(void) {
     [self installHomeOverlay];
     KGGuestLogf("apex presenter after install wantsVisible=%d", (int)self.wantsVisible);
     if (self.wantsVisible) [self showGuestWindow];
+    // The guest status bar follows the app's own content, not the window.
+    self.statusBar.samplingView = hostingController.sceneViewController.view;
+    __weak id weakScene = scene;
+    self.statusBar.styleProvider = ^NSInteger {
+        @try {
+            id liveScene = weakScene;
+            id settings = liveScene ? [liveScene valueForKey:@"clientSettings"] : nil;
+            id style = settings ? [settings valueForKey:@"statusBarStyle"] : nil;
+            return [style integerValue] == 1 ? 1 : 0;
+        } @catch (__unused NSException *exception) {
+            return 0;
+        }
+    };
+    if (self.wantsVisible) [self.statusBar refresh];
     KGHideLoadingOverlay();
     KGHideLaunchPlaceholder();
     g_guestScenePresented = YES;
@@ -1314,6 +1397,81 @@ static void KGHideLoadingOverlay(void) {
         dispatch_async(dispatch_get_main_queue(), ^{ [self deliverURL:url]; });
     }
     KGHostLogf(@"guest scene hosted fullscreen");
+}
+
+- (void)switchToMostRecentOtherApp {
+    KGGuestHost *shared = [KGGuestHost shared];
+    NSDictionary *target = nil;
+    for (NSDictionary *row in shared.recents) {
+        if ([row[@"app"] isEqual:self.selectedApp] &&
+            [row[@"container"] isEqual:self.selectedContainer]) continue;
+        target = row;
+        break;
+    }
+    if (!target) { KGHostLogf(@"home bar switch: no other recent app"); return; }
+    NSString *app = target[@"app"];
+    NSString *container = target[@"container"] ?: @"";
+    NSString *name = target[@"name"] ?: app ?: @"";
+    if (!app.length || !container.length) return;
+    NSString *spec = [NSString stringWithFormat:@"%@:%@:%@", app, container, name];
+    NSString *error = nil;
+    BOOL ok = [shared launchTarget:spec inWindowScene:self.guestWindow.windowScene error:&error];
+    KGHostLogf(@"home bar switch -> %@ ok=%d error=%@", spec, ok, error ?: @"-");
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gesture shouldReceiveTouch:(UITouch *)touch {
+    if (gesture != self.homeBarPan) return YES;
+    if (!self.wantsVisible || self.guestWindow.hidden) return NO;
+    CGPoint point = [touch locationInView:self.guestWindow];
+    // Include the very bottom edge: this is the configuration that worked on
+    // device (the deferral build is the one that made iOS take the swipe).
+    return point.y >= self.guestWindow.bounds.size.height - 48.0;
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gesture
+    shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
+    return gesture == self.homeBarPan || other == self.homeBarPan;
+}
+
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gesture {
+    if (gesture != self.homeBarPan) return YES;
+    if (!self.wantsVisible || self.guestWindow.hidden) return NO;
+    // Only the start point matters; by the time a pan is recognised the finger
+    // has already travelled up, so checking the current y rejects every swipe.
+    CGPoint velocity = [(UIPanGestureRecognizer *)gesture velocityInView:self.guestWindow];
+    BOOL horizontal = fabs(velocity.x) > fabs(velocity.y) * 1.2 && fabs(velocity.x) > 200.0;
+    return velocity.y < 0 || horizontal;
+}
+
+- (void)gestureRecognizer:(UIGestureRecognizer *)gesture didFailToRecognizeTouch:(UITouch *)touch { (void)gesture; (void)touch; }
+
+- (void)handleHomeBarPan:(UIPanGestureRecognizer *)pan {
+    if (pan.state == UIGestureRecognizerStateBegan) {
+        self.homeBarBegan = CACurrentMediaTime();
+        KGHostLogf(@"home pan began");
+        return;
+    }
+    if (pan.state != UIGestureRecognizerStateEnded) return;
+    CGPoint translation = [pan translationInView:self.guestWindow];
+    CGPoint velocity = [pan velocityInView:self.guestWindow];
+    NSTimeInterval duration = CACurrentMediaTime() - self.homeBarBegan;
+    KGHostLogf(@"home bar pan delta=%.1f,%.1f velocity=%.1f,%.1f duration=%.2f",
+               translation.x, translation.y, velocity.x, velocity.y, duration);
+    // A horizontal swipe along the bottom switches to the most recent other
+    // app, the same way the real home bar does.
+    if (fabs(translation.x) > 60.0 && fabs(translation.x) > fabs(translation.y) * 1.4) {
+        [self switchToMostRecentOtherApp];
+        return;
+    }
+    if (translation.y > -24.0 && velocity.y > -240.0) return;
+    if (duration > 0.45) {
+        // Swipe up and hold: the app switcher, like the real home bar.
+        extern void KGGuestUIShowAppSwitcherForTest(void);
+        @try { KGGuestUIShowAppSwitcherForTest(); }
+        @catch (NSException *exception) { KGHostLogf(@"switcher failed: %@", exception.reason); }
+    } else {
+        [self returnHome];
+    }
 }
 
 // A home-indicator style overlay sitting on top of the guest so the user can leave the guest and
@@ -1428,6 +1586,7 @@ static void KGDismissGuestKeyboard(void) {
     for (UIWindow *window in self.guestWindow.windowScene.windows) {
         if (![window isKindOfClass:UIWindow.class] || window == self.guestWindow || window.hidden) continue;
         [window makeKeyAndVisible];
+        [window.rootViewController setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
         break;
     }
     // Another guest may have been presented while this close animation ran; in

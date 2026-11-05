@@ -5692,6 +5692,8 @@ static void g_edit_fire_trace(id self, SEL _cmd, id recognizer) {
 // sheet. Deferring the system gesture means the FIRST top-edge swipe reaches the
 // app (our CoverSheet); the system notification sheet then needs a second swipe.
 - (UIRectEdge)preferredScreenEdgesDeferringSystemGestures {
+    // Top edge: the in-app CoverSheet. The bottom edge is deliberately not
+    // deferred (iOS would swallow the first swipe before it reaches the app).
     return [KGCoverSheetHost isInstalled] ? UIRectEdgeTop : UIRectEdgeNone;
 }
 - (UIViewController *)childForScreenEdgesDeferringSystemGestures {
@@ -8844,10 +8846,31 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
         // The replica draws its own status bar (the system one is hidden by KGStatusBarHostVC).
         // Never let a status-bar problem take the whole home down.
         @try {
-            [KGReplicaStatusBar installInView:root.view];
-            CLOG("[show] replica status bar installed on home view");
+            // The real UIKit status bar view with data from this device. The old
+            // hand-drawn replica stays available for comparison.
+            if (KGRGetenv("KAGURA_REPLICA_STATUS_BAR")) {
+                [KGReplicaStatusBar installInView:root.view];
+                CLOG("[show] replica status bar installed (opt-in)");
+            } else {
+                KGSystemStatusBar *bar = [KGSystemStatusBar installInView:root.view];
+                bar.tag = 0x53544252;
+                CLOG("[show] real status bar installed on home view %@", bar);
+            }
         } @catch (NSException* e) {
-            CLOG("[show] replica status bar failed: %s", e.reason.UTF8String);
+            CLOG("[show] status bar failed: %s", e.reason.UTF8String);
+        }
+        if (KGRGetenv("KAGURA_STATUS_PROBE")) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                @try {
+                    NSString *report = KGStatusBarAvailabilityReport();
+                    [report writeToFile:[NSTemporaryDirectory() stringByAppendingPathComponent:@"kagura-statusbar.txt"]
+                             atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                    CLOG("[statusbar] probe written");
+                } @catch (NSException *e) {
+                    CLOG("[statusbar] probe failed: %s", e.reason.UTF8String);
+                }
+            });
         }
         // Home bar / app switcher strip (single tap = home, double tap = running apps).
         extern void KGGuestUIInstallHomeBar(UIWindowScene* scene);
@@ -8866,7 +8889,7 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
             static KGCoverSheetHost *coverSheetHost = nil;
             coverSheetHost = [KGCoverSheetHost installInView:root.view hostController:root];
             CLOG("[coversheet] host installed=%d deferTopEdge=%d", coverSheetHost != nil,
-                 root.preferredScreenEdgesDeferringSystemGestures == UIRectEdgeTop);
+                 (root.preferredScreenEdgesDeferringSystemGestures & UIRectEdgeTop) != 0);
             // Same unlock motion as the CoverSheet dismissal: icons fly in from
             // outside once SpringBoard has finished building the grid.
             [KGCoverSheetHost playHomeIconFlyInInView:root.view];
@@ -10014,7 +10037,7 @@ int main(int argc, char** argv, char** envp) {
         @autoreleasepool {
             // bindfs must be up before the applet runs (the default init below is skipped
             // by this early-return branch).
-            setenv("KAGURA_BINDFS", "/var/mobile/Library,/Applications,/var/jb,/Library", 1);
+            setenv("KAGURA_BINDFS", "/var/mobile/Documents,/var/mobile/Library,/Applications,/var/jb,/Library", 1);
             sbh_bindfs_init(); sbh_bindfs_objc_init(); sbh_link_bundled_bootstrap();
             // busybox via the in-process bridge; route the applet's stdout to a Documents
             // file so we can verify the actual output on the mac side.
@@ -10106,7 +10129,7 @@ int main(int argc, char** argv, char** envp) {
         if (!any) {
             setenv("KAGURA_SHOW", "1", 0);
             setenv("KAGURA_FIXBUNDLE", "1", 0);
-            setenv("KAGURA_BINDFS", "/var/mobile/Library,/Applications,/var/jb,/Library", 0);
+            setenv("KAGURA_BINDFS", "/var/mobile/Documents,/var/mobile/Library,/Applications,/var/jb,/Library", 0);
             setenv("KAGURA_HOME", "1", 0);
             setenv("KAGURA_NATIVE_ICON_CONTROLLER", "1", 0);
             setenv("KAGURA_SBHOME", "1", 0);

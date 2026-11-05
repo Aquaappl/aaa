@@ -131,6 +131,11 @@ int sbh_hidden(const char* p) {
 
 const char* sbh_bind(const char* path, char* buf, size_t n) {
     if (!g_bindfs_n || !path) return path;
+    if (path[0] == '/' && !strncasecmp(path, "/var/documents", 14)) {
+        char normalized[PATH_MAX];
+        snprintf(normalized, sizeof(normalized), "/var/mobile/Documents%s", path + 14);
+        return sbh_bind(normalized, buf, n);
+    }
     const char *preferences = KGMapSharedPreferencesPath(path, g_bindfs_root, buf, n);
     if (preferences) return preferences;
     // NOTE: sbh_bind_data writes into the buffer it is given and returns that same pointer;
@@ -196,6 +201,16 @@ const char* KGBindfsMapPath(const char* path, char* buf, size_t n, int forceCrea
                 return buf;
             }
         }
+    }
+    // Tweak data under the simulated mobile home is shared with the extension
+    // through the bindfs tree.
+    if (g_bindfs_n && path &&
+        (sbh_prefixof(path, "/var/mobile/Documents") ||
+         sbh_prefixof(path, "/var/mobile/Library"))) {
+        snprintf(buf, n, "%s%s", g_bindfs_root, path);
+        struct stat st;
+        int probe = g_bindfs_real_stat ? g_bindfs_real_stat(buf, &st) : -1;
+        if (forceCreate || probe == 0) return buf;
     }
     const char* q = sbh_bind(path, buf, n);
     if (q == path && (forceCreate || !g_bindfs_real_stat) && path && g_bindfs_n) {
@@ -1432,6 +1447,15 @@ void sbh_bindfs_init(void) {
         // how the host was launched so Sileo's rootless detection sees it.
         if (!hasJB && g_bindfs_n < 16)
             snprintf(g_bindfs_prefixes[g_bindfs_n++], 256, "/var/jb");
+    }
+    if (g_bindfs_root[0]) {
+        for (int i = 0; i < 2; i++) {
+            const char *sub = i == 0 ? "var/mobile/Documents" : "var/mobile/Library";
+            char dir[768];
+            snprintf(dir, sizeof(dir), "%s/%s", g_bindfs_root, sub);
+            [[NSFileManager defaultManager] createDirectoryAtPath:@(dir)
+                                      withIntermediateDirectories:YES attributes:nil error:nil];
+        }
     }
     r_openat      = sbh_real_fn("openat");
     r_faccessat   = sbh_real_fn("faccessat");

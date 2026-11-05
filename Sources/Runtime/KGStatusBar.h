@@ -18,3 +18,22 @@
 + (instancetype)installInView:(UIView *)hostView;
 - (void)refresh;
 @end
+
+// Diagnostic: which status-bar classes/frameworks are usable inside this process.
+// Used to decide between hosting the real view classes and drawing from the real
+// data providers. Never called unless KAGURA_STATUS_PROBE is set.
+NSString *KGStatusBarAvailabilityReport(void);
+
+// The status bar KAGURA draws itself: the real UIKit status bar view
+// (UIStatusBar_Modern) fed with STStatusBarData entries built from this device.
+@interface KGSystemStatusBar : UIView
+// Guest windows: the view whose top band decides the text colour (the hosted
+// scene view; the window itself renders nothing in a snapshot).
+@property (nonatomic, weak) UIView *samplingView;
+// Returns 0 (dark text), 1 (light text) or -1 (decide from the background).
+// Guests publish their preferred style in the hosted scene's client settings.
+@property (nonatomic, copy) NSInteger (^styleProvider)(void);
++ (instancetype)installInView:(UIView *)hostView;
+- (void)refresh;
+- (void)setLightContent:(BOOL)lightContent;
+@end

@@ -25,6 +25,8 @@
 #import <errno.h>
 #import <fcntl.h>
 #import <unistd.h>
+#import <dirent.h>
+#import <sys/resource.h>
 #import <notify.h>
 #import <sys/socket.h>
 #import <netinet/in.h>
@@ -1014,6 +1016,104 @@ static void KGURLBridgeInstall(NSDictionary *appInfo) {
                 modern != NULL, legacy != NULL, canOpen != NULL, (unsigned)gKGURLBridgePort);
 }
 
+// An app extension starts with a lower descriptor limit than a normal app. A
+// guest that opens many parallel connections at launch (X) then fails to get
+// sockets for the first minutes, which looks like an unstable network. Raise the
+// soft limit to the hard limit this process is already allowed, and never lower
+// it.
+static void KGApplyGuestFileLimit(void) {
+    struct rlimit limit = {0, 0};
+    if (getrlimit(RLIMIT_NOFILE, &limit) != 0) return;
+    rlim_t original = limit.rlim_cur;
+    if (limit.rlim_cur < limit.rlim_max) {
+        limit.rlim_cur = limit.rlim_max;
+        if (setrlimit(RLIMIT_NOFILE, &limit) != 0)
+            KGGuestLogf("fd limit: raise failed errno=%d (soft=%llu hard=%llu)", errno,
+                        (unsigned long long)original, (unsigned long long)limit.rlim_max);
+    }
+    struct rlimit applied = {0, 0};
+    getrlimit(RLIMIT_NOFILE, &applied);
+    KGGuestLogf("fd limit: soft=%llu->%llu hard=%llu",
+                (unsigned long long)original, (unsigned long long)applied.rlim_cur,
+                (unsigned long long)applied.rlim_max);
+}
+
+static int KGOpenDescriptorCount(void) {
+    DIR *dir = opendir("/dev/fd");
+    if (!dir) return -1;
+    struct dirent *entry;
+    int count = 0;
+    while ((entry = readdir(dir)) != NULL) {
+        if (entry->d_name[0] == '.') continue;
+        count++;
+    }
+    closedir(dir);
+    return count;
+}
+
+// KAGURA_GUEST_DIAG=1 only: report descriptor pressure while the guest warms up.
+static void KGReportGuestResources(const char *when) {
+    KGGuestLogf("diag %s: fd=%d", when, KGOpenDescriptorCount());
+}
+
+// KAGURA_GUEST_DIAG=1 only: compare a plain GET with a POST that carries a body.
+// Reads working while posts fail points at the upload path inside this process,
+// not at the network as a whole.
+static void KGNetworkProbe(NSString *tag) {
+    NSString *cacheDirectory = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
+    KGGuestLogf("net %s cache=%s disk=%lu", tag.UTF8String, KGLogStr(cacheDirectory),
+                (unsigned long)NSURLCache.sharedURLCache.currentDiskUsage);
+
+    NSMutableURLRequest *get = [NSMutableURLRequest requestWithURL:
+        [NSURL URLWithString:@"https://httpbingo.org/get"]];
+    get.timeoutInterval = 20;
+    NSDate *getStart = [NSDate date];
+    [[NSURLSession.sharedSession dataTaskWithRequest:get completionHandler:
+      ^(NSData *data, NSURLResponse *response, NSError *error) {
+        const char *message = error ? error.localizedDescription.UTF8String : "-";
+        KGGuestLogf("net %s GET status=%ld bytes=%lu ms=%.0f error=%s", tag.UTF8String,
+                    (long)[(NSHTTPURLResponse *)response statusCode], (unsigned long)data.length,
+                    -[getStart timeIntervalSinceNow] * 1000.0, message);
+    }] resume];
+
+    NSMutableURLRequest *post = [NSMutableURLRequest requestWithURL:
+        [NSURL URLWithString:@"https://httpbingo.org/post"]];
+    post.HTTPMethod = @"POST";
+    post.timeoutInterval = 25;
+    [post setValue:@"application/octet-stream" forHTTPHeaderField:@"Content-Type"];
+    post.HTTPBody = [NSMutableData dataWithLength:64 * 1024];
+    NSDate *postStart = [NSDate date];
+    [[NSURLSession.sharedSession dataTaskWithRequest:post completionHandler:
+      ^(NSData *data, NSURLResponse *response, NSError *error) {
+        const char *message = error ? error.localizedDescription.UTF8String : "-";
+        KGGuestLogf("net %s POST64k status=%ld bytes=%lu ms=%.0f error=%s", tag.UTF8String,
+                    (long)[(NSHTTPURLResponse *)response statusCode], (unsigned long)data.length,
+                    -[postStart timeIntervalSinceNow] * 1000.0, message);
+    }] resume];
+}
+
+static void KGScheduleGuestDiagnostics(void) {
+    if (!KGRGetenv("KAGURA_GUEST_DIAG")) return;
+    KGReportGuestResources("start");
+    const double moments[] = {5, 20, 60, 120};
+    for (unsigned i = 0; i < sizeof(moments) / sizeof(moments[0]); i++) {
+        double delay = moments[i];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
+                       dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            char label[32];
+            snprintf(label, sizeof(label), "t+%.0fs", delay);
+            KGReportGuestResources(label);
+        });
+    }
+    for (NSString *moment in @[@"20", @"90"]) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(moment.doubleValue * NSEC_PER_SEC)),
+                       dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            KGNetworkProbe([@"t+" stringByAppendingString:moment]);
+        });
+    }
+}
+
 int LiveProcessMain(int argc, char *argv[]) {
     KGRedirectStderrToOSLog();
     KGInstallWindowProbe();
@@ -1117,6 +1217,7 @@ int LiveProcessMain(int argc, char *argv[]) {
     setenv("LC_HOME_PATH", overrideHomePath ?: (getenv("HOME") ?: "/tmp"), 1);
     // iOS 26+ cannot use the dyld lib-validation bypass; the guest runs without a JIT certificate.
     setenv("KAGURA_SKIP_CERT_CHECK", "1", 1);
+    if ([appInfo[@"guestDiagnostics"] boolValue]) setenv("KAGURA_GUEST_DIAG", "1", 1);
 
     NSString *installDeb = appInfo[@"sileoInstallDeb"];
     if ([installDeb isKindOfClass:NSString.class] && installDeb.length) {
@@ -1239,6 +1340,8 @@ int LiveProcessMain(int argc, char *argv[]) {
     KGAppexBindfsStart(bindfsRoot,
                        @(getenv("HOME") ?: "/tmp"),
                        appInfo[@"selectedContainer"] ?: @"SileoData");
+    KGApplyGuestFileLimit();
+    KGScheduleGuestDiagnostics();
     [KGGuestSigning reportLaunchStage:@"bindfsReady" code:0];
 
     if (!getenv("KAGURA_APEX_NO_EXEC") && ![appInfo[@"noExecBridge"] boolValue]) {

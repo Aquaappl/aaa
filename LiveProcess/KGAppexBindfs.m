@@ -86,16 +86,19 @@ static const char *ab_data_map(const char *path, char *buf, size_t n) {
     // read into the extension container (where the tree does not exist).
     if (strstr(path, "/Documents/bindfs/") || strstr(path, "/Documents/aptpayload/"))
         return NULL;
-    // The KAGURA host's own container is a real, bookmark-granted path. Settings
-    // writes the wallpaper and the home layout there; remapping those writes into
-    // the extension's simulated container made them invisible to the host (the
-    // wallpaper preview updated, the home screen never did).
+    // The host's Settings directory holds the wallpaper the guest previews. Keep
+    // reads of that one directory on the real path so a stale copy left in the
+    // simulated container cannot shadow it. Guest data containers and app groups
+    // must still map into the simulated container: they are writable there.
     if (g_host_home[0]) {
         const char *homePath = ab_normalize_mobile(g_host_home);
         const char *target = ab_normalize_mobile(path);
         size_t homeLength = strlen(homePath);
         if (homeLength && strncmp(target, homePath, homeLength) == 0 &&
-            (target[homeLength] == '/' || target[homeLength] == '\0')) return NULL;
+            (target[homeLength] == '/' || target[homeLength] == '\0') &&
+            strncmp(target + homeLength, "/Documents/Library/KAGURA/Settings/",
+                    strlen("/Documents/Library/KAGURA/Settings/")) == 0)
+            return NULL;
     }
     const char *p = path;
     if (ab_prefix(p, "/var/jb")) p += 7;          // "/var/jb/var/mobile..."
@@ -121,6 +124,26 @@ static const char *ab_data_map(const char *path, char *buf, size_t n) {
 
 static const char *ab_map(const char *path, char *buf, size_t n, int force) {
     if (!g_ready || !path || !path[0]) return path;
+    // Packages (and dpkg) address the user tree relative to the working
+    // directory as "./var/mobile/...". Resolve that form to the absolute path
+    // the rest of the mapper understands; otherwise it lands on the device's
+    // real /var/mobile and fails with EPERM.
+    char normalized[PATH_MAX];
+    if (path[0] == '.' && path[1] == '/') {
+        const char *rest = path + 2;
+        if (!strncasecmp(rest, "var/documents", 13)) {
+            // Some packages address the mobile home as ./var/documents/<id>.
+            snprintf(normalized, sizeof(normalized), "/var/mobile/Documents%s", rest + 13);
+            path = normalized;
+        } else if (!strncmp(rest, "var/", 4)) {
+            snprintf(normalized, sizeof(normalized), "/%s", rest);
+            path = normalized;
+        }
+    }
+    if (!strncasecmp(path, "/var/documents", 14)) {
+        snprintf(normalized, sizeof(normalized), "/var/mobile/Documents%s", path + 14);
+        path = normalized;
+    }
     const char *preferences = KGMapSharedPreferencesPath(path, g_root, buf, n);
     if (preferences) return preferences;
     BOOL statusPath = strstr(path, "status") != NULL;
@@ -141,6 +164,20 @@ static const char *ab_map(const char *path, char *buf, size_t n, int force) {
         if (rest) {
             snprintf(buf, n, "%s/var/jb/var/lib/apt/lists%s", g_root, rest);
             if (ab_exists(buf)) return buf;
+        }
+    }
+
+    // The guest's "mobile user" tree (/var/mobile/Documents, /var/mobile/Library)
+    // lives in this extension's container. Packages that write there otherwise
+    // hit the real /var/mobile and are refused by the sandbox.
+    if (ab_prefix(path, "/var/mobile/Documents") || ab_prefix(path, "/var/mobile/Library")) {
+        // Share these with the host: tweaks running in the host process read their
+        // data (e.g. BatteryBuddy's images) from /var/mobile/Documents. The
+        // bindfs tree is the one place both processes can write.
+        snprintf(buf, n, "%s%s", g_root, path);
+        if (force || ab_exists(buf)) {
+            ABLog(@"map mobile %@ -> %@", @(path), @(buf));
+            return buf;
         }
     }
 
@@ -1064,6 +1101,11 @@ void KGAppexBindfsStart(NSString *root, NSString *home, NSString *dataUUID) {
     strlcpy(g_data_root, data.fileSystemRepresentation, sizeof(g_data_root));
     [NSFileManager.defaultManager createDirectoryAtPath:data
                            withIntermediateDirectories:YES attributes:nil error:nil];
+    for (NSString *shared in @[@"var/mobile/Documents", @"var/mobile/Library"]) {
+        [NSFileManager.defaultManager createDirectoryAtPath:
+            [root stringByAppendingPathComponent:shared]
+            withIntermediateDirectories:YES attributes:nil error:nil];
+    }
     g_ready = 1;
 
     ab_install_libc_hooks();
