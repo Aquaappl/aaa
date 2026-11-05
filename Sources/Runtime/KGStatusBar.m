@@ -736,7 +736,9 @@ static void KGStatusDebug(NSString *format, ...) {
     UIDevice *device = UIDevice.currentDevice;
     if (device.batteryLevel >= 0) {
         NSNumber *percent = @(device.batteryLevel * 100.0);
-        for (NSString *key in @[@"percent", @"_percent", @"batteryPercent"]) {
+        // _UIBatteryView exposes the level as chargePercent; BatteryBuddy reads
+        // that property to pick its happy/neutral/sad face.
+        for (NSString *key in @[@"chargePercent", @"_chargePercent"]) {
             @try { [compat setValue:percent forKey:key]; } @catch (__unused NSException *e) {}
         }
     }
