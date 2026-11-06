@@ -979,8 +979,97 @@ static void sbh_uncaught_handler(NSException* e) {
     NSString* lines = [[e callStackSymbols] componentsJoinedByString:@"\n      "];
     CLOG("[uncaught] %p: %p\n      %p", [e name], [e reason], lines);
 }
+extern void objc_exception_throw(id exception) __attribute__((noreturn));
+static void (*g_orig_exception_throw)(id);
+static int g_exception_log_count;
+static void sbh_log_exception(id exception) {
+    if (g_exception_log_count++ < 40) {
+        @try {
+            NSException *ex = [exception isKindOfClass:NSException.class] ? (NSException *)exception : nil;
+            NSString *name = ex.name;
+            NSString *reason = ex.reason;
+            NSString *stack = [[ex callStackSymbols] componentsJoinedByString:@" | "];
+            CLOG("[exception] name=%s reason=%s", (name ?: @"?").UTF8String, (reason ?: @"?").UTF8String);
+            if (stack.length) CLOG("[exception] stack=%s", stack.UTF8String);
+        } @catch (__unused NSException *ignored) {}
+    }
+    if (g_orig_exception_throw) g_orig_exception_throw(exception);
+    abort();
+}
+extern char *__cxa_demangle(const char *, char *, size_t *, int *);
+typedef void (*KGCxaThrowFn)(void *, void *, void (*)(void *));
+static KGCxaThrowFn g_orig_cxa_throw;
+static void sbh_cxa_throw(void *object, void *typeInfo, void (*destructor)(void *)) {
+    if (g_exception_log_count++ < 40) {
+        const char *mangled = typeInfo ? *(const char **)((char *)typeInfo + sizeof(void *)) : NULL;
+        char *demangled = mangled ? __cxa_demangle(mangled, NULL, NULL, NULL) : NULL;
+        CLOG("[cxxthrow] type=%s obj=%p", demangled ?: mangled ?: "?", object);
+        if (demangled) free(demangled);
+    }
+    if (g_orig_cxa_throw) g_orig_cxa_throw(object, typeInfo, destructor);
+    abort();
+}
+static void sbh_install_orientation_stub(Class cls) {
+    if (!cls) return;
+    SEL add = sel_registerName("addActiveOrientationObserver:");
+    SEL remove = sel_registerName("removeActiveOrientationObserver:");
+    IMP noop = imp_implementationWithBlock(^(__unused id app, __unused id observer) {});
+    if (!class_addMethod(cls, add, noop, "v@:@")) {
+        Method method = class_getInstanceMethod(cls, add);
+        if (method) method_setImplementation(method, noop);
+    }
+    if (!class_addMethod(cls, remove, noop, "v@:@")) {
+        Method method = class_getInstanceMethod(cls, remove);
+        if (method) method_setImplementation(method, noop);
+    }
+    extern void _objc_flush_caches(Class);
+    _objc_flush_caches(cls);
+    CLOG("[compat] orientation observer stub on %s", class_getName(cls));
+}
+static void sbh_install_bolders_compat(void) {
+    sbh_install_orientation_stub(UIApplication.class);
+    // SpringBoard is the actual application subclass, and its method cache can
+    // retain a negative answer from before UIApplication gained the selector.
+    for (NSNumber *delay in @[@1.0, @3.0]) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+            (int64_t)(delay.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            sbh_install_orientation_stub(UIApplication.sharedApplication.class);
+            sbh_install_orientation_stub(NSClassFromString(@"SpringBoard"));
+            sbh_install_orientation_stub(NSClassFromString(@"UISystemShellApplication"));
+        });
+    }
+}
 static void install_uncaught_handler(void) {
     NSSetUncaughtExceptionHandler(&sbh_uncaught_handler);
+    sbh_install_bolders_compat();
+    if (!g_orig_cxa_throw) {
+        g_orig_cxa_throw = (KGCxaThrowFn)dlsym(RTLD_DEFAULT, "__cxa_throw");
+        if (g_orig_cxa_throw)
+            litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)g_orig_cxa_throw,
+                                   (void *)sbh_cxa_throw, NULL);
+    }
+    // LCBootstrap replaces NSSetUncaughtExceptionHandler, so log the throw
+    // site from objc_exception_throw instead. This is what identifies a tweak
+    // exception that the SpringBoardHome event loop turns into an abort.
+    if (!g_orig_exception_throw) {
+        g_orig_exception_throw = (void (*)(id))dlsym(RTLD_DEFAULT, "objc_exception_throw");
+        if (g_orig_exception_throw)
+            litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)g_orig_exception_throw,
+                                   (void *)sbh_log_exception, NULL);
+        // Tweak dylibs such as BoldersReborn load after this point; rebind the
+        // newly mapped images once the home and tweak loader have settled.
+        for (NSNumber *delay in @[@2.0, @6.0]) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                (int64_t)(delay.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                if (g_orig_exception_throw)
+                    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)g_orig_exception_throw,
+                                           (void *)sbh_log_exception, NULL);
+                if (g_orig_cxa_throw)
+                    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)g_orig_cxa_throw,
+                                           (void *)sbh_cxa_throw, NULL);
+            });
+        }
+    }
 }
 
 // iOS 27 root-window / presentation-binder discovery
@@ -1683,6 +1772,14 @@ static volatile int g_in_abort;
 static void sbh_i_abort(void) {
     /* returning from abort() lets __assert_rtn's caller continue past the assertion */
     WW("[KAGURA] abort ignored\n");
+    if (g_in_abort < 3) {
+        void *frames[64];
+        int count = backtrace(frames, 64);
+        char **symbols = backtrace_symbols(frames, count);
+        for (int i = 0; i < count; i++)
+            CLOG("[KAGURA] abortbt %2d %s", i, symbols && symbols[i] ? symbols[i] : "?");
+        if (symbols) free(symbols);
+    }
     g_in_abort++;
     if (g_in_abort > 8 && g_real_abort) g_real_abort();
 }
@@ -7404,11 +7501,112 @@ static void h_icv_didMove(UIView* self, SEL _cmd) {
     if (o_icv_didMove) ((void(*)(id,SEL))o_icv_didMove)(self, _cmd);
     if (g_sbh_scene_delegate && self.window) sbh_augment_icon_view(self);
 }
+static void sbh_dump_folder_view(UIView *view, int depth, NSMutableString *out);
+static void (*g_orig_folder_did_move)(UIView *, SEL);
+static void sbh_folder_did_move(UIView *self, SEL _cmd) {
+    if (g_orig_folder_did_move) g_orig_folder_did_move(self, _cmd);
+    if (!self.window) return;
+    NSString *name = NSStringFromClass(self.class) ?: @"";
+    if ([name containsString:@"Root"]) return;
+    if ([self viewWithTag:0x424C5552]) return;
+    UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:
+        [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterialDark]];
+    blur.tag = 0x424C5552;
+    blur.frame = self.bounds;
+    blur.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    blur.userInteractionEnabled = NO;
+    [self insertSubview:blur atIndex:0];
+    CLOG("[folder] blur installed on %s", name.UTF8String);
+}
+static __weak UIView *g_sbh_blur_folder_view;
+static UIView *sbh_find_open_folder_view(void) {
+    Class folderView = NSClassFromString(@"SBFolderView");
+    Class floatyView = NSClassFromString(@"SBFloatyFolderView");
+    if (!folderView && !floatyView) return nil;
+    for (UIWindow *window in UIApplication.sharedApplication.windows) {
+        NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:window];
+        while (stack.count) {
+            UIView *view = stack.lastObject;
+            [stack removeLastObject];
+            if ((folderView && view.class == folderView) ||
+                (floatyView && view.class == floatyView)) return view;
+            [stack addObjectsFromArray:view.subviews];
+        }
+    }
+    return nil;
+}
+static void sbh_update_folder_blur(void) {
+    UIView *folder = sbh_find_open_folder_view();
+    if (folder) {
+        g_sbh_blur_folder_view = folder;
+        if (![folder viewWithTag:0x424C5552]) {
+            UIVisualEffectView *effect = [[UIVisualEffectView alloc] initWithEffect:
+                [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterialDark]];
+            effect.tag = 0x424C5552;
+            effect.frame = folder.bounds;
+            effect.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+            effect.userInteractionEnabled = NO;
+            [folder insertSubview:effect atIndex:0];
+            CLOG("[folder] blur installed on %s", class_getName(folder.class));
+        }
+    } else if (g_sbh_blur_folder_view) {
+        [[g_sbh_blur_folder_view viewWithTag:0x424C5552] removeFromSuperview];
+        g_sbh_blur_folder_view = nil;
+        CLOG("[folder] blur removed");
+    }
+}
+static void sbh_install_folder_blur(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Class folderView = NSClassFromString(@"SBFolderView");
+        if (!folderView) { CLOG("[folder] SBFolderView missing"); return; }
+        if (KGReplaceInstanceMethod(folderView, sel_registerName("didMoveToWindow"),
+            (IMP)sbh_folder_did_move, (void **)&g_orig_folder_did_move, "v@:"))
+            CLOG("[folder] blur hook installed");
+    });
+}
 static void sbh_install_icon_tap_hook(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        // Native SBIconView input opens folders without the legacy tap target,
+        // so watch for the first open folder and dump its view tree.
+        __block BOOL dumped = NO;
+        [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *timer) {
+            if (dumped || !g_sbh_scene_delegate) return;
+            SEL isOpen = sel_registerName("sbhFolderIsOpen");
+            if (![g_sbh_scene_delegate respondsToSelector:isOpen]) return;
+            if (!((BOOL (*)(id, SEL))objc_msgSend)(g_sbh_scene_delegate, isOpen)) return;
+            dumped = YES;
+            [timer invalidate];
+            NSMutableString *out = [NSMutableString string];
+            UIView *root = g_sbh_homeView.window.rootViewController.view ?: g_sbh_homeView;
+            sbh_dump_folder_view(root, 0, out);
+            [out writeToFile:[NSTemporaryDirectory() stringByAppendingPathComponent:@"kagura-folder.txt"]
+                  atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            CLOG("[folder] native tree bytes=%lu", (unsigned long)out.length);
+        }];
+        [NSTimer scheduledTimerWithTimeInterval:0.3 repeats:YES block:^(__unused NSTimer *timer) {
+            sbh_update_folder_blur();
+        }];
+        __block NSString *lastDiag = @"";
+        [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(__unused NSTimer *timer) {
+            id opened = g_sbh_icon_manager ? sbh_home_object(g_sbh_icon_manager, "openedFolder") : nil;
+            id presented = g_sbh_rfc ? sbh_home_object(g_sbh_rfc, "_externalPresentedFolderController") : nil;
+            id presented2 = g_sbh_rfc ? sbh_home_object(g_sbh_rfc, "presentedFolderController") : nil;
+            id rootFolderViewFolder = g_sbh_root_folder_view ? sbh_home_object(g_sbh_root_folder_view, "folder") : nil;
+            NSString *state = [NSString stringWithFormat:@"%p/%p/%p/%p", opened, presented, presented2, rootFolderViewFolder];
+            if ([state isEqualToString:lastDiag]) return;
+            lastDiag = state;
+            CLOG("[folderdiag] opened=%s presented=%s p2=%s rootViewFolder=%s rootView=%s",
+                opened ? class_getName([opened class]) : "-",
+                presented ? class_getName([presented class]) : "-",
+                presented2 ? class_getName([presented2 class]) : "-",
+                rootFolderViewFolder ? class_getName([rootFolderViewFolder class]) : "-",
+                g_sbh_root_folder_view ? class_getName([g_sbh_root_folder_view class]) : "-");
+        }];
         Class icv = NSClassFromString(@"SBIconView");
         if (!icv) { CLOG("[sbhome] no SBIconView for icon tap hook"); return; }
+        sbh_install_folder_blur();
         if (KGReplaceInstanceMethod(icv, sel_registerName("didMoveToWindow"),
                                     (IMP)h_icv_didMove, &o_icv_didMove, "v@:")) {
             CLOG("[sbhome] SBIconView scoped didMoveToWindow observer installed");
@@ -7660,6 +7858,25 @@ static BOOL sbh_drag_mode_native(void) {
         [g_sbh_catalog_buttons.superview bringSubviewToFront:g_sbh_catalog_buttons];
     });
 }
+static void sbh_dump_folder_view(UIView *view, int depth, NSMutableString *out) {
+    if (!view || depth > 12 || out.length > 120000) return;
+    for (int i = 0; i < depth; i++) [out appendString:@"  "];
+    [out appendFormat:@"%@ frame=%@ hidden=%d alpha=%.2f subviews=%lu\n",
+        NSStringFromClass(view.class), NSStringFromCGRect(view.frame),
+        (int)view.hidden, (double)view.alpha, (unsigned long)view.subviews.count];
+    for (UIView *child in view.subviews) sbh_dump_folder_view(child, depth + 1, out);
+}
+- (void)sbhDumpFolderTreeSoon {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        NSMutableString *out = [NSMutableString string];
+        UIView *root = g_sbh_homeView.window.rootViewController.view ?: g_sbh_homeView;
+        sbh_dump_folder_view(root, 0, out);
+        [out writeToFile:[NSTemporaryDirectory() stringByAppendingPathComponent:@"kagura-folder.txt"]
+              atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        CLOG("[folder] dumped view tree bytes=%lu", (unsigned long)out.length);
+    });
+}
 - (BOOL)sbhOpenFolderForIconView:(UIView *)iconView {
     id icon = sbh_icv_icon(iconView);
     if (!icon) return NO;
@@ -7694,6 +7911,7 @@ static BOOL sbh_drag_mode_native(void) {
             [call setArgument:&completion atIndex:5];
             [call invoke];
             CLOG("[folder-open] SBHIconManager openFolderIcon ok");
+            [self sbhDumpFolderTreeSoon];
             return YES;
         } @catch (NSException *e) { CLOG("[folder-open] openFolderIcon threw %s", e.reason.UTF8String); }
     }

@@ -2986,7 +2986,12 @@ static void h_sendEvent(UIApplication *self, SEL _cmd, UIEvent *event) {
             }
         }
     }
-    if (o_sendEvent) ((void (*)(id, SEL, id))o_sendEvent)(self, _cmd, event);
+    @try {
+        if (o_sendEvent) ((void (*)(id, SEL, id))o_sendEvent)(self, _cmd, event);
+    } @catch (NSException *exception) {
+        GUI_LOG("[sendEvent] caught %s: %s", exception.name.UTF8String, exception.reason.UTF8String);
+        GUI_LOG("[sendEvent] stack=%s", [[exception.callStackSymbols componentsJoinedByString:@" | "] UTF8String]);
+    }
 
     // NewTerm's terminal canvas receives taps, but its own focus path does not reach the host
     // keyboard. Route canvas taps to the terminal key input, and the toolbar's key icon to the
