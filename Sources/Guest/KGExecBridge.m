@@ -291,6 +291,8 @@ static NSMutableDictionary<NSString *, NSValue *> *g_registered;
 static NSMutableDictionary<NSString *, NSString *> *g_isolated;
 static NSString *g_toolsPath;      // KGTools binary path (copy source)
 static void *g_bashMain;           // upstream bash main, from Resources/BashPayload
+static int g_dashEntry;            // the tools image exports a POSIX dash
+
 static NSString *KGToolsFrameworkPath(void); // fwd: defined near LoadBundledTools
 
 // Bindfs root (extern from main.m); "/var/jb/..." maps here for real file access.
@@ -1145,13 +1147,17 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
         // shell entry instead; this is the same shell used by /bin/sh and it
         // supports the commands used by postinst/prerm scripts.
         if (path && strstr(path, "/var/lib/dpkg/info/")) {
-            char *prefix[] = {(char *)"/bin/sh", (char *)path};
+            // minish does not implement POSIX `case`, which most postinst scripts
+            // use (uikittools is one). Prefer the real dash, then bash.
+            const char *shell = g_dashEntry ? "/var/jb/usr/bin/dash"
+                              : (g_bashMain ? "/var/jb/bin/bash" : "/bin/sh");
+            char *prefix[] = {(char *)shell, (char *)path};
             // dpkg calls the maintainer script with argv[0] = "postinst" (basename),
             // not the full path. minish treats argv[1] as the script to open.
             char **shArgv = KGExecArgumentsPrepend(prefix, 2, argv, 1);
             if (!shArgv) return errno;
-            EBLOG(@"maintainer script %s -> /bin/sh", path);
-            int result = bridgeSpawn(pid, "/bin/sh", fa, attr, shArgv, envp);
+            EBLOG(@"maintainer script %s -> %s", path, shell);
+            int result = bridgeSpawn(pid, shell, fa, attr, shArgv, envp);
             int saved = errno; free(shArgv); errno = saved; return result;
         }
         // Not converted (yet). If the caller exec'd a #!/bin/sh script (dpkg maintainer
@@ -2470,11 +2476,13 @@ static int shebangResolve(const char *path, char *const argv[], char **interpPat
     if (![g_registered objectForKey:[NSString stringWithUTF8String:interp]]) return 0;
     // Scripts (dpkg maintainer scripts etc.) need real POSIX sh semantics: minish does not
     // implement `case` and friends. Rewrite a #!/bin/sh shebang to the registered dash.
-    static char shReplacement[] = "/var/jb/usr/bin/dash";
+    const char *shReplacement = g_dashEntry ? "/var/jb/usr/bin/dash"
+                               : (g_bashMain ? "/var/jb/bin/bash" : NULL);
     if (strcmp(interp, "/bin/sh") == 0 || strcmp(interp, "/var/jb/bin/sh") == 0 ||
         strcmp(interp, "/usr/bin/sh") == 0) {
-        if ([g_registered objectForKey:[NSString stringWithUTF8String:shReplacement]])
-            interp = shReplacement; else arg = NULL;
+        if (shReplacement &&
+            [g_registered objectForKey:[NSString stringWithUTF8String:shReplacement]])
+            interp = (char *)shReplacement; else arg = NULL;
     }
     int na = 0; while (argv && argv[na]) na++;
     char **nargv = (char **)calloc((size_t)na + 3, sizeof(char *));
@@ -4177,6 +4185,7 @@ static void KGExecBridgeLoadBundledTools(void) {
     void *sh = dlsym(h, "sh_main");
     void *dash = dlsym(h, "dash_entry");
     void *minishFn = dlsym(h, "minish_main");
+    g_dashEntry = dash != NULL;
     // Ship the upstream Procursus bash as a dlopenable dylib. It is not rewritten
     // beyond the Mach-O filetype/load-command conversion done by package-bash.sh.
     {
@@ -4205,7 +4214,7 @@ static void KGExecBridgeLoadBundledTools(void) {
     if (shEntry) {
         KGExecBridgeRegister("/bin/sh", shEntry);
         KGExecBridgeRegister("/var/jb/bin/sh", shEntry);
-        KGExecBridgeRegister("/var/jb/usr/bin/dash", dash ?: shEntry);
+        if (dash) KGExecBridgeRegister("/var/jb/usr/bin/dash", dash);
         EBLOG(@"tools loaded: sh=%p dash=%p minish=%p entry=/bin/sh->%p", sh, dash, minishFn, shEntry);
     }
     // NewTerm (and other terminals) spawn /var/jb/usr/bin/login first and zsh in other

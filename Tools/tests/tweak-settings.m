@@ -1,6 +1,10 @@
 #import <Foundation/Foundation.h>
 #import "KGTweakSettings.h"
 
+// KGTweakSettings logs through the host's CLOG. The test links the file without
+// the host binary, so provide the sink here.
+void CLOG(const char *format, ...) { (void)format; }
+
 // Host-side contract tests for the dpkg metadata helpers that drive the
 // settings-guest staging. KGIPAInstaller is stubbed: the helpers under test do
 // not sign anything.

@@ -1,6 +1,33 @@
 #import <UIKit/UIKit.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <PhotosUI/PhotosUI.h>
+#import <dlfcn.h>
+#include <sys/time.h>
+
+// The settings guest can surface diagnostics through the extension log when the
+// loader exports it; a plain NSLog would only reach os_log.
+static void KGLogGuest(const char *format, ...) {
+    char message[1024];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(message, sizeof(message), format, args);
+    va_end(args);
+    void (*logf)(const char *, ...) = (void (*)(const char *, ...))dlsym(RTLD_DEFAULT, "KGGuestLogf");
+    if (logf) logf("%s", message);
+    else NSLog(@"[prefs] %s", message);
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    NSData *data = [[NSString stringWithFormat:@"[prefs %ld.%03d] %s\n",
+        (long)tv.tv_sec, (int)(tv.tv_usec / 1000), message] dataUsingEncoding:NSUTF8StringEncoding];
+    // NSTemporaryDirectory lives outside the bindfs tree on this guest, so also
+    // write where the host can collect it.
+    for (NSString *path in @[ [NSTemporaryDirectory() stringByAppendingPathComponent:@"kagura-prefs.log"],
+                              @"/var/mobile/Documents/kagura-prefs.log" ]) {
+        NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:path];
+        if (!handle) [data writeToFile:path atomically:NO];
+        else { @try { [handle seekToEndOfFile]; [handle writeData:data]; } @catch (__unused NSException *e) {} [handle closeFile]; }
+    }
+}
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <dlfcn.h>
@@ -104,12 +131,22 @@ static NSArray<NSDictionary *> *KGScanApplications(NSDictionary *config) {
 @end
 
 static BOOL KGLoadPreferencesFramework(void) {
-    static void *handle = NULL;
+    static BOOL available = NO;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        handle = dlopen("/System/Library/PrivateFrameworks/Preferences.framework/Preferences", RTLD_NOW | RTLD_GLOBAL);
+        // iOS 27 keeps the legacy preferences classes in the dyld cache but no
+        // longer ships a Preferences.framework file, so dlopen fails even though
+        // PSListController and friends are usable. Prefer the classes.
+        if (NSClassFromString(@"PSListController")) {
+            available = YES;
+            KGLogGuest("prefs: PSListController already present");
+            return;
+        }
+        void *handle = dlopen("/System/Library/PrivateFrameworks/Preferences.framework/Preferences", RTLD_NOW | RTLD_GLOBAL);
+        available = handle != NULL;
+        KGLogGuest("prefs: framework load=%p err=%s", handle, handle ? "-" : (dlerror() ?: "?"));
     });
-    return handle != NULL;
+    return available;
 }
 
 // Preference bundles are staged next to this app by the host (the guest sandbox
@@ -134,15 +171,32 @@ static NSString *KGStagedPreferenceBundle(NSString *installedPath) {
 static UIViewController *KGPreferenceBundleController(NSString *path) {
     NSString *stagedPath = KGStagedPreferenceBundle(path);
     if (stagedPath.length) path = stagedPath;
-    if (!KGLoadPreferencesFramework()) return nil;
+    KGLogGuest("prefs: enter %s staged=%s", path.UTF8String,
+                stagedPath.length ? "yes" : "no");
+    if (!KGLoadPreferencesFramework()) {
+        KGLogGuest("prefs: preferences framework unavailable");
+        return nil;
+    }
     NSBundle *bundle = [NSBundle bundleWithPath:path];
-    if (!bundle) return nil;
+    if (!bundle) {
+        KGLogGuest("prefs: no bundle at %s", path.UTF8String);
+        return nil;
+    }
     NSError *error = nil;
     if (![bundle loadAndReturnError:&error]) {
-        NSLog(@"[prefs] bundle load failed: %@", error.localizedDescription ?: @"unknown");
+        NSString *executable = bundle.executablePath;
+        KGLogGuest("prefs: bundle load failed %s: %s", path.UTF8String,
+                    (error.localizedDescription ?: @"unknown").UTF8String);
+        KGLogGuest("prefs: error=%s", (error.debugDescription ?: @"?").UTF8String);
+        KGLogGuest("prefs: executable=%s exists=%d", (executable ?: @"-").UTF8String,
+                    executable ? [NSFileManager.defaultManager fileExistsAtPath:executable] : 0);
+        void *direct = executable.length ? dlopen(executable.UTF8String, RTLD_NOW | RTLD_LOCAL) : NULL;
+        KGLogGuest("prefs: direct dlopen=%p err=%s", direct, direct ? "-" : (dlerror() ?: "?"));
+        NSLog(@"[prefs] bundle load failed: %@", error.debugDescription ?: @"unknown");
         return nil;
     }
     Class principal = bundle.principalClass;
+    KGLogGuest("prefs: loaded principal=%s", principal ? class_getName(principal) : "(nil)");
     if (!principal) return nil;
     id controller = nil;
     @try {
@@ -167,10 +221,13 @@ static UIViewController *KGPreferenceBundleController(NSString *path) {
         if ([controller respondsToSelector:sel_registerName("reloadSpecifiers")])
             ((void(*)(id,SEL))objc_msgSend)(controller, sel_registerName("reloadSpecifiers"));
     } @catch (NSException *exception) {
+        KGLogGuest("prefs: controller init failed %s", (exception.reason ?: @"?").UTF8String);
         NSLog(@"[prefs] controller init failed: %@", exception.reason);
         return nil;
     }
-    return [controller isKindOfClass:UIViewController.class] ? controller : nil;
+    BOOL ok = [controller isKindOfClass:UIViewController.class];
+    KGLogGuest("prefs: controller=%p isVC=%d", controller, ok);
+    return ok ? controller : nil;
 }
 
 @interface KGPreferenceLoaderController : UITableViewController
@@ -459,6 +516,7 @@ static UIViewController *KGPreferenceBundleController(NSString *path) {
 @property(nonatomic, copy) NSDictionary *config;
 @property(nonatomic, strong) UIImageView *preview;
 @property(nonatomic, strong) UIButton *adjust;
+@property(nonatomic) BOOL choosingVideo;
 @end
 @implementation KGWallpaperController
 - (void)viewDidLoad {
@@ -493,6 +551,12 @@ static UIViewController *KGPreferenceBundleController(NSString *path) {
     choose.translatesAutoresizingMaskIntoConstraints = NO;
     [choose addTarget:self action:@selector(chooseImage) forControlEvents:UIControlEventTouchUpInside];
     [content addSubview:choose];
+    UIButton *chooseVideo = [UIButton buttonWithType:UIButtonTypeSystem];
+    [chooseVideo setTitle:@"Choose Video (Live Wallpaper)" forState:UIControlStateNormal];
+    chooseVideo.titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
+    chooseVideo.translatesAutoresizingMaskIntoConstraints = NO;
+    [chooseVideo addTarget:self action:@selector(chooseVideo) forControlEvents:UIControlEventTouchUpInside];
+    [content addSubview:chooseVideo];
     self.adjust = [UIButton buttonWithType:UIButtonTypeSystem];
     [self.adjust setTitle:@"Adjust Position" forState:UIControlStateNormal];
     self.adjust.titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
@@ -533,8 +597,10 @@ static UIViewController *KGPreferenceBundleController(NSString *path) {
 
         [choose.centerXAnchor constraintEqualToAnchor:content.centerXAnchor],
         [choose.topAnchor constraintEqualToAnchor:self.preview.bottomAnchor constant:20],
+        [chooseVideo.centerXAnchor constraintEqualToAnchor:content.centerXAnchor],
+        [chooseVideo.topAnchor constraintEqualToAnchor:choose.bottomAnchor constant:8],
         [self.adjust.centerXAnchor constraintEqualToAnchor:content.centerXAnchor],
-        [self.adjust.topAnchor constraintEqualToAnchor:choose.bottomAnchor constant:12],
+        [self.adjust.topAnchor constraintEqualToAnchor:chooseVideo.bottomAnchor constant:12],
         [reset.centerXAnchor constraintEqualToAnchor:content.centerXAnchor],
         [reset.topAnchor constraintEqualToAnchor:self.adjust.bottomAnchor constant:12],
         [reset.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-24],
@@ -553,8 +619,18 @@ static UIViewController *KGPreferenceBundleController(NSString *path) {
     KGAlert(self, @"Wallpaper", @"Custom wallpaper removed.");
 }
 - (void)chooseImage {
+    self.choosingVideo = NO;
     PHPickerConfiguration *configuration = [[PHPickerConfiguration alloc] init];
     configuration.filter = [PHPickerFilter imagesFilter];
+    configuration.selectionLimit = 1;
+    PHPickerViewController *picker = [[PHPickerViewController alloc] initWithConfiguration:configuration];
+    picker.delegate = self;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+- (void)chooseVideo {
+    self.choosingVideo = YES;
+    PHPickerConfiguration *configuration = [[PHPickerConfiguration alloc] init];
+    configuration.filter = [PHPickerFilter videosFilter];
     configuration.selectionLimit = 1;
     PHPickerViewController *picker = [[PHPickerViewController alloc] initWithConfiguration:configuration];
     picker.delegate = self;
@@ -564,6 +640,7 @@ static UIViewController *KGPreferenceBundleController(NSString *path) {
     [picker dismissViewControllerAnimated:YES completion:nil];
     PHPickerResult *result = results.firstObject;
     if (!result) return;
+    if (self.choosingVideo) { [self applyVideoResult:result]; return; }
     NSItemProvider *provider = result.itemProvider;
     [provider loadObjectOfClass:UIImage.class completionHandler:^(id object, NSError *loadError) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -572,6 +649,57 @@ static UIViewController *KGPreferenceBundleController(NSString *path) {
                 return;
             }
             [self presentCropForImage:(UIImage *)object];
+        });
+    }];
+}
+- (void)applyVideoResult:(PHPickerResult *)result {
+    NSItemProvider *provider = result.itemProvider;
+    NSString *type = UTTypeMovie.identifier;
+    if (![provider hasItemConformingToTypeIdentifier:type]) {
+        KGAlert(self, @"Live Wallpaper", @"The selected item is not a video.");
+        return;
+    }
+    // The provider's URL is only valid inside this callback: copy it before the
+    // callback returns. The guest cannot write the host container directly, so
+    // stage it in the shared import tree and let the host move it into place.
+    [provider loadFileRepresentationForTypeIdentifier:type completionHandler:^(NSURL *url, NSError *error) {
+        if (!url || error) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                KGAlert(self, @"Live Wallpaper", error.localizedDescription ?: @"Could not read the selected video.");
+            });
+            return;
+        }
+        NSFileManager *fm = NSFileManager.defaultManager;
+        NSMutableArray<NSString *> *candidates = [NSMutableArray array];
+        id imports = self.config[@"liveWallpaperImportPaths"];
+        if ([imports isKindOfClass:NSArray.class])
+            for (id candidate in imports)
+                if ([candidate isKindOfClass:NSString.class] && [candidate length]) [candidates addObject:candidate];
+        NSString *destination = KGConfigString(self.config, @"liveWallpaperPath");
+        if (destination.length) [candidates addObject:destination];
+        NSString *staged = nil;
+        NSError *writeError = nil;
+        for (NSString *candidate in candidates) {
+            [fm createDirectoryAtPath:candidate.stringByDeletingLastPathComponent
+                withIntermediateDirectories:YES attributes:nil error:nil];
+            [fm removeItemAtPath:candidate error:nil];
+            if ([fm copyItemAtPath:url.path toPath:candidate error:&writeError]) {
+                staged = candidate;
+                break;
+            }
+        }
+        if (!staged) {
+            NSString *reason = writeError.localizedDescription ?: @"Could not save the selected video.";
+            dispatch_async(dispatch_get_main_queue(), ^{
+                KGAlert(self, @"Live Wallpaper", reason);
+            });
+            return;
+        }
+        NSString *encoded = [staged stringByAddingPercentEncodingWithAllowedCharacters:
+            NSCharacterSet.URLQueryAllowedCharacterSet];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            KGOpenHostCommand(self, [NSString stringWithFormat:@"live-wallpaper?source=%@", encoded ?: @""]);
+            KGAlert(self, @"Live Wallpaper", @"Video wallpaper updated. It will be visible on the KAGURA home screen.");
         });
     }];
 }

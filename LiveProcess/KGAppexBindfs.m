@@ -38,6 +38,8 @@ static char g_root[PATH_MAX];
 static char g_home[PATH_MAX];
 static char g_data_root[PATH_MAX];
 static char g_host_home[PATH_MAX];
+static const char *ab_overlay(const char *path, char *buf, size_t n, int wantDir);
+static const char *ab_write_overlay(const char *path, char *buf, size_t n);
 static int  g_ready = 0;
 
 static void ab_install_libc_hooks(void);
@@ -99,6 +101,18 @@ static const char *ab_data_map(const char *path, char *buf, size_t n) {
             strncmp(target + homeLength, "/Documents/Library/KAGURA/Settings/",
                     strlen("/Documents/Library/KAGURA/Settings/")) == 0)
             return NULL;
+    }
+    // A file manager opening /var directly (open + getdirentries, not opendir)
+    // must see the bindfs tree: <root>/var holds jb and mobile. Only these exact
+    // roots are redirected; deeper paths keep their existing mapping.
+    for (int i = 0; i < 2; i++) {
+        const char *root = i == 0 ? "/var" : "/private/var";
+        size_t len = strlen(root);
+        if (strncmp(path, root, len) == 0 &&
+            (path[len] == '\0' || (path[len] == '/' && path[len + 1] == '\0'))) {
+            snprintf(buf, n, "%s/var", g_root);
+            if (ab_exists(buf)) return buf;
+        }
     }
     const char *p = path;
     if (ab_prefix(p, "/var/jb")) p += 7;          // "/var/jb/var/mobile..."
@@ -337,6 +351,7 @@ static int (*o_faccessat)(int, const char *, int, int);
 static int (*o_fstatat)(int, const char *, struct stat *, int);
 static FILE *(*o_fopen)(const char *, const char *);
 static int (*o_open)(const char *, int, ...);
+static int (*o_creat)(const char *, mode_t);
 static int (*o_openat)(int, const char *, int, ...);
 static int (*o_unlink)(const char *);
 static int (*o_unlinkat)(int, const char *, int);
@@ -355,6 +370,8 @@ static int (*o_statfs)(const char *, struct statfs *);
 static int (*o_statvfs)(const char *, struct statvfs *);
 static int (*o_chmod)(const char *, mode_t);
 static int (*o_utimes)(const char *, const struct timeval[2]);
+static int (*o_lutimes)(const char *, const struct timeval[2]);
+static int (*o_utimensat)(int, const char *, const struct timespec[2], int);
 
 static void ab_ensure_parent(const char *path) {
     if (!path || !o_mkdir) return;
@@ -372,16 +389,77 @@ static void ab_ensure_parent(const char *path) {
     o_mkdir(tmp, 0777);
 }
 
+// Overlay fallback: when the real path is unreadable (e.g. /var under the app
+// sandbox), expose what the bindfs tree contains: <root>/var has jb, so a guest
+// file manager can list / and /var and reach /var/jb.
+static const char *ab_overlay(const char *path, char *buf, size_t n, int wantDir) {
+    if (!g_root[0] || !path || path[0] != '/') return NULL;
+    if (strcmp(path, "/var") && strcmp(path, "/private/var") &&
+        strncmp(path, "/var/", 5) && strncmp(path, "/private/var/", 13)) return NULL;
+
+    char normalized[PATH_MAX];
+    const char *p = path;
+    if (!strncmp(path, "/private/var", 12)) {
+        snprintf(normalized, sizeof(normalized), "%s", path + 8);
+        p = normalized;
+    }
+    snprintf(buf, n, "%s%s", g_root, p);
+    struct stat st;
+    int rc = o_lstat ? o_lstat(buf, &st) : -1;
+    if (rc != 0) return NULL;
+    if (wantDir && !S_ISDIR(st.st_mode)) return NULL;
+    return buf;
+}
+
+// Write overlay: any absolute path can be saved into the bindfs tree. The real
+// file outside the sandbox is never opened for writing, so nothing outside is
+// overwritten; reads prefer the bindfs copy (see the /var overlay in ab_map).
+static const char *ab_write_overlay(const char *path, char *buf, size_t n) {
+    if (!g_root[0] || !path || path[0] != '/') return NULL;
+    const char *p = path;
+    char stripped[PATH_MAX];
+    if (!strncmp(path, "/private/", 9)) {
+        snprintf(stripped, sizeof(stripped), "%s", path + 8);
+        p = stripped;
+    }
+    snprintf(buf, n, "%s%s", g_root, p);
+    return buf;
+}
+
+static int ab_is_write(int flags) {
+    return (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0;
+}
+
+static int ab_try_overlay_write(const char *path, int flags, mode_t mode) {
+    char alt[PATH_MAX];
+    const char *overlay = ab_write_overlay(path, alt, sizeof(alt));
+    if (!overlay) return -1;
+    ab_ensure_parent(overlay);
+    return o_open ? o_open(overlay, flags, mode) : -1;
+}
+
 static int h_stat(const char *path, struct stat *st) {
     if (!o_stat) { errno = ENOSYS; return -1; }
     char buf[PATH_MAX];
-    return o_stat(ab_map(path, buf, sizeof(buf), 0), st);
+    int rc = o_stat(ab_map(path, buf, sizeof(buf), 0), st);
+    if (rc != 0) {
+        char alt[PATH_MAX];
+        const char *overlay = ab_overlay(path, alt, sizeof(alt), 0);
+        if (overlay) rc = o_stat(overlay, st);
+    }
+    return rc;
 }
 
 static int h_lstat(const char *path, struct stat *st) {
     if (!o_lstat) { errno = ENOSYS; return -1; }
     char buf[PATH_MAX];
-    return o_lstat(ab_map(path, buf, sizeof(buf), 0), st);
+    int rc = o_lstat(ab_map(path, buf, sizeof(buf), 0), st);
+    if (rc != 0) {
+        char alt[PATH_MAX];
+        const char *overlay = ab_overlay(path, alt, sizeof(alt), 0);
+        if (overlay) rc = o_lstat(overlay, st);
+    }
+    return rc;
 }
 
 static int h_access(const char *path, int mode) {
@@ -415,7 +493,30 @@ static int h_open(const char *path, int flags, ...) {
     char buf[PATH_MAX];
     const char *mapped = ab_map(path, buf, sizeof(buf), (flags & O_CREAT) != 0);
     if (mapped != path && (flags & O_CREAT)) ab_ensure_parent(mapped);
-    return o_open(mapped, flags, mode);
+    int fd = o_open(mapped, flags, mode);
+    if (fd < 0 && ab_is_write(flags) &&
+        (errno == EACCES || errno == EPERM || errno == EROFS || errno == ENOENT)) {
+        int saved = errno;
+        fd = ab_try_overlay_write(path, flags, mode);
+        if (fd < 0) errno = saved;
+    }
+    if (flags & O_CREAT)
+        ABLog(@"open create %@ flags=0x%x -> %d errno=%d", @(path), flags, fd, fd < 0 ? errno : 0);
+    else if (fd < 0 && ab_is_write(flags))
+        ABLog(@"open failed %@ flags=0x%x errno=%d", @(path), flags, errno);
+    return fd;
+}
+
+static int h_creat(const char *path, mode_t mode) {
+    if (!o_creat) { errno = ENOSYS; return -1; }
+    char buf[PATH_MAX];
+    const char *mapped = ab_map(path, buf, sizeof(buf), 1);
+    ab_ensure_parent(mapped);
+    int fd = o_creat(mapped, mode);
+    if (fd < 0 && (errno == EACCES || errno == EPERM || errno == EROFS || errno == ENOENT))
+        fd = ab_try_overlay_write(path, O_WRONLY | O_CREAT | O_TRUNC, mode);
+    ABLog(@"creat %@ -> %d errno=%d", @(path), fd, fd < 0 ? errno : 0);
+    return fd;
 }
 
 static int h_openat(int fd, const char *path, int flags, ...) {
@@ -430,7 +531,16 @@ static int h_openat(int fd, const char *path, int flags, ...) {
     char buf[PATH_MAX];
     const char *mapped = ab_map(path, buf, sizeof(buf), (flags & O_CREAT) != 0);
     if (mapped != path && (flags & O_CREAT)) ab_ensure_parent(mapped);
-    return o_openat(fd, mapped, flags, mode);
+    int result = o_openat(fd, mapped, flags, mode);
+    if (result < 0 && ab_is_write(flags) && path && path[0] == '/' &&
+        (errno == EACCES || errno == EPERM || errno == EROFS || errno == ENOENT)) {
+        int saved = errno;
+        result = ab_try_overlay_write(path, flags, mode);
+        if (result < 0) errno = saved;
+    }
+    if (result < 0 && ab_is_write(flags))
+        ABLog(@"openat failed fd=%d %@ flags=0x%x errno=%d", fd, @(path ?: "-"), flags, errno);
+    return result;
 }
 
 static FILE *h_fopen(const char *path, const char *mode) {
@@ -459,7 +569,20 @@ static int h_unlinkat(int fd, const char *path, int flags) {
 static int h_mkdir(const char *path, mode_t mode) {
     if (!o_mkdir) { errno = ENOSYS; return -1; }
     char buf[PATH_MAX];
-    return o_mkdir(ab_map(path, buf, sizeof(buf), 1), mode);
+    const char *mapped = ab_map(path, buf, sizeof(buf), 1);
+    int rc = o_mkdir(mapped, mode);
+    if (rc != 0 && (errno == EACCES || errno == EPERM || errno == EROFS || errno == ENOENT)) {
+        int saved = errno;
+        char alt[PATH_MAX];
+        const char *overlay = ab_write_overlay(path, alt, sizeof(alt));
+        if (overlay) {
+            ab_ensure_parent(overlay);
+            rc = o_mkdir(overlay, mode);
+        }
+        if (rc != 0) errno = saved;
+    }
+    ABLog(@"mkdir %@ -> %d errno=%d", @(path), rc, rc != 0 ? errno : 0);
+    return rc;
 }
 
 static int h_mkdirat(int fd, const char *path, mode_t mode) {
@@ -479,6 +602,11 @@ static DIR *h_opendir(const char *path) {
     char buf[PATH_MAX];
     const char *mapped = ab_map(path, buf, sizeof(buf), 0);
     DIR *dir = o_opendir(mapped);
+    if (!dir) {
+        char alt[PATH_MAX];
+        const char *overlay = ab_overlay(path, alt, sizeof(alt), 1);
+        if (overlay) dir = o_opendir(overlay);
+    }
     if (!dir && mapped != path) {
         // Some package tools probe /var/jb/var/lib/apt/lists before it exists; an empty
         // mapped tree is more useful than a hard ENOENT.
@@ -584,6 +712,18 @@ static int h_utimes(const char *path, const struct timeval tv[2]) {
     return o_utimes(ab_map(path, buf, sizeof(buf), 1), tv);
 }
 
+static int h_lutimes(const char *path, const struct timeval tv[2]) {
+    if (!o_lutimes) { errno = ENOSYS; return -1; }
+    char buf[PATH_MAX];
+    return o_lutimes(ab_map(path, buf, sizeof(buf), 1), tv);
+}
+
+static int h_utimensat(int fd, const char *path, const struct timespec ts[2], int flags) {
+    if (!o_utimensat) { errno = ENOSYS; return -1; }
+    char buf[PATH_MAX];
+    return o_utimensat(fd, ab_map(path, buf, sizeof(buf), 1), ts, flags);
+}
+
 static void *ab_real_symbol(const char *name) {
     void *p = dlsym(RTLD_NEXT, name);
     if (!p) p = dlsym(RTLD_DEFAULT, name);
@@ -616,6 +756,8 @@ static void ab_install_libc_hooks(void) {
     o_statvfs = (int (*)(const char *, struct statvfs *))ab_real_symbol("statvfs");
     o_chmod = (int (*)(const char *, mode_t))ab_real_symbol("chmod");
     o_utimes = (int (*)(const char *, const struct timeval[2]))ab_real_symbol("utimes");
+    o_lutimes = (int (*)(const char *, const struct timeval[2]))ab_real_symbol("lutimes");
+    o_utimensat = (int (*)(int, const char *, const struct timespec[2], int))ab_real_symbol("utimensat");
     g_real_stat = o_stat;
     g_real_lstat = o_lstat;
 
@@ -628,6 +770,7 @@ static void ab_install_libc_hooks(void) {
     AB_REBIND(o_fstatat, h_fstatat);
     AB_REBIND(o_fopen, h_fopen);
     AB_REBIND(o_open, h_open);
+    AB_REBIND(o_creat, h_creat);
     AB_REBIND(o_openat, h_openat);
     AB_REBIND(o_unlink, h_unlink);
     AB_REBIND(o_unlinkat, h_unlinkat);
@@ -646,6 +789,8 @@ static void ab_install_libc_hooks(void) {
     AB_REBIND(o_statvfs, h_statvfs);
     AB_REBIND(o_chmod, h_chmod);
     AB_REBIND(o_utimes, h_utimes);
+    AB_REBIND(o_lutimes, h_lutimes);
+    AB_REBIND(o_utimensat, h_utimensat);
 #undef AB_REBIND
     ABLog(@"libc hooks installed (root=%@)", @(g_root));
 }

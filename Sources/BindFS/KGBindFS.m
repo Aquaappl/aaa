@@ -40,6 +40,7 @@ extern char g_sbhHostAppBundle[1024];
 #include <sys/mount.h>
 
 char g_bindfs_root[512];
+static const char* sbh_overlay(const char* p, char* buf, size_t n, int wantDir);
 // Resolved in sbh_bindfs_rebind_c(); used by sbh_bind to test whether a mapped path exists. The
 // __interpose originals (r_fstatat) never resolve on this OS, which silently disabled the mapping.
 static int (*g_bindfs_real_stat)(const char*, struct stat*);
@@ -226,6 +227,12 @@ const char* KGBindfsMapPath(const char* path, char* buf, size_t n, int forceCrea
         // bootstrap tree; the exec bridge and spawned guests must resolve them too.
         const char* r = sbh_bind_rootful(path, buf, n, forceCreate);
         if (r) return r;
+    }
+    if (q == path && path && path[0] == '/') {
+        // Paths the sandbox hides (notably /var) still resolve to the bindfs tree
+        // when it has that subtree, so file managers can list / and reach /var/jb.
+        const char* overlay = sbh_overlay(path, buf, n, 0);
+        if (overlay) return overlay;
     }
     return q;
 }
@@ -533,6 +540,27 @@ static void sbh_ensure_parent(const char* q) {
     }
     o_mkdir(tmp, 0777);
 }
+// Same overlay rule for the host: an unreadable real directory still shows the
+// bindfs tree under it (/var -> <bindfs>/var).
+static const char* sbh_overlay(const char* p, char* buf, size_t n, int wantDir) {
+    if (!g_bindfs_n || !p || p[0] != '/') return NULL;
+    if (strcmp(p, "/var") && strcmp(p, "/private/var") &&
+        strncmp(p, "/var/", 5) && strncmp(p, "/private/var/", 13)) return NULL;
+
+    char strip[1024];
+    const char* norm = p;
+    if (!strncmp(p, "/private/var", 12)) {
+        snprintf(strip, sizeof(strip), "%s", p + 8);
+        norm = strip;
+    }
+    snprintf(buf, n, "%s%s", g_bindfs_root, norm);
+    struct stat st;
+    int rc = g_bindfs_real_stat ? g_bindfs_real_stat(buf, &st) : -1;
+    if (rc != 0) return NULL;
+    if (wantDir && !S_ISDIR(st.st_mode)) return NULL;
+    return buf;
+}
+
 static int h_stat(const char* p, struct stat* st) {
     if (sbh_hidden(p)) return -1;
     char b[1024]; const char* q = sbh_bind(p, b, sizeof(b));
@@ -548,13 +576,25 @@ static int h_stat(const char* p, struct stat* st) {
             CLOG("[fsd] h_stat caller=%s", f);
         }
     }
-    return o_stat ? o_stat(q, st) : (errno = ENOSYS, -1);
+    int rc = o_stat ? o_stat(q, st) : (errno = ENOSYS, -1);
+    if (rc != 0) {
+        char alt[1024];
+        const char* overlay = sbh_overlay(p, alt, sizeof(alt), 0);
+        if (overlay) rc = o_stat(overlay, st);
+    }
+    return rc;
 }
 static int h_lstat(const char* p, struct stat* st) {
     if (sbh_hidden(p)) return -1;
     char b[1024]; const char* q = sbh_bind(p, b, sizeof(b));
     sbh_dbg_fs("h_lstat", p, q);
-    return o_lstat ? o_lstat(q, st) : (errno = ENOSYS, -1);
+    int rc = o_lstat ? o_lstat(q, st) : (errno = ENOSYS, -1);
+    if (rc != 0) {
+        char alt[1024];
+        const char* overlay = sbh_overlay(p, alt, sizeof(alt), 0);
+        if (overlay) rc = o_lstat(overlay, st);
+    }
+    return rc;
 }
 static int h_access(const char* p, int m) {
     if (sbh_hidden(p)) return -1;
@@ -834,7 +874,13 @@ static int h_rename(const char* from, const char* to) {
 static DIR* h_opendir(const char* p) {
     char b[1024]; const char* q = sbh_bind(p, b, sizeof(b));
     sbh_dbg_fs("h_opendir", p, q);
-    return o_opendir ? o_opendir(q) : NULL;
+    DIR* dir = o_opendir ? o_opendir(q) : NULL;
+    if (!dir) {
+        char alt[1024];
+        const char* overlay = sbh_overlay(p, alt, sizeof(alt), 1);
+        if (overlay) dir = o_opendir(overlay);
+    }
+    return dir;
 }
 static ssize_t h_readlink(const char* p, char* out, size_t n) {
     char b[1024]; const char* q = sbh_bind(p, b, sizeof(b));

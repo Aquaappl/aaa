@@ -17,6 +17,7 @@ extern char g_sbhHostAppBundle[1024];
 #import "KGHomeBackgroundPolicy.h"
 #import "KGCoverSheetHost.h"
 #import <Foundation/Foundation.h>
+#import <AVFoundation/AVFoundation.h>
 
 // SecStaticCode APIs exist on iOS but aren't in the SDK headers
 typedef struct OpaqueSecStaticCodeRef *SecStaticCodeRefI;
@@ -3985,6 +3986,28 @@ static void sbh_stage_embedded_settings(void) {
     KGTweakSettingsSyncGuestContent(destination, [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/bindfs"]);
 }
 
+static void sbh_stage_embedded_wallpaper(void) {
+    if (sbh_bundle_is_uninstalled(@"jp.amania.kagura.wallpaper")) return;
+    NSString *hostBundle = g_sbhHostAppBundle[0] ? @(g_sbhHostAppBundle) : NSBundle.mainBundle.bundlePath;
+    NSString *source = [hostBundle stringByAppendingPathComponent:@"KAGURAWallpaper.app"];
+    NSString *destination = [[NSHomeDirectory() stringByAppendingPathComponent:@"Documents/Applications"]
+                             stringByAppendingPathComponent:@"KAGURAWallpaper.app"];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSDictionary *srcAttrs = [fm attributesOfItemAtPath:[source stringByAppendingPathComponent:@"KAGURAWallpaper"] error:nil];
+    NSDictionary *dstAttrs = [fm attributesOfItemAtPath:[destination stringByAppendingPathComponent:@"KAGURAWallpaper"] error:nil];
+    if (!srcAttrs) { CLOG("[wallpaper-app] embedded app missing at %s", source.UTF8String); return; }
+    NSDate *srcDate = srcAttrs[NSFileModificationDate];
+    NSDate *dstDate = dstAttrs[NSFileModificationDate];
+    if (!(dstAttrs && dstDate && [dstDate compare:srcDate] != NSOrderedAscending)) {
+        [fm createDirectoryAtPath:destination.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+        [fm removeItemAtPath:destination error:nil];
+        NSError *error = nil;
+        if (![fm copyItemAtPath:source toPath:destination error:&error])
+            CLOG("[wallpaper-app] stage failed: %s", error.localizedDescription.UTF8String);
+        else CLOG("[wallpaper-app] staged %s", destination.UTF8String);
+    }
+}
+
 static NSURL* sbh_install_sileo_bindfs_bundle(void) {
     if (sbh_bundle_is_uninstalled(@"org.coolstar.SileoStore")) {
         // Keep the icon/drag/runtime seams alive after Sileo itself is uninstalled.
@@ -4168,14 +4191,278 @@ static void sbh_poster_dump_layer(CALayer *layer, int depth, NSMutableString *ou
         (int)layer.hidden, layer.contents != nil,
         layer.animationKeys ?: @[]];
     for (CALayer *child in layer.sublayers) sbh_poster_dump_layer(child, depth + 1, out);
-}static void sbh_apply_wallpaper_to_view(UIView *host) {
+}
+// KAGURA's own live wallpaper. The settings guest stages a picked video in a
+// shared tree and the host moves it here; this path does not depend on a third
+// party tweak continuing to work on a future iOS.
+static NSString *const KGOwnLiveWallpaperDefaultsKey = @"KAGURA_LiveWallpaperVideoPath";
+// Guest paths (/var/mobile/... and /var/jb/...) live in the bindfs tree from
+// the host's point of view. Resolve one to a path AVPlayer can actually open.
+static NSString *KGLiveWallpaperHostPath(NSString *path) {
+    if (![path isKindOfClass:NSString.class] || !path.length) return nil;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    // Prefer the real bindfs file. The host's /var hooks make the guest path
+    // stat successfully, but AVFoundation opens the video through its own
+    // media stack and cannot follow those hooks, so hand it the backing file.
+    NSString *bindfs = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/bindfs"];
+    NSString *relative = nil;
+    if ([path hasPrefix:@"/private/var/jb/"]) relative = [path substringFromIndex:@"/private/".length];
+    else if ([path hasPrefix:@"/var/jb/"]) relative = [path substringFromIndex:1];
+    else if ([path hasPrefix:@"/private/var/"]) relative = [path substringFromIndex:@"/private/".length];
+    else if ([path hasPrefix:@"/var/"]) relative = [path substringFromIndex:1];
+    if (relative.length) {
+        NSString *resolved = [bindfs stringByAppendingPathComponent:relative];
+        if ([fm fileExistsAtPath:resolved]) return resolved;
+    }
+    return [fm fileExistsAtPath:path] ? path : nil;
+}
+static NSString *const KGOwnLiveWallpaperEnabledKey = @"KAGURA_LiveWallpaperEnabled";
+static NSString *const KGOwnLiveWallpaperDisabledOnLPMKey = @"KAGURA_LiveWallpaperDisabledOnLPM";
+static NSString *const KGOwnLiveWallpaperPauseInAppsKey = @"KAGURA_LiveWallpaperPauseInApps";
+static NSString *const KGOwnLiveWallpaperMutedKey = @"KAGURA_LiveWallpaperMuted";
+static NSString *const KGOwnLiveWallpaperVolumeKey = @"KAGURA_LiveWallpaperVolume";
+
+static NSDictionary *KGFramePreferences(void) {
+    NSDictionary *preferences = [NSUserDefaults.standardUserDefaults
+        persistentDomainForName:@"com.Zerui.framepreferences"];
+    if ([preferences isKindOfClass:NSDictionary.class] && preferences.count) return preferences;
+    NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:
+        @"Documents/bindfs/var/mobile/Library/Preferences/com.Zerui.framepreferences.plist"];
+    NSDictionary *plist = [NSDictionary dictionaryWithContentsOfFile:path];
+    return [plist isKindOfClass:NSDictionary.class] ? plist : @{};
+}
+static BOOL KGOwnSettingBool(NSString *key, NSString *preferenceKey, BOOL fallback) {
+    id own = [NSUserDefaults.standardUserDefaults objectForKey:key];
+    if (own) return [own boolValue];
+    id value = KGFramePreferences()[preferenceKey];
+    return value ? [value boolValue] : fallback;
+}
+static BOOL KGLiveWallpaperEnabled(void) {
+    if (!KGOwnSettingBool(KGOwnLiveWallpaperEnabledKey, @"isEnabled", YES)) return NO;
+    BOOL disabledOnLPM = KGOwnSettingBool(KGOwnLiveWallpaperDisabledOnLPMKey, @"disabledOnLPM", YES);
+    if (disabledOnLPM && NSProcessInfo.processInfo.isLowPowerModeEnabled) return NO;
+    return YES;
+}
+static BOOL KGLiveWallpaperPauseInApps(void) {
+    return KGOwnSettingBool(KGOwnLiveWallpaperPauseInAppsKey, @"pauseInApps", YES);
+}
+static BOOL KGLiveWallpaperMuted(void) {
+    return KGOwnSettingBool(KGOwnLiveWallpaperMutedKey, @"homescreen/isMuted", YES);
+}
+static float KGLiveWallpaperVolume(void) {
+    id own = [NSUserDefaults.standardUserDefaults objectForKey:KGOwnLiveWallpaperVolumeKey];
+    if (own) return [own floatValue];
+    id value = KGFramePreferences()[@"homescreen/videoVolume"];
+    return value ? [value floatValue] : 0.0f;
+}
+static void sbh_reload_wallpaper(void);
+static void sbh_refresh_wallpaper_view(void);
+static void KGLiveWallpaperChangedCallback(CFNotificationCenterRef center, void *observer,
+    CFStringRef name, const void *object, CFDictionaryRef userInfo) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        sbh_refresh_wallpaper_view();
+    });
+}
+static void KGLiveWallpaperInstallObserver(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL,
+            KGLiveWallpaperChangedCallback, CFSTR("com.zx02.frame.videoChanged"), NULL,
+            CFNotificationSuspensionBehaviorDeliverImmediately);
+    });
+}
+static NSString *KGOwnLiveWallpaperVideoPath(void) {
+    id value = [NSUserDefaults.standardUserDefaults stringForKey:KGOwnLiveWallpaperDefaultsKey];
+    if ([value isKindOfClass:NSString.class] && [value length]) {
+        NSString *resolved = KGLiveWallpaperHostPath(value);
+        if (resolved.length) return resolved;
+    }
+    return nil;
+}
+
+@interface KGLiveWallpaperPlayerView : UIView
+@property(nonatomic, strong) AVPlayer *player;
+@property(nonatomic, strong) id endObserver;
+@end
+@implementation KGLiveWallpaperPlayerView
++ (Class)layerClass { return AVPlayerLayer.class; }
+- (instancetype)initWithFrame:(CGRect)frame URL:(NSURL *)url {
+    self = [super initWithFrame:frame];
+    if (!self || !url) return self;
+    self.userInteractionEnabled = NO;
+    self.backgroundColor = UIColor.blackColor;
+    self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    AVPlayerItem *item = [AVPlayerItem playerItemWithURL:url];
+    self.player = [AVPlayer playerWithPlayerItem:item];
+    self.player.muted = KGLiveWallpaperMuted();
+    self.player.volume = KGLiveWallpaperVolume();
+    self.player.actionAtItemEnd = AVPlayerActionAtItemEndNone;
+    AVPlayerLayer *layer = (AVPlayerLayer *)self.layer;
+    layer.player = self.player;
+    layer.videoGravity = AVLayerVideoGravityResizeAspectFill;
+    __weak typeof(self) weakSelf = self;
+    self.endObserver = [NSNotificationCenter.defaultCenter
+        addObserverForName:AVPlayerItemDidPlayToEndTimeNotification object:item queue:NSOperationQueue.mainQueue
+        usingBlock:^(__unused NSNotification *note) {
+            [weakSelf.player seekToTime:kCMTimeZero];
+            [weakSelf.player play];
+        }];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(applicationDidEnterBackground:)
+        name:UIApplicationDidEnterBackgroundNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(applicationWillEnterForeground:)
+        name:UIApplicationWillEnterForegroundNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(itemFailed:)
+        name:AVPlayerItemFailedToPlayToEndTimeNotification object:item];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(guestDidShow:)
+        name:@"KGGuestDidShowNotification" object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(guestDidHide:)
+        name:@"KGGuestDidHideNotification" object:nil];
+    [self.player play];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ [weakSelf logPlaybackState]; });
+    return self;
+}
+- (void)guestDidShow:(__unused NSNotification *)note {
+    if (KGLiveWallpaperPauseInApps()) [self.player pause];
+}
+- (void)guestDidHide:(__unused NSNotification *)note {
+    [self.player play];
+}
+- (void)itemFailed:(NSNotification *)note {
+    NSError *error = note.userInfo[AVPlayerItemFailedToPlayToEndTimeErrorKey];
+    CLOG("[wallpaper] live player failed: %s", (error.localizedDescription ?: @"unknown").UTF8String);
+}
+- (void)logPlaybackState {
+    AVPlayerLayer *layer = (AVPlayerLayer *)self.layer;
+    CLOG("[wallpaper] live player status=%ld timeControl=%ld frame=%@ bounds=%@ videoRect=%@ super=%@",
+        (long)self.player.currentItem.status, (long)self.player.timeControlStatus,
+        NSStringFromCGRect(self.frame), NSStringFromCGRect(self.bounds),
+        NSStringFromCGRect(layer.videoRect), self.superview ? NSStringFromClass(self.superview.class) : @"nil");
+    CGSize size = self.bounds.size;
+    if (size.width < 2 || size.height < 2) return;
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:size];
+    UIImage *image = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+        [self.layer renderInContext:context.CGContext];
+    }];
+    NSData *png = UIImagePNGRepresentation(image);
+    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"kagura-live-wallpaper.png"];
+    [png writeToFile:path atomically:YES];
+    CLOG("[wallpaper] live snapshot %s bytes=%lu", path.UTF8String, (unsigned long)png.length);
+}
+- (void)applicationDidEnterBackground:(__unused NSNotification *)note { [self.player pause]; }
+- (void)applicationWillEnterForeground:(__unused NSNotification *)note { [self.player play]; }
+- (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+    if (self.endObserver) [NSNotificationCenter.defaultCenter removeObserver:self.endObserver];
+    [self.player pause];
+}
+@end
+
+static UIView *KGOwnLiveWallpaperView(UIView *host, NSString *path) {
+    if (!host || !path.length) return nil;
+    NSURL *url = [NSURL fileURLWithPath:path];
+    KGLiveWallpaperPlayerView *view = [[KGLiveWallpaperPlayerView alloc] initWithFrame:host.bounds URL:url];
+    view.tag = 0x4C495645;   // 'LIVE'
+    return view;
+}
+
+// Frame (com.zx02.frame) hooks SpringBoard's SBFWallpaperView. KAGURA's home is
+// a replica, so the tweak has no target unless we host the real view. Use it
+// only when Frame's own preferences point at a video, otherwise keep the normal
+// still image/gradient.
+static NSString *KGLiveWallpaperVideoPath(void) {
+    if (!KGLiveWallpaperEnabled()) return nil;
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    // KAGURA's own picker wins so a stale third-party preference cannot shadow it.
+    NSString *own = KGOwnLiveWallpaperVideoPath();
+    if (own.length) return own;
+    // Eneko (dev.traurige.eneko) stores the home video as a file path. Enabled
+    // defaults to true in its Root.plist and is only written once toggled, so a
+    // missing value must not disable the wallpaper.
+    NSDictionary *eneko = [defaults persistentDomainForName:@"dev.traurige.eneko.preferences"];
+    if ([eneko isKindOfClass:NSDictionary.class] &&
+        (eneko[@"Enabled"] == nil || [eneko[@"Enabled"] boolValue]) &&
+        [eneko[@"EnableHomeScreenWallpaper"] boolValue]) {
+        id value = eneko[@"HomeScreenWallpaper"];
+        NSString *resolved = KGLiveWallpaperHostPath(value);
+        if (resolved.length) return resolved;
+    }
+    // Frame (com.Zerui.framepreferences) stores one path per screen.
+    NSDictionary *frame = [defaults persistentDomainForName:@"com.Zerui.framepreferences"];
+    if ([frame isKindOfClass:NSDictionary.class]) {
+        for (NSString *key in @[@"both/videoPath", @"homescreen/videoPath", @"lockscreen/videoPath"]) {
+            id value = frame[key];
+            NSString *resolved = KGLiveWallpaperHostPath(value);
+            if (resolved.length) return resolved;
+        }
+    }
+    return nil;
+}
+
+static UIView *KGFrameWallpaperView(UIView *host) {
+    Class cls = NSClassFromString(@"SBFWallpaperView");
+    if (!cls || ![KGLiveWallpaperVideoPath() length]) return nil;
+    Class base = NSClassFromString(@"PBUIWallpaperView");
+    UIView *view = nil;
+    SEL sel = NSSelectorFromString(@"initWithFrame:configuration:variant:");
+    if ([cls instancesRespondToSelector:sel]) {
+        view = ((id (*)(id, SEL, CGRect, id, NSInteger))objc_msgSend)([cls alloc], sel,
+            host.bounds, nil, 0);
+    } else if (base && [base instancesRespondToSelector:sel]) {
+        view = ((id (*)(id, SEL, CGRect, id, NSInteger))objc_msgSend)([base alloc], sel,
+            host.bounds, nil, 0);
+    }
+    if (!view) view = [[cls alloc] initWithFrame:host.bounds];
+    view.frame = host.bounds;
+    view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    view.userInteractionEnabled = NO;
+    view.backgroundColor = [UIColor blackColor];
+    return view;
+}
+
+static void sbh_apply_wallpaper_to_view(UIView *host) {
     if (!host) return;
+    static dispatch_once_t powerOnce;
+    dispatch_once(&powerOnce, ^{
+        [NSNotificationCenter.defaultCenter addObserverForName:NSProcessInfoPowerStateDidChangeNotification
+            object:nil queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification *note) {
+                sbh_reload_wallpaper();
+            }];
+    });
+    KGLiveWallpaperInstallObserver();
     [[host viewWithTag:0x57414C4C] removeFromSuperview];
+    [[host viewWithTag:0x4C495645] removeFromSuperview];
     for (CALayer *layer in [host.layer.sublayers copy]) {
         if ([layer.name isEqualToString:@"KAGURAWallpaper"] ||
             [layer.name isEqualToString:@"KAGURAPoster"]) [layer removeFromSuperlayer];
     }
     g_sbh_poster_layer = nil;
+    // KAGURA's own player needs no tweak hook, so it is preferred over the
+    // SBFWallpaperView target that Frame/Eneko decorate.
+    NSString *ownVideo = KGLiveWallpaperEnabled() ? KGOwnLiveWallpaperVideoPath() : nil;
+    if (ownVideo.length) {
+        // The home's default gradient is a sibling CALayer and would otherwise
+        // cover a subview inserted at index 0.
+        for (CALayer *layer in host.layer.sublayers)
+            if ([layer.name isEqualToString:@"KAGURAGradient"]) layer.hidden = YES;
+        UIView *live = KGOwnLiveWallpaperView(host, ownVideo);
+        if (live) {
+            [host insertSubview:live atIndex:0];
+            CLOG("[wallpaper] own live wallpaper hosted %s", ownVideo.UTF8String);
+            return;
+        }
+    }
+    // The real SpringBoard wallpaper view gives Frame's hooks a target.
+    UIView *frameWallpaper = KGFrameWallpaperView(host);
+    if (frameWallpaper) {
+        for (CALayer *layer in host.layer.sublayers)
+            if ([layer.name isEqualToString:@"KAGURAGradient"]) layer.hidden = YES;
+        frameWallpaper.tag = 0x4652414D;   // 'FRAM'
+        [host insertSubview:frameWallpaper atIndex:0];
+        CLOG("[wallpaper] Frame video view hosted");
+        return;
+    }
+
     // Layered poster composite takes precedence: it is built from the imported
     // .tendies and falls back to the still image only when it cannot be built.
     NSURL *storeURL = [KGTendiesImporter posterStoreDirectory];
@@ -4481,16 +4768,53 @@ static BOOL sbh_import_wallpaper(NSString *source) {
     CLOG("[wallpaper] imported %lu bytes from %s", (unsigned long)data.length, source.UTF8String);
     return YES;
 }
-static void sbh_reload_wallpaper(void) {
-    [[KGGuestHost shared] returnHome];
+// The settings guest stages the picked video in a shared tree; move it into the
+// host's own settings directory, remember the path, and let the player pick it
+// up on the next wallpaper pass.
+static BOOL sbh_import_live_wallpaper(NSString *source) {
+    if (!source.length) return NO;
+    NSString *directory = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/Library/KAGURA/Settings"];
+    NSString *destination = [directory stringByAppendingPathComponent:@"live-wallpaper.mp4"];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    [fm createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:nil];
+    if (![source isEqualToString:destination]) {
+        [fm removeItemAtPath:destination error:nil];
+        NSError *error = nil;
+        if (![fm copyItemAtPath:source toPath:destination error:&error]) {
+            CLOG("[wallpaper] live import failed %s -> %s: %s", source.UTF8String,
+                 destination.UTF8String, (error.localizedDescription ?: @"unknown").UTF8String);
+            return NO;
+        }
+        [fm removeItemAtPath:source error:nil];
+    }
+    NSDictionary *attrs = [fm attributesOfItemAtPath:destination error:nil];
+    if (!attrs || [attrs[NSFileSize] unsignedLongLongValue] < 1024) {
+        CLOG("[wallpaper] live import produced no usable video at %s", destination.UTF8String);
+        [fm removeItemAtPath:destination error:nil];
+        return NO;
+    }
+    [NSUserDefaults.standardUserDefaults setObject:destination forKey:KGOwnLiveWallpaperDefaultsKey];
+    [NSUserDefaults.standardUserDefaults synchronize];
+    CLOG("[wallpaper] live video imported %s", destination.UTF8String);
+    return YES;
+}
+static void sbh_refresh_wallpaper_view(void) {
     UIView *host = g_sbh_homeView.window.rootViewController.view ?: g_sbh_homeView;
     sbh_apply_wallpaper_to_view(host);
+    CLOG("[wallpaper] view refreshed");
+}
+static void sbh_reload_wallpaper(void) {
+    [[KGGuestHost shared] returnHome];
+    sbh_refresh_wallpaper_view();
     CLOG("[wallpaper] reload requested");
 }
 static void sbh_reset_wallpaper(void) {
     NSString *directory = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/Library/KAGURA/Settings"];
     [[NSFileManager defaultManager] removeItemAtPath:[directory stringByAppendingPathComponent:@"wallpaper.jpg"] error:nil];
     [[NSFileManager defaultManager] removeItemAtPath:[directory stringByAppendingPathComponent:@"wallpaper.png"] error:nil];
+    [[NSFileManager defaultManager] removeItemAtPath:[directory stringByAppendingPathComponent:@"live-wallpaper.mp4"] error:nil];
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:KGOwnLiveWallpaperDefaultsKey];
+    [NSUserDefaults.standardUserDefaults synchronize];
     sbh_reload_wallpaper();
     CLOG("[wallpaper] reset to gradient");
 }
@@ -5450,6 +5774,55 @@ static BOOL KGHandleIPAURL(NSURL *url) {
             sbh_reload_wallpaper();
             return YES;
         }
+        if ([action isEqualToString:@"live-wallpaper"]) {
+            NSString *source = nil;
+            for (NSURLQueryItem *item in components.queryItems)
+                if ([item.name isEqualToString:@"source"]) source = item.value;
+            if (source.length && sbh_import_live_wallpaper(source)) sbh_reload_wallpaper();
+            return YES;
+        }
+        if ([action isEqualToString:@"wallpaper-refresh"]) {
+            // The Wallpaper app writes Frame-compatible paths in the guest's
+            // namespace. Resolve that path here and make KAGURA's own player use
+            // it, so the home does not depend on the Frame tweak being loaded.
+            NSString *source = nil;
+            BOOL stay = NO;
+            NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+            for (NSURLQueryItem *item in components.queryItems) {
+                if ([item.name isEqualToString:@"stay"]) { stay = item.value.boolValue; continue; }
+                if ([item.name isEqualToString:@"source"]) { source = item.value; continue; }
+                // The Wallpaper app mirrors its Master/Playback controls in the
+                // route so the built-in player does not depend on the guest's
+                // preference domain being shared.
+                NSString *key = nil;
+                if ([item.name isEqualToString:@"enabled"]) key = KGOwnLiveWallpaperEnabledKey;
+                else if ([item.name isEqualToString:@"lpm"]) key = KGOwnLiveWallpaperDisabledOnLPMKey;
+                else if ([item.name isEqualToString:@"pause"]) key = KGOwnLiveWallpaperPauseInAppsKey;
+                else if ([item.name isEqualToString:@"mute"]) key = KGOwnLiveWallpaperMutedKey;
+                if (key) { [defaults setBool:item.value.boolValue forKey:key]; continue; }
+                if ([item.name isEqualToString:@"volume"])
+                    [defaults setFloat:item.value.floatValue forKey:KGOwnLiveWallpaperVolumeKey];
+            }
+            NSString *hostPath = source.length ? KGLiveWallpaperHostPath(source) : nil;
+            if (hostPath.length) [defaults setObject:hostPath forKey:KGOwnLiveWallpaperDefaultsKey];
+            else [defaults removeObjectForKey:KGOwnLiveWallpaperDefaultsKey];
+            [defaults synchronize];
+            if (stay) sbh_refresh_wallpaper_view();
+            else sbh_reload_wallpaper();
+            CLOG("[wallpaper] refresh source=%s host=%s stay=%d", source.UTF8String ?: "-",
+                hostPath.UTF8String ?: "(none)", (int)stay);
+            return YES;
+        }
+        if ([action isEqualToString:@"live-wallpaper-reset"]) {
+            NSString *directory = [NSHomeDirectory() stringByAppendingPathComponent:
+                @"Documents/Library/KAGURA/Settings"];
+            [[NSFileManager defaultManager] removeItemAtPath:
+                [directory stringByAppendingPathComponent:@"live-wallpaper.mp4"] error:nil];
+            [NSUserDefaults.standardUserDefaults removeObjectForKey:KGOwnLiveWallpaperDefaultsKey];
+            [NSUserDefaults.standardUserDefaults synchronize];
+            sbh_reload_wallpaper();
+            return YES;
+        }
         if ([action isEqualToString:@"wallpaper-reset"]) {
             sbh_reset_wallpaper();
             return YES;
@@ -5870,6 +6243,10 @@ static void sbh_set_guest_target_for_bundle(NSString* bundleId) {
     }
     if ([bundleId isEqualToString:@"jp.amania.kagura.settings"]) {
         KGGuestUISetLaunchTarget("KAGURASettings.app", "KAGURASettingsData", "Settings");
+        return;
+    }
+    if ([bundleId isEqualToString:@"jp.amania.kagura.wallpaper"]) {
+        KGGuestUISetLaunchTarget("KAGURAWallpaper.app", "WallpaperData", "Wallpaper");
         return;
     }
     if ([bundleId isEqualToString:KGTweakSettingsBundleIdentifier]) {
@@ -7709,6 +8086,14 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
     w.frame = UIScreen.mainScreen.bounds;
     self.window = w;
     [w makeKeyAndVisible];
+    // The first wallpaper pass runs before the window is on screen and before
+    // guest-provided settings have necessarily been read. Retry once the home is
+    // visible so a saved video starts playing without opening the Wallpaper app.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        UIView *host = w.rootViewController.view;
+        if (host && ![host viewWithTag:0x4C495645]) sbh_apply_wallpaper_to_view(host);
+    });
     CLOG("[show] host scene window visible before SpringBoard model/layout");
     if (KGRGetenv("KAGURA_MINIMAL") && KGRGetenv("KAGURA_GUEST_AUTOLAUNCH") && sbh_guest_backend_is_apex()) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -7814,6 +8199,7 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
                 id proxy = nil;
                NSURL* sileoBundleURL = sbh_install_sileo_bindfs_bundle();
                sbh_stage_embedded_settings();
+               sbh_stage_embedded_wallpaper();
                KGTweakSettingsStage();
                sbh_catalog_icon_cache_reset();
                {

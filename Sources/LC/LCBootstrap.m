@@ -707,6 +707,7 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
         char *argv32[] = {(char*)appExecPath, (char*)*path, NULL};
         ret = appMain(sizeof(argv32)/sizeof(*argv32) - 1, argv32, environ);
     }
+    KGGuestLogf("lc: guest main returned %d", ret);
     return [NSString stringWithFormat:@"App returned from its main function with code %d.", ret];
 }
 

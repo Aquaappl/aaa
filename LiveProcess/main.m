@@ -21,6 +21,8 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <mach-o/dyld.h>
+#import <mach-o/fat.h>
+#import <mach-o/loader.h>
 #import <os/log.h>
 #import <errno.h>
 #import <fcntl.h>
@@ -33,6 +35,7 @@
 #import <arpa/inet.h>
 
 #import "../Sources/LC/utils.h"
+#import "../Sources/LC/LCMachOUtils.h"
 #import "../Sources/LC/Tweaks.h"
 #import "../Sources/LC/FoundationPrivate.h"
 #import "KGAppexBindfs.h"
@@ -159,6 +162,148 @@ static void KGGuestInstallStatusBarStubs(void) {
     }));
 }
 
+// The guest runtime can only dlopen an MH_DYLIB. Apps installed outside
+// KAGURA's IPA flow (Sileo packages, manual copies) are still MH_EXECUTE, so
+// convert the staged copy here, before it is signed.
+static void KGPatchStagedExecutableIfNeeded(NSString *appPath) {
+    if (!appPath.length) return;
+    NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:
+        [appPath stringByAppendingPathComponent:@"Info.plist"]];
+    NSString *executable = info[@"CFBundleExecutable"];
+    if (!executable.length) return;
+    NSString *path = [appPath stringByAppendingPathComponent:executable];
+    NSData *head = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil];
+    struct mach_header_64 header = {0};
+    if (head.length < sizeof(header)) {
+        KGGuestLogf("payload: exec check %s head=%lu (too small)", KGLogStr(path),
+                    (unsigned long)head.length);
+        return;
+    }
+    [head getBytes:&header length:sizeof(header)];
+    // Fat/universal binaries (Filza is one) start with a fat header, so the
+    // mach_header_64 fields are meaningless there; LCParseMachO walks the slices.
+    BOOL fat = header.magic == 0xcafebabe || header.magic == 0xbebafeca ||
+               header.magic == 0xcafebabf || header.magic == 0xbfbafeca;
+    KGGuestLogf("payload: exec check %s head=%lu magic=%08x type=%u fat=%d", KGLogStr(path),
+                (unsigned long)head.length, header.magic, header.filetype, fat);
+    if (!fat && (header.magic != MH_MAGIC_64 || header.filetype != MH_EXECUTE)) return;
+
+    NSString *target = path;
+    NSString *thinPath = nil;
+    if (fat) {
+        // LCPatchExecSlice patches relative to the file base, so it cannot be
+        // used on a slice inside a fat file. Keep the arm64 slice, patch that
+        // thin file, and replace the fat binary with it.
+        const struct fat_header *fh = (const struct fat_header *)head.bytes;
+        const struct fat_arch *arch = (const void *)((const char *)head.bytes + sizeof(*fh));
+        uint32_t count = OSSwapInt32(fh->nfat_arch);
+        for (uint32_t i = 0; i < count; i++, arch++) {
+            if ((int32_t)OSSwapInt32(arch->cputype) != CPU_TYPE_ARM64) continue;
+            uint32_t offset = OSSwapInt32(arch->offset);
+            uint32_t size = OSSwapInt32(arch->size);
+            if (offset + size > head.length) break;
+            NSData *slice = [head subdataWithRange:NSMakeRange(offset, size)];
+            thinPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                [@"kagura-slice-" stringByAppendingString:NSUUID.UUID.UUIDString]];
+            if (![slice writeToFile:thinPath atomically:NO]) { thinPath = nil; break; }
+            break;
+        }
+        if (!thinPath) {
+            KGGuestLogf("payload: fat extract failed for %s", KGLogStr(path));
+            return;
+        }
+        target = thinPath;
+    }
+    NSString *error = LCParseMachO(target.fileSystemRepresentation, false,
+        ^(const char *slicePath, struct mach_header_64 *mh, int fd, void *filePtr) {
+            LCPatchExecSlice(slicePath, mh, false);
+        });
+    if (!error && thinPath) {
+        NSFileManager *fm = NSFileManager.defaultManager;
+        [fm removeItemAtPath:path error:nil];
+        error = [fm moveItemAtPath:thinPath toPath:path error:nil]
+            ? nil : @"replace failed";
+    }
+    if (thinPath) [NSFileManager.defaultManager removeItemAtPath:thinPath error:nil];
+    KGGuestLogf("payload: exec->dylib %s %s", KGLogStr(path),
+                error ? KGLogStr(error) : "ok");
+}
+
+// BigBoss (and other Cydia-era repos) only serve plain HTTP, and its HTTPS
+// certificate is expired. ATS would block those downloads inside the guest, so
+// relax ATS in the staged copy before it is signed.
+static void KGAllowGuestInsecureHTTP(NSString *appPath) {
+    if (!appPath.length) return;
+    NSString *plistPath = [appPath stringByAppendingPathComponent:@"Info.plist"];
+    NSDictionary *plist = [NSDictionary dictionaryWithContentsOfFile:plistPath];
+    if (![plist isKindOfClass:NSDictionary.class]) return;
+    NSDictionary *existing = plist[@"NSAppTransportSecurity"];
+    if ([existing isKindOfClass:NSDictionary.class] &&
+        [existing[@"NSAllowsArbitraryLoads"] boolValue]) return;
+    NSMutableDictionary *info = [plist mutableCopy];
+    NSMutableDictionary *ats = [existing isKindOfClass:NSDictionary.class]
+        ? [existing mutableCopy] : [NSMutableDictionary dictionary];
+    ats[@"NSAllowsArbitraryLoads"] = @YES;
+    info[@"NSAppTransportSecurity"] = ats;
+    NSData *data = [NSPropertyListSerialization dataWithPropertyList:info
+        format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
+    if (data && [data writeToFile:plistPath atomically:YES])
+        KGGuestLogf("payload: ATS relaxed for %s", KGLogStr(appPath.lastPathComponent));
+}
+
+// The guest executable is dlopen()ed, so @executable_path points at the KAGURA
+// appex rather than the guest bundle. Rewrite those load commands to
+// @loader_path (which dyld resolves against the loaded image) before signing.
+static void KGRewriteStagedExecutablePaths(NSString *path) {
+    if (!path.length) return;
+    NSMutableData *data = [NSMutableData dataWithContentsOfFile:path];
+    if (data.length < sizeof(struct mach_header_64)) return;
+    struct mach_header_64 *header = (struct mach_header_64 *)data.mutableBytes;
+    if (header->magic != MH_MAGIC_64 ||
+        header->sizeofcmds > data.length - sizeof(*header)) return;
+    uint8_t *base = (uint8_t *)data.mutableBytes + sizeof(*header);
+    uint8_t *end = base + header->sizeofcmds;
+    BOOL changed = NO;
+    for (uint32_t i = 0; i < header->ncmds; i++) {
+        struct load_command *command = (struct load_command *)base;
+        if (command->cmdsize < sizeof(*command) || base + command->cmdsize > end) break;
+        if (command->cmd == LC_RPATH) {
+            struct rpath_command *rpath = (struct rpath_command *)command;
+            char *value = (char *)command + rpath->path.offset;
+            size_t capacity = command->cmdsize - rpath->path.offset;
+            if (!strncmp(value, "@executable_path/", 17)) {
+                NSString *replacement = [@"@loader_path/" stringByAppendingString:@(value + 17)];
+                if (replacement.length + 1 <= capacity) {
+                    memset(value, 0, capacity);
+                    strlcpy(value, replacement.UTF8String, capacity);
+                    changed = YES;
+                }
+            }
+        } else if (command->cmd == LC_LOAD_DYLIB || command->cmd == LC_LOAD_WEAK_DYLIB ||
+                   command->cmd == LC_REEXPORT_DYLIB || command->cmd == LC_LOAD_UPWARD_DYLIB) {
+            struct dylib_command *dep = (void *)command;
+            uint32_t offset = dep->dylib.name.offset;
+            if (offset < command->cmdsize) {
+                char *value = (char *)command + offset;
+                size_t capacity = command->cmdsize - offset;
+                if (memchr(value, 0, capacity) && !strncmp(value, "@executable_path/", 17)) {
+                    NSString *replacement = [@"@loader_path/" stringByAppendingString:@(value + 17)];
+                    if (replacement.length + 1 <= capacity) {
+                        memset(value, 0, capacity);
+                        strlcpy(value, replacement.UTF8String, capacity);
+                        changed = YES;
+                    }
+                }
+            }
+        }
+        base += command->cmdsize;
+    }
+    if (changed) {
+        [data writeToFile:path atomically:YES];
+        KGGuestLogf("payload: rewrote @executable_path in %s", KGLogStr(path));
+    }
+}
+
 // Copy the guest payload shipped in the host bundle into this extension's container so the guest
 // runtime can load it from $LC_HOME_PATH/Documents/Applications. Returns the destination path.
 static NSString *KGInstallGuestPayload(NSString *appName) {
@@ -209,6 +354,10 @@ static NSString *KGInstallGuestPayload(NSString *appName) {
     if (signature.length && [existingSignature isEqualToString:signature] && destinationReady) {
         gPayloadReused = YES;
         KGGuestLogf("payload: reused cached %s (%s)", KGLogStr(appPath), KGLogStr(source));
+        KGPatchStagedExecutableIfNeeded(appPath);
+        KGRewriteStagedExecutablePaths([appPath stringByAppendingPathComponent:
+            [NSDictionary dictionaryWithContentsOfFile:[appPath stringByAppendingPathComponent:@"Info.plist"]][@"CFBundleExecutable"] ?: @""]);
+        KGAllowGuestInsecureHTTP(appPath);
         return appPath;
     }
 
@@ -232,6 +381,10 @@ static NSString *KGInstallGuestPayload(NSString *appName) {
         if (signature.length) [signature writeToFile:stampPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
         KGGuestLogf("payload: copied %s -> %s", KGLogStr(source), KGLogStr(appPath));
     }
+    KGPatchStagedExecutableIfNeeded(appPath);
+    KGRewriteStagedExecutablePaths([appPath stringByAppendingPathComponent:
+        [NSDictionary dictionaryWithContentsOfFile:[appPath stringByAppendingPathComponent:@"Info.plist"]][@"CFBundleExecutable"] ?: @""]);
+    KGAllowGuestInsecureHTTP(appPath);
     return appPath;
 }
 
@@ -1115,14 +1268,18 @@ static void KGScheduleGuestDiagnostics(void) {
 }
 
 int LiveProcessMain(int argc, char *argv[]) {
+    static int entries;
+    int entry = ++entries;
+    KGGuestLogf("liveprocess: enter #%d argc=%d", entry, argc);
     KGRedirectStderrToOSLog();
     KGInstallWindowProbe();
     // Let NSExtensionContext initialize, once it's done it will call CFRunLoopStop
     CFRunLoopRun();
     // Ensure app info is delivered
     NSDictionary *appInfo = LiveProcessHandler.retrievedAppInfo;
+    KGGuestLogf("liveprocess: enter #%d appInfo=%s", entry, appInfo ? "present" : "nil");
     if (!appInfo) {
-        KGGuestLogf("liveprocess: no app info delivered");
+        KGGuestLogf("liveprocess: no app info delivered (entry #%d)", entry);
         return 1;
     }
 

@@ -1341,6 +1341,78 @@ NSString *KGStatusBarAvailabilityReport(void) {
     } @catch (NSException *exception) {
         [out appendFormat:@"bar class walk failed: %@\n", exception.reason];
     }
+    // Wallpaper classes Frame hooks. Existence/initialisers decide whether the
+    // real SpringBoard wallpaper view can be hosted.
+    [out appendString:@"\n-- wallpaper classes --\n"];
+    for (NSString *name in @[@"SBFWallpaperView", @"SBFStaticWallpaperView", @"SBFVideoWallpaperView",
+                             @"SBWallpaperController", @"SBFWallpaperViewController",
+                             @"SBFWallpaperConfiguration", @"SBFWallpaperConfigurationManager",
+                             @"SBWallpaperEffectView", @"SBFWallpaperParallaxSettings"]) {
+        Class cls = NSClassFromString(name);
+        if (!cls) { [out appendFormat:@"%@: missing\n", name]; continue; }
+        [out appendFormat:@"%@ : %@\n", name, NSStringFromClass(class_getSuperclass(cls))];
+        unsigned mc = 0;
+        Method *methods = class_copyMethodList(cls, &mc);
+        for (unsigned i = 0; i < mc && i < 60; i++) {
+            const char *sel = sel_getName(method_getName(methods[i]));
+            if (!strcasestr(sel, "init") && !strcasestr(sel, "video") &&
+                !strcasestr(sel, "wallpaper") && !strcasestr(sel, "frame") &&
+                !strcasestr(sel, "set")) continue;
+            [out appendFormat:@"  -%s %s\n", sel, method_getTypeEncoding(methods[i])];
+        }
+        free(methods);
+    }
+    // Can a real SBFWallpaperView be created offscreen? Its initialisers live on
+    // PBUIWallpaperView, so list those and try a minimal allocation.
+    @try {
+        Class base = NSClassFromString(@"PBUIWallpaperView");
+        if (base) {
+            [out appendFormat:@"PBUIWallpaperView : %@\n", NSStringFromClass(class_getSuperclass(base))];
+            unsigned mc = 0; Method *methods = class_copyMethodList(base, &mc);
+            for (unsigned i = 0; i < mc && i < 60; i++) {
+                const char *sel = sel_getName(method_getName(methods[i]));
+                if (!strcasestr(sel, "init") && !strcasestr(sel, "wallpaper") &&
+                    !strcasestr(sel, "video")) continue;
+                [out appendFormat:@"  -%s %s\n", sel, method_getTypeEncoding(methods[i])];
+            }
+            free(methods);
+        }
+        Class view = NSClassFromString(@"SBFWallpaperView");
+        if (view) {
+            id instance = nil;
+            SEL sel = NSSelectorFromString(@"initWithFrame:configuration:variant:");
+            if ([view instancesRespondToSelector:sel]) {
+                instance = ((id (*)(id, SEL, CGRect, id, NSInteger))objc_msgSend)([view alloc], sel,
+                    CGRectMake(0, 0, 393, 844), nil, 0);
+            } else {
+                instance = [[view alloc] initWithFrame:CGRectMake(0, 0, 393, 844)];
+            }
+            [out appendFormat:@"SBFWallpaperView instance=%@ frame=%@\n", instance,
+                instance ? NSStringFromCGRect([(UIView *)instance frame]) : @"-"];
+        }
+    } @catch (NSException *exception) {
+        [out appendFormat:@"wallpaper view probe exception: %@\n", exception.reason];
+    }
+    // iOS 27 preference-bundle compatibility: does the legacy Preferences stack
+    // still exist, and can its framework be loaded?
+    [out appendString:@"\n-- preferences framework --\n"];
+    for (NSString *name in @[@"PSListController", @"PSSpecifier", @"PSViewController",
+                             @"PSEditableListController", @"PSListItemsController",
+                             @"PSRootController", @"PSDetailController"]) {
+        Class cls = NSClassFromString(name);
+        const char *image = cls ? class_getImageName(cls) : NULL;
+        [out appendFormat:@"class %@ : %@ image=%s\n", name, cls ? @"present" : @"missing",
+            image ?: "-"];
+    }
+    for (NSString *path in @[ @"/System/Library/PrivateFrameworks/Preferences.framework/Preferences",
+                              @"/System/Library/PrivateFrameworks/PreferencesUI.framework/PreferencesUI" ]) {
+        BOOL exists = [NSFileManager.defaultManager fileExistsAtPath:path];
+        // On iOS 27 these images live only in the dyld cache, so dlopen must be
+        // attempted even when no file backs the path.
+        void *handle = dlopen(path.UTF8String, RTLD_LAZY);
+        [out appendFormat:@"dlopen %@ exists=%d handle=%p err=%s\n", path.lastPathComponent,
+            exists, handle, handle ? "-" : (dlerror() ?: "?")];
+    }
     // Render the production bar so its layout can be checked off-device.
     @try {
         KGSystemStatusBar *bar = [[KGSystemStatusBar alloc] initWithFrame:CGRectMake(0, 0, 393, 54)];

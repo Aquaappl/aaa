@@ -97,6 +97,11 @@ void KGGuestLogf(const char *format, ...) {
     }
     char logPath[PATH_MAX];
     snprintf(logPath, sizeof(logPath), "%s/kagura.log", tmpDir);
+    // Device copies truncate around 10 MB, which would drop exactly the newest
+    // lines; keep the extension log small so the relevant tail is always readable.
+    struct stat logStat;
+    if (stat(logPath, &logStat) == 0 && logStat.st_size > 6 * 1024 * 1024)
+        truncate(logPath, 0);
     int fd = open(logPath, O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (fd >= 0) {
         write(fd, line, (size_t)len);

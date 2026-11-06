@@ -644,7 +644,11 @@ static NSString *KGHostLiveProcessIdentifier(NSError **error) {
     KGHostLogf(@"apex target app=%@ container=%@", self.selectedApp, self.selectedContainer);
 
     NSMutableArray *bookmarks = [NSMutableArray array];
-    NSString *home = NSHomeDirectory();
+    // LCBootstrap rewrites HOME when it prepares a guest; NSHomeDirectory()
+    // then points at /var/mobile and every staged path is wrong. Use the
+    // snapshot taken at constructor time.
+    extern char g_sbhHostHome[1024];
+    NSString *home = g_sbhHostHome[0] ? @(g_sbhHostHome) : NSHomeDirectory();
     NSArray *bookmarkURLs = @[
         [NSURL fileURLWithPath:[home stringByAppendingPathComponent:@"Documents"]],
         [NSURL fileURLWithPath:[home stringByAppendingPathComponent:
@@ -717,6 +721,12 @@ static NSString *KGHostLiveProcessIdentifier(NSError **error) {
         settings[@"wallpaperImportPaths"] = home ? @[
             [home stringByAppendingPathComponent:@"Documents/bindfs/var/jb/var/tmp/kagura-wallpaper.jpg"],
             [home stringByAppendingPathComponent:@"Documents/Tweaks/kagura-wallpaper.jpg"],
+        ] : @[];
+        settings[@"liveWallpaperPath"] = home ? [home stringByAppendingPathComponent:
+            @"Documents/Library/KAGURA/Settings/live-wallpaper.mp4"] : @"";
+        settings[@"liveWallpaperImportPaths"] = home ? @[
+            [home stringByAppendingPathComponent:@"Documents/bindfs/var/jb/var/tmp/kagura-live-wallpaper.mp4"],
+            [home stringByAppendingPathComponent:@"Documents/Tweaks/kagura-live-wallpaper.mp4"],
         ] : @[];
         settings[@"inboxPath"] = home ? [home stringByAppendingPathComponent:@"Documents/Library/KAGURAInbox"] : @"";
         settings[@"homeStatePath"] = home ? [home stringByAppendingPathComponent:@"Documents/Library/KAGURAHome/UserApps-v2/IconState.plist"] : @"";
@@ -1032,6 +1042,7 @@ static void KGHideLoadingOverlay(void) {
     if (!self.guestWindow) return;
     KGHostLogf(@"showGuestWindow app=%@ caller=%@", self.selectedApp, KGCallerTag(__builtin_return_address(0)));
     self.wantsVisible = YES;
+    [[NSNotificationCenter defaultCenter] postNotificationName:@"KGGuestDidShowNotification" object:self];
     UIWindow *guest = self.guestWindow;
     guest.hidden = NO;
     [guest makeKeyAndVisible];
@@ -1593,6 +1604,7 @@ static void KGDismissGuestKeyboard(void) {
     // that case leave the home window alone so it cannot cover the new guest.
     KGGuestHost *active = [KGGuestHost shared].activeSession;
     if (active && active != self && active.wantsVisible) return;
+    [[NSNotificationCenter defaultCenter] postNotificationName:@"KGGuestDidHideNotification" object:self];
     if (bounceIcon && g_returnIconValid) {
         CGRect iconRect = g_returnIconRect;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.02 * NSEC_PER_SEC)),

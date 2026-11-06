@@ -1,4 +1,5 @@
 #import "KGTweakSettings.h"
+extern void CLOG(const char *fmt, ...);
 #import "KGIPAInstaller.h"
 #import "KGInstalledTweaks.h"
 #import <mach-o/dyld.h>
@@ -236,9 +237,16 @@ static NSString *KGTSiblingSource(NSString *bootstrap, NSString *wantedName) {
     return nil;
 }
 
+static BOOL KGTPrepareGuestBinaryRec(NSString *binary, NSString *bootstrap, NSString *root,
+    NSString *sourceDirectory, NSMutableSet<NSString *> *visited, NSError **error);
+
 // Stage the sibling adapter files a binary's rewritten dependencies ask for.
 // Always freshness-checked, so a partially staged app completes on the next run.
-static void KGTSStageSiblingFiles(NSString *binary, NSString *bootstrap) {
+// A copied sibling must also be thinned and signed: an unsigned dylib cannot be
+// dlopen()ed inside the guest, and a preference bundle whose dependency is only
+// copied fails to load even though the bundle's own binary is signed.
+static void KGTSStageSiblingFilesWithVisited(NSString *binary, NSString *bootstrap,
+    NSString *root, NSMutableSet<NSString *> *visited) {
     NSString *directory = binary.stringByDeletingLastPathComponent;
     for (NSString *name in KGMachOLoadInfo(binary)[@"dylibs"]) {
         if (![name hasPrefix:@"@loader_path/"] || [name isEqualToString:@"@loader_path"]) continue;
@@ -250,41 +258,85 @@ static void KGTSStageSiblingFiles(NSString *binary, NSString *bootstrap) {
                 name, binary.lastPathComponent);
             continue;
         }
-        KGTSStageFileCopy(source, [directory stringByAppendingPathComponent:wantedName]);
+        NSString *staged = [directory stringByAppendingPathComponent:wantedName];
+        KGTSStageFileCopy(source, staged);
+        NSError *error = nil;
+        if (!KGTPrepareGuestBinaryRec(staged, bootstrap, root, directory, visited, &error))
+            NSLog(@"[tweaksettings] preparing sibling %@ failed: %@", wantedName,
+                error.localizedDescription ?: @"unknown");
     }
+}
+
+static void KGTSStageSiblingFiles(NSString *binary, NSString *bootstrap, NSString *root) {
+    NSMutableSet<NSString *> *visited = [NSMutableSet setWithObject:
+        binary.stringByResolvingSymlinksInPath];
+    KGTSStageSiblingFilesWithVisited(binary, bootstrap, root, visited);
 }
 
 // Make a copied preference-bundle or support binary loadable inside a guest app
 // bundle: dependencies that resolve into the package tree are rewritten to
 // files staged next to the binary, and the binary is thinned and signed. Safe
 // to run again on an already prepared binary.
-static BOOL KGTPrepareGuestBinary(NSString *binary, NSString *bootstrap, NSString *root,
-    NSString *sourceDirectory, NSError **error) {
+static BOOL KGTPrepareGuestBinaryRec(NSString *binary, NSString *bootstrap, NSString *root,
+    NSString *sourceDirectory, NSMutableSet<NSString *> *visited, NSError **error) {
+    NSString *key = binary.stringByResolvingSymlinksInPath;
+    if ([visited containsObject:key]) return YES;
+    [visited addObject:key];
+    // Thinning first makes the load commands readable to KGMachOLoadInfo: the
+    // installed copies are often fat, and the dependency rewrite needs the thin
+    // arm64 slice. The final prepare below re-signs after the rewrite.
+    if (![KGIPAInstaller prepareTweakAtPath:binary error:error]) return NO;
     NSDictionary *info = KGMachOLoadInfo(binary);
     NSMutableDictionary *replacements = [NSMutableDictionary dictionary];
     for (NSString *name in info[@"dylibs"]) {
         NSString *source = KGResolveBootstrapLibrary(name, info[@"rpaths"], sourceDirectory,
             bootstrap, root, ^BOOL(NSString *path) { return KGTSIsSystemProvided(path); });
+        CLOG("[tsdep] %s -> %s rpaths=%s", name.UTF8String, source ? source.UTF8String : "-",
+             [[info[@"rpaths"] componentsJoinedByString:@","] UTF8String]);
         if (!source) continue;
         NSString *basename = source.lastPathComponent;
         NSString *shortName = [basename.pathExtension.lowercaseString isEqualToString:@"dylib"]
             ? basename.stringByDeletingPathExtension : basename;
         NSString *replacement = [@"@loader_path/" stringByAppendingString:basename];
-        if (strlen(replacement.UTF8String) + 1 > [name length] + 1)
+        NSString *stagedName = basename;
+        if (strlen(replacement.UTF8String) + 1 > [name length] + 1) {
             replacement = [@"@loader_path/" stringByAppendingString:shortName];
+            stagedName = shortName;
+        }
+        if (strlen(replacement.UTF8String) + 1 > [name length] + 1) {
+            // The original load-command has a small fixed string. Use a short
+            // deterministic alias and stage the library under that name.
+            uint32_t hash = 2166136261u;
+            for (NSUInteger i = 0; i < basename.length; i++)
+                hash = (hash ^ (uint8_t)[basename characterAtIndex:i]) * 16777619u;
+            char alias[16];
+            snprintf(alias, sizeof(alias), "lc%06x", hash & 0xffffffu);
+            replacement = [@"@loader_path/" stringByAppendingString:@(alias)];
+            stagedName = @(alias);
+        }
         if (strlen(replacement.UTF8String) + 1 > [name length] + 1) {
             NSLog(@"[tweaksettings] dependency %@ of %@ does not fit a guest path", name,
                 binary.lastPathComponent);
             continue;
         }
         replacements[name] = replacement;
+        if (![stagedName isEqualToString:basename]) {
+            KGTSStageFileCopy(source,
+                [binary.stringByDeletingLastPathComponent stringByAppendingPathComponent:stagedName]);
+        }
     }
     if (replacements.count &&
         ![KGIPAInstaller rewriteTweakDependenciesAtPath:binary replacements:replacements error:error])
         return NO;
     if (![KGIPAInstaller prepareTweakAtPath:binary error:error]) return NO;
-    KGTSStageSiblingFiles(binary, bootstrap);
+    KGTSStageSiblingFilesWithVisited(binary, bootstrap, root, visited);
     return YES;
+}
+
+static BOOL KGTPrepareGuestBinary(NSString *binary, NSString *bootstrap, NSString *root,
+    NSString *sourceDirectory, NSError **error) {
+    NSMutableSet<NSString *> *visited = [NSMutableSet set];
+    return KGTPrepareGuestBinaryRec(binary, bootstrap, root, sourceDirectory, visited, error);
 }
 
 // Mirror the installed preference bundles and the runtime libraries dpkg gives
@@ -318,6 +370,7 @@ static void KGTSSyncGuestContent(NSString *appPath, NSString *bindfsRoot) {
             BOOL current = sourceAttrs && destinationAttrs &&
                 [sourceAttrs[NSFileSize] isEqualToNumber:destinationAttrs[NSFileSize]] &&
                 [sourceAttrs[NSFileModificationDate] compare:destinationAttrs[NSFileModificationDate]] != NSOrderedDescending;
+            CLOG("[tsync] bundle=%s current=%d", entry.UTF8String, (int)current);
             if (!current) KGTSCopyDirectory(source, destination);
 
             NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:
@@ -330,8 +383,12 @@ static void KGTSSyncGuestContent(NSString *appPath, NSString *bindfsRoot) {
             NSError *error = nil;
             if (current) {
                 // The copy is unchanged, but a previous run may have stopped
-                // before its sibling files were staged.
-                KGTSStageSiblingFiles(binary, bootstrap);
+                // before its dependencies were rewritten/staged. Preparation is
+                // idempotent, so run it again (a dependency can be added by a
+                // package installed after the bundle was first staged).
+                if (!KGTPrepareGuestBinary(binary, bootstrap, bindfsRoot, destination, &error))
+                    NSLog(@"[tweaksettings] preparing %@ failed: %@", binary,
+                        error.localizedDescription ?: @"unknown");
                 continue;
             }
             if (!KGTPrepareGuestBinary(binary, bootstrap, bindfsRoot, destination, &error))
@@ -364,7 +421,7 @@ static void KGTSSyncGuestContent(NSString *appPath, NSString *bindfsRoot) {
         if (![fm fileExistsAtPath:destination]) continue;
         [stagedNames addObject:source.lastPathComponent];
         if (!copied) {
-            KGTSStageSiblingFiles(destination, bootstrap);
+            KGTSStageSiblingFiles(destination, bootstrap, bindfsRoot);
         } else {
             NSError *error = nil;
             if (!KGTPrepareGuestBinary(destination, bootstrap, bindfsRoot, supportRoot, &error))
