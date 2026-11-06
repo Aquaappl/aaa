@@ -5330,6 +5330,87 @@ static void sbh_install_local_ipa(NSString *path) {
     });
 }
 
+// Packages left in half-installed/reinstreq state are treated by Sileo as still
+// needing installation, so they cannot be removed from its queue. When the
+// package's file list and at least one payload file exist, the unpack itself
+// completed and only dpkg's status field is stale. Repair that field in place;
+// do not run maintainer scripts or touch an actually incomplete package.
+static int sbh_repair_half_installed_packages(void) {
+    NSString *root = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/bindfs/var/jb"];
+    NSString *statusPath = [root stringByAppendingPathComponent:@"var/lib/dpkg/status"];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSError *readError = nil;
+    NSString *text = [NSString stringWithContentsOfFile:statusPath encoding:NSUTF8StringEncoding error:&readError];
+    if (!text.length) {
+        CLOG("[dpkg-repair] cannot read status: %s", (readError.localizedDescription ?: @"empty").UTF8String);
+        return 0;
+    }
+    NSArray<NSString *> *stanzas = [text componentsSeparatedByString:@"\n\n"];
+    NSMutableArray<NSString *> *updatedStanzas = [NSMutableArray arrayWithCapacity:stanzas.count];
+    NSMutableArray<NSString *> *repaired = [NSMutableArray array];
+    for (NSString *stanza in stanzas) {
+        NSArray<NSString *> *lines = [stanza componentsSeparatedByString:@"\n"];
+        NSString *package = nil;
+        NSString *status = nil;
+        for (NSString *line in lines) {
+            if ([line hasPrefix:@"Package: "]) package = [line substringFromIndex:9];
+            else if ([line hasPrefix:@"Status: "]) status = [line substringFromIndex:8];
+        }
+        BOOL broken = status && ([status containsString:@"half-installed"] ||
+            [status containsString:@"reinstreq"]);
+        if (!broken || !package.length) {
+            [updatedStanzas addObject:stanza];
+            continue;
+        }
+        NSString *listPath = [root stringByAppendingPathComponent:
+            [NSString stringWithFormat:@"var/lib/dpkg/info/%@.list", package]];
+        NSString *list = [NSString stringWithContentsOfFile:listPath encoding:NSUTF8StringEncoding error:nil];
+        BOOL hasPayload = NO;
+        if (list.length) {
+            for (NSString *entry in [list componentsSeparatedByString:@"\n"]) {
+                if (!entry.length) continue;
+                NSString *relative = entry;
+                if ([relative hasPrefix:@"/var/jb/"]) relative = [relative substringFromIndex:8];
+                else if ([relative hasPrefix:@"/"]) relative = [relative substringFromIndex:1];
+                if (!relative.length) continue;
+                if ([fm fileExistsAtPath:[root stringByAppendingPathComponent:relative]]) {
+                    hasPayload = YES;
+                    break;
+                }
+            }
+        }
+        if (!hasPayload) {
+            CLOG("[dpkg-repair] skipped %s (no file list or payload)", package.UTF8String);
+            [updatedStanzas addObject:stanza];
+            continue;
+        }
+        NSMutableArray<NSString *> *newLines = [NSMutableArray arrayWithCapacity:lines.count];
+        for (NSString *line in lines) {
+            if ([line hasPrefix:@"Status: "] && ([line containsString:@"half-installed"] ||
+                [line containsString:@"reinstreq"]))
+                [newLines addObject:@"Status: install ok installed"];
+            else
+                [newLines addObject:line];
+        }
+        [updatedStanzas addObject:[newLines componentsJoinedByString:@"\n"]];
+        [repaired addObject:package];
+    }
+    if (!repaired.count) {
+        CLOG("[dpkg-repair] no half-installed packages need repair");
+        return 0;
+    }
+    NSString *output = [updatedStanzas componentsJoinedByString:@"\n\n"];
+    if ([text hasSuffix:@"\n"] && ![output hasSuffix:@"\n"]) output = [output stringByAppendingString:@"\n"];
+    NSError *writeError = nil;
+    if (![output writeToFile:statusPath atomically:YES encoding:NSUTF8StringEncoding error:&writeError]) {
+        CLOG("[dpkg-repair] write failed: %s", (writeError.localizedDescription ?: @"unknown").UTF8String);
+        return 0;
+    }
+    CLOG("[dpkg-repair] repaired %lu: %s", (unsigned long)repaired.count,
+        [[repaired componentsJoinedByString:@","] UTF8String]);
+    return (int)repaired.count;
+}
+
 static void sbh_run_dpkg_configure(void) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSString *outPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"kagura-dpkg-configure.out"];
@@ -5830,6 +5911,21 @@ static BOOL KGHandleIPAURL(NSURL *url) {
         if ([action isEqualToString:@"dpkg-configure"]) {
             CLOG("[ipa] dpkg-configure route");
             sbh_run_dpkg_configure();
+            return YES;
+        }
+        if ([action isEqualToString:@"auto-repair-dpkg"]) {
+            BOOL enabled = NO;
+            for (NSURLQueryItem *item in components.queryItems)
+                if ([item.name isEqualToString:@"enabled"]) enabled = item.value.boolValue;
+            [NSUserDefaults.standardUserDefaults setBool:enabled forKey:@"KAGURA_AUTO_REPAIR_DPKG"];
+            [NSUserDefaults.standardUserDefaults synchronize];
+            int repaired = enabled ? sbh_repair_half_installed_packages() : 0;
+            CLOG("[dpkg-repair] auto=%d repaired=%d", (int)enabled, repaired);
+            return YES;
+        }
+        if ([action isEqualToString:@"repair-dpkg"]) {
+            int repaired = sbh_repair_half_installed_packages();
+            CLOG("[dpkg-repair] manual repaired=%d", repaired);
             return YES;
         }
         if ([action isEqualToString:@"tweaks-reset"]) {
@@ -8200,6 +8296,8 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
                NSURL* sileoBundleURL = sbh_install_sileo_bindfs_bundle();
                sbh_stage_embedded_settings();
                sbh_stage_embedded_wallpaper();
+               if ([NSUserDefaults.standardUserDefaults boolForKey:@"KAGURA_AUTO_REPAIR_DPKG"])
+                   sbh_repair_half_installed_packages();
                KGTweakSettingsStage();
                sbh_catalog_icon_cache_reset();
                {

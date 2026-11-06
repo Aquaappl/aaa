@@ -949,14 +949,14 @@ static UIViewController *KGPreferenceBundleController(NSString *path) {
 }
 - (NSArray<NSArray<NSString *> *> *)featureTitles {
     return @[
-        @[@"Preference Loader", @"Wallpaper", @"App List", @"Install IPA", @"Data Transfer", @"Bootloader Mode", @"Respring", @"Tweak Safe Mode"],
+        @[@"Preference Loader", @"Wallpaper", @"App List", @"Install IPA", @"Data Transfer", @"Bootloader Mode", @"Respring", @"Tweak Safe Mode", @"Auto-Repair Packages", @"Repair Package State"],
         @[@"Firmware", @"Signing identity", @"IPA installation", @"SSH"],
         @[@"Settings version", @"Host version", @"Device", @"iOS"],
     ];
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 5; }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return section == 0 ? 2 : section == 1 ? 8 : section == 2 ? 4 : section == 3 ? 4 : 1;
+    return section == 0 ? 2 : section == 1 ? 10 : section == 2 ? 4 : section == 3 ? 4 : 1;
 }
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     return @[@"Appearance", @"KAGURA", @"Environment", @"About", @"Scope"][section];
@@ -1009,17 +1009,30 @@ static UIViewController *KGPreferenceBundleController(NSString *path) {
         NSArray *details = @[@"Browse tweak preference bundles and plists", @"Change the KAGURA home wallpaper",
                              @"Show installed guest applications", @"Sign and install a local IPA",
                              @"Export or import KAGURA data", @"Open the KAGURA bootloader menu",
-                             @"Reload the in-app SpringBoard home", @"Re-enable tweaks disabled after a crash"];
+                             @"Reload the in-app SpringBoard home", @"Re-enable tweaks disabled after a crash",
+                             @"Fix stale half-installed dpkg entries at startup",
+                             @"Repair stale package state now (close Sileo first)"];
         NSArray *icons = @[@"slider.horizontal.3", @"photo", @"square.grid.2x2", @"square.and.arrow.down",
-                           @"arrow.up.arrow.down", @"power", @"arrow.clockwise", @"checkmark.shield"];
+                           @"arrow.up.arrow.down", @"power", @"arrow.clockwise", @"checkmark.shield",
+                           @"wrench.and.screwdriver", @"cross.case"];
         NSArray *colors = @[UIColor.systemBlueColor, UIColor.systemTealColor, UIColor.systemIndigoColor,
                             UIColor.systemGreenColor, UIColor.systemOrangeColor, UIColor.systemGrayColor,
-                            UIColor.systemRedColor, UIColor.systemGreenColor];
+                            UIColor.systemRedColor, UIColor.systemGreenColor,
+                            UIColor.systemYellowColor, UIColor.systemRedColor];
         cell.textLabel.text = titles[row];
         cell.detailTextLabel.text = details[row];
         cell.imageView.image = KGStockSettingsIcon(icons[row], colors[row]);
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        if (row == 8) {
+            UISwitch *control = [UISwitch new];
+            control.on = [NSUserDefaults.standardUserDefaults boolForKey:@"KAGURA_AUTO_REPAIR_DPKG"];
+            control.accessibilityLabel = @"Automatically repair package state at startup";
+            [control addTarget:self action:@selector(autoRepairChanged:) forControlEvents:UIControlEventValueChanged];
+            cell.accessoryView = control;
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        } else {
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        }
     } else if (indexPath.section == 2) {
         cell.textLabel.text = @[@"Firmware", @"Signing identity", @"IPA installation", @"SSH"][row];
         cell.detailTextLabel.text = [self diagnostic:@[@"firmware", @"signing", @"ipa", @"ssh"][row]];
@@ -1037,6 +1050,10 @@ static UIViewController *KGPreferenceBundleController(NSString *path) {
     return cell;
 }
 - (void)motionChanged:(UISwitch *)control { [NSUserDefaults.standardUserDefaults setBool:control.on forKey:KGReduceMotion]; }
+- (void)autoRepairChanged:(UISwitch *)control {
+    [NSUserDefaults.standardUserDefaults setBool:control.on forKey:@"KAGURA_AUTO_REPAIR_DPKG"];
+    [self openHostCommand:[NSString stringWithFormat:@"auto-repair-dpkg?enabled=%d", control.on]];
+}
 - (void)openHostCommand:(NSString *)command {
     KGOpenHostCommand(self, command);
 }
@@ -1085,7 +1102,7 @@ static UIViewController *KGPreferenceBundleController(NSString *path) {
                 [self openHostCommand:@"respring"];
             }]];
             [self presentViewController:alert animated:![self reduceMotion] completion:nil];
-        } else {
+        } else if (indexPath.row == 7) {
             UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Tweak Safe Mode"
                 message:@"Re-enable tweaks that KAGURA disabled after a startup crash. Respring after resetting."
                 preferredStyle:UIAlertControllerStyleAlert];
@@ -1094,6 +1111,11 @@ static UIViewController *KGPreferenceBundleController(NSString *path) {
                 [self openHostCommand:@"tweaks-reset"];
             }]];
             [self presentViewController:alert animated:![self reduceMotion] completion:nil];
+        } else if (indexPath.row == 8) {
+            return;
+        } else if (indexPath.row == 9) {
+            [self openHostCommand:@"repair-dpkg"];
+            KGAlert(self, @"Packages", @"Repair requested. Reopen Sileo and clear its queue if the entry is still shown.");
         }
     } else if (indexPath.section == 2) {
         NSURL *url = [self routeForRow:indexPath.row];
