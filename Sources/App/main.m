@@ -7596,6 +7596,16 @@ static UIView *sbh_make_real_folder_background(UIView *folder) {
                 }
                 if ([inner respondsToSelector:@selector(updateGlass)])
                     ((void (*)(id, SEL))objc_msgSend)(inner, @selector(updateGlass));
+                BOOL usesGlass = [inner respondsToSelector:@selector(usesGlass)]
+                    ? ((BOOL (*)(id, SEL))objc_msgSend)(inner, @selector(usesGlass)) : NO;
+                unsigned long long effect = [inner respondsToSelector:@selector(effect)]
+                    ? ((unsigned long long (*)(id, SEL))objc_msgSend)(inner, @selector(effect)) : 0;
+                unsigned long long concrete = [inner respondsToSelector:@selector(concreteEffect)]
+                    ? ((unsigned long long (*)(id, SEL))objc_msgSend)(inner, @selector(concreteEffect)) : 0;
+                CLOG("[folder] glass uses=%d effect=%llu concrete=%llu UIGlass=%d container=%d",
+                    (int)usesGlass, effect, concrete,
+                    NSClassFromString(@"UIGlassEffect") != nil,
+                    NSClassFromString(@"UIGlassContainerEffect") != nil);
                 [background setNeedsLayout];
                 [background layoutIfNeeded];
                 CLOG("[folder] inner background %s in %s", class_getName(inner.class), backgroundName.UTF8String);
@@ -7659,14 +7669,29 @@ static void sbh_update_folder_blur(void) {
         [folder setNeedsLayout];
         [folder layoutIfNeeded];
         if (![folder viewWithTag:0x424C5552]) {
-            UIVisualEffectView *effect = [[UIVisualEffectView alloc] initWithEffect:
-                [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterialDark]];
-            effect.tag = 0x424C5552;
-            effect.frame = folder.bounds;
-            effect.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-            effect.userInteractionEnabled = NO;
-            [folder insertSubview:effect atIndex:0];
-            CLOG("[folder] fallback blur installed on %s", class_getName(folder.class));
+            id effect = nil;
+            Class glassClass = NSClassFromString(@"UIGlassEffect");
+            if (glassClass) {
+                @try {
+                    effect = [glassClass new];
+                    if ([effect respondsToSelector:@selector(setStyle:)])
+                        ((void (*)(id, SEL, long))objc_msgSend)(effect, @selector(setStyle:), 1);
+                    if ([effect respondsToSelector:@selector(setTintColor:)])
+                        ((void (*)(id, SEL, id))objc_msgSend)(effect, @selector(setTintColor:),
+                            [UIColor colorWithWhite:0.0 alpha:0.28]);
+                    if ([effect respondsToSelector:@selector(setInteractive:)])
+                        ((void (*)(id, SEL, BOOL))objc_msgSend)(effect, @selector(setInteractive:), NO);
+                } @catch (__unused NSException *e) { effect = nil; }
+            }
+            if (!effect) effect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterialDark];
+            UIVisualEffectView *effectView = [[UIVisualEffectView alloc] initWithEffect:effect];
+            effectView.tag = 0x424C5552;
+            effectView.frame = folder.bounds;
+            effectView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+            effectView.userInteractionEnabled = NO;
+            [folder insertSubview:effectView atIndex:0];
+            CLOG("[folder] fallback %s installed on %s",
+                glassClass ? "glass" : "material", class_getName(folder.class));
         }
         UIView *realBackground = [folder viewWithTag:0x424C4247];
         if (!realBackground) realBackground = sbh_make_real_folder_background(folder);
@@ -7731,7 +7756,8 @@ static void sbh_install_icon_tap_hook(void) {
     dispatch_once(&once, ^{
         NSMutableString *classInfo = [NSMutableString string];
         for (NSString *name in @[@"SBFolderBackgroundView", @"SBFolderView", @"SBFloatyFolderView",
-                                 @"SBFloatyFolderBackgroundClipView", @"SBFolderBackgroundViewDelegate"])
+                                 @"SBFloatyFolderBackgroundClipView", @"SBFolderBackgroundViewDelegate",
+                                 @"UIGlassEffect", @"UIGlassContainerEffect"])
             sbh_dump_class_info(NSClassFromString(name), classInfo);
         sbh_dump_protocol_info(NSProtocolFromString(@"SBFolderBackgroundViewDelegate"), classInfo);
         [classInfo writeToFile:[NSTemporaryDirectory() stringByAppendingPathComponent:@"kagura-bgclass.txt"]
