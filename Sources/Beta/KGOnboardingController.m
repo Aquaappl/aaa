@@ -276,7 +276,8 @@ static NSString *KGBetaExpiryText(void) {
         [UIColor colorWithWhite:0.24 alpha:1], self, @selector(importFromSideStore))];
     [self.stack addArrangedSubview:KGBetaButton(KGBetaText(@"AltStoreからインポート", @"Import from AltStore"),
         [UIColor colorWithWhite:0.24 alpha:1], self, @selector(importFromAltStore))];
-    if ([KGEnvironmentStore hasImportedIdentity])
+    BOOL signingReady = [KGEnvironmentStore hasImportedIdentity] || [KGEnvironmentStore bootError] == nil;
+    if (signingReady)
         [self.stack addArrangedSubview:KGBetaButton(KGBetaText(@"次へ", @"Continue"),
             UIColor.systemGreenColor, self, @selector(nextStep))];
 }
