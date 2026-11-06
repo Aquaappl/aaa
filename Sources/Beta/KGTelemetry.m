@@ -39,6 +39,26 @@ static NSString *KGDeviceModel(void) {
     return model ?: (UIDevice.currentDevice.model ?: @"iPhone");
 }
 
+static NSArray<NSString *> *KGInstalledTweaks(void) {
+    NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:
+        @"Documents/bindfs/var/jb/var/lib/dpkg/status"];
+    NSString *status = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+    if (!status.length) return @[];
+    NSMutableArray<NSString *> *tweaks = [NSMutableArray array];
+    for (NSString *stanza in [status componentsSeparatedByString:@"\n\n"]) {
+        if (![stanza containsString:@"Section: Tweaks"]) continue;
+        NSString *package = nil, *version = nil;
+        for (NSString *line in [stanza componentsSeparatedByString:@"\n"]) {
+            if ([line hasPrefix:@"Package: "]) package = [line substringFromIndex:9];
+            else if ([line hasPrefix:@"Version: "]) version = [line substringFromIndex:9];
+        }
+        if (!package.length) continue;
+        [tweaks addObject:version.length ? [NSString stringWithFormat:@"%@=%@", package, version] : package];
+        if (tweaks.count >= 100) break;
+    }
+    return tweaks;
+}
+
 static NSString *KGFirmwareVersion(void) {
     @try {
         NSDictionary *info = [KGEnvironmentStore firmwareInfo];
@@ -84,6 +104,10 @@ void KGBetaRecordCrash(int sig, const char *detail) {
         NSString *detail = crash.length > 4000 ? [crash substringToIndex:4000] : crash;
         [self logEvent:@"crash" props:@{@"detail": detail}];
         [fm removeItemAtPath:KGCrashPath() error:nil];
+    }
+    if ([self consent]) {
+        NSArray *tweaks = KGInstalledTweaks();
+        if (tweaks.count) [self logEvent:@"inventory" props:@{@"tweaks": tweaks}];
     }
     [self flush];
 }
