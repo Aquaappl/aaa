@@ -100,6 +100,9 @@ mkdir -p "$OUT/Payload"
 cp -R "$APP" "$OUT/Payload/KAGURA.app"
 rm -f "$IPA"
 (cd "$OUT" && zip -qry "$IPA" Payload)
-rm -rf "$OUT/Payload"
+# Finder can drop .DS_Store into the staging tree while the archive is being
+# written; cleanup failure must not fail an otherwise complete IPA.
+find "$OUT/Payload" -name .DS_Store -delete 2>/dev/null || true
+rm -rf "$OUT/Payload" 2>/dev/null || true
 
 echo "$IPA"
