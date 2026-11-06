@@ -3572,6 +3572,41 @@ static void sbh_apply_icon_treatment(id iv) {
     if (owner && [owner respondsToSelector:sic]) @try { ((void(*)(id,SEL,id))objc_msgSend)(owner, sic, g_sbh_icon_image_cache); } @catch (NSException* e) {}
     if (!g_sbh_icon_treat_logged) { g_sbh_icon_treat_logged = 1; CLOG("[icon-image] applied icon image cache at view configuration time"); }
 }
+// SnowBoard only masks icons that come from the theme's IconBundles. It rounds
+// those images to 22.5% of their width, or CustomCornerRadius% when the user
+// enables CustomCornerRadiusEnabled. Unthemed apps never enter that path and
+// therefore keep the stock iOS shape. Read the same values so every icon view
+// can use the theme's shape.
+static CGFloat sbh_snowboard_icon_radius_ratio(void) {
+    static CGFloat ratio;
+    static int computed;
+    if (computed) return ratio;
+    ratio = -1.0;
+    @try {
+        Class prefsClass = NSClassFromString(@"SnowBoardPreferencesManager");
+        SEL getPref = sel_registerName("getPrefForKey:");
+        if (!prefsClass || ![prefsClass respondsToSelector:getPref]) return ratio;
+        id (^pref)(NSString *) = ^id(NSString *key) {
+            @try { return ((id (*)(id, SEL, id))objc_msgSend)(prefsClass, getPref, key); }
+            @catch (__unused NSException *e) { return nil; }
+        };
+        id enabled = pref(@"Enabled");
+        if (![enabled boolValue]) { computed = 1; return ratio; }
+        id themes = pref(@"LoadedThemes") ?: pref(@"EnabledThemes");
+        // The theme list can still be empty while SnowBoard is starting; retry
+        // on the next icon instead of caching "no theme" for the whole session.
+        if (![themes isKindOfClass:NSArray.class] || ![themes count]) return ratio;
+        BOOL customEnabled = [pref(@"CustomCornerRadiusEnabled") boolValue];
+        double custom = [pref(@"CustomCornerRadius") doubleValue];
+        // SnowBoard masks a themed image with (value / 60) * width, clamped to
+        // half the height; without a custom value it uses 22.5% of the width.
+        ratio = customEnabled && custom > 0.0 ? (CGFloat)(custom / 60.0) : 0.225;
+        computed = 1;
+        CLOG("[icon-shape] SnowBoard radius customEnabled=%d value=%.2f ratio=%.3f",
+            (int)customEnabled, custom, ratio);
+    } @catch (__unused NSException *e) {}
+    return ratio;
+}
 // The host rounds icon views itself, because it hosts them outside SpringBoard. A theme or
 // tweak may set its own shape on the same layer, so the host only keeps a radius it applied.
 static void sbh_iciv_apply_squircle(id self) {
@@ -3585,11 +3620,19 @@ static void sbh_iciv_apply_squircle(id self) {
         NSNumber *applied = objc_getAssociatedObject(v, appliedRadiusKey);
         CGFloat current = v.layer.cornerRadius;
         if (applied ? fabs(current - applied.doubleValue) > 0.5 : current > 0.5) return;
-        if (ii2.cr > 0.5) {
-            v.layer.cornerRadius = (CGFloat)ii2.cr;
+        CGFloat radius = (CGFloat)ii2.cr;
+        CGFloat ratio = sbh_snowboard_icon_radius_ratio();
+        if (ratio > 0.0 && ii2.size.width > 1.0) {
+            CGFloat themed = ratio * ii2.size.width;
+            CGFloat limit = ii2.size.height * 0.5;
+            if (limit > 0.5) themed = MIN(themed, limit);
+            if (themed > 0.5) radius = themed;
+        }
+        if (radius > 0.5) {
+            v.layer.cornerRadius = radius;
             v.layer.cornerCurve = kCACornerCurveContinuous;
             v.layer.masksToBounds = YES;
-            objc_setAssociatedObject(v, appliedRadiusKey, @(ii2.cr), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(v, appliedRadiusKey, @(radius), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
     } @catch (NSException* e) {}
 }
