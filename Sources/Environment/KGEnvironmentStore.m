@@ -164,11 +164,11 @@ static NSArray<NSDate *> *Validity(NSData *der) {
 + (BOOL)seedDefaultRepositoriesAtRoot:(NSString *)root home:(NSString *)home error:(NSError **)error {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *marker = [home stringByAppendingPathComponent:@"Documents/bindfs/.kagura-default-repositories-v1"];
-    if ([fm fileExistsAtPath:marker]) return YES;
     NSString *apt = [home stringByAppendingPathComponent:@"Documents/bindfs/var/jb/etc/apt"];
     NSString *sources = [apt stringByAppendingPathComponent:@"sources.list.d"];
     if (![fm createDirectoryAtPath:sources withIntermediateDirectories:YES attributes:nil error:error]) return NO;
     NSMutableSet *hosts = [NSMutableSet set];
+    NSMutableSet *hostsOutsideKaguraDefaults = [NSMutableSet set];
     NSMutableArray *paths = [NSMutableArray arrayWithObject:[apt stringByAppendingPathComponent:@"sources.list"]];
     NSArray *entries = [fm contentsOfDirectoryAtPath:sources error:error];
     if (!entries) return NO;
@@ -181,12 +181,29 @@ static NSArray<NSDate *> *Validity(NSData *der) {
             for (NSString *word in [content componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceCharacterSet]) {
                 NSURL *url = [NSURL URLWithString:word];
                 if (([url.scheme.lowercaseString isEqual:@"https"] || [url.scheme.lowercaseString isEqual:@"http"]) &&
-                    (url.path.length == 0 || [url.path isEqual:@"/"]) && url.host.length)
+                    (url.path.length == 0 || [url.path isEqual:@"/"]) && url.host.length) {
                     [hosts addObject:url.host.lowercaseString];
+                    if (![[path lastPathComponent] hasPrefix:@"kagura-"])
+                        [hostsOutsideKaguraDefaults addObject:url.host.lowercaseString];
+                }
             }
         }
     }
     NSDictionary *defaults = @{@"chariz":@"repo.chariz.com", @"havoc":@"havoc.app"};
+    // Older installs may already contain both a Sileo source and KAGURA's own
+    // source for the same host. apt then warns that Packages is configured
+    // multiple times and can resolve an archive against the wrong list. Remove
+    // only KAGURA's duplicate; never touch a user-managed source file.
+    for (NSString *name in defaults) {
+        NSString *host = defaults[name];
+        NSString *duplicate = [sources stringByAppendingPathComponent:
+            [NSString stringWithFormat:@"kagura-%@.sources", name]];
+        if ([fm fileExistsAtPath:duplicate] && [hostsOutsideKaguraDefaults containsObject:host]) {
+            if ([fm removeItemAtPath:duplicate error:nil])
+                NSLog(@"[repositories] removed duplicate %@ (already configured elsewhere)", host);
+        }
+    }
+    if ([fm fileExistsAtPath:marker]) return YES;
     for (NSString *name in defaults) {
         NSString *host = defaults[name];
         if ([hosts containsObject:host]) continue;

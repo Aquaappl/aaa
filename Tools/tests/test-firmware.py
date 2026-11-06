@@ -146,6 +146,12 @@ with tempfile.TemporaryDirectory(prefix="repositories-", dir=build) as temporary
     assert not (store / "default-repositories-v1").exists()
     subprocess.run(command, check=True, timeout=15)
     assert (sources / "kagura-chariz.sources").exists() and havoc.exists()
+    # A Sileo-managed source for the same host must suppress KAGURA's duplicate.
+    sileo = sources / "sileo.sources"
+    sileo.write_text("Types: deb\nURIs: https://repo.chariz.com/\nSuites: ./\nComponents:\n")
+    subprocess.run(command, check=True, timeout=15)
+    assert not (sources / "kagura-chariz.sources").exists()
+    assert sileo.read_text() == "Types: deb\nURIs: https://repo.chariz.com/\nSuites: ./\nComponents:\n"
 print("PASS: default repositories, deduplication, user removal, fresh environment reseed")
 
 with tempfile.TemporaryDirectory(prefix="setup with spaces-", dir=build) as temporary:

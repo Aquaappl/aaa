@@ -746,13 +746,20 @@ static void KGNeutralizeSpringBoardRestartScripts(void) {
         size_t got = fread(text, 1, (size_t)st.st_size, file);
         fclose(file);
         text[got] = 0;
-        if (!strstr(text, "SpringBoard") && !strstr(text, "sbreload") && !strstr(text, "respring")) {
+        // dpkg runs maintainer scripts with a sanitized PATH that does not
+        // include /var/jb/usr/bin, so commands such as ln/uicache fail with
+        // "not found" during --configure -a. Give every maintainer script the
+        // rootless PATH; the marker avoids rewriting it on later runs.
+        bool needsPath = !strstr(text, "kagura-path");
+        if (!needsPath && !strstr(text, "SpringBoard") && !strstr(text, "sbreload") && !strstr(text, "respring")) {
             free(text);
             continue;
         }
         NSMutableString *rewritten = [NSMutableString string];
         if (!strstr(text, "kagura-postinst.log"))
             [rewritten appendString:@"exec 2>>/var/jb/var/log/kagura-postinst.log\n"];
+        if (needsPath)
+            [rewritten appendString:@"PATH=/var/jb/usr/bin:/var/jb/usr/sbin:/var/jb/bin:/var/jb/usr/local/bin:/usr/bin:/bin; export PATH # kagura-path\n"];
         bool changed = false;
         char *cursor = text;
         while (cursor && *cursor) {
@@ -772,7 +779,7 @@ static void KGNeutralizeSpringBoardRestartScripts(void) {
             }
             cursor = newline ? newline + 1 : NULL;
         }
-        if (changed) {
+        if (changed || needsPath) {
             NSData *data = [rewritten dataUsingEncoding:NSUTF8StringEncoding];
             FILE *out = fopen(path, "w");
             if (out) {
@@ -780,7 +787,7 @@ static void KGNeutralizeSpringBoardRestartScripts(void) {
                 fclose(out);
                 chmod(path, 0755);
                 patched++;
-                EBLOG(@"neutralised SpringBoard restart in %@", @(name));
+                EBLOG(@"neutralised maintainer script %@", @(name));
             }
         }
         free(text);

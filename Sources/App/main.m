@@ -5335,6 +5335,7 @@ static void sbh_install_local_ipa(NSString *path) {
 // package's file list and at least one payload file exist, the unpack itself
 // completed and only dpkg's status field is stale. Repair that field in place;
 // do not run maintainer scripts or touch an actually incomplete package.
+static int sbh_clear_dpkg_update_journal(void);
 static int sbh_repair_half_installed_packages(void) {
     NSString *root = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/bindfs/var/jb"];
     NSString *statusPath = [root stringByAppendingPathComponent:@"var/lib/dpkg/status"];
@@ -5397,6 +5398,7 @@ static int sbh_repair_half_installed_packages(void) {
     }
     if (!repaired.count) {
         CLOG("[dpkg-repair] no half-installed packages need repair");
+        sbh_clear_dpkg_update_journal();
         return 0;
     }
     NSString *output = [updatedStanzas componentsJoinedByString:@"\n\n"];
@@ -5408,7 +5410,68 @@ static int sbh_repair_half_installed_packages(void) {
     }
     CLOG("[dpkg-repair] repaired %lu: %s", (unsigned long)repaired.count,
         [[repaired componentsJoinedByString:@","] UTF8String]);
+    sbh_clear_dpkg_update_journal();
     return (int)repaired.count;
+}
+
+// A killed dpkg leaves status fragments in var/lib/dpkg/updates. apt then
+// refuses every install with "dpkg was interrupted". Once the payload and file
+// list exist, the fragments are stale; move them aside so dpkg's audit is clean.
+static int sbh_clear_dpkg_update_journal(void) {
+    NSString *root = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/bindfs/var/jb"];
+    NSString *updates = [root stringByAppendingPathComponent:@"var/lib/dpkg/updates"];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:updates error:nil];
+    if (!entries.count) return 0;
+    NSMutableArray<NSString *> *removable = [NSMutableArray array];
+    for (NSString *name in entries) {
+        if ([name isEqualToString:@"tmp.i"]) { [removable addObject:name]; continue; }
+        BOOL numeric = name.length > 0;
+        for (NSUInteger i = 0; i < name.length; i++) {
+            unichar c = [name characterAtIndex:i];
+            if (c < '0' || c > '9') { numeric = NO; break; }
+        }
+        if (!numeric) continue;
+        NSString *text = [NSString stringWithContentsOfFile:
+            [updates stringByAppendingPathComponent:name] encoding:NSUTF8StringEncoding error:nil];
+        NSString *package = nil;
+        for (NSString *line in [text componentsSeparatedByString:@"\n"])
+            if ([line hasPrefix:@"Package: "]) { package = [line substringFromIndex:9]; break; }
+        if (!package.length) continue;
+        NSString *list = [NSString stringWithContentsOfFile:[root stringByAppendingPathComponent:
+            [NSString stringWithFormat:@"var/lib/dpkg/info/%@.list", package]]
+            encoding:NSUTF8StringEncoding error:nil];
+        BOOL hasPayload = NO;
+        for (NSString *entry in [list componentsSeparatedByString:@"\n"]) {
+            if (!entry.length) continue;
+            NSString *relative = entry;
+            if ([relative hasPrefix:@"/var/jb/"]) relative = [relative substringFromIndex:8];
+            else if ([relative hasPrefix:@"/"]) relative = [relative substringFromIndex:1];
+            if (relative.length && [fm fileExistsAtPath:[root stringByAppendingPathComponent:relative]]) {
+                hasPayload = YES;
+                break;
+            }
+        }
+        if (hasPayload) [removable addObject:name];
+    }
+    // If any fragment is not provably stale, leave the whole journal alone.
+    if (removable.count != entries.count) {
+        CLOG("[dpkg-repair] leaving %lu update fragment(s) intact",
+            (unsigned long)(entries.count - removable.count));
+        return 0;
+    }
+    NSString *backup = [root stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"var/lib/dpkg/updates.kagura-backup-%ld",
+            (long)[NSDate date].timeIntervalSince1970]];
+    [fm createDirectoryAtPath:backup withIntermediateDirectories:YES attributes:nil error:nil];
+    int moved = 0;
+    for (NSString *name in removable) {
+        NSString *from = [updates stringByAppendingPathComponent:name];
+        NSString *to = [backup stringByAppendingPathComponent:name];
+        if ([fm moveItemAtPath:from toPath:to error:nil]) moved++;
+    }
+    CLOG("[dpkg-repair] cleared %d stale update fragment(s)", moved);
+    return moved;
 }
 
 static void sbh_run_dpkg_configure(void) {

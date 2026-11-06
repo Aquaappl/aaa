@@ -258,7 +258,10 @@ static long httpFetch(const char *url, const char *ifModifiedSince, NSData **out
         return -1;
     }
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:u];
-    req.timeoutInterval = 120;
+    // Large packages on a slow Wi-Fi link can take several minutes. The old
+    // 120-second request timeout made apt report "Unable to fetch some
+    // archives" for 4-5 MB tweaks while small packages succeeded.
+    req.timeoutInterval = 600;
     req.cachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
     [req setValue:@"KAGURA-apt" forHTTPHeaderField:@"User-Agent"];
     if (ifModifiedSince && ifModifiedSince[0]) {
@@ -282,7 +285,7 @@ static long httpFetch(const char *url, const char *ifModifiedSince, NSData **out
             dispatch_semaphore_signal(sem);
         }];
     [task resume];
-    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 180 * NSEC_PER_SEC)) != 0) {
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 600 * NSEC_PER_SEC)) != 0) {
         [task cancel];
         *outError = @"Timed out";
         return -1;
@@ -456,6 +459,7 @@ static int aptMethodMain(int argc, char **argv, char **envp) {
         }
 
         if (!ok) {
+            MLOG("[aptm] fetch failed uri=%s err=%s\n", uri, err);
             sendFailure(uri, err);
             continue;
         }
