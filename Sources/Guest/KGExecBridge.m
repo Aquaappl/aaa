@@ -34,6 +34,7 @@
 #import <fcntl.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
+#import <mach-o/fat.h>
 #import <mach-o/getsect.h>
 #import <ptrauth.h>
 #import <os/log.h>
@@ -718,6 +719,7 @@ static void KGEnsureGawkPostinstNoop(void) {
 // own process, so those commands either fail or kill the host. Neutralise just
 // those lines and mirror the script's stderr to a log so a failing postinst can
 // be diagnosed without the GUI error dialog.
+static BOOL ebPathIsMachO(const char *path);
 static void KGNeutralizeSpringBoardRestartScripts(void) {
     char dirMap[2048];
     const char *dir = KGBindfsMapPath("/var/jb/var/lib/dpkg/info", dirMap, sizeof(dirMap), 0);
@@ -739,6 +741,9 @@ static void KGNeutralizeSpringBoardRestartScripts(void) {
         snprintf(path, sizeof(path), "%s/%s", dir, name);
         struct stat st;
         if (stat(path, &st) != 0 || st.st_size <= 0 || st.st_size > 512 * 1024) continue;
+        // A package can ship a compiled preinst/postinst. Never parse it as
+        // UTF-8 text or rewrite it; it is skipped by the spawn path instead.
+        if (ebPathIsMachO(path)) continue;
         FILE *file = fopen(path, "r");
         if (!file) continue;
         char *text = malloc((size_t)st.st_size + 1);
@@ -772,7 +777,9 @@ static void KGNeutralizeSpringBoardRestartScripts(void) {
                     [rewritten appendString:@"true  # kagura: SpringBoard restart is handled by the host\n"];
                     changed = true;
                 } else {
-                    [rewritten appendString:@(line)];
+                    NSString *lineString = [[NSString alloc] initWithBytes:line length:length encoding:NSUTF8StringEncoding];
+                    if (!lineString) lineString = [[NSString alloc] initWithBytes:line length:length encoding:NSISOLatin1StringEncoding];
+                    [rewritten appendString:lineString ?: @""];
                     [rewritten appendString:@"\n"];
                 }
                 free(line);
@@ -801,6 +808,49 @@ static void KGNeutralizeSpringBoardRestartScripts(void) {
     }
 }
 
+// Maintainer scripts are not always POSIX sh: some packages ship a compiled
+// Mach-O preinst, and some use bash arrays/[[ ]]. Detect both before choosing an
+// interpreter. A compiled preinst cannot run through the in-process guest
+// engine (it is not a registered dylib), so skip it rather than failing the
+// whole package; its usual job is legacy icon-state cleanup.
+static BOOL ebIsMaintainerScript(const char *path) {
+    if (!path) return NO;
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    static const char *suffixes[] = {"preinst", "postinst", "prerm", "postrm", NULL};
+    for (int i = 0; suffixes[i]; i++) {
+        size_t n = strlen(suffixes[i]);
+        size_t length = strlen(base);
+        // tmp.ci uses the bare name; info/ uses <package>.postinst.
+        if (!strcmp(base, suffixes[i])) return YES;
+        if (length > n && !strcmp(base + length - n, suffixes[i]) &&
+            base[length - n - 1] == '.') return YES;
+    }
+    return NO;
+}
+static BOOL ebPathIsMachO(const char *path) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return NO;
+    uint32_t magic = 0;
+    ssize_t got = read(fd, &magic, sizeof(magic));
+    close(fd);
+    if (got != (ssize_t)sizeof(magic)) return NO;
+    return magic == MH_MAGIC_64 || magic == MH_CIGAM_64 ||
+           magic == MH_MAGIC || magic == MH_CIGAM ||
+           magic == FAT_MAGIC || magic == FAT_CIGAM;
+}
+static const char *ebShellForScript(const char *path) {
+    char header[256] = {0};
+    int fd = open(path, O_RDONLY);
+    if (fd >= 0) {
+        ssize_t got = read(fd, header, sizeof(header) - 1);
+        close(fd);
+        if (got <= 0) header[0] = 0;
+    }
+    if (strstr(header, "bash"))
+        return g_bashMain ? "/var/jb/bin/bash" : "/bin/sh";
+    return g_dashEntry ? "/var/jb/usr/bin/dash" : (g_bashMain ? "/var/jb/bin/bash" : "/bin/sh");
+}
 // A rewrite belongs to one bridgeSpawn invocation, including while a recursive
 // spawn borrows it. Preserve errno because cleanup also runs on error returns.
 static void ebFreeSpawnArgv(char ***owned) {
@@ -1153,12 +1203,32 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
         // fragile (and some scripts end with killall). Use the bridge's POSIX
         // shell entry instead; this is the same shell used by /bin/sh and it
         // supports the commands used by postinst/prerm scripts.
-        if (path && strstr(path, "/var/lib/dpkg/info/")) {
-            // minish does not implement POSIX `case`, which most postinst scripts
-            // use (uikittools is one). Prefer the real dash, then bash.
-            const char *shell = g_dashEntry ? "/var/jb/usr/bin/dash"
-                              : (g_bashMain ? "/var/jb/bin/bash" : "/bin/sh");
-            char *prefix[] = {(char *)shell, (char *)path};
+        if (path && ebIsMaintainerScript(path)) {
+            // dpkg may hand us the guest-visible path; map it once for file
+            // inspection. Keep the original path for the shell so its own
+            // bindfs mapping still applies.
+            char mappedScript[4096];
+            const char *realScript = KGBindfsMapPath(path, mappedScript, sizeof(mappedScript), 0);
+            if (!realScript) realScript = path;
+            if (ebPathIsMachO(realScript)) {
+                EBLOG(@"skipping compiled maintainer script %s", path);
+                // A bare return 0 leaves dpkg without a child pid and looks like
+                // a spawn failure. Spawn the registered `true` builtin so the
+                // skipped script still has a successful child exit status.
+                char *trueArgv[] = {(char *)"true", NULL};
+                return bridgeSpawn(pid, "/var/jb/usr/bin/true", fa, attr, trueArgv, envp);
+            }
+            const char *shell = ebShellForScript(realScript);
+            // The shell's open() uses the guest namespace. Convert a physical
+            // bindfs path back to /var/jb/... so bash/dash can open the script.
+            char guestScript[4096];
+            const char *guestPath = path;
+            const char *root = KGBindfsRoot();
+            if (root && root[0] && realScript && !strncmp(realScript, root, strlen(root))) {
+                snprintf(guestScript, sizeof(guestScript), "%s", realScript + strlen(root));
+                guestPath = guestScript;
+            }
+            char *prefix[] = {(char *)shell, (char *)guestPath};
             // dpkg calls the maintainer script with argv[0] = "postinst" (basename),
             // not the full path. minish treats argv[1] as the script to open.
             char **shArgv = KGExecArgumentsPrepend(prefix, 2, argv, 1);
