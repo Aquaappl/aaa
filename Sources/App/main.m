@@ -5357,6 +5357,20 @@ static int sbh_repair_half_installed_packages(void) {
             if ([line hasPrefix:@"Package: "]) package = [line substringFromIndex:9];
             else if ([line hasPrefix:@"Status: "]) status = [line substringFromIndex:8];
         }
+        BOOL hasConfigVersion = NO;
+        for (NSString *line in lines)
+            if ([line hasPrefix:@"Config-Version:"]) { hasConfigVersion = YES; break; }
+        // Config-Version is only valid while dpkg still has to configure the
+        // package. A previous repair that marked half-configured packages as
+        // installed left the field behind, and dpkg then refuses to parse the
+        // whole status file.
+        if ([status isEqualToString:@"install ok installed"] && hasConfigVersion) {
+            NSMutableArray<NSString *> *clean = [NSMutableArray arrayWithCapacity:lines.count];
+            for (NSString *line in lines)
+                if (![line hasPrefix:@"Config-Version:"]) [clean addObject:line];
+            [updatedStanzas addObject:[clean componentsJoinedByString:@"\n"]];
+            continue;
+        }
         BOOL broken = status && ([status containsString:@"half-installed"] ||
             [status containsString:@"reinstreq"]);
         if (!broken || !package.length) {
@@ -5390,7 +5404,7 @@ static int sbh_repair_half_installed_packages(void) {
             if ([line hasPrefix:@"Status: "] && ([line containsString:@"half-installed"] ||
                 [line containsString:@"reinstreq"]))
                 [newLines addObject:@"Status: install ok installed"];
-            else
+            else if (![line hasPrefix:@"Config-Version:"])
                 [newLines addObject:line];
         }
         [updatedStanzas addObject:[newLines componentsJoinedByString:@"\n"]];
