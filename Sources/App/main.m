@@ -7535,6 +7535,14 @@ static UIView *sbh_find_open_folder_view(void) {
     }
     return nil;
 }
+@interface KGFolderBackgroundDelegate : NSObject
+@end
+@implementation KGFolderBackgroundDelegate
+- (UIColor *)accessibilityTintColorForBackgroundView:(__unused id)view {
+    return UIColor.whiteColor;
+}
+@end
+static KGFolderBackgroundDelegate *g_sbh_folder_background_delegate;
 static UIView *sbh_make_real_folder_background(UIView *folder) {
     // Prefer the folder view's own page background factory: it configures the
     // delegate/glass state that the stock SBFolderBackgroundView expects.
@@ -7556,25 +7564,40 @@ static UIView *sbh_make_real_folder_background(UIView *folder) {
     if ([backgroundName containsString:@"BackgroundClipView"]) {
         Class innerClass = NSClassFromString(@"SBFolderBackgroundView");
         if (innerClass) {
-            UIView *inner = ((id (*)(id, SEL, CGRect))objc_msgSend)([innerClass alloc],
-                sel_registerName("initWithFrame:"), background.bounds);
+            UIView *inner = nil;
+            SEL getter = sel_registerName("backgroundView");
+            if ([background respondsToSelector:getter])
+                inner = ((id (*)(id, SEL))objc_msgSend)(background, getter);
+            if (!inner)
+                inner = ((id (*)(id, SEL, CGRect))objc_msgSend)([innerClass alloc],
+                    sel_registerName("initWithFrame:"), background.bounds);
             if (inner) {
                 inner.tag = 0x424C4248;
                 inner.frame = background.bounds;
                 inner.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
                 inner.userInteractionEnabled = NO;
-                [background insertSubview:inner atIndex:0];
+                if ([background respondsToSelector:@selector(setBackgroundEffect:)])
+                    ((void (*)(id, SEL, unsigned long long))objc_msgSend)(background,
+                        @selector(setBackgroundEffect:), 1ULL);
+                @try { [background setValue:inner forKey:@"backgroundView"]; }
+                @catch (NSException *e) { CLOG("[folder] clip background KVC threw %s", e.reason.UTF8String); }
+                if (inner.superview != background) [background insertSubview:inner atIndex:0];
                 if ([inner respondsToSelector:@selector(setUsesGlass:)])
                     ((void (*)(id, SEL, BOOL))objc_msgSend)(inner, @selector(setUsesGlass:), YES);
                 if ([inner respondsToSelector:@selector(setEffect:)])
                     ((void (*)(id, SEL, unsigned long long))objc_msgSend)(inner, @selector(setEffect:), 1ULL);
+                if (!g_sbh_folder_background_delegate)
+                    g_sbh_folder_background_delegate = [KGFolderBackgroundDelegate new];
                 SEL setDelegate = sel_registerName("setDelegate:");
                 if ([inner respondsToSelector:setDelegate]) {
-                    @try { ((void (*)(id, SEL, id))objc_msgSend)(inner, setDelegate, folder); }
+                    @try { ((void (*)(id, SEL, id))objc_msgSend)(inner, setDelegate,
+                        g_sbh_folder_background_delegate); }
                     @catch (NSException *e) { CLOG("[folder] inner delegate threw %s", e.reason.UTF8String); }
                 }
                 if ([inner respondsToSelector:@selector(updateGlass)])
                     ((void (*)(id, SEL))objc_msgSend)(inner, @selector(updateGlass));
+                [background setNeedsLayout];
+                [background layoutIfNeeded];
                 CLOG("[folder] inner background %s in %s", class_getName(inner.class), backgroundName.UTF8String);
             }
         }
@@ -7687,12 +7710,30 @@ static void sbh_dump_class_info(Class cls, NSMutableString *out) {
             ivar_getTypeEncoding(ivars[i]) ?: "-"];
     free(ivars);
 }
+static void sbh_dump_protocol_info(Protocol *protocol, NSMutableString *out) {
+    if (!protocol) return;
+    [out appendFormat:@"protocol %s\n", protocol_getName(protocol)];
+    for (int required = 0; required <= 1; required++) {
+        for (int instance = 0; instance <= 1; instance++) {
+            unsigned int count = 0;
+            struct objc_method_description *methods = protocol_copyMethodDescriptionList(
+                protocol, required, instance, &count);
+            for (unsigned int i = 0; i < count; i++)
+                [out appendFormat:@"  %s%s %s %s\n", instance ? "-" : "+",
+                    required ? " (req)" : " (opt)", sel_getName(methods[i].name),
+                    methods[i].types ?: "-"];
+            free(methods);
+        }
+    }
+}
 static void sbh_install_icon_tap_hook(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSMutableString *classInfo = [NSMutableString string];
-        for (NSString *name in @[@"SBFolderBackgroundView", @"SBFolderView", @"SBFloatyFolderView"])
+        for (NSString *name in @[@"SBFolderBackgroundView", @"SBFolderView", @"SBFloatyFolderView",
+                                 @"SBFloatyFolderBackgroundClipView", @"SBFolderBackgroundViewDelegate"])
             sbh_dump_class_info(NSClassFromString(name), classInfo);
+        sbh_dump_protocol_info(NSProtocolFromString(@"SBFolderBackgroundViewDelegate"), classInfo);
         [classInfo writeToFile:[NSTemporaryDirectory() stringByAppendingPathComponent:@"kagura-bgclass.txt"]
             atomically:YES encoding:NSUTF8StringEncoding error:nil];
         // Native SBIconView input opens folders without the legacy tap target,
