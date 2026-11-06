@@ -87,3 +87,17 @@ put the message link in `KGBETA_FIRMWARE_URL`.
 
 Consent is required. The onboarding blocks progress without it, and the
 Settings guest shows the status plus queue controls.
+
+## 5. Building the beta IPA
+
+The closed-beta IPA currently uses the Debug configuration: the Release build
+exits before `main` on device (investigation pending), while the Debug payload
+launches correctly with AltStore's bundle-ID suffix. Build with:
+
+```sh
+KAGURA_IPA_CONFIG=Debug ./Tools/make-ipa.sh
+```
+
+The resulting `dist/KAGURA-1.0.0-beta.1.ipa` is unsigned and is re-signed by
+AltStore / SideStore. Do not distribute the Release IPA until the launch issue
+is fixed.
