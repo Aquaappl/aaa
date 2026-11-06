@@ -70,6 +70,11 @@ char g_last_tweak_name[128] = {0};
 #import "KGIPAInstaller.h"
 #import "KGTendiesImporter.h"
 #import "KGPosterRenderer.h"
+#import "KGBetaConfig.h"
+#import "KGBetaPolicy.h"
+#import "KGTelemetry.h"
+#import "KGOnboardingController.h"
+#import "KGBetaExpiredController.h"
 
 /// Store entries that are real descriptor directories (skips .DS_Store and any
 /// stray files left by file managers).
@@ -2004,6 +2009,7 @@ static void sbh_crash_handler(int sig, siginfo_t* info, void* uap) {
     int fd = open(cpath, O_WRONLY|O_CREAT|O_APPEND, 0644);
     char hdr[256];
     int n1 = snprintf(hdr, sizeof(hdr), "\n=== SIGNAL %d addr=%p ===\n", sig, info ? info->si_addr : NULL);
+    KGBetaRecordCrash(sig, hdr);
     if (fd >= 0) write(fd, hdr, n1);
     if (g_last_tweak_name[0]) {
         const char *home = getenv("HOME");
@@ -6168,6 +6174,23 @@ static BOOL KGHandleIPAURL(NSURL *url) {
             sbh_install_local_ipa(path);
             return YES;
         }
+        if ([action isEqualToString:@"beta-send-now"]) {
+            [KGTelemetry flush];
+            return YES;
+        }
+        if ([action isEqualToString:@"beta-delete-local"]) {
+            [KGTelemetry deleteLocalQueue];
+            return YES;
+        }
+        if ([action isEqualToString:@"beta-reset-id"]) {
+            [KGTelemetry resetInstallID];
+            [KGBetaPolicy writeStatus];
+            return YES;
+        }
+        if ([action isEqualToString:@"beta-refresh"]) {
+            [KGBetaPolicy writeStatus];
+            return YES;
+        }
         KGIPAAlert(@"Settings", @"Unknown KAGURA settings command.");
         return YES;
     }
@@ -8384,8 +8407,32 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
     UIWindow *window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
     window.backgroundColor = UIColor.blackColor;
     __weak typeof(self) weakSelf = self;
+    [KGBetaPolicy recordLaunch];
+    [KGTelemetry configure];
+    [KGBetaPolicy writeStatus];
+    KGBetaState betaState = [KGBetaPolicy state];
+    if (betaState == KGBetaStateExpired || betaState == KGBetaStateTampered) {
+        window.rootViewController = [KGBetaExpiredController new];
+        self.window = window;
+        [window makeKeyAndVisible];
+        CLOG("[beta] launch blocked state=%s", [KGBetaPolicy stateName].UTF8String);
+        return;
+    }
+    [KGTelemetry logEvent:@"launch" props:@{@"state": [KGBetaPolicy stateName]}];
     window.rootViewController = [[KGBootloaderController alloc] initWithContinue:^{
-        [weakSelf startHomeInScene:scene];
+        NSString *bootError = [KGEnvironmentStore bootError];
+        BOOL onboardingDone = [NSUserDefaults.standardUserDefaults boolForKey:@"KAGURA_BETA_ONBOARDING_DONE"];
+        CLOG("[beta] onboarding done=%d bootError=%s needs=%d", (int)onboardingDone,
+            bootError.UTF8String ?: "-", (int)[KGOnboardingController needsOnboarding]);
+        if ([KGOnboardingController needsOnboarding]) {
+            KGOnboardingController *onboarding = [[KGOnboardingController alloc] initWithContinue:^{
+                [weakSelf startHomeInScene:scene];
+            }];
+            onboarding.modalPresentationStyle = UIModalPresentationFullScreen;
+            [window.rootViewController presentViewController:onboarding animated:YES completion:nil];
+        } else {
+            [weakSelf startHomeInScene:scene];
+        }
     }];
     self.window = window;
     [window makeKeyAndVisible];
@@ -8400,6 +8447,16 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
 }
 - (void)sceneDidBecomeActive:(UIScene *)scene {
     CLOG("[show] scene did become active");
+    [KGBetaPolicy recordLaunch];
+    KGBetaState activeBetaState = [KGBetaPolicy state];
+    if ((activeBetaState == KGBetaStateExpired || activeBetaState == KGBetaStateTampered) &&
+        ![self.window.rootViewController isKindOfClass:KGBetaExpiredController.class]) {
+        CLOG("[beta] expiring during session state=%s", [KGBetaPolicy stateName].UTF8String);
+        self.window.rootViewController = [KGBetaExpiredController new];
+        return;
+    }
+    [KGTelemetry flush];
+    [KGBetaPolicy writeStatus];
     if (KGRGetenv("KAGURA_SSH") || [NSUserDefaults.standardUserDefaults boolForKey:@"KAGURA_SSH_ENABLED"])
         [[KGSSHServer shared] start];
 }
@@ -8407,6 +8464,7 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
     CLOG("[show] scene did enter background");
     sbh_log_window_state("sceneDidEnterBackground");
     sbh_save_home_state();
+    [KGTelemetry flush];
     [[KGSSHServer shared] stop];
 }
 - (void)applicationWillResignActive:(UIApplication *)application {
@@ -8422,6 +8480,27 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
     if (self.homeStarted) return;
     self.homeStarted = YES;
     CLOG("[bootloader] continuing normal startup");
+    [KGBetaPolicy writeStatus];
+    [KGTelemetry logEvent:@"home_ready"];
+    if ([KGBetaPolicy state] == KGBetaStateExpiringSoon) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            UIViewController *presenter = self.window.rootViewController;
+            if (!presenter || presenter.presentedViewController) return;
+            UIAlertController *alert = [UIAlertController alertControllerWithTitle:
+                KGBetaText(@"βの終了が近づいています", @"Beta ending soon")
+                message:[NSString stringWithFormat:
+                    KGBetaText(@"残り %ld 日です。終了日: %@", @"%ld days remaining. Ends: %@"),
+                    (long)[KGBetaPolicy daysRemaining],
+                    [NSDateFormatter localizedStringFromDate:[KGBetaPolicy expirationDate]
+                                                   dateStyle:NSDateFormatterLongStyle
+                                                   timeStyle:NSDateFormatterShortStyle]]
+                preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:KGBetaText(@"OK", @"OK")
+                                                      style:UIAlertActionStyleDefault handler:nil]];
+            [presenter presentViewController:alert animated:YES completion:nil];
+        });
+    }
     const char *importPath = KGRGetenv("KAGURA_IMPORT_FIRMWARE");
     if (importPath && importPath[0]) {
         NSString *importFile = @(importPath);
@@ -10516,6 +10595,7 @@ static void sbh_uncaught(NSException* e) {
     CLOG("[show] stack: %s", [[e.callStackSymbols componentsJoinedByString:@" | "] UTF8String]);
 }
 static void sbh_abort_bt(int sig) {
+    KGBetaRecordCrash(sig, "abort backtrace");
     void* bt[40]; int n = backtrace(bt, 40);
     char hdr[80]; int hn = snprintf(hdr, sizeof(hdr), "[show] signal %d backtrace n=%d\n", sig, n); write(2,hdr,hn); WW(hdr);
     char** sy = backtrace_symbols(bt, n);

@@ -1,0 +1,44 @@
+#pragma once
+#import <Foundation/Foundation.h>
+
+// Real values live in KGBetaConfig.local.h (gitignored). A clean checkout still
+// builds; telemetry is simply disabled until the local header is supplied.
+#if __has_include("KGBetaConfig.local.h")
+#import "KGBetaConfig.local.h"
+#endif
+
+#ifndef KGBETA_CHANNEL
+#define KGBETA_CHANNEL @"public"
+#endif
+
+// Fixed end date for the closed beta (JST).
+#ifndef KGBETA_EXPIRES
+#define KGBETA_EXPIRES @""
+#endif
+
+#ifndef KGBETA_ENDPOINT
+#define KGBETA_ENDPOINT @""
+#endif
+
+#ifndef KGBETA_TOKEN
+#define KGBETA_TOKEN @""
+#endif
+
+// Discord message/channel with the firmware ZIP. Empty means "ask the beta
+// operator"; the onboarding still lets the tester pick a local ZIP.
+#ifndef KGBETA_FIRMWARE_URL
+#define KGBETA_FIRMWARE_URL @""
+#endif
+
+static inline BOOL KGBetaIsJapanese(void) {
+    NSString *language = NSLocale.preferredLanguages.firstObject ?: @"en";
+    return [language hasPrefix:@"ja"];
+}
+
+static inline NSString *KGBetaText(NSString *japanese, NSString *english) {
+    return KGBetaIsJapanese() ? japanese : english;
+}
+
+static inline NSString *KGBetaConfiguredString(const char *value) {
+    return value ? [NSString stringWithUTF8String:value] : @"";
+}

@@ -911,6 +911,7 @@ static UIViewController *KGPreferenceBundleController(NSString *path) {
 
 @interface KGSettingsController : UITableViewController <UIDocumentPickerDelegate>
 @property(nonatomic, copy) NSDictionary *config;
+@property(nonatomic, copy) NSDictionary *betaStatus;
 @property(nonatomic) BOOL pickingIPA;
 @end
 
@@ -935,7 +936,14 @@ static UIViewController *KGPreferenceBundleController(NSString *path) {
 - (void)refresh:(NSNotification *)notification { [self reloadConfiguration]; [self.tableView reloadData]; }
 - (void)reloadConfiguration {
     self.config = KGConfiguration();
+    NSString *path = KGPathInHost(self.config, @"Documents/Library/KAGURA/Beta/status.json");
+    NSData *data = path.length ? [NSData dataWithContentsOfFile:path] : nil;
+    id json = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    self.betaStatus = [json isKindOfClass:NSDictionary.class] ? json : @{};
     [self applyAppearance];
+}
+- (BOOL)isClosedBeta {
+    return [self.betaStatus[@"channel"] isEqualToString:@"closed-beta"];
 }
 - (NSString *)diagnostic:(NSString *)key {
     id value = self.config[key];
@@ -954,18 +962,23 @@ static UIViewController *KGPreferenceBundleController(NSString *path) {
         @[@"Settings version", @"Host version", @"Device", @"iOS"],
     ];
 }
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 5; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 6; }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return section == 0 ? 2 : section == 1 ? 10 : section == 2 ? 4 : section == 3 ? 4 : 1;
+    if (section == 3) return [self isClosedBeta] ? 6 : 1;
+    return section == 0 ? 2 : section == 1 ? 10 : section == 2 ? 4 : section == 4 ? 4 : 1;
 }
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    return @[@"Appearance", @"KAGURA", @"Environment", @"About", @"Scope"][section];
+    if (section == 3 && ![self isClosedBeta]) return nil;
+    return @[@"Appearance", @"KAGURA", @"Environment", @"Beta", @"About", @"Scope"][section];
 }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 0) return @"Preferences apply to this Settings guest only. Reduce motion also respects the iOS accessibility setting.";
     if (section == 1) return @"Host features run inside KAGURA. Some actions return to the home screen.";
     if (section == 2) return @"Status is read-only and supplied by the host.";
-    if (section == 4) return @"Settings runs as a LiveProcess guest. It does not grant kernel privileges or change system-wide iOS settings.";
+    if (section == 3) return [self isClosedBeta]
+        ? @"Diagnostics are required for closed-beta participation. Data is anonymous and never includes typed content, accounts, location, or advertising identifiers."
+        : nil;
+    if (section == 5) return @"Settings runs as a LiveProcess guest. It does not grant kernel privileges or change system-wide iOS settings.";
     return nil;
 }
 - (NSURL *)routeForRow:(NSInteger)row {
@@ -1041,6 +1054,48 @@ static UIViewController *KGPreferenceBundleController(NSString *path) {
         cell.imageView.image = KGStockSettingsIcon(icons[row], colors[row]);
         if ([self routeForRow:row]) { cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator; cell.selectionStyle = UITableViewCellSelectionStyleDefault; }
     } else if (indexPath.section == 3) {
+        if (![self isClosedBeta]) {
+            cell.textLabel.text = @"Closed beta only";
+            cell.detailTextLabel.text = @"This build has no beta diagnostics.";
+            cell.imageView.image = KGStockSettingsIcon(@"lock", UIColor.systemGrayColor);
+            return cell;
+        }
+        NSArray *titles = @[@"Beta status", @"Diagnostics", @"Send diagnostics now",
+                            @"Delete local queue", @"Reset anonymous ID", @"Privacy"];
+        cell.textLabel.text = titles[row];
+        if (row == 0) {
+            NSString *state = self.betaStatus[@"state"] ?: @"unknown";
+            NSString *expires = self.betaStatus[@"expires"] ?: @"-";
+            NSNumber *days = self.betaStatus[@"daysRemaining"] ?: @0;
+            cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@ · %@ days", state, expires, days];
+            cell.detailTextLabel.numberOfLines = 2;
+            cell.imageView.image = KGStockSettingsIcon(@"clock.badge.exclamationmark", UIColor.systemOrangeColor);
+        } else if (row == 1) {
+            BOOL enabled = [self.betaStatus[@"telemetry"] boolValue];
+            cell.detailTextLabel.text = enabled ? @"On (required for beta)" : @"Not accepted";
+            cell.imageView.image = KGStockSettingsIcon(@"waveform.path.ecg", UIColor.systemGreenColor);
+        } else if (row == 2) {
+            cell.detailTextLabel.text = @"Upload queued events";
+            cell.imageView.image = KGStockSettingsIcon(@"paperplane", UIColor.systemBlueColor);
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        } else if (row == 3) {
+            cell.detailTextLabel.text = @"Keep the anonymous install ID";
+            cell.imageView.image = KGStockSettingsIcon(@"trash", UIColor.systemRedColor);
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        } else if (row == 4) {
+            cell.detailTextLabel.text = @"Generate a new anonymous install ID";
+            cell.imageView.image = KGStockSettingsIcon(@"arrow.triangle.2.circlepath", UIColor.systemOrangeColor);
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        } else {
+            cell.detailTextLabel.text = @"What the beta sends";
+            cell.imageView.image = KGStockSettingsIcon(@"hand.raised", UIColor.systemGrayColor);
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        }
+    } else if (indexPath.section == 4) {
         cell.textLabel.text = @[@"Settings version", @"Host version", @"Device", @"iOS"][row];
         cell.detailTextLabel.text = row == 0 ? [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] : row == 1 ? [self diagnostic:@"hostVersion"] : row == 2 ? UIDevice.currentDevice.model : UIDevice.currentDevice.systemVersion;
     } else {
@@ -1126,6 +1181,33 @@ static UIViewController *KGPreferenceBundleController(NSString *path) {
                 KGAlert(self, @"Host screen unavailable", @"KAGURA could not open this screen. Return to the host to manage this feature.");
             });
         }];
+    } else if (indexPath.section == 3) {
+        if (![self isClosedBeta]) return;
+        if (indexPath.row == 2) {
+            [self openHostCommand:@"beta-send-now"];
+            KGAlert(self, @"Diagnostics", @"Upload requested. Events are sent in the background.");
+        } else if (indexPath.row == 3) {
+            UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Delete local queue?"
+                message:@"Unsent diagnostics on this device will be deleted. Future events are still collected."
+                preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+            [alert addAction:[UIAlertAction actionWithTitle:@"Delete" style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action) {
+                [self openHostCommand:@"beta-delete-local"];
+            }]];
+            [self presentViewController:alert animated:![self reduceMotion] completion:nil];
+        } else if (indexPath.row == 4) {
+            UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Reset anonymous ID?"
+                message:@"Future diagnostics will use a new anonymous identifier."
+                preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+            [alert addAction:[UIAlertAction actionWithTitle:@"Reset" style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action) {
+                [self openHostCommand:@"beta-reset-id"];
+            }]];
+            [self presentViewController:alert animated:![self reduceMotion] completion:nil];
+        } else if (indexPath.row == 5) {
+            KGAlert(self, @"Beta privacy",
+                @"The closed beta sends app/device/iOS versions, firmware version, feature events, installed tweak identifiers, and crash summaries. It never sends your name, Apple ID, typed content, clipboard, location, or advertising identifiers.");
+        }
     }
 }
 @end

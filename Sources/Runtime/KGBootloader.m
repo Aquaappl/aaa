@@ -3,6 +3,7 @@
 #import "KGRuntime.h"
 #import "KGEnvironmentStore.h"
 #import "KGIPAInstaller.h"
+#import "KGOnboardingController.h"
 #import "KAGURA-Swift.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
@@ -64,7 +65,9 @@ static UIFont *KGBootFont(CGFloat size, BOOL light, UIFontTextStyle style) {
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
     if (self.showingMenu || self.continued || self.timer) return;
-    if (KGRGetenv("KAGURA_BOOTLOADER") || UIAccessibilityIsVoiceOverRunning() || [KGEnvironmentStore bootError]) { [self showMenu]; return; }
+    BOOL needsSetup = [KGOnboardingController needsOnboarding];
+    if (KGRGetenv("KAGURA_BOOTLOADER") || UIAccessibilityIsVoiceOverRunning() ||
+        ([KGEnvironmentStore bootError] && !needsSetup)) { [self showMenu]; return; }
     self.lastTick = CACurrentMediaTime();
     __weak typeof(self) weakSelf = self;
     self.timer = [NSTimer timerWithTimeInterval:0.02 repeats:YES block:^(NSTimer *timer) {
@@ -111,6 +114,14 @@ static UIFont *KGBootFont(CGFloat size, BOOL light, UIFontTextStyle style) {
 - (BOOL)accessibilityBootloader { [self showMenu]; return YES; }
 - (void)continueBoot {
     if (self.continued) return;
+    if ([KGOnboardingController needsOnboarding]) {
+        self.continued = YES;
+        [self.timer invalidate]; self.timer = nil;
+        void (^continuation)(void) = self.continuation;
+        self.continuation = nil;
+        if (continuation) continuation();
+        return;
+    }
     NSString *error = [KGEnvironmentStore bootError];
     if (error) { [self showMenu]; [self showError:error]; return; }
     self.continued = YES;
@@ -184,6 +195,14 @@ static UIFont *KGBootFont(CGFloat size, BOOL light, UIFontTextStyle style) {
     [self showMenu];
 }
 
+- (void)showSetup {
+    [NSUserDefaults.standardUserDefaults setInteger:0 forKey:@"KAGURA_BETA_ONBOARDING_STEP"];
+    KGOnboardingController *onboarding = [[KGOnboardingController alloc] initWithContinue:^{
+        [self continueBoot];
+    }];
+    onboarding.modalPresentationStyle = UIModalPresentationFullScreen;
+    [self presentViewController:onboarding animated:YES completion:nil];
+}
 - (void)showMenu {
     if (self.continued) return;
     self.showingMenu = YES;
@@ -191,6 +210,7 @@ static UIFont *KGBootFont(CGFloat size, BOOL light, UIFontTextStyle style) {
     UIStackView *stack = [self page:@"KAGURA\nBootloader" back:NO];
     __weak typeof(self) weakSelf = self;
     [self action:@"Continue" in:stack handler:^{ [weakSelf continueBoot]; }];
+    [self action:@"Setup" in:stack handler:^{ [weakSelf showSetup]; }];
     [self action:@"Firmware" in:stack handler:^{ [weakSelf showFirmware]; }];
     [self action:@"Signing" in:stack handler:^{ [weakSelf showSigning]; }];
     [self action:@"Install IPA" in:stack handler:^{ [weakSelf pickIPA]; }];

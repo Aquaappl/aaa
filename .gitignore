@@ -20,7 +20,9 @@ dist/*.partial
 dist/KAGURA-Firmware-*/
 dist/Payload/
 
-.vscode/
-
 # Local build trees (xcodebuild -derivedDataPath)
 DerivedData-*/
+
+# Closed-beta secrets (telemetry endpoint/token) and local overrides.
+Sources/Beta/KGBetaConfig.local.h
+beta.local.xcconfig
