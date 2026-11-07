@@ -3354,6 +3354,7 @@ static NSDictionary* sbh_catalog_entry_for_icon(id icon) {
     return bid.length ? g_sbh_guest_catalog[bid] : nil;
 }
 static NSMutableDictionary<NSString*, UIImage*>* g_sbh_catalog_icon_cache;
+static NSMutableDictionary<NSString*, UIImage*>* g_sbh_catalog_icon_base_cache;
 static CGFloat sbh_snowboard_icon_radius_ratio(void);
 // AppIcon PNGs are sometimes shipped already masked (KAGURA's own Settings
 // icon is one). A larger corner radius on the view cannot reshape that: the
@@ -3429,9 +3430,7 @@ static UIImage *sbh_square_filled_icon(UIImage *image) {
 // Apply the theme's shape to the image itself as well as to the view. SnowBoard
 // only masks themed images; catalog fallbacks therefore need the same mask, and
 // doing it here also covers icons whose baked PNG was square-filled above.
-static UIImage *sbh_shape_catalog_icon(UIImage *image) {
-    image = sbh_square_filled_icon(image);
-    CGFloat ratio = sbh_snowboard_icon_radius_ratio();
+static UIImage *sbh_mask_icon(UIImage *image, CGFloat ratio) {
     if (ratio <= 0.0 || image.size.width < 2.0 || image.size.height < 2.0) return image;
     CGFloat w = image.size.width, h = image.size.height;
     CGFloat radius = MIN(ratio * w, h * 0.5);
@@ -3453,27 +3452,40 @@ static UIImage *sbh_shape_catalog_icon(UIImage *image) {
 // setup; the per-process image cache must not outlive a restage.
 void sbh_catalog_icon_cache_reset(void) {
     if (!g_sbh_catalog_icon_cache) g_sbh_catalog_icon_cache = [NSMutableDictionary dictionary];
+    if (!g_sbh_catalog_icon_base_cache) g_sbh_catalog_icon_base_cache = [NSMutableDictionary dictionary];
     [g_sbh_catalog_icon_cache removeAllObjects];
+    [g_sbh_catalog_icon_base_cache removeAllObjects];
 }
 static UIImage* sbh_catalog_icon_image(NSDictionary* entry) {
     if (!g_sbh_catalog_icon_cache) g_sbh_catalog_icon_cache = [NSMutableDictionary dictionary];
+    if (!g_sbh_catalog_icon_base_cache) g_sbh_catalog_icon_base_cache = [NSMutableDictionary dictionary];
     NSString* identifier = entry[@"id"];
     UIImage* cached = g_sbh_catalog_icon_cache[identifier];
     if (cached) return cached;
-    NSString* dir = entry[@"path"];
-    UIImage* img = nil;
-    for (NSString* n in @[@"AppIcon60x60@2x.png", @"AppIcon76x76@2x~ipad.png", @"AppIcon60x60@3x.png"]) {
-        img = [UIImage imageWithContentsOfFile:[dir stringByAppendingPathComponent:n]];
-        if (img) break;
-    }
+    UIImage* img = g_sbh_catalog_icon_base_cache[identifier];
     if (!img) {
-        NSData* data = sbh_catalog_icon_data(entry);
-        if (data.length) img = [UIImage imageWithData:data];
-    }
-    if (img) {
-        img = sbh_shape_catalog_icon(img);
-        g_sbh_catalog_icon_cache[identifier] = img;
+        NSString* dir = entry[@"path"];
+        for (NSString* n in @[@"AppIcon60x60@2x.png", @"AppIcon76x76@2x~ipad.png", @"AppIcon60x60@3x.png"]) {
+            img = [UIImage imageWithContentsOfFile:[dir stringByAppendingPathComponent:n]];
+            if (img) break;
+        }
+        if (!img) {
+            NSData* data = sbh_catalog_icon_data(entry);
+            if (data.length) img = [UIImage imageWithData:data];
+        }
+        if (!img) return nil;
+        img = sbh_square_filled_icon(img);
+        g_sbh_catalog_icon_base_cache[identifier] = img;
         CLOG("[catalog-icon] built %s image %s", identifier.UTF8String, NSStringFromCGSize(img.size).UTF8String);
+    }
+    // The prefs may not be readable yet (the AltStore build often builds the
+    // home before SnowBoardPreferencesManager is resident). Keep the base
+    // image cached but retry the shape on the next request once prefs appear.
+    CGFloat ratio = sbh_snowboard_icon_radius_ratio();
+    if (ratio > 0.0) {
+        UIImage* shaped = sbh_mask_icon(img, ratio);
+        g_sbh_catalog_icon_cache[identifier] = shaped;
+        return shaped;
     }
     return img;
 }
@@ -3682,6 +3694,53 @@ static void sbh_apply_icon_treatment(id iv) {
 // enables CustomCornerRadiusEnabled. Unthemed apps never enter that path and
 // therefore keep the stock iOS shape. Read the same values so every icon view
 // can use the theme's shape.
+static BOOL sbh_pref_bool(id value, BOOL *out) {
+    if (![value isKindOfClass:NSNumber.class]) return NO;
+    *out = [value boolValue];
+    return YES;
+}
+static CGFloat sbh_ratio_from_snowboard_prefs(NSDictionary *prefs, const char *source) {
+    if (![prefs isKindOfClass:NSDictionary.class]) return -1.0;
+    NSDictionary *iconOptions = [prefs[@"IconOptions"] isKindOfClass:NSDictionary.class]
+        ? prefs[@"IconOptions"] : prefs;
+    BOOL enabled = YES;
+    if (sbh_pref_bool(prefs[@"Enabled"] ?: iconOptions[@"Enabled"], &enabled) && !enabled)
+        return -1.0;
+    id themes = prefs[@"LoadedThemes"] ?: prefs[@"EnabledThemes"];
+    BOOL hasTheme = [themes isKindOfClass:NSArray.class] && [themes count] > 0;
+    BOOL customEnabled = NO;
+    sbh_pref_bool(iconOptions[@"CustomCornerRadiusEnabled"] ?: prefs[@"CustomCornerRadiusEnabled"], &customEnabled);
+    id customValue = iconOptions[@"CustomCornerRadius"] ?: prefs[@"CustomCornerRadius"];
+    double custom = [customValue isKindOfClass:NSNumber.class] ? [customValue doubleValue] : 0.0;
+    // The theme list can still be empty while SnowBoard is starting; retry on
+    // the next icon instead of caching "no theme" for the whole session.
+    if (!hasTheme && !customEnabled) return -1.0;
+    CGFloat ratio = customEnabled && custom > 0.0 ? (CGFloat)(custom / 60.0) : 0.225;
+    CLOG("[icon-shape] SnowBoard radius source=%s customEnabled=%d value=%.2f ratio=%.3f",
+         source, (int)customEnabled, custom, ratio);
+    return ratio;
+}
+// SnowBoardPreferencesManager is not always resident when the home is first
+// built (notably in the AltStore build). Fall back to the preference file it
+// writes, which is already present in the bindfs tree.
+static NSDictionary *sbh_snowboard_prefs_from_disk(void) {
+    NSString *home = NSHomeDirectory();
+    NSArray<NSString *> *paths = @[
+        [home stringByAppendingPathComponent:@"Documents/bindfs/var/jb/var/mobile/Library/Preferences/com.spark.snowboardprefs.plist"],
+        [home stringByAppendingPathComponent:@"Documents/bindfs/var/mobile/Library/Preferences/com.spark.snowboardprefs.plist"],
+        [home stringByAppendingPathComponent:@"Documents/bindfs/Library/Preferences/com.spark.snowboardprefs.plist"],
+    ];
+    NSDictionary *fallback = nil;
+    for (NSString *path in paths) {
+        NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:path];
+        if (![prefs isKindOfClass:NSDictionary.class]) continue;
+        if (prefs[@"CustomCornerRadius"] || prefs[@"CustomCornerRadiusEnabled"] ||
+            [prefs[@"IconOptions"] isKindOfClass:NSDictionary.class])
+            return prefs;
+        if (!fallback) fallback = prefs;
+    }
+    return fallback;
+}
 static CGFloat sbh_snowboard_icon_radius_ratio(void) {
     static CGFloat ratio;
     static int computed;
@@ -3690,25 +3749,22 @@ static CGFloat sbh_snowboard_icon_radius_ratio(void) {
     @try {
         Class prefsClass = NSClassFromString(@"SnowBoardPreferencesManager");
         SEL getPref = sel_registerName("getPrefForKey:");
-        if (!prefsClass || ![prefsClass respondsToSelector:getPref]) return ratio;
-        id (^pref)(NSString *) = ^id(NSString *key) {
-            @try { return ((id (*)(id, SEL, id))objc_msgSend)(prefsClass, getPref, key); }
-            @catch (__unused NSException *e) { return nil; }
-        };
-        id enabled = pref(@"Enabled");
-        if (![enabled boolValue]) { computed = 1; return ratio; }
-        id themes = pref(@"LoadedThemes") ?: pref(@"EnabledThemes");
-        // The theme list can still be empty while SnowBoard is starting; retry
-        // on the next icon instead of caching "no theme" for the whole session.
-        if (![themes isKindOfClass:NSArray.class] || ![themes count]) return ratio;
-        BOOL customEnabled = [pref(@"CustomCornerRadiusEnabled") boolValue];
-        double custom = [pref(@"CustomCornerRadius") doubleValue];
-        // SnowBoard masks a themed image with (value / 60) * width, clamped to
-        // half the height; without a custom value it uses 22.5% of the width.
-        ratio = customEnabled && custom > 0.0 ? (CGFloat)(custom / 60.0) : 0.225;
-        computed = 1;
-        CLOG("[icon-shape] SnowBoard radius customEnabled=%d value=%.2f ratio=%.3f",
-            (int)customEnabled, custom, ratio);
+        BOOL skipPrefs = KGRGetenv("KAGURA_ICON_SHAPE_SKIP_PREFS") != NULL;
+        if (!skipPrefs && prefsClass && [prefsClass respondsToSelector:getPref]) {
+            id (^pref)(NSString *) = ^id(NSString *key) {
+                @try { return ((id (*)(id, SEL, id))objc_msgSend)(prefsClass, getPref, key); }
+                @catch (__unused NSException *e) { return nil; }
+            };
+            NSMutableDictionary *values = [NSMutableDictionary dictionary];
+            id enabled = pref(@"Enabled"); if (enabled) values[@"Enabled"] = enabled;
+            id themes = pref(@"LoadedThemes") ?: pref(@"EnabledThemes"); if (themes) values[@"LoadedThemes"] = themes;
+            id customEnabled = pref(@"CustomCornerRadiusEnabled"); if (customEnabled) values[@"CustomCornerRadiusEnabled"] = customEnabled;
+            id custom = pref(@"CustomCornerRadius"); if (custom) values[@"CustomCornerRadius"] = custom;
+            ratio = sbh_ratio_from_snowboard_prefs(values, "prefs");
+            if (ratio > 0.0) { computed = 1; return ratio; }
+        }
+        ratio = sbh_ratio_from_snowboard_prefs(sbh_snowboard_prefs_from_disk(), "disk");
+        if (ratio > 0.0) computed = 1;
     } @catch (__unused NSException *e) {}
     return ratio;
 }
