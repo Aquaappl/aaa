@@ -322,6 +322,7 @@
 		2DD0B94E69E3FC900F7ED54D /* FoundationPrivate.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = FoundationPrivate.h; sourceTree = "<group>"; };
 		31687E77EF3BDF00867888B9 /* KGBootGate.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGBootGate.h; sourceTree = "<group>"; };
 		32D3C0CA150201D44FA886F8 /* KGGuestSupportLoader.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGGuestSupportLoader.m; sourceTree = "<group>"; };
+		34C4A8F49EE153B134293F52 /* KAGURAURLAPI.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KAGURAURLAPI.h; sourceTree = "<group>"; };
 		36207DD6D6EA35932F3B1FEA /* KGDpkgDatabase.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGDpkgDatabase.m; sourceTree = "<group>"; };
 		3632CCDA1EAB16F2D400CD39 /* KGFirmwareArchive.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGFirmwareArchive.m; sourceTree = "<group>"; };
 		368F831D7FB3CE98C158B318 /* KGProbeTool.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = KGProbeTool.framework; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -659,6 +660,7 @@
 			isa = PBXGroup;
 			children = (
 				FBC5DCCCA8B63A37E7E42681 /* KAGURAThemeAPI.h */,
+				34C4A8F49EE153B134293F52 /* KAGURAURLAPI.h */,
 				E0A6768809CE338C82DE0A43 /* KGAppleIntermediates.h */,
 				31687E77EF3BDF00867888B9 /* KGBootGate.h */,
 				6E971CBE1FD0D60C5D99C3E2 /* KGBootloader.h */,
@@ -1118,6 +1120,7 @@
 				E59805E10CACCD83BB121343 /* Build KAGURA theme extension */,
 				2C078DF9FA267A65AD56AF35 /* Build KAGURA IPA extension */,
 				2AFBD984E3B649D71C020758 /* Build KAGURA package extension */,
+				EDD7DC826DC78578BB41FB26 /* Build KAGURA URL extension */,
 				AC4CC1DC9122E8CAA7CC0CEC /* Remove obsolete bundled firmware */,
 			);
 			buildRules = (
@@ -1488,6 +1491,25 @@
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
 			shellScript = "set -eu\n/bin/zsh \"${SRCROOT}/Tools/extensions/build-theme.sh\" \\\n  \"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/Extensions/kagura-theme\"\nif [ \"${CODE_SIGNING_ALLOWED:-NO}\" = YES ] && [ -n \"${EXPANDED_CODE_SIGN_IDENTITY:-}\" ]; then\n  /usr/bin/codesign --force --sign \"$EXPANDED_CODE_SIGN_IDENTITY\" \\\n    \"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/Extensions/kagura-theme/KAGURATheme.dylib\"\nfi\n";
+		};
+		EDD7DC826DC78578BB41FB26 /* Build KAGURA URL extension */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Build KAGURA URL extension";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -eu\n/bin/zsh \"${SRCROOT}/Tools/extensions/build-url.sh\" \\\n  \"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/Extensions/kagura-url\"\nif [ \"${CODE_SIGNING_ALLOWED:-NO}\" = YES ] && [ -n \"${EXPANDED_CODE_SIGN_IDENTITY:-}\" ]; then\n  /usr/bin/codesign --force --sign \"$EXPANDED_CODE_SIGN_IDENTITY\" \\\n    \"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/Extensions/kagura-url/KAGURAURL.dylib\"\nfi\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 

@@ -101,6 +101,7 @@ static NSArray<NSString *> *KGTendiesValidDescriptorNames(NSURL *store) {
 #import "KGLinuxRuntime.h"
 #import "KGExecBridge.h"
 #import "KAGURAThemeAPI.h"
+#import "KAGURAURLAPI.h"
 #import "KGAPTPayload.h"
 #import "KGCSigner.h"
 #import "KGElfPackager.h"
@@ -5937,6 +5938,29 @@ static void KGPresentRemoteIPAConfirmation(NSURL *url, NSString *source, NSUInte
     [presenter presentViewController:sheet animated:YES completion:nil];
 }
 
+// Host callbacks for the kagura-url extension. These keep the actual work in
+// the host while the route parsing and action policy move to the extension.
+static const KAGURAURLAPI *KGURLExtension(void);
+void KAGURAImportWallpaper(NSString *source) { sbh_import_wallpaper(source); }
+void KAGURAReloadWallpaper(void) { sbh_reload_wallpaper(); }
+BOOL KAGURAImportLiveWallpaper(NSString *source) { return sbh_import_live_wallpaper(source); }
+void KAGURARunDpkgConfigure(void) { sbh_run_dpkg_configure(); }
+int KAGURARepairPackages(void) { return sbh_repair_half_installed_packages(); }
+void KAGURAResetTweaks(void) { sbh_reset_tweak_safety(); }
+static const KAGURAURLAPI *KGURLExtension(void) {
+    static const KAGURAURLAPI *api;
+    if (api) return api;
+    const KAGURAURLAPI *(*get)(void) = (const KAGURAURLAPI *(*)(void))dlsym(RTLD_DEFAULT, "kagura_url_api");
+    if (!get) {
+        NSString *path = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:
+            @"Extensions/kagura-url/KAGURAURL.dylib"];
+        void *handle = dlopen(path.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL);
+        if (handle) get = (const KAGURAURLAPI *(*)(void))dlsym(handle, "kagura_url_api");
+    }
+    if (get) api = get();
+    return api;
+}
+
 static void KGURLRouterPresentBrowserSettings(void);
 
 static BOOL KGHandleIPAURL(NSURL *url) {
@@ -5951,6 +5975,9 @@ static BOOL KGHandleIPAURL(NSURL *url) {
         NSString *action = routePath.lastPathComponent;
         CLOG("[ipa] settings action=%s", action.UTF8String ?: "-");
         if (!action.length) action = routeHost;
+        const KAGURAURLAPI *urlAPI = KGURLExtension();
+        if (urlAPI && urlAPI->version >= 1 && urlAPI->handle && urlAPI->handle(action, components))
+            return YES;
         if ([action isEqualToString:@"wallpaper"]) {
             NSString *source = nil;
             for (NSURLQueryItem *item in components.queryItems)

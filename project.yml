@@ -160,6 +160,16 @@ targets:
             /usr/bin/codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" \
               "${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/Extensions/kagura-package/KAGURAPackage.dylib"
           fi
+      - name: Build KAGURA URL extension
+        basedOnDependencyAnalysis: false
+        script: |
+          set -eu
+          /bin/zsh "${SRCROOT}/Tools/extensions/build-url.sh" \
+            "${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/Extensions/kagura-url"
+          if [ "${CODE_SIGNING_ALLOWED:-NO}" = YES ] && [ -n "${EXPANDED_CODE_SIGN_IDENTITY:-}" ]; then
+            /usr/bin/codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" \
+              "${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/Extensions/kagura-url/KAGURAURL.dylib"
+          fi
       - name: Remove obsolete bundled firmware
         basedOnDependencyAnalysis: false
         script: |
