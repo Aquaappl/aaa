@@ -412,12 +412,19 @@ static BOOL KGFinalizeGuestSignatures(NSString *appPath, NSString *appName, NSDi
         NSDate *expires = [appInfo[@"signingExpires"] isKindOfClass:NSDate.class] ? appInfo[@"signingExpires"] : nil;
         NSDictionary *receipt = appPath ? [KGGuestSigning preparedReceiptAt:appPath team:KGProcessTeamID()
             identifier:KGProcessIdentifier() fingerprint:identity[@"fingerprint"] ?: @""] : nil;
-        if (!receipt || ![receipt[@"generation"] isEqual:appInfo[@"preparedGeneration"]] || (expires && expires.timeIntervalSinceNow <= 0)) {
-            if (reason) *reason = @"Prepared IPA metadata or signing identity changed; repair required";
-            return NO;
+        if (!receipt || ![receipt[@"generation"] isEqual:appInfo[@"preparedGeneration"]] ||
+            (expires && expires.timeIntervalSinceNow <= 0)) {
+            // The host prepared the app, but this appex stages its own copy under
+            // PluginKitPlugin and the copy's file identity no longer matches the
+            // receipt. Re-run the signing gate on the staged copy instead of
+            // refusing to launch: the current identity can sign it, and the
+            // finalize stamp keeps later launches cheap.
+            KGGuestLogf("signing: prepared receipt stale for %s; re-signing staged copy",
+                        KGLogStr(appName));
+        } else {
+            KGGuestLogf("signing: prepared IPA generation reused (no integrity scan)");
+            return YES;
         }
-        KGGuestLogf("signing: prepared IPA generation reused (no integrity scan)");
-        return YES;
     }
     NSString *stamp = [[appPath stringByDeletingLastPathComponent]
         stringByAppendingPathComponent:[NSString stringWithFormat:@".KAGURA-%@.signed", appName]];

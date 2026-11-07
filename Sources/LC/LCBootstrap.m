@@ -1060,8 +1060,21 @@ static BOOL KGFinalizeStagedGuest(NSString *appPath, NSString *appsDir, NSString
     if (!processIdentifier.length) processIdentifier = NSBundle.mainBundle.bundleIdentifier;
     NSString *stamp = [appsDir stringByAppendingPathComponent:[NSString stringWithFormat:@".KAGURA-%@.signed", appNameStr]];
     NSString *report = nil; NSError *error = nil;
-    if ([KGGuestSigning finalizeGuestAt:appPath stampPath:stamp p12:p12 pass:pass processTeam:processTeam
-                      processIdentifier:processIdentifier report:&report error:&error]) {
+    BOOL ok = [KGGuestSigning finalizeGuestAt:appPath stampPath:stamp p12:p12 pass:pass processTeam:processTeam
+                           processIdentifier:processIdentifier report:&report error:&error];
+    if (getenv("KAGURA_SIGNING_DEBUG")) {
+        NSString *line = [NSString stringWithFormat:@"ok=%d app=%@ processTeam=%@ processID=%@ identityBytes=%lu report=%@ reason=%@\n",
+            (int)ok, appPath.lastPathComponent, processTeam ?: @"-", processIdentifier ?: @"-",
+            (unsigned long)p12.length, report ?: @"-", error.localizedDescription ?: @"-"];
+        NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/Library/KAGURA"];
+        [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString *path = [dir stringByAppendingPathComponent:@"signing.log"];
+        NSFileHandle *h = [NSFileHandle fileHandleForWritingAtPath:path];
+        if (!h) { [NSFileManager.defaultManager createFileAtPath:path contents:nil attributes:nil]; h = [NSFileHandle fileHandleForWritingAtPath:path]; }
+        @try { [h seekToEndOfFile]; [h writeData:[line dataUsingEncoding:NSUTF8StringEncoding]]; } @catch (__unused NSException *e) {}
+        [h closeFile];
+    }
+    if (ok) {
         KG_LOG("guest signing ok identity=%d %@", p12.length > 0, report ?: @"");
         return YES;
     }
