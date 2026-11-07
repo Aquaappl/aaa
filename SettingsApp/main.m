@@ -965,7 +965,7 @@ static UIViewController *KGPreferenceBundleController(NSString *path) {
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 6; }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     if (section == 3) return [self isClosedBeta] ? 6 : 1;
-    return section == 0 ? 2 : section == 1 ? 10 : section == 2 ? 4 : section == 4 ? 4 : 1;
+    return section == 0 ? 3 : section == 1 ? 10 : section == 2 ? 4 : section == 4 ? 4 : 1;
 }
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     if (section == 3 && ![self isClosedBeta]) return nil;
@@ -1009,6 +1009,14 @@ static UIViewController *KGPreferenceBundleController(NSString *path) {
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
         cell.imageView.image = KGStockSettingsIcon(@"circle.lefthalf.filled", UIColor.systemBlueColor);
+    } else if (indexPath.section == 0 && row == 2) {
+        cell.textLabel.text = @"Language / 言語";
+        NSString *local = [NSUserDefaults.standardUserDefaults stringForKey:@"KAGURASettings.language"];
+        NSString *language = local.length ? local : self.betaStatus[@"language"];
+        cell.detailTextLabel.text = [language isEqualToString:@"ja"] ? @"日本語" : @"English";
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        cell.imageView.image = KGStockSettingsIcon(@"globe", UIColor.systemBlueColor);
     } else if (indexPath.section == 0) {
         cell.textLabel.text = @"Reduce motion";
         UISwitch *control = [UISwitch new];
@@ -1123,6 +1131,24 @@ static UIViewController *KGPreferenceBundleController(NSString *path) {
                 [NSUserDefaults.standardUserDefaults setObject:value forKey:KGAppearance];
                 [self applyAppearance];
                 [self.tableView reloadData];
+            }]];
+        }
+        [picker addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+        [self presentViewController:picker animated:![self reduceMotion] completion:nil];
+    } else if (indexPath.section == 0 && indexPath.row == 2) {
+        UIAlertController *picker = [UIAlertController alertControllerWithTitle:@"Language / 言語"
+            message:@"Applies to the KAGURA bootloader and host UI."
+            preferredStyle:UIAlertControllerStyleAlert];
+        NSArray *values = @[@"en", @"ja"];
+        NSArray *titles = @[@"English", @"日本語"];
+        for (NSUInteger i = 0; i < values.count; i++) {
+            NSString *value = values[i];
+            [picker addAction:[UIAlertAction actionWithTitle:titles[i] style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+                [NSUserDefaults.standardUserDefaults setObject:value forKey:@"KAGURASettings.language"];
+                [NSUserDefaults.standardUserDefaults synchronize];
+                [self openHostCommand:[NSString stringWithFormat:@"language?value=%@", value]];
+                [self.tableView reloadData];
+                KGAlert(self, @"Language / 言語", @"The new language applies to the KAGURA bootloader and host UI.");
             }]];
         }
         [picker addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];

@@ -4,6 +4,8 @@
 #import "KGEnvironmentStore.h"
 #import "KGIPAInstaller.h"
 #import "KGExtension.h"
+#import "KGLanguage.h"
+#import "KGBootTheme.h"
 #import "KGCSigner.h"
 #import "KGLogViewController.h"
 #import "KGOnboardingController.h"
@@ -26,6 +28,8 @@ static UIFont *KGBootFont(CGFloat size, BOOL light, UIFontTextStyle style) {
 @property (nonatomic) BOOL pickingIPA;
 @property (nonatomic, copy) NSString *pickingExtensionID;
 @property (nonatomic) BOOL importing;
+@property (nonatomic, strong) UIScrollView *pageScroll;
+@property (nonatomic, strong) NSLayoutConstraint *pageBottomConstraint;
 @end
 
 @implementation KGBootloaderController
@@ -42,11 +46,11 @@ static UIFont *KGBootFont(CGFloat size, BOOL light, UIFontTextStyle style) {
 - (BOOL)prefersStatusBarHidden { return YES; }
 - (void)loadView {
     self.view = [[UIView alloc] init];
-    self.view.backgroundColor = UIColor.blackColor;
+    self.view.backgroundColor = KGBootTheme.background;
     UIButton *logo = [UIButton buttonWithType:UIButtonTypeCustom];
-    [logo setTitle:@"KAGURA" forState:UIControlStateNormal];
-    [logo setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    logo.titleLabel.font = KGBootFont(38, YES, UIFontTextStyleLargeTitle);
+    [logo setAttributedTitle:[KGBootTheme tracked:@"KAGURA" font:[KGBootTheme displayFont:40]
+                                            color:KGBootTheme.text tracking:2.6]
+                    forState:UIControlStateNormal];
     logo.titleLabel.adjustsFontForContentSizeCategory = YES;
     logo.titleLabel.adjustsFontSizeToFitWidth = YES;
     logo.titleLabel.minimumScaleFactor = 0.5;
@@ -56,6 +60,10 @@ static UIFont *KGBootFont(CGFloat size, BOOL light, UIFontTextStyle style) {
     logo.accessibilityCustomActions = @[[[UIAccessibilityCustomAction alloc] initWithName:@"Bootloader" target:self selector:@selector(accessibilityBootloader)]];
     logo.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:logo];
+    UIView *rule = [UIView new];
+    rule.backgroundColor = KGBootTheme.accent;
+    rule.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:rule];
     NSLayoutConstraint *preferredWidth = [logo.widthAnchor constraintEqualToConstant:440];
     preferredWidth.priority = UILayoutPriorityDefaultHigh;
     [NSLayoutConstraint activateConstraints:@[
@@ -64,10 +72,23 @@ static UIFont *KGBootFont(CGFloat size, BOOL light, UIFontTextStyle style) {
         preferredWidth,
         [logo.widthAnchor constraintLessThanOrEqualToAnchor:self.view.widthAnchor multiplier:0.78],
         [logo.heightAnchor constraintGreaterThanOrEqualToConstant:80],
+        [rule.centerXAnchor constraintEqualToAnchor:logo.centerXAnchor],
+        [rule.topAnchor constraintEqualToAnchor:logo.bottomAnchor constant:2],
+        [rule.widthAnchor constraintEqualToConstant:28],
+        [rule.heightAnchor constraintEqualToConstant:2],
     ]];
 }
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
+    if (KGRGetenv("KAGURA_BOOT_CAPTURE")) {
+        static int captured;
+        if (!captured) {
+            captured = 1;
+            __weak typeof(self) weakSelf = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                dispatch_get_main_queue(), ^{ [weakSelf captureBootUI]; });
+        }
+    }
     if (self.showingMenu || self.continued || self.timer) return;
     BOOL needsSetup = [KGOnboardingController needsOnboarding];
     if (KGRGetenv("KAGURA_BOOTLOADER") || UIAccessibilityIsVoiceOverRunning() ||
@@ -136,69 +157,251 @@ static UIFont *KGBootFont(CGFloat size, BOOL light, UIFontTextStyle style) {
 }
 - (UIStackView *)page:(NSString *)title back:(BOOL)back {
     for (UIView *child in self.view.subviews) [child removeFromSuperview];
+    self.pageScroll = nil;
+    self.pageBottomConstraint = nil;
     UIScrollView *scroll = [[UIScrollView alloc] init];
     scroll.translatesAutoresizingMaskIntoConstraints = NO;
+    scroll.alwaysBounceVertical = YES;
     [self.view addSubview:scroll];
+    self.pageScroll = scroll;
     UIStackView *stack = [[UIStackView alloc] init];
     stack.axis = UILayoutConstraintAxisVertical;
-    stack.spacing = 12;
+    stack.spacing = 10;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
     [scroll addSubview:stack];
+    NSLayoutConstraint *bottom = [scroll.bottomAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.bottomAnchor];
+    self.pageBottomConstraint = bottom;
     [NSLayoutConstraint activateConstraints:@[
         [scroll.leadingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.leadingAnchor],
         [scroll.trailingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor],
         [scroll.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor],
-        [scroll.bottomAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.bottomAnchor],
-        [stack.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor constant:28],
-        [stack.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor constant:-28],
-        [stack.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor constant:28],
+        bottom,
+        [stack.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor constant:24],
+        [stack.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor constant:-24],
+        [stack.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor constant:20],
         [stack.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor constant:-28],
-        [stack.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor constant:-56],
+        [stack.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor constant:-48],
     ]];
     __weak typeof(self) weakSelf = self;
-    if (back) [self action:@"Back" in:stack handler:^{ [weakSelf showMenu]; }];
+    if (back) [self action:KGLocalized(@"Back", @"戻る") in:stack handler:^{ [weakSelf showMenu]; }];
     UILabel *heading = [[UILabel alloc] init];
     heading.text = title;
-    heading.textColor = UIColor.whiteColor;
-    heading.font = KGBootFont(34, YES, UIFontTextStyleLargeTitle);
+    heading.textColor = KGBootTheme.text;
+    heading.font = [KGBootTheme displayFont:30];
     heading.adjustsFontForContentSizeCategory = YES;
     heading.numberOfLines = 0;
     heading.accessibilityTraits |= UIAccessibilityTraitHeader;
     [stack addArrangedSubview:heading];
-    [stack setCustomSpacing:28 afterView:heading];
+    UIStackView *ruleRow = [[UIStackView alloc] initWithArrangedSubviews:@[
+        [self accentRule], [UIView new]
+    ]];
+    ruleRow.axis = UILayoutConstraintAxisHorizontal;
+    [stack addArrangedSubview:ruleRow];
+    [stack setCustomSpacing:20 afterView:ruleRow];
     return stack;
+}
+- (UIView *)accentRule {
+    UIView *rule = [UIView new];
+    rule.backgroundColor = KGBootTheme.accent;
+    rule.translatesAutoresizingMaskIntoConstraints = NO;
+    [rule.widthAnchor constraintEqualToConstant:26].active = YES;
+    [rule.heightAnchor constraintEqualToConstant:2].active = YES;
+    return rule;
 }
 - (void)action:(NSString *)title in:(UIStackView *)stack handler:(void (^)(void))handler {
     UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
     UIButtonConfiguration *config = [UIButtonConfiguration plainButtonConfiguration];
     config.title = title;
-    config.baseForegroundColor = UIColor.whiteColor;
-    config.contentInsets = NSDirectionalEdgeInsetsMake(18, 0, 18, 12);
+    config.baseForegroundColor = KGBootTheme.text;
+    config.image = [KGBootTheme iconNamed:@"chevron.right"];
+    config.imagePlacement = NSDirectionalRectEdgeTrailing;
+    config.imagePadding = 10;
+    config.contentInsets = NSDirectionalEdgeInsetsMake(15, 2, 15, 2);
     config.titleLineBreakMode = NSLineBreakByWordWrapping;
     config.titleTextAttributesTransformer = ^NSDictionary *(NSDictionary *attributes) {
         NSMutableDictionary *result = [attributes mutableCopy];
-        result[NSFontAttributeName] = KGBootFont(22, NO, UIFontTextStyleTitle2);
+        result[NSFontAttributeName] = [KGBootTheme titleFont];
         return result;
     };
     button.configuration = config;
-    button.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeading;
+    button.tintColor = KGBootTheme.accent;
+    button.contentHorizontalAlignment = UIControlContentHorizontalAlignmentFill;
     button.titleLabel.adjustsFontForContentSizeCategory = YES;
     button.configurationUpdateHandler = ^(UIButton *b) {
-        b.backgroundColor = b.highlighted ? [UIColor colorWithWhite:0.15 alpha:1] : UIColor.clearColor;
-        b.layer.borderWidth = b.focused ? 2 : 0;
-        b.layer.borderColor = UIColor.whiteColor.CGColor;
+        b.backgroundColor = b.highlighted ? KGBootTheme.rowHighlight : UIColor.clearColor;
     };
-    [button.heightAnchor constraintGreaterThanOrEqualToConstant:64].active = YES;
-    [button addAction:[UIAction actionWithHandler:^(UIAction *action) { handler(); }]
+    [button.heightAnchor constraintGreaterThanOrEqualToConstant:54].active = YES;
+    [button addAction:[UIAction actionWithHandler:^(__unused UIAction *action) { handler(); }]
        forControlEvents:UIControlEventTouchUpInside];
     [stack addArrangedSubview:button];
+    [stack setCustomSpacing:0 afterView:button];
+    UIView *line = [KGBootTheme hairline];
+    [stack addArrangedSubview:line];
+    [stack setCustomSpacing:8 afterView:line];
+}
+- (void)section:(NSString *)title in:(UIStackView *)stack {
+    if (stack.arrangedSubviews.count) {
+        UIView *space = [UIView new];
+        [space.heightAnchor constraintEqualToConstant:10].active = YES;
+        [stack addArrangedSubview:space];
+        [stack setCustomSpacing:0 afterView:space];
+    }
+    UILabel *label = [UILabel new];
+    label.attributedText = [KGBootTheme sectionTitle:title];
+    label.numberOfLines = 0;
+    label.accessibilityTraits |= UIAccessibilityTraitHeader;
+    [stack addArrangedSubview:label];
+    [stack setCustomSpacing:4 afterView:label];
+}
+- (void)menuRow:(NSString *)title subtitle:(NSString *)subtitle icon:(NSString *)icon
+             in:(UIStackView *)stack handler:(void (^)(void))handler {
+    UIControl *row = [[UIControl alloc] init];
+    row.translatesAutoresizingMaskIntoConstraints = NO;
+    row.accessibilityLabel = subtitle.length ? [NSString stringWithFormat:@"%@, %@", title, subtitle] : title;
+    row.accessibilityTraits |= UIAccessibilityTraitButton;
+    row.backgroundColor = UIColor.clearColor;
+    UIImageView *image = [[UIImageView alloc] initWithImage:[KGBootTheme iconNamed:icon]];
+    image.tintColor = KGBootTheme.accent;
+    image.contentMode = UIViewContentModeScaleAspectFit;
+    image.translatesAutoresizingMaskIntoConstraints = NO;
+    [image.widthAnchor constraintEqualToConstant:24].active = YES;
+    [image.heightAnchor constraintEqualToConstant:24].active = YES;
+    UILabel *titleLabel = [UILabel new];
+    titleLabel.text = title;
+    titleLabel.textColor = KGBootTheme.text;
+    titleLabel.font = [KGBootTheme titleFont];
+    titleLabel.adjustsFontForContentSizeCategory = YES;
+    titleLabel.numberOfLines = 0;
+    UILabel *subtitleLabel = [UILabel new];
+    subtitleLabel.text = subtitle;
+    subtitleLabel.textColor = KGBootTheme.muted;
+    subtitleLabel.font = [KGBootTheme subtitleFont];
+    subtitleLabel.adjustsFontForContentSizeCategory = YES;
+    subtitleLabel.numberOfLines = 0;
+    subtitleLabel.hidden = subtitle.length == 0;
+    UIStackView *labels = [[UIStackView alloc] initWithArrangedSubviews:@[titleLabel, subtitleLabel]];
+    labels.axis = UILayoutConstraintAxisVertical;
+    labels.spacing = 1;
+    UIImageView *chevron = [[UIImageView alloc] initWithImage:[KGBootTheme iconNamed:@"chevron.right"]];
+    chevron.tintColor = KGBootTheme.accent;
+    chevron.translatesAutoresizingMaskIntoConstraints = NO;
+    [chevron.widthAnchor constraintEqualToConstant:14].active = YES;
+    UIStackView *content = [[UIStackView alloc] initWithArrangedSubviews:@[image, labels, [UIView new], chevron]];
+    content.axis = UILayoutConstraintAxisHorizontal;
+    content.alignment = UIStackViewAlignmentCenter;
+    content.spacing = 14;
+    content.userInteractionEnabled = NO;
+    content.translatesAutoresizingMaskIntoConstraints = NO;
+    [row addSubview:content];
+    UIView *line = [KGBootTheme hairline];
+    [row addSubview:line];
+    [NSLayoutConstraint activateConstraints:@[
+        [content.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:2],
+        [content.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-2],
+        [content.topAnchor constraintEqualToAnchor:row.topAnchor constant:12],
+        [content.bottomAnchor constraintEqualToAnchor:row.bottomAnchor constant:-12],
+        [row.heightAnchor constraintGreaterThanOrEqualToConstant:58],
+        [line.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
+        [line.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],
+        [line.bottomAnchor constraintEqualToAnchor:row.bottomAnchor],
+    ]];
+    [row addAction:[UIAction actionWithHandler:^(__unused UIAction *action) { handler(); }]
+        forControlEvents:UIControlEventTouchUpInside];
+    [stack addArrangedSubview:row];
+    [stack setCustomSpacing:0 afterView:row];
+}
+- (UIView *)statusStrip {
+    UIStackView *strip = [[UIStackView alloc] init];
+    strip.axis = UILayoutConstraintAxisVertical;
+    strip.spacing = 0;
+    NSDictionary *firmware = [KGEnvironmentStore firmwareInfo];
+    NSDictionary *signing = [KGEnvironmentStore signingInfo];
+    NSString *bundled = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"Extensions"];
+    NSString *user = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/Library/KAGURA/Extensions/user"];
+    NSArray *extensions = KGExtensionsDiscover(bundled, user, KGExtensionHostVersion, nil);
+    NSString *firmwareValue = firmware[@"version"] ?: KGLocalized(@"Not installed", @"未導入");
+    NSString *signingValue = signing[@"team"] ?: KGLocalized(@"Not configured", @"未設定");
+    NSString *extensionValue = [NSString stringWithFormat:@"%lu", (unsigned long)extensions.count];
+    if (KGExtensionSafeModeEnabled(user)) extensionValue = [extensionValue stringByAppendingString:
+        KGLocalized(@" · Safe mode", @" · セーフモード")];
+    NSArray *rows = @[
+        @[KGLocalized(@"Firmware", @"ファームウェア"), firmwareValue, firmware ? @"checkmark.circle" : @"exclamationmark.circle"],
+        @[KGLocalized(@"Signing", @"署名ID"), signingValue, signing ? @"checkmark.circle" : @"exclamationmark.circle"],
+        @[KGLocalized(@"Extensions", @"拡張機能"), extensionValue, @"square.stack.3d.up"],
+    ];
+    for (NSArray *row in rows) {
+        UILabel *label = [UILabel new];
+        label.text = row[0];
+        label.textColor = KGBootTheme.muted;
+        label.font = [KGBootTheme smallFont];
+        UILabel *value = [UILabel new];
+        value.text = row[1];
+        value.textColor = KGBootTheme.text;
+        value.font = [KGBootTheme statusValueFont];
+        value.numberOfLines = 0;
+        value.lineBreakMode = NSLineBreakByTruncatingMiddle;
+        UIImageView *icon = [[UIImageView alloc] initWithImage:[KGBootTheme iconNamed:row[2]]];
+        icon.tintColor = [row[2] hasPrefix:@"checkmark"] || [row[2] hasPrefix:@"square"] ? KGBootTheme.text : KGBootTheme.accentText;
+        icon.translatesAutoresizingMaskIntoConstraints = NO;
+        [icon.widthAnchor constraintEqualToConstant:18].active = YES;
+        UIStackView *line = [[UIStackView alloc] initWithArrangedSubviews:@[label, [UIView new], value, icon]];
+        line.axis = UILayoutConstraintAxisHorizontal;
+        line.alignment = UIStackViewAlignmentCenter;
+        line.spacing = 10;
+        [line.heightAnchor constraintGreaterThanOrEqualToConstant:38].active = YES;
+        [strip addArrangedSubview:line];
+    }
+    UIView *top = [KGBootTheme hairline];
+    UIView *bottom = [KGBootTheme hairline];
+    UIStackView *container = [[UIStackView alloc] initWithArrangedSubviews:@[top, strip, bottom]];
+    container.axis = UILayoutConstraintAxisVertical;
+    container.spacing = 0;
+    [container setCustomSpacing:8 afterView:top];
+    [container setCustomSpacing:8 afterView:strip];
+    return container;
+}
+- (void)addContinueBar {
+    UIView *bar = [UIView new];
+    bar.backgroundColor = KGBootTheme.background;
+    bar.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:bar];
+    UIView *line = [KGBootTheme hairline];
+    [bar addSubview:line];
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    [button setTitle:KGLocalized(@"Continue", @"続ける") forState:UIControlStateNormal];
+    [button setTitleColor:UIColor.blackColor forState:UIControlStateNormal];
+    button.titleLabel.font = [KGBootTheme titleFont];
+    button.backgroundColor = KGBootTheme.accent;
+    button.layer.cornerRadius = 14;
+    button.layer.cornerCurve = kCACornerCurveContinuous;
+    button.translatesAutoresizingMaskIntoConstraints = NO;
+    [button addAction:[UIAction actionWithHandler:^(__unused UIAction *action) {
+        [self continueBoot];
+    }] forControlEvents:UIControlEventTouchUpInside];
+    [bar addSubview:button];
+    [NSLayoutConstraint activateConstraints:@[
+        [bar.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [bar.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [bar.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+        [bar.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.bottomAnchor constant:-72],
+        [line.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor],
+        [line.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor],
+        [line.topAnchor constraintEqualToAnchor:bar.topAnchor],
+        [button.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor constant:24],
+        [button.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor constant:-24],
+        [button.topAnchor constraintEqualToAnchor:bar.topAnchor constant:8],
+        [button.heightAnchor constraintEqualToConstant:52],
+    ]];
+    if (self.pageBottomConstraint) {
+        self.pageBottomConstraint.active = NO;
+        [self.pageScroll.bottomAnchor constraintEqualToAnchor:bar.topAnchor].active = YES;
+    }
 }
 - (void)presentMenu {
     [self.timer invalidate];
     self.timer = nil;
     [self showMenu];
 }
-
 - (void)showSetup {
     [NSUserDefaults.standardUserDefaults setInteger:0 forKey:@"KAGURA_BETA_ONBOARDING_STEP"];
     KGOnboardingController *onboarding = [[KGOnboardingController alloc] initWithContinue:^{
@@ -211,33 +414,81 @@ static UIFont *KGBootFont(CGFloat size, BOOL light, UIFontTextStyle style) {
     if (self.continued) return;
     self.showingMenu = YES;
     [self.timer invalidate]; self.timer = nil;
-    UIStackView *stack = [self page:@"KAGURA\nBootloader" back:NO];
+    UIStackView *stack = [self page:@"KAGURA" back:NO];
     __weak typeof(self) weakSelf = self;
-    [self action:@"Continue" in:stack handler:^{ [weakSelf continueBoot]; }];
-    [self action:@"Setup" in:stack handler:^{ [weakSelf showSetup]; }];
-    [self action:@"Firmware" in:stack handler:^{ [weakSelf showFirmware]; }];
-    [self action:@"Signing" in:stack handler:^{ [weakSelf showSigning]; }];
-    [self action:@"Extensions" in:stack handler:^{ [weakSelf showExtensions]; }];
-    [self action:@"Install IPA" in:stack handler:^{ [weakSelf pickIPA]; }];
-    [self action:@"Logs" in:stack handler:^{ [weakSelf showLogs]; }];
-    [self action:@"SSH" in:stack handler:^{ [weakSelf showSSH]; }];
-    UILabel *settings = [[UILabel alloc] init];
-    settings.text = @"Settings";
-    settings.font = KGBootFont(22, NO, UIFontTextStyleTitle2);
-    settings.textColor = [UIColor colorWithWhite:0.7 alpha:1];
-    settings.adjustsFontForContentSizeCategory = YES;
-    settings.accessibilityTraits |= UIAccessibilityTraitNotEnabled;
-    [settings.heightAnchor constraintGreaterThanOrEqualToConstant:64].active = YES;
-    [stack addArrangedSubview:settings];
-    [self action:@"Recovery" in:stack handler:^{ [weakSelf showRecovery]; }];
+    UILabel *subtitle = [UILabel new];
+    subtitle.attributedText = [KGBootTheme tracked:@"BOOTLOADER" font:[KGBootTheme sectionFont]
+                                             color:KGBootTheme.accentText tracking:2.0];
+    UIButton *language = [UIButton buttonWithType:UIButtonTypeSystem];
+    [language setTitle:(KGLanguageIsJapanese() ? @"EN" : @"日本語") forState:UIControlStateNormal];
+    [language setTitleColor:KGBootTheme.accentText forState:UIControlStateNormal];
+    language.titleLabel.font = [KGBootTheme smallFont];
+    language.layer.borderColor = KGBootTheme.accent.CGColor;
+    language.layer.borderWidth = 1;
+    language.layer.cornerRadius = 11;
+    language.contentEdgeInsets = UIEdgeInsetsMake(5, 10, 5, 10);
+    [language addAction:[UIAction actionWithHandler:^(__unused UIAction *action) {
+        KGLanguageSet(KGLanguageIsJapanese() ? KGLanguageEnglish : KGLanguageJapanese);
+        [weakSelf showMenu];
+    }] forControlEvents:UIControlEventTouchUpInside];
+    UIStackView *header = [[UIStackView alloc] initWithArrangedSubviews:@[subtitle, [UIView new], language]];
+    header.axis = UILayoutConstraintAxisHorizontal;
+    header.alignment = UIStackViewAlignmentCenter;
+    [stack addArrangedSubview:header];
+    [stack setCustomSpacing:18 afterView:header];
+    UIView *status = [self statusStrip];
+    [stack addArrangedSubview:status];
+    [stack setCustomSpacing:24 afterView:status];
+
+    NSDictionary *firmware = [KGEnvironmentStore firmwareInfo];
+    NSDictionary *signing = [KGEnvironmentStore signingInfo];
+    NSString *bundled = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"Extensions"];
+    NSString *user = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/Library/KAGURA/Extensions/user"];
+    NSArray *extensions = KGExtensionsDiscover(bundled, user, KGExtensionHostVersion, nil);
+
+    [self section:KGLocalized(@"START", @"開始") in:stack];
+    [self menuRow:KGLocalized(@"Setup", @"セットアップ")
+         subtitle:KGLocalized(@"Firmware, signing identity and onboarding", @"ファームウェア・署名ID・オンボーディング")
+             icon:@"gearshape" in:stack handler:^{ [weakSelf showSetup]; }];
+
+    [self section:KGLocalized(@"ENVIRONMENT", @"環境") in:stack];
+    [self menuRow:KGLocalized(@"Firmware", @"ファームウェア")
+         subtitle:(firmware[@"version"] ? [NSString stringWithFormat:@"%@ %@", KGLocalized(@"Version", @"バージョン"), firmware[@"version"]]
+                                        : KGLocalized(@"Not installed", @"未導入"))
+             icon:@"shippingbox" in:stack handler:^{ [weakSelf showFirmware]; }];
+    [self menuRow:KGLocalized(@"Signing", @"署名ID")
+         subtitle:(signing[@"team"] ?: KGLocalized(@"Not configured", @"未設定"))
+             icon:@"checkmark.seal" in:stack handler:^{ [weakSelf showSigning]; }];
+    [self menuRow:KGLocalized(@"Extensions", @"拡張機能")
+         subtitle:[NSString stringWithFormat:KGLocalized(@"%lu loaded", @"%lu 個読み込み"), (unsigned long)extensions.count]
+             icon:@"puzzlepiece.extension" in:stack handler:^{ [weakSelf showExtensions]; }];
+
+    [self section:KGLocalized(@"TOOLS", @"ツール") in:stack];
+    [self menuRow:KGLocalized(@"Install IPA", @"IPAをインストール")
+         subtitle:KGLocalized(@"Sign and place a local app", @"ローカルのアプリを署名して配置")
+             icon:@"square.and.arrow.down" in:stack handler:^{ [weakSelf pickIPA]; }];
+    [self menuRow:KGLocalized(@"Logs", @"ログ")
+         subtitle:KGLocalized(@"Host, guest and apt output", @"ホスト・ゲスト・apt の出力")
+             icon:@"doc.text.magnifyingglass" in:stack handler:^{ [weakSelf showLogs]; }];
+    [self menuRow:@"SSH"
+         subtitle:KGLocalized(@"Remote shell", @"リモートシェル")
+             icon:@"terminal" in:stack handler:^{ [weakSelf showSSH]; }];
+
+    [self section:KGLocalized(@"RECOVERY", @"リカバリ") in:stack];
+    [self menuRow:KGLocalized(@"Recovery", @"リカバリ")
+         subtitle:KGLocalized(@"Logs, uninstall and repair", @"ログ・アンインストール・修復")
+             icon:@"arrow.counterclockwise" in:stack handler:^{ [weakSelf showRecovery]; }];
+
+    [self addContinueBar];
     UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, nil);
 }
+
 - (void)detail:(NSString *)text in:(UIStackView *)stack {
     UILabel *label = [[UILabel alloc] init];
     label.text = text;
     label.numberOfLines = 0;
-    label.textColor = UIColor.whiteColor;
-    label.font = KGBootFont(17, NO, UIFontTextStyleBody);
+    label.textColor = KGBootTheme.muted;
+    label.font = [KGBootTheme subtitleFont];
     label.adjustsFontForContentSizeCategory = YES;
     [stack addArrangedSubview:label];
 }
@@ -358,7 +609,8 @@ static UIFont *KGBootFont(CGFloat size, BOOL light, UIFontTextStyle style) {
 static UIButton *KGBootSmallButton(NSString *title, void (^handler)(void)) {
     UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
     [button setTitle:title forState:UIControlStateNormal];
-    button.titleLabel.font = KGBootFont(16, NO, UIFontTextStyleBody);
+    button.titleLabel.font = [KGBootTheme titleFont];
+    button.tintColor = KGBootTheme.accentText;
     button.titleLabel.adjustsFontForContentSizeCategory = YES;
     [button addAction:[UIAction actionWithHandler:^(__unused UIAction *action) { handler(); }]
        forControlEvents:UIControlEventTouchUpInside];
@@ -436,7 +688,7 @@ static NSArray<NSString *> *KGBootExtensionIDs(NSString *root) {
         UILabel *heading = [UILabel new];
         heading.text = @"System";
         heading.textColor = [UIColor colorWithWhite:0.6 alpha:1];
-        heading.font = KGBootFont(20, YES, UIFontTextStyleTitle3);
+        heading.attributedText = [KGBootTheme sectionTitle:heading.text];
         [stack addArrangedSubview:heading];
     }
     for (NSString *identifier in systemIDs) {
@@ -446,18 +698,18 @@ static NSArray<NSString *> *KGBootExtensionIDs(NSString *root) {
         UILabel *label = [UILabel new];
         label.numberOfLines = 0;
         label.textColor = UIColor.whiteColor;
-        label.font = KGBootFont(18, NO, UIFontTextStyleBody);
+        label.font = [KGBootTheme titleFont];
         label.text = title;
         [stack addArrangedSubview:label];
         UILabel *state = [UILabel new];
         state.numberOfLines = 0;
         state.textColor = [UIColor colorWithWhite:0.65 alpha:1];
-        state.font = KGBootFont(14, NO, UIFontTextStyleFootnote);
+        state.font = [KGBootTheme subtitleFont];
         if (override) {
             BOOL valid = [override[@"valid"] boolValue];
             state.text = valid ? @"System extension · overridden by user copy"
                                : [NSString stringWithFormat:@"System extension · invalid override: %@", override[@"error"] ?: @"-"];
-            state.textColor = valid ? UIColor.systemGreenColor : UIColor.systemOrangeColor;
+            state.textColor = valid ? KGBootTheme.text : KGBootTheme.accentText;
         } else {
             state.text = @"System extension";
         }
@@ -479,7 +731,7 @@ static NSArray<NSString *> *KGBootExtensionIDs(NSString *root) {
         UILabel *heading = [UILabel new];
         heading.text = @"User";
         heading.textColor = [UIColor colorWithWhite:0.6 alpha:1];
-        heading.font = KGBootFont(20, YES, UIFontTextStyleTitle3);
+        heading.attributedText = [KGBootTheme sectionTitle:heading.text];
         [stack addArrangedSubview:heading];
     }
     for (NSString *identifier in userIDs) {
@@ -488,14 +740,14 @@ static NSArray<NSString *> *KGBootExtensionIDs(NSString *root) {
         UILabel *label = [UILabel new];
         label.numberOfLines = 0;
         label.textColor = UIColor.whiteColor;
-        label.font = KGBootFont(18, NO, UIFontTextStyleBody);
+        label.font = [KGBootTheme titleFont];
         label.text = [NSString stringWithFormat:@"%@  %@", identifier, info[@"version"] ?: @"-"];
         [stack addArrangedSubview:label];
         UILabel *state = [UILabel new];
         state.numberOfLines = 0;
-        state.font = KGBootFont(14, NO, UIFontTextStyleFootnote);
+        state.font = [KGBootTheme subtitleFont];
         BOOL valid = [info[@"valid"] boolValue];
-        state.textColor = valid ? [UIColor colorWithWhite:0.65 alpha:1] : UIColor.systemOrangeColor;
+        state.textColor = valid ? KGBootTheme.muted : KGBootTheme.accentText;
         state.text = valid ? [NSString stringWithFormat:@"User extension · scope %@", info[@"scope"] ?: @"host"]
                            : [NSString stringWithFormat:@"Invalid: %@", info[@"error"] ?: @"-"];
         [stack addArrangedSubview:state];
@@ -511,11 +763,12 @@ static NSArray<NSString *> *KGBootExtensionIDs(NSString *root) {
     [self action:@"Add dylib…" in:stack handler:^{ [weakSelf pickExtensionForID:nil]; }];
     UISwitch *safe = [UISwitch new];
     safe.on = KGExtensionSafeModeEnabled(userRoot);
+    safe.onTintColor = KGBootTheme.accent;
     [safe addTarget:self action:@selector(safeModeChanged:) forControlEvents:UIControlEventValueChanged];
     UILabel *safeLabel = [UILabel new];
     safeLabel.text = @"Safe mode (skip user extensions)";
     safeLabel.textColor = UIColor.whiteColor;
-    safeLabel.font = KGBootFont(16, NO, UIFontTextStyleBody);
+    safeLabel.font = [KGBootTheme titleFont];
     safeLabel.numberOfLines = 0;
     UIStackView *safeRow = [[UIStackView alloc] initWithArrangedSubviews:@[safeLabel, safe]];
     safeRow.axis = UILayoutConstraintAxisHorizontal;
@@ -819,6 +1072,16 @@ static NSArray<NSString *> *KGBootExtensionIDs(NSString *root) {
         [self presentViewController:share animated:YES completion:nil];
     }];
     UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, nil);
+}
+- (void)captureBootUI {
+    UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat defaultFormat];
+    format.opaque = NO;
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:self.view.bounds.size format:format];
+    UIImage *image = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+        [self.view.layer renderInContext:context.CGContext];
+    }];
+    NSData *png = UIImagePNGRepresentation(image);
+    [png writeToFile:[NSTemporaryDirectory() stringByAppendingPathComponent:@"boot-ui.png"] atomically:YES];
 }
 - (void)dealloc {
     [_timer invalidate];

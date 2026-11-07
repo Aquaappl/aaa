@@ -179,6 +179,7 @@ static NSString *KGBetaBetaDirectory(void) {
         @"telemetryAsked": @(consent != nil),
         @"installID": [self installID],
         @"firmwareURL": KGBETA_FIRMWARE_URL,
+        @"language": KGBetaLanguageCode(),
     };
 }
 

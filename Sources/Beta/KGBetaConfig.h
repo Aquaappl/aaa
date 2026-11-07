@@ -30,9 +30,16 @@
 #define KGBETA_FIRMWARE_URL @""
 #endif
 
-static inline BOOL KGBetaIsJapanese(void) {
+static inline NSString *KGBetaLanguageCode(void) {
+    const char *override = getenv("KAGURA_LANGUAGE");
+    if (override && override[0]) return strcmp(override, "ja") == 0 ? @"ja" : @"en";
+    NSString *value = [NSUserDefaults.standardUserDefaults stringForKey:@"KAGURA_LANGUAGE"];
+    if ([value isEqualToString:@"ja"] || [value isEqualToString:@"en"]) return value;
     NSString *language = NSLocale.preferredLanguages.firstObject ?: @"en";
-    return [language hasPrefix:@"ja"];
+    return [language hasPrefix:@"ja"] ? @"ja" : @"en";
+}
+static inline BOOL KGBetaIsJapanese(void) {
+    return [KGBetaLanguageCode() isEqualToString:@"ja"];
 }
 
 static inline NSString *KGBetaText(NSString *japanese, NSString *english) {

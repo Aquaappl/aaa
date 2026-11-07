@@ -50,7 +50,7 @@ xcrun clang -fobjc-arc -fblocks -framework Foundation -I "$ROOT/Sources" "${INCL
 
 # dpkg-driven settings-guest staging metadata (KGIPAInstaller stubbed out).
 xcrun clang -fobjc-arc -fblocks -framework Foundation -I "$ROOT/Sources" "${INCLUDES[@]}" \
-  "$ROOT/Sources/Signing/KGInstalledTweaks.m" "$ROOT/Sources/Tweaks/KGTweakSettings.m" \
+  "$ROOT/Sources/Signing/KGInstalledTweaks.m" "$ROOT/Tools/extensions/KAGURATweakSettings.m" \
   "$ROOT/Tools/tests/tweak-settings.m" -o "$BUILD/tweak-settings"
 "$BUILD/tweak-settings"
 

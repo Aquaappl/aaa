@@ -102,6 +102,7 @@ static NSArray<NSString *> *KGTendiesValidDescriptorNames(NSURL *store) {
 #import "KGExecBridge.h"
 #import "KAGURAThemeAPI.h"
 #import "KAGURAURLAPI.h"
+#import "KGLanguage.h"
 #import "KGAPTPayload.h"
 #import "KGCSigner.h"
 #import "KGElfPackager.h"
@@ -6052,6 +6053,17 @@ static BOOL KGHandleIPAURL(NSURL *url) {
             [NSUserDefaults.standardUserDefaults synchronize];
             int repaired = enabled ? sbh_repair_half_installed_packages() : 0;
             CLOG("[dpkg-repair] auto=%d repaired=%d", (int)enabled, repaired);
+            return YES;
+        }
+        if ([action isEqualToString:@"language"]) {
+            NSString *value = nil;
+            for (NSURLQueryItem *item in components.queryItems)
+                if ([item.name isEqualToString:@"value"]) value = item.value;
+            if ([value isEqualToString:@"ja"] || [value isEqualToString:@"en"]) {
+                KGLanguageSet([value isEqualToString:@"ja"] ? KGLanguageJapanese : KGLanguageEnglish);
+                [KGBetaPolicy writeStatus];
+                CLOG("[language] set %s", value.UTF8String);
+            }
             return YES;
         }
         if ([action isEqualToString:@"repair-dpkg"]) {
