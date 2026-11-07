@@ -3,6 +3,7 @@
 #import "KGRuntime.h"
 #import "KGEnvironmentStore.h"
 #import "KGIPAInstaller.h"
+#import "KGLogViewController.h"
 #import "KGOnboardingController.h"
 #import "KAGURA-Swift.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
@@ -214,6 +215,7 @@ static UIFont *KGBootFont(CGFloat size, BOOL light, UIFontTextStyle style) {
     [self action:@"Firmware" in:stack handler:^{ [weakSelf showFirmware]; }];
     [self action:@"Signing" in:stack handler:^{ [weakSelf showSigning]; }];
     [self action:@"Install IPA" in:stack handler:^{ [weakSelf pickIPA]; }];
+    [self action:@"Logs" in:stack handler:^{ [weakSelf showLogs]; }];
     [self action:@"SSH" in:stack handler:^{ [weakSelf showSSH]; }];
     UILabel *settings = [[UILabel alloc] init];
     settings.text = @"Settings";
@@ -234,6 +236,12 @@ static UIFont *KGBootFont(CGFloat size, BOOL light, UIFontTextStyle style) {
     label.font = KGBootFont(17, NO, UIFontTextStyleBody);
     label.adjustsFontForContentSizeCategory = YES;
     [stack addArrangedSubview:label];
+}
+- (void)showLogs {
+    KGLogViewController *logs = [KGLogViewController new];
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:logs];
+    nav.modalPresentationStyle = UIModalPresentationFullScreen;
+    [self presentViewController:nav animated:YES completion:nil];
 }
 - (void)showSSH {
     UIStackView *stack = [self page:@"SSH" back:YES];

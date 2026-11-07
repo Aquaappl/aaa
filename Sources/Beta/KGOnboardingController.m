@@ -1,4 +1,5 @@
 #import "KGOnboardingController.h"
+#import "KGLogViewController.h"
 #import "KGBetaConfig.h"
 #import "KGBetaPolicy.h"
 #import "KGTelemetry.h"
@@ -238,6 +239,8 @@ static NSString *KGBetaExpiryText(void) {
          "2. Tap “Choose ZIP” and select it.\n"
          "3. Import can take a few minutes."), 15, UIFontWeightRegular,
         [UIColor colorWithWhite:0.86 alpha:1])];
+    [self.stack addArrangedSubview:KGBetaButton(KGBetaText(@"ログを見る", @"View logs"),
+        [UIColor colorWithWhite:0.24 alpha:1], self, @selector(showLogs))];
     if (self.importing) {
         UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
         spinner.color = UIColor.whiteColor;
@@ -276,6 +279,8 @@ static NSString *KGBetaExpiryText(void) {
         [UIColor colorWithWhite:0.24 alpha:1], self, @selector(importFromSideStore))];
     [self.stack addArrangedSubview:KGBetaButton(KGBetaText(@"AltStoreからインポート", @"Import from AltStore"),
         [UIColor colorWithWhite:0.24 alpha:1], self, @selector(importFromAltStore))];
+    [self.stack addArrangedSubview:KGBetaButton(KGBetaText(@"ログを見る", @"View logs"),
+        [UIColor colorWithWhite:0.24 alpha:1], self, @selector(showLogs))];
     BOOL signingReady = [KGEnvironmentStore hasImportedIdentity] || [KGEnvironmentStore bootError] == nil;
     if (signingReady)
         [self.stack addArrangedSubview:KGBetaButton(KGBetaText(@"次へ", @"Continue"),
@@ -338,6 +343,13 @@ static NSString *KGBetaExpiryText(void) {
 - (void)openFirmwareURL {
     NSURL *url = [NSURL URLWithString:KGBETA_FIRMWARE_URL];
     if (url) [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
+}
+
+- (void)showLogs {
+    KGLogViewController *logs = [KGLogViewController new];
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:logs];
+    nav.modalPresentationStyle = UIModalPresentationFullScreen;
+    [self presentViewController:nav animated:YES completion:nil];
 }
 
 - (void)pickFirmware {

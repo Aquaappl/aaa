@@ -143,6 +143,7 @@
 		BBA94CA86DF5F376F20CDC12 /* show.h in Headers */ = {isa = PBXBuildFile; fileRef = F5737E8D3A8D7EADB78C1D8C /* show.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		BBF80305C9D46588A98C64EC /* KGFirmwareArchive.m in Sources */ = {isa = PBXBuildFile; fileRef = 3632CCDA1EAB16F2D400CD39 /* KGFirmwareArchive.m */; };
 		BC9F19EF1022F40964FC0C30 /* KGStatusBar.m in Sources */ = {isa = PBXBuildFile; fileRef = D4E14F05333FD2121E123AE5 /* KGStatusBar.m */; };
+		BD1D96B708BCCBE6D8447A66 /* KGLogViewController.m in Sources */ = {isa = PBXBuildFile; fileRef = E468F9351467001A31737668 /* KGLogViewController.m */; };
 		BD80B95A43CE329ABE0CC963 /* LinuxBinaries in Resources */ = {isa = PBXBuildFile; fileRef = F95D105A720C675D6163CF78 /* LinuxBinaries */; };
 		C035FEC971C7F14775F3299B /* KGBootloader.m in Sources */ = {isa = PBXBuildFile; fileRef = 9BB9EAADAFAABC9D58220574 /* KGBootloader.m */; };
 		C25A60E83D7094D07EE5D3FD /* KGBindFSObjC.m in Sources */ = {isa = PBXBuildFile; fileRef = 4AC1AC5ABA2C57C7D0E98BFA /* KGBindFSObjC.m */; };
@@ -445,6 +446,7 @@
 		B049B940AE6393ED205138AE /* main.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = main.h; sourceTree = "<group>"; };
 		B3A952D67D50B2BA329C265A /* KGAPTPayload.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGAPTPayload.m; sourceTree = "<group>"; };
 		B4BB116CC8FCD983276C0C65 /* KGExecutionLease.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGExecutionLease.h; sourceTree = "<group>"; };
+		B5D74AC5564F2FAB831904A1 /* KGLogViewController.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGLogViewController.h; sourceTree = "<group>"; };
 		B73EA74DC7E16F519AA243A9 /* output.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = output.h; sourceTree = "<group>"; };
 		B9FA0163DB637360977408EB /* KGSwizzle.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGSwizzle.m; sourceTree = "<group>"; };
 		BA78BD56BDDD6B283574BC4D /* KGImageGuard.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGImageGuard.m; sourceTree = "<group>"; };
@@ -483,6 +485,7 @@
 		E0A6768809CE338C82DE0A43 /* KGAppleIntermediates.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGAppleIntermediates.h; sourceTree = "<group>"; };
 		E2FA7DA346C6F73BB41077DB /* KGBindFS.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGBindFS.m; sourceTree = "<group>"; };
 		E3340D15CD73E37014F05BA6 /* dyld_cache_format.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = dyld_cache_format.h; sourceTree = "<group>"; };
+		E468F9351467001A31737668 /* KGLogViewController.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGLogViewController.m; sourceTree = "<group>"; };
 		E61B37A13AA2C4DCDE5B217F /* GuestHost.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = GuestHost.m; sourceTree = "<group>"; };
 		E62E8A3ECD23FA27B710B48D /* var.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = var.h; sourceTree = "<group>"; };
 		E79793B6BFF0CAFED4DF6335 /* builtins.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = builtins.c; sourceTree = "<group>"; };
@@ -542,6 +545,8 @@
 				72E4AC850443451C5934FE31 /* KGBetaExpiredController.m */,
 				5D47FE9CC3BE9C77FDF1C2BA /* KGBetaPolicy.h */,
 				D0769806D00373072E4A2E8C /* KGBetaPolicy.m */,
+				B5D74AC5564F2FAB831904A1 /* KGLogViewController.h */,
+				E468F9351467001A31737668 /* KGLogViewController.m */,
 				F258543E85A9C1A375BA25AD /* KGOnboardingController.h */,
 				59ADF9FE705BF213831B5F62 /* KGOnboardingController.m */,
 				46E520CEA223FBEC670A07BF /* KGTelemetry.h */,
@@ -1548,6 +1553,7 @@
 				D9660F1BA7EF6E1A6D1ABC4F /* KGImagePaths.m in Sources */,
 				EF8F5928AFA68F5E52E3E7F8 /* KGInstalledTweaks.m in Sources */,
 				F1C6DC838D0CA370F10E374A /* KGLinuxRuntime.m in Sources */,
+				BD1D96B708BCCBE6D8447A66 /* KGLogViewController.m in Sources */,
 				1F013B364554BE1742D05C18 /* KGNativeIconInput.m in Sources */,
 				8A3B284FDEA196596CF12580 /* KGObjCHook.m in Sources */,
 				50EDCD99B53314B440FE804F /* KGOnboardingController.m in Sources */,

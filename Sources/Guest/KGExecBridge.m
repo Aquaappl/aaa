@@ -2097,16 +2097,20 @@ static ssize_t h_write(int fd, const void *buf, size_t nbyte) {
     ssize_t r = o_write ? o_write(wfd, buf, nbyte) : write(wfd, buf, nbyte);
     // Diagnostic capture for Sileo's apt/dpkg hierarchy: their stdout/stderr go into
     // pipes consumed by Sileo, so without a copy the actual "unable to find" reason is
-    // invisible. Keep a bounded side log in the extension tmp directory.
+    // invisible. Only fd 1/2 are captured: dpkg also writes package payloads through
+    // write(), and mirroring those made the log binary and multi-megabyte.
     {
         EBProc *p = tlsProc();
-        if (p && p->path && (strstr(p->path, "apt") || strstr(p->path, "dpkg"))) {
+        if ((fd == 1 || fd == 2) && p && p->path &&
+            (strcasestr(p->path, "apt") || strcasestr(p->path, "dpkg") ||
+             strcasestr(p->path, "sileo"))) {
             static int teeFd = -1;
             static size_t teeTotal = 0;
-            if (teeTotal < 200000) {
+            if (teeTotal < 1000000) {
                 if (teeFd < 0) {
                     NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"apex-apt-run.log"];
-                    teeFd = open(path.fileSystemRepresentation, O_WRONLY | O_CREAT | O_APPEND, 0644);
+                    teeFd = open(path.fileSystemRepresentation,
+                                 O_WRONLY | O_CREAT | O_TRUNC, 0644);
                 }
                 if (teeFd >= 0) {
                     if (o_write) o_write(teeFd, buf, nbyte);
