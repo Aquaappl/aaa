@@ -751,53 +751,59 @@ static void KGNeutralizeSpringBoardRestartScripts(void) {
         size_t got = fread(text, 1, (size_t)st.st_size, file);
         fclose(file);
         text[got] = 0;
-        // dpkg runs maintainer scripts with a sanitized PATH that does not
-        // include /var/jb/usr/bin, so commands such as ln/uicache fail with
-        // "not found" during --configure -a. Give every maintainer script the
-        // rootless PATH; the marker avoids rewriting it on later runs.
-        bool needsPath = !strstr(text, "kagura-path");
-        if (!needsPath && !strstr(text, "SpringBoard") && !strstr(text, "sbreload") && !strstr(text, "respring")) {
-            free(text);
-            continue;
-        }
-        NSMutableString *rewritten = [NSMutableString string];
-        if (!strstr(text, "kagura-postinst.log"))
-            [rewritten appendString:@"exec 2>>/var/jb/var/log/kagura-postinst.log\n"];
-        if (needsPath)
-            [rewritten appendString:@"PATH=/var/jb/usr/bin:/var/jb/usr/sbin:/var/jb/bin:/var/jb/usr/local/bin:/usr/bin:/bin; export PATH # kagura-path\n"];
-        bool changed = false;
-        char *cursor = text;
-        while (cursor && *cursor) {
-            char *newline = strchr(cursor, '\n');
-            size_t length = newline ? (size_t)(newline - cursor) : strlen(cursor);
-            char *line = strndup(cursor, length);
-            if (line) {
-                if ((strstr(line, "killall") && (strstr(line, "SpringBoard") || strstr(line, "backboardd"))) ||
-                    strstr(line, "sbreload") || strstr(line, "respring")) {
-                    [rewritten appendString:@"true  # kagura: SpringBoard restart is handled by the host\n"];
-                    changed = true;
-                } else {
-                    NSString *lineString = [[NSString alloc] initWithBytes:line length:length encoding:NSUTF8StringEncoding];
-                    if (!lineString) lineString = [[NSString alloc] initWithBytes:line length:length encoding:NSISOLatin1StringEncoding];
-                    [rewritten appendString:lineString ?: @""];
-                    [rewritten appendString:@"\n"];
-                }
-                free(line);
-            }
-            cursor = newline ? newline + 1 : NULL;
-        }
-        if (changed || needsPath) {
-            NSData *data = [rewritten dataUsingEncoding:NSUTF8StringEncoding];
-            FILE *out = fopen(path, "w");
-            if (out) {
-                fwrite(data.bytes, 1, data.length, out);
-                fclose(out);
-                chmod(path, 0755);
-                patched++;
-                EBLOG(@"neutralised maintainer script %@", @(name));
-            }
-        }
+        NSString *source = [[NSString alloc] initWithBytes:text length:got encoding:NSUTF8StringEncoding];
+        if (!source) source = [[NSString alloc] initWithBytes:text length:got encoding:NSISOLatin1StringEncoding];
         free(text);
+        if (!source.length) continue;
+        NSArray<NSString *> *lines = [source componentsSeparatedByString:@"\n"];
+        NSInteger shebang = NSNotFound;
+        NSInteger execLine = NSNotFound;
+        NSInteger pathLine = NSNotFound;
+        BOOL needsSpringBoard = NO;
+        for (NSUInteger i = 0; i < lines.count; i++) {
+            NSString *line = lines[i];
+            if (shebang == NSNotFound && [line hasPrefix:@"#!"]) shebang = (NSInteger)i;
+            if (execLine == NSNotFound && [line containsString:@"kagura-postinst.log"]) execLine = (NSInteger)i;
+            if (pathLine == NSNotFound && [line containsString:@"kagura-path"]) pathLine = (NSInteger)i;
+            if ([line containsString:@"SpringBoard"] || [line containsString:@"sbreload"] ||
+                [line containsString:@"respring"] || [line containsString:@"killall"] ||
+                [line containsString:@"launchctl"]) needsSpringBoard = YES;
+        }
+        // Older builds inserted exec/PATH before the shebang. That makes the
+        // file invalid for direct exec and hides the shebang from shell
+        // detection, so repair it even when the markers are already present.
+        BOOL misplaced = (shebang != NSNotFound && shebang != 0) ||
+            (shebang != NSNotFound && execLine != NSNotFound && execLine < shebang) ||
+            (shebang != NSNotFound && pathLine != NSNotFound && pathLine < shebang);
+        BOOL needsExec = execLine == NSNotFound;
+        BOOL needsPath = pathLine == NSNotFound;
+        if (!misplaced && !needsExec && !needsPath && !needsSpringBoard) continue;
+
+        NSMutableArray<NSString *> *out = [NSMutableArray array];
+        [out addObject:(shebang != NSNotFound ? lines[shebang] : @"#!/bin/sh")];
+        [out addObject:@"exec 2>>/var/jb/var/log/kagura-postinst.log"];
+        [out addObject:@"PATH=/var/jb/usr/bin:/var/jb/usr/sbin:/var/jb/bin:/var/jb/usr/local/bin:/usr/bin:/bin; export PATH # kagura-path"];
+        for (NSUInteger i = 0; i < lines.count; i++) {
+            if ((NSInteger)i == shebang || (NSInteger)i == execLine || (NSInteger)i == pathLine) continue;
+            NSString *line = lines[i];
+            if ([line containsString:@"SpringBoard"] || [line containsString:@"sbreload"] ||
+                [line containsString:@"respring"] || [line containsString:@"killall"] ||
+                [line containsString:@"launchctl"]) {
+                [out addObject:@"true  # kagura: service restart is handled by the host"];
+            } else {
+                [out addObject:line];
+            }
+        }
+        NSString *rewritten = [out componentsJoinedByString:@"\n"];
+        NSData *data = [rewritten dataUsingEncoding:NSUTF8StringEncoding];
+        FILE *outFile = fopen(path, "w");
+        if (outFile) {
+            fwrite(data.bytes, 1, data.length, outFile);
+            fclose(outFile);
+            chmod(path, 0755);
+            patched++;
+            EBLOG(@"patched maintainer script %@ (shebang=%ld)", @(name), (long)shebang);
+        }
     }
     closedir(info);
     if (patched) {
@@ -839,6 +845,19 @@ static BOOL ebPathIsMachO(const char *path) {
            magic == MH_MAGIC || magic == MH_CIGAM ||
            magic == FAT_MAGIC || magic == FAT_CIGAM;
 }
+static const char *ebRegisteredShell(const char *path) {
+    if (!path) return NULL;
+    NSString *key = [NSString stringWithUTF8String:path];
+    return key && [g_registered objectForKey:key] ? path : NULL;
+}
+static const char *ebFallbackShell(void) {
+    if (g_dashEntry && ebRegisteredShell("/var/jb/usr/bin/dash")) return "/var/jb/usr/bin/dash";
+    if (g_bashMain && ebRegisteredShell("/var/jb/bin/bash")) return "/var/jb/bin/bash";
+    if (ebRegisteredShell("/bin/sh")) return "/bin/sh";
+    if (ebRegisteredShell("/var/jb/bin/sh")) return "/var/jb/bin/sh";
+    return g_dashEntry ? "/var/jb/usr/bin/dash"
+         : (g_bashMain ? "/var/jb/bin/bash" : "/bin/sh");
+}
 static const char *ebShellForScript(const char *path) {
     char header[256] = {0};
     int fd = open(path, O_RDONLY);
@@ -847,9 +866,12 @@ static const char *ebShellForScript(const char *path) {
         close(fd);
         if (got <= 0) header[0] = 0;
     }
+    // Maintainer scripts are run in-process. The bash payload's exit path
+    // terminates the host, so always prefer the bridge's POSIX shell (dash).
+    // It supports the mkdir/chmod/killall-style scripts used by packages.
     if (strstr(header, "bash"))
-        return g_bashMain ? "/var/jb/bin/bash" : "/bin/sh";
-    return g_dashEntry ? "/var/jb/usr/bin/dash" : (g_bashMain ? "/var/jb/bin/bash" : "/bin/sh");
+        EBLOG(@"maintainer script uses bash shebang; using POSIX shell to keep the host alive");
+    return ebFallbackShell();
 }
 // A rewrite belongs to one bridgeSpawn invocation, including while a recursive
 // spawn borrows it. Preserve errno because cleanup also runs on error returns.
@@ -1221,19 +1243,40 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
             const char *shell = ebShellForScript(realScript);
             // The shell's open() uses the guest namespace. Convert a physical
             // bindfs path back to /var/jb/... so bash/dash can open the script.
+            // /private/var and /var are the same container on iOS but only one
+            // spelling matches the bindfs root, so normalize before stripping.
             char guestScript[4096];
             const char *guestPath = path;
             const char *root = KGBindfsRoot();
-            if (root && root[0] && realScript && !strncmp(realScript, root, strlen(root))) {
-                snprintf(guestScript, sizeof(guestScript), "%s", realScript + strlen(root));
-                guestPath = guestScript;
+            const char *candidate = realScript;
+            const char *rootCandidate = root;
+            if (candidate && !strncmp(candidate, "/private/var/", 13)) candidate += 8;
+            if (rootCandidate && !strncmp(rootCandidate, "/private/var/", 13)) rootCandidate += 8;
+            size_t rootLen = rootCandidate ? strlen(rootCandidate) : 0;
+            while (rootLen > 1 && rootCandidate[rootLen - 1] == '/') rootLen--;
+            if (rootLen && candidate && !strncmp(candidate, rootCandidate, rootLen) &&
+                (candidate[rootLen] == '/' || candidate[rootLen] == '\0')) {
+                snprintf(guestScript, sizeof(guestScript), "%s", candidate + rootLen);
+                if (guestScript[0] == '/') guestPath = guestScript;
+            } else if (realScript && (!strncmp(realScript, "/var/jb", 7) ||
+                                      !strncmp(realScript, "/var/mobile", 11) ||
+                                      !strncmp(realScript, "/Library", 8) ||
+                                      !strncmp(realScript, "/Applications", 13))) {
+                guestPath = realScript;
+            }
+            // If the converted guest path cannot be opened, fall back to the
+            // physical path handed to us by dpkg.
+            if (guestPath != path) {
+                char checkMap[4096];
+                const char *check = KGBindfsMapPath(guestPath, checkMap, sizeof(checkMap), 0);
+                if (!check || access(check, R_OK) != 0) guestPath = path;
             }
             char *prefix[] = {(char *)shell, (char *)guestPath};
             // dpkg calls the maintainer script with argv[0] = "postinst" (basename),
             // not the full path. minish treats argv[1] as the script to open.
             char **shArgv = KGExecArgumentsPrepend(prefix, 2, argv, 1);
             if (!shArgv) return errno;
-            EBLOG(@"maintainer script %s -> %s", path, shell);
+            EBLOG(@"maintainer script %s -> %s script=%s", path, shell, guestPath);
             int result = bridgeSpawn(pid, shell, fa, attr, shArgv, envp);
             int saved = errno; free(shArgv); errno = saved; return result;
         }
