@@ -140,6 +140,26 @@ targets:
             /usr/bin/codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" \
               "${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/Extensions/kagura-theme/KAGURATheme.dylib"
           fi
+      - name: Build KAGURA IPA extension
+        basedOnDependencyAnalysis: false
+        script: |
+          set -eu
+          /bin/zsh "${SRCROOT}/Tools/extensions/build-ipa.sh" \
+            "${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/Extensions/kagura-ipa"
+          if [ "${CODE_SIGNING_ALLOWED:-NO}" = YES ] && [ -n "${EXPANDED_CODE_SIGN_IDENTITY:-}" ]; then
+            /usr/bin/codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" \
+              "${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/Extensions/kagura-ipa/KAGURAIPA.dylib"
+          fi
+      - name: Build KAGURA package extension
+        basedOnDependencyAnalysis: false
+        script: |
+          set -eu
+          /bin/zsh "${SRCROOT}/Tools/extensions/build-package.sh" \
+            "${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/Extensions/kagura-package"
+          if [ "${CODE_SIGNING_ALLOWED:-NO}" = YES ] && [ -n "${EXPANDED_CODE_SIGN_IDENTITY:-}" ]; then
+            /usr/bin/codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" \
+              "${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/Extensions/kagura-package/KAGURAPackage.dylib"
+          fi
       - name: Remove obsolete bundled firmware
         basedOnDependencyAnalysis: false
         script: |

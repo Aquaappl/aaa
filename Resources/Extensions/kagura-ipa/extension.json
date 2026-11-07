@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "id": "kagura-ipa",
+  "version": "1.0.0",
+  "minHost": 1,
+  "binary": "KAGURAIPA.dylib",
+  "load": "eager",
+  "required": false,
+  "after": [],
+  "provides": [],
+  "scope": "host"
+}
