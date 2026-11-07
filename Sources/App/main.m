@@ -100,6 +100,7 @@ static NSArray<NSString *> *KGTendiesValidDescriptorNames(NSURL *store) {
 #import "KAGURA-Swift.h"
 #import "KGLinuxRuntime.h"
 #import "KGExecBridge.h"
+#import "KAGURAThemeAPI.h"
 #import "KGAPTPayload.h"
 #import "KGCSigner.h"
 #import "KGElfPackager.h"
@@ -3356,96 +3357,30 @@ static NSDictionary* sbh_catalog_entry_for_icon(id icon) {
 static NSMutableDictionary<NSString*, UIImage*>* g_sbh_catalog_icon_cache;
 static NSMutableDictionary<NSString*, UIImage*>* g_sbh_catalog_icon_base_cache;
 static CGFloat sbh_snowboard_icon_radius_ratio(void);
-// AppIcon PNGs are sometimes shipped already masked (KAGURA's own Settings
-// icon is one). A larger corner radius on the view cannot reshape that: the
-// baked rounded rect sits inside the new mask. Extend the edge colours into the
-// transparent corners so every icon starts as a full-bleed square and the
-// host/SnowBoard mask is the only thing that decides its shape.
-static UIImage *sbh_square_filled_icon(UIImage *image) {
-    CGImageRef cg = image.CGImage;
-    if (!cg) return image;
-    size_t w = CGImageGetWidth(cg), h = CGImageGetHeight(cg);
-    if (w < 4 || h < 4 || w > 4096 || h > 4096) return image;
-    size_t rowBytes = w * 4;
-    uint8_t *pixels = calloc(h, rowBytes);
-    if (!pixels) return image;
-    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
-    CGContextRef ctx = CGBitmapContextCreate(pixels, w, h, 8, rowBytes, space,
-        kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
-    CGColorSpaceRelease(space);
-    if (!ctx) { free(pixels); return image; }
-    CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h), cg);
-    const size_t a = 3;
-    uint8_t c00 = pixels[a], c10 = pixels[(w - 1) * 4 + a];
-    uint8_t c01 = pixels[(h - 1) * rowBytes + a], c11 = pixels[(h - 1) * rowBytes + (w - 1) * 4 + a];
-    if (c00 > 8 && c10 > 8 && c01 > 8 && c11 > 8) {
-        // Already full-bleed: keep the original (and its scale/format).
-        CGContextRelease(ctx);
-        free(pixels);
-        return image;
-    }
-    // Horizontal edge extension for every row that has artwork.
-    uint8_t *rowFilled = calloc(h, 1);
-    for (size_t y = 0; y < h; y++) {
-        uint8_t *row = pixels + y * rowBytes;
-        size_t left = w, right = 0;
-        for (size_t x = 0; x < w; x++) {
-            if (row[x * 4 + a] > 8) { if (left == w) left = x; right = x; }
-        }
-        if (left == w) continue;                 // empty row, filled vertically below
-        rowFilled[y] = 1;
-        uint8_t *first = row + left * 4;
-        uint8_t *last = row + right * 4;
-        uint8_t firstColor[4] = { first[0], first[1], first[2], first[3] };
-        uint8_t lastColor[4] = { last[0], last[1], last[2], last[3] };
-        for (size_t x = 0; x < left; x++) {
-            memcpy(row + x * 4, firstColor, 4);
-            row[x * 4 + a] = 255;
-        }
-        for (size_t x = right + 1; x < w; x++) {
-            memcpy(row + x * 4, lastColor, 4);
-            row[x * 4 + a] = 255;
-        }
-    }
-    // Rows with no artwork at all (extreme corners) take the nearest filled row.
-    size_t previous = SIZE_MAX;
-    for (size_t y = 0; y < h; y++) {
-        if (rowFilled[y]) { previous = y; continue; }
-        if (previous != SIZE_MAX) memcpy(pixels + y * rowBytes, pixels + previous * rowBytes, rowBytes);
-    }
-    size_t next = SIZE_MAX;
-    for (size_t y = h; y-- > 0; ) {
-        if (rowFilled[y]) { next = y; continue; }
-        if (next != SIZE_MAX) memcpy(pixels + y * rowBytes, pixels + next * rowBytes, rowBytes);
-    }
-    free(rowFilled);
-    CGImageRef squared = CGBitmapContextCreateImage(ctx);
-    CGContextRelease(ctx);
-    free(pixels);
-    if (!squared) return image;
-    UIImage *result = [UIImage imageWithCGImage:squared scale:image.scale orientation:image.imageOrientation];
-    CGImageRelease(squared);
-    return result ?: image;
+// The image policy lives in the kagura-theme extension so it can be updated
+// without rebuilding the IPA. The host only keeps the lookup and the view-side
+// fallback.
+static const KAGURAThemeAPI *sbh_theme_api(void) {
+    static const KAGURAThemeAPI *api;
+    if (api) return api;
+    KAGURAThemeAPI *(*get)(void) = (KAGURAThemeAPI *(*)(void))dlsym(RTLD_DEFAULT, "kagura_theme_api");
+    if (!get) return NULL;
+    api = get();
+    if (api && api->version < 1) api = NULL;
+    if (api) CLOG("[icon-shape] theme extension api=%p version=%d", api, api->version);
+    return api;
 }
-// Apply the theme's shape to the image itself as well as to the view. SnowBoard
-// only masks themed images; catalog fallbacks therefore need the same mask, and
-// doing it here also covers icons whose baked PNG was square-filled above.
+static UIImage *sbh_square_filled_icon(UIImage *image) {
+    const KAGURAThemeAPI *api = sbh_theme_api();
+    if (api && api->squareFilledIcon) return api->squareFilledIcon(image);
+    return image;
+}
+// Apply the theme's shape to the image itself as well as to the view. The
+// extension owns the mask; without it the artwork stays unshaped.
 static UIImage *sbh_mask_icon(UIImage *image, CGFloat ratio) {
-    if (ratio <= 0.0 || image.size.width < 2.0 || image.size.height < 2.0) return image;
-    CGFloat w = image.size.width, h = image.size.height;
-    CGFloat radius = MIN(ratio * w, h * 0.5);
-    if (radius <= 0.5) return image;
-    UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat defaultFormat];
-    format.scale = image.scale;
-    format.opaque = NO;
-    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:image.size format:format];
-    UIImage *masked = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
-        UIBezierPath *path = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(0, 0, w, h)
-                                                           cornerRadius:radius];
-        [path addClip];
-        [image drawInRect:CGRectMake(0, 0, w, h)];
-    }];
-    return masked ?: image;
+    const KAGURAThemeAPI *api = sbh_theme_api();
+    if (api && api->maskIcon) return api->maskIcon(image, ratio);
+    return image;
 }
 
 // KGTweakSettingsStage rewrites the stub app (and its artwork) during home
@@ -3689,84 +3624,12 @@ static void sbh_apply_icon_treatment(id iv) {
     if (owner && [owner respondsToSelector:sic]) @try { ((void(*)(id,SEL,id))objc_msgSend)(owner, sic, g_sbh_icon_image_cache); } @catch (NSException* e) {}
     if (!g_sbh_icon_treat_logged) { g_sbh_icon_treat_logged = 1; CLOG("[icon-image] applied icon image cache at view configuration time"); }
 }
-// SnowBoard only masks icons that come from the theme's IconBundles. It rounds
-// those images to 22.5% of their width, or CustomCornerRadius% when the user
-// enables CustomCornerRadiusEnabled. Unthemed apps never enter that path and
-// therefore keep the stock iOS shape. Read the same values so every icon view
-// can use the theme's shape.
-static BOOL sbh_pref_bool(id value, BOOL *out) {
-    if (![value isKindOfClass:NSNumber.class]) return NO;
-    *out = [value boolValue];
-    return YES;
-}
-static CGFloat sbh_ratio_from_snowboard_prefs(NSDictionary *prefs, const char *source) {
-    if (![prefs isKindOfClass:NSDictionary.class]) return -1.0;
-    NSDictionary *iconOptions = [prefs[@"IconOptions"] isKindOfClass:NSDictionary.class]
-        ? prefs[@"IconOptions"] : prefs;
-    BOOL enabled = YES;
-    if (sbh_pref_bool(prefs[@"Enabled"] ?: iconOptions[@"Enabled"], &enabled) && !enabled)
-        return -1.0;
-    id themes = prefs[@"LoadedThemes"] ?: prefs[@"EnabledThemes"];
-    BOOL hasTheme = [themes isKindOfClass:NSArray.class] && [themes count] > 0;
-    BOOL customEnabled = NO;
-    sbh_pref_bool(iconOptions[@"CustomCornerRadiusEnabled"] ?: prefs[@"CustomCornerRadiusEnabled"], &customEnabled);
-    id customValue = iconOptions[@"CustomCornerRadius"] ?: prefs[@"CustomCornerRadius"];
-    double custom = [customValue isKindOfClass:NSNumber.class] ? [customValue doubleValue] : 0.0;
-    // The theme list can still be empty while SnowBoard is starting; retry on
-    // the next icon instead of caching "no theme" for the whole session.
-    if (!hasTheme && !customEnabled) return -1.0;
-    CGFloat ratio = customEnabled && custom > 0.0 ? (CGFloat)(custom / 60.0) : 0.225;
-    CLOG("[icon-shape] SnowBoard radius source=%s customEnabled=%d value=%.2f ratio=%.3f",
-         source, (int)customEnabled, custom, ratio);
-    return ratio;
-}
-// SnowBoardPreferencesManager is not always resident when the home is first
-// built (notably in the AltStore build). Fall back to the preference file it
-// writes, which is already present in the bindfs tree.
-static NSDictionary *sbh_snowboard_prefs_from_disk(void) {
-    NSString *home = NSHomeDirectory();
-    NSArray<NSString *> *paths = @[
-        [home stringByAppendingPathComponent:@"Documents/bindfs/var/jb/var/mobile/Library/Preferences/com.spark.snowboardprefs.plist"],
-        [home stringByAppendingPathComponent:@"Documents/bindfs/var/mobile/Library/Preferences/com.spark.snowboardprefs.plist"],
-        [home stringByAppendingPathComponent:@"Documents/bindfs/Library/Preferences/com.spark.snowboardprefs.plist"],
-    ];
-    NSDictionary *fallback = nil;
-    for (NSString *path in paths) {
-        NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:path];
-        if (![prefs isKindOfClass:NSDictionary.class]) continue;
-        if (prefs[@"CustomCornerRadius"] || prefs[@"CustomCornerRadiusEnabled"] ||
-            [prefs[@"IconOptions"] isKindOfClass:NSDictionary.class])
-            return prefs;
-        if (!fallback) fallback = prefs;
-    }
-    return fallback;
-}
+// SnowBoard theme policy lives in kagura-theme. Returns -1 when the extension
+// is absent or has no theme configured, so the host keeps the stock shape.
 static CGFloat sbh_snowboard_icon_radius_ratio(void) {
-    static CGFloat ratio;
-    static int computed;
-    if (computed) return ratio;
-    ratio = -1.0;
-    @try {
-        Class prefsClass = NSClassFromString(@"SnowBoardPreferencesManager");
-        SEL getPref = sel_registerName("getPrefForKey:");
-        BOOL skipPrefs = KGRGetenv("KAGURA_ICON_SHAPE_SKIP_PREFS") != NULL;
-        if (!skipPrefs && prefsClass && [prefsClass respondsToSelector:getPref]) {
-            id (^pref)(NSString *) = ^id(NSString *key) {
-                @try { return ((id (*)(id, SEL, id))objc_msgSend)(prefsClass, getPref, key); }
-                @catch (__unused NSException *e) { return nil; }
-            };
-            NSMutableDictionary *values = [NSMutableDictionary dictionary];
-            id enabled = pref(@"Enabled"); if (enabled) values[@"Enabled"] = enabled;
-            id themes = pref(@"LoadedThemes") ?: pref(@"EnabledThemes"); if (themes) values[@"LoadedThemes"] = themes;
-            id customEnabled = pref(@"CustomCornerRadiusEnabled"); if (customEnabled) values[@"CustomCornerRadiusEnabled"] = customEnabled;
-            id custom = pref(@"CustomCornerRadius"); if (custom) values[@"CustomCornerRadius"] = custom;
-            ratio = sbh_ratio_from_snowboard_prefs(values, "prefs");
-            if (ratio > 0.0) { computed = 1; return ratio; }
-        }
-        ratio = sbh_ratio_from_snowboard_prefs(sbh_snowboard_prefs_from_disk(), "disk");
-        if (ratio > 0.0) computed = 1;
-    } @catch (__unused NSException *e) {}
-    return ratio;
+    const KAGURAThemeAPI *api = sbh_theme_api();
+    if (api && api->radiusRatio) return api->radiusRatio();
+    return -1.0;
 }
 // The host rounds icon views itself, because it hosts them outside SpringBoard. A theme or
 // tweak may set its own shape on the same layer, so the host only keeps a radius it applied.

@@ -110,9 +110,6 @@ targets:
           destination="${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/KAGURASettings.app"
           test -f "$source/KAGURASettings"
           /usr/bin/ditto "$source" "$destination"
-          if [ "${CODE_SIGNING_ALLOWED:-NO}" = YES ] && [ -n "${EXPANDED_CODE_SIGN_IDENTITY:-}" ]; then
-            /usr/bin/codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" "$destination"
-          fi
       - name: Bundle Wallpaper guest
         basedOnDependencyAnalysis: false
         script: |
@@ -132,6 +129,16 @@ targets:
             /bin/bash "${SRCROOT}/Tools/sign-guest-support.sh" \
               "${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}" \
               "$EXPANDED_CODE_SIGN_IDENTITY"
+          fi
+      - name: Build KAGURA theme extension
+        basedOnDependencyAnalysis: false
+        script: |
+          set -eu
+          /bin/zsh "${SRCROOT}/Tools/extensions/build-theme.sh" \
+            "${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/Extensions/kagura-theme"
+          if [ "${CODE_SIGNING_ALLOWED:-NO}" = YES ] && [ -n "${EXPANDED_CODE_SIGN_IDENTITY:-}" ]; then
+            /usr/bin/codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" \
+              "${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/Extensions/kagura-theme/KAGURATheme.dylib"
           fi
       - name: Remove obsolete bundled firmware
         basedOnDependencyAnalysis: false

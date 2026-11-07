@@ -508,6 +508,7 @@
 		F84DB42869718E037693FF35 /* minish.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = minish.c; sourceTree = "<group>"; };
 		F95D105A720C675D6163CF78 /* LinuxBinaries */ = {isa = PBXFileReference; lastKnownFileType = folder; name = LinuxBinaries; path = Resources/LinuxBinaries; sourceTree = SOURCE_ROOT; };
 		FB81FE0510BF5F20006A7F5E /* KGLinuxRuntime.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGLinuxRuntime.m; sourceTree = "<group>"; };
+		FBC5DCCCA8B63A37E7E42681 /* KAGURAThemeAPI.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KAGURAThemeAPI.h; sourceTree = "<group>"; };
 		FC219A46370BA2CD448311EA /* arith_yacc.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = arith_yacc.h; sourceTree = "<group>"; };
 		FC50B8C003A7CFE8F7F9058B /* KGImagePaths.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGImagePaths.m; sourceTree = "<group>"; };
 		FCE9F3A67260509AB63C7DCB /* KGCoverSheetHost.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGCoverSheetHost.h; sourceTree = "<group>"; };
@@ -657,6 +658,7 @@
 		36312ECA1973D77A60261D60 /* Runtime */ = {
 			isa = PBXGroup;
 			children = (
+				FBC5DCCCA8B63A37E7E42681 /* KAGURAThemeAPI.h */,
 				E0A6768809CE338C82DE0A43 /* KGAppleIntermediates.h */,
 				31687E77EF3BDF00867888B9 /* KGBootGate.h */,
 				6E971CBE1FD0D60C5D99C3E2 /* KGBootloader.h */,
@@ -1113,6 +1115,7 @@
 				2D0C440C58A23BF83359677D /* Bundle Settings guest */,
 				D87CBD554996A6FAE764FFAB /* Bundle Wallpaper guest */,
 				7777E8D2BEEE37EF040579D6 /* Sign guest support dependencies */,
+				E59805E10CACCD83BB121343 /* Build KAGURA theme extension */,
 				AC4CC1DC9122E8CAA7CC0CEC /* Remove obsolete bundled firmware */,
 			);
 			buildRules = (
@@ -1330,7 +1333,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "set -eu\nsource=\"${BUILT_PRODUCTS_DIR}/KAGURASettings.app\"\ndestination=\"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/KAGURASettings.app\"\ntest -f \"$source/KAGURASettings\"\n/usr/bin/ditto \"$source\" \"$destination\"\nif [ \"${CODE_SIGNING_ALLOWED:-NO}\" = YES ] && [ -n \"${EXPANDED_CODE_SIGN_IDENTITY:-}\" ]; then\n  /usr/bin/codesign --force --sign \"$EXPANDED_CODE_SIGN_IDENTITY\" \"$destination\"\nfi\n";
+			shellScript = "set -eu\nsource=\"${BUILT_PRODUCTS_DIR}/KAGURASettings.app\"\ndestination=\"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/KAGURASettings.app\"\ntest -f \"$source/KAGURASettings\"\n/usr/bin/ditto \"$source\" \"$destination\"\n";
 		};
 		7777E8D2BEEE37EF040579D6 /* Sign guest support dependencies */ = {
 			isa = PBXShellScriptBuildPhase;
@@ -1426,6 +1429,25 @@
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
 			shellScript = "set -eu\n/usr/bin/python3 \"${SRCROOT}/SettingsApp/convert-executable.py\" \"${TARGET_BUILD_DIR}/${EXECUTABLE_PATH}\"\n";
+		};
+		E59805E10CACCD83BB121343 /* Build KAGURA theme extension */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Build KAGURA theme extension";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -eu\n/bin/zsh \"${SRCROOT}/Tools/extensions/build-theme.sh\" \\\n  \"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/Extensions/kagura-theme\"\nif [ \"${CODE_SIGNING_ALLOWED:-NO}\" = YES ] && [ -n \"${EXPANDED_CODE_SIGN_IDENTITY:-}\" ]; then\n  /usr/bin/codesign --force --sign \"$EXPANDED_CODE_SIGN_IDENTITY\" \\\n    \"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/Extensions/kagura-theme/KAGURATheme.dylib\"\nfi\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 
