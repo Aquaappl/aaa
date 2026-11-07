@@ -280,6 +280,7 @@ static void  (*o_abort)(void);
 static int   (*o_execve)(const char *, char *const[], char *const[]);
 static int   (*o_execvp)(const char *, char *const[]);
 static pid_t (*o_fork)(void);
+static pid_t (*o_vfork)(void);
 static int   (*o_dup2)(int, int);
 static int   (*o_fcntl)(int, int, ...);
 
@@ -1808,6 +1809,14 @@ static pid_t h_fork(void) {
     }
 }
 
+// dash executes external commands through vfork(); iOS denies the real
+// syscall, so route it through the same in-process fork emulation. The
+// child branch always execs or _exits, which is exactly vfork's contract.
+static pid_t h_vfork(void) {
+    EBLOG(@"vfork: emulating as fork");
+    return h_fork();
+}
+
 static int h_dup2(int oldfd, int newfd) {
     EBChild *c = g_child;
     if (c && c->active) {
@@ -2818,6 +2827,7 @@ static void onceInit(void) {
     o_execve       = (void *)dlsym(RTLD_DEFAULT, "execve");
     o_execvp       = (void *)dlsym(RTLD_DEFAULT, "execvp");
     o_fork         = (void *)dlsym(RTLD_DEFAULT, "fork");
+    o_vfork        = (void *)dlsym(RTLD_DEFAULT, "vfork");
     o_dup2         = (void *)dlsym(RTLD_DEFAULT, "dup2");
     o_fcntl        = (void *)dlsym(RTLD_DEFAULT, "fcntl");
 
@@ -2859,6 +2869,7 @@ static void onceInit(void) {
     litehook_rebind_symbol(NULL, (void *)execvp, (void *)h_execvp, NULL);
     litehook_rebind_symbol(NULL, (void *)execv, (void *)h_execv, NULL);
     if (o_fork)  litehook_rebind_symbol(NULL, (void *)o_fork, (void *)h_fork, NULL);
+    if (o_vfork) litehook_rebind_symbol(NULL, (void *)o_vfork, (void *)h_vfork, NULL);
     if (o_dup2)  litehook_rebind_symbol(NULL, (void *)o_dup2, (void *)h_dup2, NULL);
     if (o_fcntl) litehook_rebind_symbol(NULL, (void *)o_fcntl, (void *)h_fcntl, NULL);
     if (faOpen)  litehook_rebind_symbol(NULL, faOpen,  (void *)h_fa_open,  NULL);
@@ -3143,12 +3154,14 @@ void KGExecBridgeRebindAllNow(void) {
     ebRebindAllImages((void *)posix_spawn, (void *)h_posix_spawn);
     ebRebindAllImages((void *)waitpid, (void *)h_waitpid);
     ebRebindAllImages((void *)kill, (void *)h_kill);
+    if (o_vfork) ebRebindAllImages((void *)o_vfork, (void *)h_vfork);
     EBLOG(@"rebind-all-now done images=%u", (unsigned)_dyld_image_count());
 }
 
 void *KGExecBridgeDebugHook(const char *name) {
     if (!name) return NULL;
     if (!strcmp(name, "fork")) return (void *)h_fork;
+    if (!strcmp(name, "vfork")) return (void *)h_vfork;
     if (!strcmp(name, "ie_execv")) return (void *)h_ie_execv;
     if (!strcmp(name, "ie_execvp")) return (void *)h_ie_execvp;
     if (!strcmp(name, "execve")) return (void *)h_execve;
@@ -3229,6 +3242,7 @@ void KGExecBridgeRebindGuestImage(void *anyAddrInGuest) {
     litehook_rebind_symbol((const mach_header_u *)mh, (void *)execvp, (void *)h_execvp, NULL);
     litehook_rebind_symbol((const mach_header_u *)mh, (void *)execv, (void *)h_execv, NULL);
     if (o_fork)  litehook_rebind_symbol((const mach_header_u *)mh, (void *)o_fork, (void *)h_fork, NULL);
+    if (o_vfork) litehook_rebind_symbol((const mach_header_u *)mh, (void *)o_vfork, (void *)h_vfork, NULL);
     if (o_dup2)  litehook_rebind_symbol((const mach_header_u *)mh, (void *)o_dup2, (void *)h_dup2, NULL);
     if (o_fcntl) litehook_rebind_symbol((const mach_header_u *)mh, (void *)o_fcntl, (void *)h_fcntl, NULL);
     {
