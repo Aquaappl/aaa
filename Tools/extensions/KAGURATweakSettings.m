@@ -1,12 +1,30 @@
-#import "KGTweakSettings.h"
-extern void CLOG(const char *fmt, ...);
+#import <Foundation/Foundation.h>
+#import <objc/message.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <stdarg.h>
+
+static void KGTSLog(const char *format, ...) {
+    va_list args; va_start(args, format);
+    char line[1024];
+    int n = vsnprintf(line, sizeof(line), format, args);
+    va_end(args);
+    if (n < 0) return;
+    const char *tmp = getenv("TMPDIR"); if (!tmp) return;
+    char path[512]; snprintf(path, sizeof(path), "%s/kagura-tweaksettings.log", tmp);
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) return;
+    write(fd, line, (size_t)n); write(fd, "\n", 1); close(fd);
+}
+
+#import "../../Sources/Tweaks/KGTweakSettings.h"
 #import "KGIPAInstaller.h"
 #import "KGInstalledTweaks.h"
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 #import "LCMachOUtils.h"
 
-NSString *const KGTweakSettingsBundleIdentifier = @"com.creaturecoding.tweaksettings";
+static NSString *const KGTSSettingsBundleIdentifier = @"com.creaturecoding.tweaksettings";
 
 static NSString *KGTSHostBundle(void) {
     // This runs before a guest can replace NSBundle.mainBundle.
@@ -291,7 +309,7 @@ static BOOL KGTPrepareGuestBinaryRec(NSString *binary, NSString *bootstrap, NSSt
     for (NSString *name in info[@"dylibs"]) {
         NSString *source = KGResolveBootstrapLibrary(name, info[@"rpaths"], sourceDirectory,
             bootstrap, root, ^BOOL(NSString *path) { return KGTSIsSystemProvided(path); });
-        CLOG("[tsdep] %s -> %s rpaths=%s", name.UTF8String, source ? source.UTF8String : "-",
+        KGTSLog("[tsdep] %s -> %s rpaths=%s", name.UTF8String, source ? source.UTF8String : "-",
              [[info[@"rpaths"] componentsJoinedByString:@","] UTF8String]);
         if (!source) continue;
         NSString *basename = source.lastPathComponent;
@@ -370,7 +388,7 @@ static void KGTSSyncGuestContent(NSString *appPath, NSString *bindfsRoot) {
             BOOL current = sourceAttrs && destinationAttrs &&
                 [sourceAttrs[NSFileSize] isEqualToNumber:destinationAttrs[NSFileSize]] &&
                 [sourceAttrs[NSFileModificationDate] compare:destinationAttrs[NSFileModificationDate]] != NSOrderedDescending;
-            CLOG("[tsync] bundle=%s current=%d", entry.UTF8String, (int)current);
+            KGTSLog("[tsync] bundle=%s current=%d", entry.UTF8String, (int)current);
             if (!current) KGTSCopyDirectory(source, destination);
 
             NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:
@@ -451,6 +469,7 @@ void KGTweakSettingsSyncGuestContent(NSString *appPath, NSString *bindfsRoot) {
 }
 
 void KGTweakSettingsStage(void) {
+    KGTSLog("[tweaksettings-ext] stage request");
     NSString *hostBundle = KGTSHostBundle();
     NSString *source = [hostBundle stringByAppendingPathComponent:@"TweakSettingsPayload"];
     NSString *guestSource = [hostBundle stringByAppendingPathComponent:@"TweakSettingsGuestPayload"];
@@ -476,7 +495,7 @@ void KGTweakSettingsStage(void) {
         KGTSCopyDirectory(stubSource, stubPath);
         NSMutableDictionary *info = [[NSDictionary dictionaryWithContentsOfFile:
             [stubPath stringByAppendingPathComponent:@"Info.plist"]] mutableCopy];
-        info[@"CFBundleIdentifier"] = KGTweakSettingsBundleIdentifier;
+        info[@"CFBundleIdentifier"] = KGTSSettingsBundleIdentifier;
         info[@"CFBundleDisplayName"] = @"Tweak Settings";
         info[@"CFBundleName"] = @"TweakSettings";
         info[@"CFBundleExecutable"] = @"KAGURASettings";
@@ -560,22 +579,22 @@ void KGTweakSettingsPlaceOnHome(NSString *statePath) {
         NSMutableArray *kept = [NSMutableArray array];
         for (id item in list) {
             if ([item isKindOfClass:NSString.class] &&
-                [item isEqualToString:KGTweakSettingsBundleIdentifier]) continue;
+                [item isEqualToString:KGTSSettingsBundleIdentifier]) continue;
             if ([item isKindOfClass:NSDictionary.class] &&
-                [item[@"displayIdentifier"] isEqualToString:KGTweakSettingsBundleIdentifier]) continue;
+                [item[@"displayIdentifier"] isEqualToString:KGTSSettingsBundleIdentifier]) continue;
             [kept addObject:item];
         }
         if (!placed) {
             id entry = [kept.firstObject isKindOfClass:NSDictionary.class]
-                ? @{@"iconType": @"app", @"displayIdentifier": KGTweakSettingsBundleIdentifier}
-                : KGTweakSettingsBundleIdentifier;
+                ? @{@"iconType": @"app", @"displayIdentifier": KGTSSettingsBundleIdentifier}
+                : KGTSSettingsBundleIdentifier;
             [kept insertObject:entry atIndex:0];
             placed = YES;
         }
         [newLists addObject:kept];
     }
     if (!placed) {
-        [newLists addObject:@[KGTweakSettingsBundleIdentifier]];
+        [newLists addObject:@[KGTSSettingsBundleIdentifier]];
     }
     state[@"iconLists"] = newLists;
     [state writeToFile:statePath atomically:YES];

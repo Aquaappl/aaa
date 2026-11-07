@@ -18,11 +18,11 @@
 		0E2EF077E79AB12E5C23A69E /* KGCSigner.m in Sources */ = {isa = PBXBuildFile; fileRef = 1C68C52855624DB7C2A75453 /* KGCSigner.m */; };
 		0E355BC1ADC924FCE3E50561 /* expand.c in Sources */ = {isa = PBXBuildFile; fileRef = 2A613F2B4A75F5687DF9800C /* expand.c */; };
 		0EBD596A8FA82904E6E74C2D /* show.c in Sources */ = {isa = PBXBuildFile; fileRef = 811BF879B91C7E75045189BF /* show.c */; };
-		0F21BE4EEF6E3D9264224951 /* KGTweakSettings.m in Sources */ = {isa = PBXBuildFile; fileRef = C6AB9D8FCEBAFE623D7B9E01 /* KGTweakSettings.m */; };
 		120A41761F9ABDC5A8D0635B /* arith_yacc.h in Headers */ = {isa = PBXBuildFile; fileRef = FC219A46370BA2CD448311EA /* arith_yacc.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		12DFC2569DC46E90AB8BB8AF /* exec.c in Sources */ = {isa = PBXBuildFile; fileRef = 2352226CCC782C236D9F92AC /* exec.c */; };
 		13FBA5578DCC90B1B49170A3 /* KGTools.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = D4AC0C05157600C48479D370 /* KGTools.framework */; };
 		148BA3D2295B6EE9A7343F4C /* main.c in Sources */ = {isa = PBXBuildFile; fileRef = A8AA2B808C353FC61CB67F27 /* main.c */; };
+		15D0871B3DE402395DB56ECC /* KGTweakSettingsBridge.m in Sources */ = {isa = PBXBuildFile; fileRef = 047701E537C9AA0F7981D6A9 /* KGTweakSettingsBridge.m */; };
 		1671461AD90A7BD1F0B142A7 /* cd.h in Headers */ = {isa = PBXBuildFile; fileRef = 8C9CCD9D0AAFC82851F3D046 /* cd.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		176CA4A4AB9149CD70783DFC /* KGImagePaths.m in Sources */ = {isa = PBXBuildFile; fileRef = FC50B8C003A7CFE8F7F9058B /* KGImagePaths.m */; };
 		1772C1A60CA097F81EE15ACC /* utils.m in Sources */ = {isa = PBXBuildFile; fileRef = 03091EB27DE47268F8BB2F8B /* utils.m */; };
@@ -288,6 +288,7 @@
 		03598C53F80F61A54BE64F2C /* Setup */ = {isa = PBXFileReference; lastKnownFileType = folder; name = Setup; path = Resources/Setup; sourceTree = SOURCE_ROOT; };
 		035D893B39F28BD795CE7A64 /* KGTendiesImporter.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGTendiesImporter.m; sourceTree = "<group>"; };
 		0457F4C34B1F7FE0D06A5FB5 /* LCSharedUtils.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = LCSharedUtils.m; sourceTree = "<group>"; };
+		047701E537C9AA0F7981D6A9 /* KGTweakSettingsBridge.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGTweakSettingsBridge.m; sourceTree = "<group>"; };
 		06F3482DF5ACDCF71EA039E1 /* KGHomeButton.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGHomeButton.m; sourceTree = "<group>"; };
 		0847CE8D1C9E24F1530BBA25 /* KGRuntime.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGRuntime.h; sourceTree = "<group>"; };
 		085AB1E1E7CCB272512E60D5 /* fishhook.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = fishhook.h; sourceTree = "<group>"; };
@@ -458,7 +459,6 @@
 		C062BEB403AAD98AC06401F1 /* BashPayload */ = {isa = PBXFileReference; lastKnownFileType = folder; name = BashPayload; path = Resources/BashPayload; sourceTree = SOURCE_ROOT; };
 		C666FDA68C919541FF3D44A8 /* times.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = times.c; sourceTree = "<group>"; };
 		C68BB330DEE58E08E12340E8 /* KGCSigner.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGCSigner.h; sourceTree = "<group>"; };
-		C6AB9D8FCEBAFE623D7B9E01 /* KGTweakSettings.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGTweakSettings.m; sourceTree = "<group>"; };
 		C746B086A257DD78E0F188B1 /* mystring.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = mystring.h; sourceTree = "<group>"; };
 		C7EB6356C42ECFBA906E3958 /* KGBetaConfig.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGBetaConfig.h; sourceTree = "<group>"; };
 		C9A9B86AA82A55CB7344D737 /* test-interactive.py */ = {isa = PBXFileReference; lastKnownFileType = text.script.python; path = "test-interactive.py"; sourceTree = "<group>"; };
@@ -917,7 +917,7 @@
 				90807D9CE5CC162F3C101B1B /* KGTweakPolicy.h */,
 				1E08258CAD5DEF133DED3DAB /* KGTweakPolicy.m */,
 				F5712277581D49A49F0795B2 /* KGTweakSettings.h */,
-				C6AB9D8FCEBAFE623D7B9E01 /* KGTweakSettings.m */,
+				047701E537C9AA0F7981D6A9 /* KGTweakSettingsBridge.m */,
 			);
 			path = Tweaks;
 			sourceTree = "<group>";
@@ -1121,6 +1121,7 @@
 				2C078DF9FA267A65AD56AF35 /* Build KAGURA IPA extension */,
 				2AFBD984E3B649D71C020758 /* Build KAGURA package extension */,
 				EDD7DC826DC78578BB41FB26 /* Build KAGURA URL extension */,
+				9D3038C1FF685CFCA0E9C139 /* Build KAGURA TweakSettings extension */,
 				AC4CC1DC9122E8CAA7CC0CEC /* Remove obsolete bundled firmware */,
 			);
 			buildRules = (
@@ -1397,6 +1398,25 @@
 			shellPath = /bin/sh;
 			shellScript = "set -eu\nif [ \"${CODE_SIGNING_ALLOWED:-NO}\" = YES ] && [ -n \"${EXPANDED_CODE_SIGN_IDENTITY:-}\" ]; then\n  /bin/bash \"${SRCROOT}/Tools/sign-guest-support.sh\" \\\n    \"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}\" \\\n    \"$EXPANDED_CODE_SIGN_IDENTITY\"\nfi\n";
 		};
+		9D3038C1FF685CFCA0E9C139 /* Build KAGURA TweakSettings extension */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Build KAGURA TweakSettings extension";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -eu\n/bin/zsh \"${SRCROOT}/Tools/extensions/build-tweaksettings.sh\" \\\n  \"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/Extensions/kagura-tweaksettings\"\nif [ \"${CODE_SIGNING_ALLOWED:-NO}\" = YES ] && [ -n \"${EXPANDED_CODE_SIGN_IDENTITY:-}\" ]; then\n  /usr/bin/codesign --force --sign \"$EXPANDED_CODE_SIGN_IDENTITY\" \\\n    \"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/Extensions/kagura-tweaksettings/KAGURATweakSettings.dylib\"\nfi\n";
+		};
 		AC4CC1DC9122E8CAA7CC0CEC /* Remove obsolete bundled firmware */ = {
 			isa = PBXShellScriptBuildPhase;
 			alwaysOutOfDate = 1;
@@ -1654,7 +1674,7 @@
 				00CD50CF950C1EB289A2F0E3 /* KGTendiesImporter.m in Sources */,
 				2B5AC8B660918065A54C8CBB /* KGTweakHost.m in Sources */,
 				97C5097B748F1D3BDDE82F42 /* KGTweakPolicy.m in Sources */,
-				0F21BE4EEF6E3D9264224951 /* KGTweakSettings.m in Sources */,
+				15D0871B3DE402395DB56ECC /* KGTweakSettingsBridge.m in Sources */,
 				5CC8AD18B3FB81D479CB12E1 /* KGVirtualCommand.c in Sources */,
 				55403CDD7AE9BD9E7CE9DE1A /* KGVirtualFD.c in Sources */,
 				D004953A570114D209B07275 /* KGVirtualSession.c in Sources */,
