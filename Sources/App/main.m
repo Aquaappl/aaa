@@ -3354,6 +3354,101 @@ static NSDictionary* sbh_catalog_entry_for_icon(id icon) {
     return bid.length ? g_sbh_guest_catalog[bid] : nil;
 }
 static NSMutableDictionary<NSString*, UIImage*>* g_sbh_catalog_icon_cache;
+static CGFloat sbh_snowboard_icon_radius_ratio(void);
+// AppIcon PNGs are sometimes shipped already masked (KAGURA's own Settings
+// icon is one). A larger corner radius on the view cannot reshape that: the
+// baked rounded rect sits inside the new mask. Extend the edge colours into the
+// transparent corners so every icon starts as a full-bleed square and the
+// host/SnowBoard mask is the only thing that decides its shape.
+static UIImage *sbh_square_filled_icon(UIImage *image) {
+    CGImageRef cg = image.CGImage;
+    if (!cg) return image;
+    size_t w = CGImageGetWidth(cg), h = CGImageGetHeight(cg);
+    if (w < 4 || h < 4 || w > 4096 || h > 4096) return image;
+    size_t rowBytes = w * 4;
+    uint8_t *pixels = calloc(h, rowBytes);
+    if (!pixels) return image;
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(pixels, w, h, 8, rowBytes, space,
+        kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(space);
+    if (!ctx) { free(pixels); return image; }
+    CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h), cg);
+    const size_t a = 3;
+    uint8_t c00 = pixels[a], c10 = pixels[(w - 1) * 4 + a];
+    uint8_t c01 = pixels[(h - 1) * rowBytes + a], c11 = pixels[(h - 1) * rowBytes + (w - 1) * 4 + a];
+    if (c00 > 8 && c10 > 8 && c01 > 8 && c11 > 8) {
+        // Already full-bleed: keep the original (and its scale/format).
+        CGContextRelease(ctx);
+        free(pixels);
+        return image;
+    }
+    // Horizontal edge extension for every row that has artwork.
+    uint8_t *rowFilled = calloc(h, 1);
+    for (size_t y = 0; y < h; y++) {
+        uint8_t *row = pixels + y * rowBytes;
+        size_t left = w, right = 0;
+        for (size_t x = 0; x < w; x++) {
+            if (row[x * 4 + a] > 8) { if (left == w) left = x; right = x; }
+        }
+        if (left == w) continue;                 // empty row, filled vertically below
+        rowFilled[y] = 1;
+        uint8_t *first = row + left * 4;
+        uint8_t *last = row + right * 4;
+        uint8_t firstColor[4] = { first[0], first[1], first[2], first[3] };
+        uint8_t lastColor[4] = { last[0], last[1], last[2], last[3] };
+        for (size_t x = 0; x < left; x++) {
+            memcpy(row + x * 4, firstColor, 4);
+            row[x * 4 + a] = 255;
+        }
+        for (size_t x = right + 1; x < w; x++) {
+            memcpy(row + x * 4, lastColor, 4);
+            row[x * 4 + a] = 255;
+        }
+    }
+    // Rows with no artwork at all (extreme corners) take the nearest filled row.
+    size_t previous = SIZE_MAX;
+    for (size_t y = 0; y < h; y++) {
+        if (rowFilled[y]) { previous = y; continue; }
+        if (previous != SIZE_MAX) memcpy(pixels + y * rowBytes, pixels + previous * rowBytes, rowBytes);
+    }
+    size_t next = SIZE_MAX;
+    for (size_t y = h; y-- > 0; ) {
+        if (rowFilled[y]) { next = y; continue; }
+        if (next != SIZE_MAX) memcpy(pixels + y * rowBytes, pixels + next * rowBytes, rowBytes);
+    }
+    free(rowFilled);
+    CGImageRef squared = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    free(pixels);
+    if (!squared) return image;
+    UIImage *result = [UIImage imageWithCGImage:squared scale:image.scale orientation:image.imageOrientation];
+    CGImageRelease(squared);
+    return result ?: image;
+}
+// Apply the theme's shape to the image itself as well as to the view. SnowBoard
+// only masks themed images; catalog fallbacks therefore need the same mask, and
+// doing it here also covers icons whose baked PNG was square-filled above.
+static UIImage *sbh_shape_catalog_icon(UIImage *image) {
+    image = sbh_square_filled_icon(image);
+    CGFloat ratio = sbh_snowboard_icon_radius_ratio();
+    if (ratio <= 0.0 || image.size.width < 2.0 || image.size.height < 2.0) return image;
+    CGFloat w = image.size.width, h = image.size.height;
+    CGFloat radius = MIN(ratio * w, h * 0.5);
+    if (radius <= 0.5) return image;
+    UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat defaultFormat];
+    format.scale = image.scale;
+    format.opaque = NO;
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:image.size format:format];
+    UIImage *masked = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+        UIBezierPath *path = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(0, 0, w, h)
+                                                           cornerRadius:radius];
+        [path addClip];
+        [image drawInRect:CGRectMake(0, 0, w, h)];
+    }];
+    return masked ?: image;
+}
+
 // KGTweakSettingsStage rewrites the stub app (and its artwork) during home
 // setup; the per-process image cache must not outlive a restage.
 void sbh_catalog_icon_cache_reset(void) {
@@ -3375,7 +3470,11 @@ static UIImage* sbh_catalog_icon_image(NSDictionary* entry) {
         NSData* data = sbh_catalog_icon_data(entry);
         if (data.length) img = [UIImage imageWithData:data];
     }
-    if (img) { g_sbh_catalog_icon_cache[identifier] = img; CLOG("[catalog-icon] built %s image %s", identifier.UTF8String, NSStringFromCGSize(img.size).UTF8String); }
+    if (img) {
+        img = sbh_shape_catalog_icon(img);
+        g_sbh_catalog_icon_cache[identifier] = img;
+        CLOG("[catalog-icon] built %s image %s", identifier.UTF8String, NSStringFromCGSize(img.size).UTF8String);
+    }
     return img;
 }
 static IMP g_sbh_avoid_first_page_original;
