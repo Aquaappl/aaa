@@ -6,6 +6,7 @@
 #import "KGExtension.h"
 #import "KGLanguage.h"
 #import "KGBootTheme.h"
+#import "KGBootExtensionsViewController.h"
 #import "KGCSigner.h"
 #import "KGLogViewController.h"
 #import "KGOnboardingController.h"
@@ -80,6 +81,11 @@ static UIFont *KGBootFont(CGFloat size, BOOL light, UIFontTextStyle style) {
 }
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
+    if (KGRGetenv("KAGURA_BOOT_EXTENSIONS")) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+            dispatch_get_main_queue(), ^{ [weakSelf showExtensions]; });
+    }
     if (KGRGetenv("KAGURA_BOOT_CAPTURE")) {
         static int captured;
         if (!captured) {
@@ -668,115 +674,10 @@ static NSArray<NSString *> *KGBootExtensionIDs(NSString *root) {
     [self presentViewController:alert animated:YES completion:nil];
 }
 - (void)showExtensions {
-    if (self.importing) return;
-    UIStackView *stack = [self page:@"Extensions" back:YES];
-    NSString *bundledRoot = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"Extensions"];
-    NSString *userRoot = KGBootExtensionUserRoot();
-    NSArray<NSString *> *systemIDs = KGBootExtensionIDs(bundledRoot);
-    NSArray<NSString *> *userIDs = KGBootExtensionIDs(userRoot);
-    NSMutableDictionary<NSString *, NSDictionary *> *systemInfo = [NSMutableDictionary dictionary];
-    NSMutableDictionary<NSString *, NSDictionary *> *userInfo = [NSMutableDictionary dictionary];
-    for (NSString *identifier in systemIDs)
-        systemInfo[identifier] = KGExtensionInspect([bundledRoot stringByAppendingPathComponent:identifier],
-                                                     identifier, KGExtensionHostVersion);
-    for (NSString *identifier in userIDs)
-        userInfo[identifier] = KGExtensionInspect([[userRoot stringByAppendingPathComponent:identifier]
-                                                     stringByAppendingPathComponent:@"current"],
-                                                   identifier, KGExtensionHostVersion);
-    __weak typeof(self) weakSelf = self;
-    if (systemIDs.count) {
-        UILabel *heading = [UILabel new];
-        heading.text = @"System";
-        heading.textColor = [UIColor colorWithWhite:0.6 alpha:1];
-        heading.attributedText = [KGBootTheme sectionTitle:heading.text];
-        [stack addArrangedSubview:heading];
-    }
-    for (NSString *identifier in systemIDs) {
-        NSDictionary *info = systemInfo[identifier];
-        NSDictionary *override = userInfo[identifier];
-        NSString *title = [NSString stringWithFormat:@"%@  %@", identifier, info[@"version"] ?: @"-"];
-        UILabel *label = [UILabel new];
-        label.numberOfLines = 0;
-        label.textColor = UIColor.whiteColor;
-        label.font = [KGBootTheme titleFont];
-        label.text = title;
-        [stack addArrangedSubview:label];
-        UILabel *state = [UILabel new];
-        state.numberOfLines = 0;
-        state.textColor = [UIColor colorWithWhite:0.65 alpha:1];
-        state.font = [KGBootTheme subtitleFont];
-        if (override) {
-            BOOL valid = [override[@"valid"] boolValue];
-            state.text = valid ? @"System extension · overridden by user copy"
-                               : [NSString stringWithFormat:@"System extension · invalid override: %@", override[@"error"] ?: @"-"];
-            state.textColor = valid ? KGBootTheme.text : KGBootTheme.accentText;
-        } else {
-            state.text = @"System extension";
-        }
-        [stack addArrangedSubview:state];
-        UIStackView *buttons = [[UIStackView alloc] initWithArrangedSubviews:@[
-            KGBootSmallButton(@"↑", ^{ [weakSelf moveExtension:identifier delta:-1]; }),
-            KGBootSmallButton(@"↓", ^{ [weakSelf moveExtension:identifier delta:1]; }),
-        ]];
-        buttons.axis = UILayoutConstraintAxisHorizontal;
-        buttons.spacing = 12;
-        if (override) {
-            [buttons addArrangedSubview:KGBootSmallButton(@"Remove override", ^{ [weakSelf deleteExtension:identifier]; })];
-        } else {
-            [buttons addArrangedSubview:KGBootSmallButton(@"Override…", ^{ [weakSelf pickExtensionForID:identifier]; })];
-        }
-        [stack addArrangedSubview:buttons];
-    }
-    if (userIDs.count) {
-        UILabel *heading = [UILabel new];
-        heading.text = @"User";
-        heading.textColor = [UIColor colorWithWhite:0.6 alpha:1];
-        heading.attributedText = [KGBootTheme sectionTitle:heading.text];
-        [stack addArrangedSubview:heading];
-    }
-    for (NSString *identifier in userIDs) {
-        if ([systemIDs containsObject:identifier]) continue;  // shown in the System section
-        NSDictionary *info = userInfo[identifier];
-        UILabel *label = [UILabel new];
-        label.numberOfLines = 0;
-        label.textColor = UIColor.whiteColor;
-        label.font = [KGBootTheme titleFont];
-        label.text = [NSString stringWithFormat:@"%@  %@", identifier, info[@"version"] ?: @"-"];
-        [stack addArrangedSubview:label];
-        UILabel *state = [UILabel new];
-        state.numberOfLines = 0;
-        state.font = [KGBootTheme subtitleFont];
-        BOOL valid = [info[@"valid"] boolValue];
-        state.textColor = valid ? KGBootTheme.muted : KGBootTheme.accentText;
-        state.text = valid ? [NSString stringWithFormat:@"User extension · scope %@", info[@"scope"] ?: @"host"]
-                           : [NSString stringWithFormat:@"Invalid: %@", info[@"error"] ?: @"-"];
-        [stack addArrangedSubview:state];
-        UIStackView *buttons = [[UIStackView alloc] initWithArrangedSubviews:@[
-            KGBootSmallButton(@"↑", ^{ [weakSelf moveExtension:identifier delta:-1]; }),
-            KGBootSmallButton(@"↓", ^{ [weakSelf moveExtension:identifier delta:1]; }),
-            KGBootSmallButton(@"Delete", ^{ [weakSelf deleteExtension:identifier]; }),
-        ]];
-        buttons.axis = UILayoutConstraintAxisHorizontal;
-        buttons.spacing = 12;
-        [stack addArrangedSubview:buttons];
-    }
-    [self action:@"Add dylib…" in:stack handler:^{ [weakSelf pickExtensionForID:nil]; }];
-    UISwitch *safe = [UISwitch new];
-    safe.on = KGExtensionSafeModeEnabled(userRoot);
-    safe.onTintColor = KGBootTheme.accent;
-    [safe addTarget:self action:@selector(safeModeChanged:) forControlEvents:UIControlEventValueChanged];
-    UILabel *safeLabel = [UILabel new];
-    safeLabel.text = @"Safe mode (skip user extensions)";
-    safeLabel.textColor = UIColor.whiteColor;
-    safeLabel.font = [KGBootTheme titleFont];
-    safeLabel.numberOfLines = 0;
-    UIStackView *safeRow = [[UIStackView alloc] initWithArrangedSubviews:@[safeLabel, safe]];
-    safeRow.axis = UILayoutConstraintAxisHorizontal;
-    safeRow.alignment = UIStackViewAlignmentCenter;
-    safeRow.spacing = 12;
-    [stack addArrangedSubview:safeRow];
-    [self detail:@"Extensions load at startup. Restart KAGURA to apply changes. Bundled System extensions cannot be deleted; a user copy with the same id overrides one." in:stack];
-    UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, nil);
+    KGBootExtensionsViewController *controller = [KGBootExtensionsViewController new];
+    UINavigationController *navigation = [[UINavigationController alloc] initWithRootViewController:controller];
+    navigation.modalPresentationStyle = UIModalPresentationFullScreen;
+    [self presentViewController:navigation animated:YES completion:nil];
 }
 - (void)safeModeChanged:(UISwitch *)sender {
     KGExtensionSetSafeMode(KGBootExtensionUserRoot(), sender.isOn);

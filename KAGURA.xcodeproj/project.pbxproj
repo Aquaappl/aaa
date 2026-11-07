@@ -15,6 +15,7 @@
 		034E29D308238429601441EB /* LCGuestUI.m in Sources */ = {isa = PBXBuildFile; fileRef = 4B846976DFDF08DB394BB2CD /* LCGuestUI.m */; };
 		05AEFACD2A79F36C659AA7E4 /* options.c in Sources */ = {isa = PBXBuildFile; fileRef = 7A7467228D179F84B05BDC18 /* options.c */; };
 		067927286349EE529ED001E1 /* KGLanguage.m in Sources */ = {isa = PBXBuildFile; fileRef = A15C25B5EB150E7EEA49040A /* KGLanguage.m */; };
+		0C193FE4CC993B3BBF881D72 /* KGBootExtensionStore.m in Sources */ = {isa = PBXBuildFile; fileRef = B583D2EC77B4E1FC542BE415 /* KGBootExtensionStore.m */; };
 		0D28FF60F45A91C2646FA79A /* KGAPTPayload.m in Sources */ = {isa = PBXBuildFile; fileRef = B3A952D67D50B2BA329C265A /* KGAPTPayload.m */; };
 		0E2EF077E79AB12E5C23A69E /* KGCSigner.m in Sources */ = {isa = PBXBuildFile; fileRef = 1C68C52855624DB7C2A75453 /* KGCSigner.m */; };
 		0E355BC1ADC924FCE3E50561 /* expand.c in Sources */ = {isa = PBXBuildFile; fileRef = 2A613F2B4A75F5687DF9800C /* expand.c */; };
@@ -47,6 +48,7 @@
 		3461C98DE4853060FB0F9115 /* KGAPTMethods.m in Sources */ = {isa = PBXBuildFile; fileRef = 843902B075A29D82010AC9BF /* KGAPTMethods.m */; };
 		3684518C94A1290BB48FFD5C /* main.m in Sources */ = {isa = PBXBuildFile; fileRef = 74E22E3460018BDDBBDC8DEB /* main.m */; };
 		37F482B56BDC0C7DD2BAB997 /* md5.h in Headers */ = {isa = PBXBuildFile; fileRef = ADE484AD26DF1BC9337D3161 /* md5.h */; settings = {ATTRIBUTES = (Public, ); }; };
+		3833F329EF701733AE0AD642 /* KGBootExtensionsViewController.m in Sources */ = {isa = PBXBuildFile; fileRef = 4D2B471FA45D0BF78F73D854 /* KGBootExtensionsViewController.m */; };
 		3B13CAF7AA46192C9779E5C7 /* Crypto in Frameworks */ = {isa = PBXBuildFile; productRef = 9AF6C0A011FF9CE18DEDE0D9 /* Crypto */; };
 		3D180DDEC0514C469EA018E6 /* test.c in Sources */ = {isa = PBXBuildFile; fileRef = 87291373BDB0B9583BB3ACC4 /* test.c */; };
 		3D364279476FDBF5EFA6BD55 /* lc_stubs.m in Sources */ = {isa = PBXBuildFile; fileRef = 21B238117AEC758CABC74D97 /* lc_stubs.m */; };
@@ -329,6 +331,7 @@
 		36207DD6D6EA35932F3B1FEA /* KGDpkgDatabase.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGDpkgDatabase.m; sourceTree = "<group>"; };
 		3632CCDA1EAB16F2D400CD39 /* KGFirmwareArchive.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGFirmwareArchive.m; sourceTree = "<group>"; };
 		368F831D7FB3CE98C158B318 /* KGProbeTool.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = KGProbeTool.framework; sourceTree = BUILT_PRODUCTS_DIR; };
+		36D20D3DEEF471D687E7C133 /* KGBootExtensionStore.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGBootExtensionStore.h; sourceTree = "<group>"; };
 		3837EB66EE52E66F7CA9EA06 /* KGEnvironmentStore.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGEnvironmentStore.h; sourceTree = "<group>"; };
 		3A233965BCD041D26234B9B8 /* output.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = output.c; sourceTree = "<group>"; };
 		3A3FE5BA002933806309E0AB /* KGVirtualFD.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGVirtualFD.h; sourceTree = "<group>"; };
@@ -350,6 +353,7 @@
 		4B846976DFDF08DB394BB2CD /* LCGuestUI.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = LCGuestUI.m; sourceTree = "<group>"; };
 		4CE77E4E6DB1F5F283DDE8C0 /* KGAppexBindfs.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGAppexBindfs.h; sourceTree = "<group>"; };
 		4D17F2E0A7C1D68953965AC7 /* KGHomeCatalogUI.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGHomeCatalogUI.h; sourceTree = "<group>"; };
+		4D2B471FA45D0BF78F73D854 /* KGBootExtensionsViewController.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGBootExtensionsViewController.m; sourceTree = "<group>"; };
 		4F2CC862700829F9A94992E5 /* Extensions */ = {isa = PBXFileReference; lastKnownFileType = folder; name = Extensions; path = Resources/Extensions; sourceTree = SOURCE_ROOT; };
 		50377D9974BE8A3EA1332CF3 /* KGAppexEnvironmentStore.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGAppexEnvironmentStore.m; sourceTree = "<group>"; };
 		50F69A8E6E0F977B635FF2EF /* redir.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = redir.c; sourceTree = "<group>"; };
@@ -453,6 +457,7 @@
 		B12B3175826AD8016BA274C2 /* KGBootTheme.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGBootTheme.m; sourceTree = "<group>"; };
 		B3A952D67D50B2BA329C265A /* KGAPTPayload.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGAPTPayload.m; sourceTree = "<group>"; };
 		B4BB116CC8FCD983276C0C65 /* KGExecutionLease.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGExecutionLease.h; sourceTree = "<group>"; };
+		B583D2EC77B4E1FC542BE415 /* KGBootExtensionStore.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGBootExtensionStore.m; sourceTree = "<group>"; };
 		B5D74AC5564F2FAB831904A1 /* KGLogViewController.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGLogViewController.h; sourceTree = "<group>"; };
 		B73EA74DC7E16F519AA243A9 /* output.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = output.h; sourceTree = "<group>"; };
 		B9FA0163DB637360977408EB /* KGSwizzle.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGSwizzle.m; sourceTree = "<group>"; };
@@ -495,6 +500,7 @@
 		E61B37A13AA2C4DCDE5B217F /* GuestHost.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = GuestHost.m; sourceTree = "<group>"; };
 		E62E8A3ECD23FA27B710B48D /* var.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = var.h; sourceTree = "<group>"; };
 		E79793B6BFF0CAFED4DF6335 /* builtins.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = builtins.c; sourceTree = "<group>"; };
+		EA9F95A16D74DF2563DEBFD2 /* KGBootExtensionsViewController.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGBootExtensionsViewController.h; sourceTree = "<group>"; };
 		EC017A268C614423EBC4FE9C /* KGTendiesImporter.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGTendiesImporter.h; sourceTree = "<group>"; };
 		ECE2CD9A5A58560A0D347A07 /* KGFirmwareArchive.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGFirmwareArchive.h; sourceTree = "<group>"; };
 		ECFDF5C94A0C61C5F0078797 /* KGLanguage.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGLanguage.h; sourceTree = "<group>"; };
@@ -668,6 +674,10 @@
 				FBC5DCCCA8B63A37E7E42681 /* KAGURAThemeAPI.h */,
 				34C4A8F49EE153B134293F52 /* KAGURAURLAPI.h */,
 				E0A6768809CE338C82DE0A43 /* KGAppleIntermediates.h */,
+				36D20D3DEEF471D687E7C133 /* KGBootExtensionStore.h */,
+				B583D2EC77B4E1FC542BE415 /* KGBootExtensionStore.m */,
+				EA9F95A16D74DF2563DEBFD2 /* KGBootExtensionsViewController.h */,
+				4D2B471FA45D0BF78F73D854 /* KGBootExtensionsViewController.m */,
 				31687E77EF3BDF00867888B9 /* KGBootGate.h */,
 				6E971CBE1FD0D60C5D99C3E2 /* KGBootloader.h */,
 				9BB9EAADAFAABC9D58220574 /* KGBootloader.m */,
@@ -1648,6 +1658,8 @@
 				F22E71F16AF65C5D9AB9E7DB /* KGBetaPolicy.m in Sources */,
 				00E0AEB773A71A794F2F98BA /* KGBindFS.m in Sources */,
 				C25A60E83D7094D07EE5D3FD /* KGBindFSObjC.m in Sources */,
+				0C193FE4CC993B3BBF881D72 /* KGBootExtensionStore.m in Sources */,
+				3833F329EF701733AE0AD642 /* KGBootExtensionsViewController.m in Sources */,
 				7853E0AEE0AC91DBEFD5085C /* KGBootTheme.m in Sources */,
 				C035FEC971C7F14775F3299B /* KGBootloader.m in Sources */,
 				246871CFB45999F0E08CFD82 /* KGCSigner.m in Sources */,
