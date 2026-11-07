@@ -6,6 +6,8 @@
 #import "KGSharedPreferenceDomains.h"
 #import "KGInstalledTweaks.h"
 #import "KGExtension.h"
+#import "KGEnvironmentStore.h"
+#import "KGCSigner.h"
 #import "KGHostShared.h"
 #import "KGHomeGridPolicy.h"
 #import "KGHomeBackgroundPolicy.h"
@@ -475,11 +477,20 @@ static NSArray<KGExtension *> *sbh_extensions(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSError *error = nil;
-        // The user area stays off until distributed extensions are signature-checked.
+        NSString *userRoot = [NSHomeDirectory() stringByAppendingPathComponent:
+            @"Documents/Library/KAGURA/Extensions/user"];
+        BOOL safeMode = KGExtensionSafeModeEnabled(userRoot) || KGRGetenv("KAGURA_SAFE_MODE") != NULL;
+        // User extensions are signed at load. Safe mode keeps their files but
+        // skips every one of them, so a bad add-on can never block boot.
         g_extensions = KGExtensionsDiscover(
-            [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"Extensions"], nil,
-            KGExtensionHostVersion, &error);
+            [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"Extensions"],
+            safeMode ? nil : userRoot, KGExtensionHostVersion, &error);
+        if (safeMode) CLOG("[ext] safe mode: user extensions disabled");
         if (!g_extensions) CLOG("[ext] discovery failed: %s", error.localizedDescription.UTF8String);
+        else for (KGExtension *extension in g_extensions)
+            CLOG("[ext] %s %s system=%d scope=%s order=%ld", extension.identifier.UTF8String,
+                 extension.version.UTF8String, (int)extension.system, extension.scope.UTF8String,
+                 (long)extension.loadIndex);
     });
     return g_extensions;
 }
@@ -516,6 +527,21 @@ static BOOL sbh_start_extensions(void) {
     NSString *blocked = nil;
     KGExtensionsLoad(extensions, ^BOOL(KGExtension *extension) {
         if ([extension.identifier isEqualToString:@"ellekit"] && NSClassFromString(@"KGEllekitLoaded")) return YES;
+        // A user-supplied dylib must carry this process's team and identifier.
+        // Bundled extensions are already signed as part of the app.
+        if (!extension.system) {
+            NSError *signError = nil;
+            NSDictionary *credentials = [KGEnvironmentStore runtimeSigningCredentials];
+            NSString *identifier = [KGCSigner identifierOfFileAt:NSBundle.mainBundle.executablePath]
+                ?: NSBundle.mainBundle.bundleIdentifier;
+            if (!credentials || ![KGCSigner ensureSignedFileAt:extension.binaryPath
+                    p12:credentials[@"p12"] pass:credentials[@"password"]
+                    expectedTeam:nil identifier:identifier force:YES error:&signError]) {
+                CLOG("[ext] %s: signing failed: %s", extension.identifier.UTF8String,
+                     signError.localizedDescription.UTF8String ?: "no signing identity");
+                return NO;
+            }
+        }
         void *handle = dlopen(extension.binaryPath.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL);
         CLOG("[ext] dlopen %s => %p %s", extension.identifier.UTF8String, handle, handle ? "" : dlerror());
         if (!handle) return NO;

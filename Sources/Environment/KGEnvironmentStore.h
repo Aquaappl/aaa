@@ -18,6 +18,8 @@ NS_ASSUME_NONNULL_BEGIN
 // by itself. Returns nil when no identity is imported. Never contains the
 // bundled development identity.
 + (nullable NSDictionary *)signingCredentials;
+// Imported identity, or the bundled development identity when this build carries one.
++ (nullable NSDictionary *)runtimeSigningCredentials;
 + (nullable NSString *)bootError;
 + (BOOL)seedDefaultRepositories:(NSError * _Nullable * _Nullable)error;
 + (BOOL)runSetup:(NSError * _Nullable * _Nullable)error;

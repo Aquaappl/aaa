@@ -3,6 +3,8 @@
 #import "KGRuntime.h"
 #import "KGEnvironmentStore.h"
 #import "KGIPAInstaller.h"
+#import "KGExtension.h"
+#import "KGCSigner.h"
 #import "KGLogViewController.h"
 #import "KGOnboardingController.h"
 #import "KAGURA-Swift.h"
@@ -22,6 +24,7 @@ static UIFont *KGBootFont(CGFloat size, BOOL light, UIFontTextStyle style) {
 @property (nonatomic) BOOL continued;
 @property (nonatomic) BOOL pickingFirmware;
 @property (nonatomic) BOOL pickingIPA;
+@property (nonatomic, copy) NSString *pickingExtensionID;
 @property (nonatomic) BOOL importing;
 @end
 
@@ -214,6 +217,7 @@ static UIFont *KGBootFont(CGFloat size, BOOL light, UIFontTextStyle style) {
     [self action:@"Setup" in:stack handler:^{ [weakSelf showSetup]; }];
     [self action:@"Firmware" in:stack handler:^{ [weakSelf showFirmware]; }];
     [self action:@"Signing" in:stack handler:^{ [weakSelf showSigning]; }];
+    [self action:@"Extensions" in:stack handler:^{ [weakSelf showExtensions]; }];
     [self action:@"Install IPA" in:stack handler:^{ [weakSelf pickIPA]; }];
     [self action:@"Logs" in:stack handler:^{ [weakSelf showLogs]; }];
     [self action:@"SSH" in:stack handler:^{ [weakSelf showSSH]; }];
@@ -347,6 +351,281 @@ static UIFont *KGBootFont(CGFloat size, BOOL light, UIFontTextStyle style) {
     }];
     UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, nil);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Extensions
+// ---------------------------------------------------------------------------------------------
+static UIButton *KGBootSmallButton(NSString *title, void (^handler)(void)) {
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    [button setTitle:title forState:UIControlStateNormal];
+    button.titleLabel.font = KGBootFont(16, NO, UIFontTextStyleBody);
+    button.titleLabel.adjustsFontForContentSizeCategory = YES;
+    [button addAction:[UIAction actionWithHandler:^(__unused UIAction *action) { handler(); }]
+       forControlEvents:UIControlEventTouchUpInside];
+    return button;
+}
+static NSString *KGBootExtensionRoot(void) {
+    return [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/Library/KAGURA/Extensions"];
+}
+static NSString *KGBootExtensionUserRoot(void) {
+    return [KGBootExtensionRoot() stringByAppendingPathComponent:@"user"];
+}
+static NSArray<NSString *> *KGBootExtensionIDs(NSString *root) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSMutableArray<NSString *> *ids = [NSMutableArray array];
+    for (NSString *name in [[fm contentsOfDirectoryAtPath:root error:nil] sortedArrayUsingSelector:@selector(compare:)]) {
+        if ([name hasPrefix:@"."]) continue;
+        BOOL directory = NO;
+        if ([fm fileExistsAtPath:[root stringByAppendingPathComponent:name] isDirectory:&directory] && directory)
+            [ids addObject:name];
+    }
+    return ids;
+}
+- (NSMutableArray<NSString *> *)extensionOrder {
+    NSMutableArray<NSString *> *order = [KGExtensionReadOrder(KGBootExtensionUserRoot()) mutableCopy];
+    NSString *bundled = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"Extensions"];
+    NSArray *all = [KGBootExtensionIDs(bundled) arrayByAddingObjectsFromArray:KGBootExtensionIDs(KGBootExtensionUserRoot())];
+    for (NSString *identifier in all) if (![order containsObject:identifier]) [order addObject:identifier];
+    return order;
+}
+- (void)moveExtension:(NSString *)identifier delta:(NSInteger)delta {
+    NSMutableArray<NSString *> *order = [self extensionOrder];
+    NSUInteger index = [order indexOfObject:identifier];
+    if (index == NSNotFound) return;
+    NSInteger target = (NSInteger)index + delta;
+    if (target < 0 || target >= (NSInteger)order.count) return;
+    [order exchangeObjectAtIndex:index withObjectAtIndex:(NSUInteger)target];
+    NSError *error = nil;
+    if (!KGExtensionWriteOrder(KGBootExtensionUserRoot(), order, &error))
+        [self showError:error.localizedDescription ?: @"Could not save the load order."];
+    else [self showExtensions];
+}
+- (void)deleteExtension:(NSString *)identifier {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Delete extension?"
+        message:identifier preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"Delete" style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action) {
+        NSString *path = [KGBootExtensionUserRoot() stringByAppendingPathComponent:identifier];
+        [NSFileManager.defaultManager removeItemAtPath:path error:nil];
+        NSMutableArray<NSString *> *order = [weakSelf extensionOrder];
+        [order removeObject:identifier];
+        KGExtensionWriteOrder(KGBootExtensionUserRoot(), order, nil);
+        [weakSelf showExtensions];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+- (void)showExtensions {
+    if (self.importing) return;
+    UIStackView *stack = [self page:@"Extensions" back:YES];
+    NSString *bundledRoot = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"Extensions"];
+    NSString *userRoot = KGBootExtensionUserRoot();
+    NSArray<NSString *> *systemIDs = KGBootExtensionIDs(bundledRoot);
+    NSArray<NSString *> *userIDs = KGBootExtensionIDs(userRoot);
+    NSMutableDictionary<NSString *, NSDictionary *> *systemInfo = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSDictionary *> *userInfo = [NSMutableDictionary dictionary];
+    for (NSString *identifier in systemIDs)
+        systemInfo[identifier] = KGExtensionInspect([bundledRoot stringByAppendingPathComponent:identifier],
+                                                     identifier, KGExtensionHostVersion);
+    for (NSString *identifier in userIDs)
+        userInfo[identifier] = KGExtensionInspect([[userRoot stringByAppendingPathComponent:identifier]
+                                                     stringByAppendingPathComponent:@"current"],
+                                                   identifier, KGExtensionHostVersion);
+    __weak typeof(self) weakSelf = self;
+    if (systemIDs.count) {
+        UILabel *heading = [UILabel new];
+        heading.text = @"System";
+        heading.textColor = [UIColor colorWithWhite:0.6 alpha:1];
+        heading.font = KGBootFont(20, YES, UIFontTextStyleTitle3);
+        [stack addArrangedSubview:heading];
+    }
+    for (NSString *identifier in systemIDs) {
+        NSDictionary *info = systemInfo[identifier];
+        NSDictionary *override = userInfo[identifier];
+        NSString *title = [NSString stringWithFormat:@"%@  %@", identifier, info[@"version"] ?: @"-"];
+        UILabel *label = [UILabel new];
+        label.numberOfLines = 0;
+        label.textColor = UIColor.whiteColor;
+        label.font = KGBootFont(18, NO, UIFontTextStyleBody);
+        label.text = title;
+        [stack addArrangedSubview:label];
+        UILabel *state = [UILabel new];
+        state.numberOfLines = 0;
+        state.textColor = [UIColor colorWithWhite:0.65 alpha:1];
+        state.font = KGBootFont(14, NO, UIFontTextStyleFootnote);
+        if (override) {
+            BOOL valid = [override[@"valid"] boolValue];
+            state.text = valid ? @"System extension · overridden by user copy"
+                               : [NSString stringWithFormat:@"System extension · invalid override: %@", override[@"error"] ?: @"-"];
+            state.textColor = valid ? UIColor.systemGreenColor : UIColor.systemOrangeColor;
+        } else {
+            state.text = @"System extension";
+        }
+        [stack addArrangedSubview:state];
+        UIStackView *buttons = [[UIStackView alloc] initWithArrangedSubviews:@[
+            KGBootSmallButton(@"↑", ^{ [weakSelf moveExtension:identifier delta:-1]; }),
+            KGBootSmallButton(@"↓", ^{ [weakSelf moveExtension:identifier delta:1]; }),
+        ]];
+        buttons.axis = UILayoutConstraintAxisHorizontal;
+        buttons.spacing = 12;
+        if (override) {
+            [buttons addArrangedSubview:KGBootSmallButton(@"Remove override", ^{ [weakSelf deleteExtension:identifier]; })];
+        } else {
+            [buttons addArrangedSubview:KGBootSmallButton(@"Override…", ^{ [weakSelf pickExtensionForID:identifier]; })];
+        }
+        [stack addArrangedSubview:buttons];
+    }
+    if (userIDs.count) {
+        UILabel *heading = [UILabel new];
+        heading.text = @"User";
+        heading.textColor = [UIColor colorWithWhite:0.6 alpha:1];
+        heading.font = KGBootFont(20, YES, UIFontTextStyleTitle3);
+        [stack addArrangedSubview:heading];
+    }
+    for (NSString *identifier in userIDs) {
+        if ([systemIDs containsObject:identifier]) continue;  // shown in the System section
+        NSDictionary *info = userInfo[identifier];
+        UILabel *label = [UILabel new];
+        label.numberOfLines = 0;
+        label.textColor = UIColor.whiteColor;
+        label.font = KGBootFont(18, NO, UIFontTextStyleBody);
+        label.text = [NSString stringWithFormat:@"%@  %@", identifier, info[@"version"] ?: @"-"];
+        [stack addArrangedSubview:label];
+        UILabel *state = [UILabel new];
+        state.numberOfLines = 0;
+        state.font = KGBootFont(14, NO, UIFontTextStyleFootnote);
+        BOOL valid = [info[@"valid"] boolValue];
+        state.textColor = valid ? [UIColor colorWithWhite:0.65 alpha:1] : UIColor.systemOrangeColor;
+        state.text = valid ? [NSString stringWithFormat:@"User extension · scope %@", info[@"scope"] ?: @"host"]
+                           : [NSString stringWithFormat:@"Invalid: %@", info[@"error"] ?: @"-"];
+        [stack addArrangedSubview:state];
+        UIStackView *buttons = [[UIStackView alloc] initWithArrangedSubviews:@[
+            KGBootSmallButton(@"↑", ^{ [weakSelf moveExtension:identifier delta:-1]; }),
+            KGBootSmallButton(@"↓", ^{ [weakSelf moveExtension:identifier delta:1]; }),
+            KGBootSmallButton(@"Delete", ^{ [weakSelf deleteExtension:identifier]; }),
+        ]];
+        buttons.axis = UILayoutConstraintAxisHorizontal;
+        buttons.spacing = 12;
+        [stack addArrangedSubview:buttons];
+    }
+    [self action:@"Add dylib…" in:stack handler:^{ [weakSelf pickExtensionForID:nil]; }];
+    UISwitch *safe = [UISwitch new];
+    safe.on = KGExtensionSafeModeEnabled(userRoot);
+    [safe addTarget:self action:@selector(safeModeChanged:) forControlEvents:UIControlEventValueChanged];
+    UILabel *safeLabel = [UILabel new];
+    safeLabel.text = @"Safe mode (skip user extensions)";
+    safeLabel.textColor = UIColor.whiteColor;
+    safeLabel.font = KGBootFont(16, NO, UIFontTextStyleBody);
+    safeLabel.numberOfLines = 0;
+    UIStackView *safeRow = [[UIStackView alloc] initWithArrangedSubviews:@[safeLabel, safe]];
+    safeRow.axis = UILayoutConstraintAxisHorizontal;
+    safeRow.alignment = UIStackViewAlignmentCenter;
+    safeRow.spacing = 12;
+    [stack addArrangedSubview:safeRow];
+    [self detail:@"Extensions load at startup. Restart KAGURA to apply changes. Bundled System extensions cannot be deleted; a user copy with the same id overrides one." in:stack];
+    UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, nil);
+}
+- (void)safeModeChanged:(UISwitch *)sender {
+    KGExtensionSetSafeMode(KGBootExtensionUserRoot(), sender.isOn);
+    [self showNotice:@"Safe mode" message:sender.isOn
+        ? @"User extensions will be skipped on the next launch."
+        : @"User extensions will load on the next launch."];
+}
+- (void)pickExtensionForID:(NSString *)overrideID {
+    if (self.importing) return;
+    self.pickingExtensionID = overrideID ?: @"";
+    UTType *type = [UTType typeWithFilenameExtension:@"dylib"] ?: UTTypeData;
+    UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc]
+        initForOpeningContentTypes:@[type] asCopy:NO];
+    picker.delegate = self;
+    picker.allowsMultipleSelection = NO;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+- (void)installExtensionAtURL:(NSURL *)url overrideID:(NSString *)overrideID {
+    if (self.importing) return;
+    [self busy:@"Adding Extension"];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *error = nil;
+        NSMutableString *identifier = [NSMutableString string];
+        NSString *source = overrideID.length ? overrideID : url.lastPathComponent.stringByDeletingPathExtension;
+        for (NSUInteger i = 0; i < source.length; i++) {
+            unichar c = [source characterAtIndex:i];
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                c == '.' || c == '-' || c == '_') [identifier appendFormat:@"%C", c];
+        }
+        if (!identifier.length) [identifier setString:@"user-extension"];
+        NSString *binaryName = url.lastPathComponent.length ? url.lastPathComponent : @"extension.dylib";
+        NSString *base = [KGBootExtensionUserRoot() stringByAppendingPathComponent:identifier];
+        NSString *current = [base stringByAppendingPathComponent:@"current"];
+        NSString *previous = [base stringByAppendingPathComponent:@"previous"];
+        NSFileManager *fm = NSFileManager.defaultManager;
+        [fm removeItemAtPath:previous error:nil];
+        if ([fm fileExistsAtPath:current]) [fm moveItemAtPath:current toPath:previous error:nil];
+        if (![fm createDirectoryAtPath:current withIntermediateDirectories:YES attributes:nil error:&error]) {
+            dispatch_async(dispatch_get_main_queue(), ^{ self.importing = NO; [self showExtensions];
+                [self showError:error.localizedDescription ?: @"Could not create the extension directory."]; });
+            return;
+        }
+        NSString *binary = [current stringByAppendingPathComponent:binaryName];
+        BOOL scoped = [url startAccessingSecurityScopedResource];
+        BOOL copied = [fm copyItemAtURL:url toURL:[NSURL fileURLWithPath:binary] error:&error];
+        if (scoped) [url stopAccessingSecurityScopedResource];
+        if (!copied) {
+            [fm removeItemAtPath:base error:nil];
+            dispatch_async(dispatch_get_main_queue(), ^{ self.importing = NO; [self showExtensions];
+                [self showError:error.localizedDescription ?: @"Could not copy the dylib."]; });
+            return;
+        }
+        NSDictionary *credentials = [KGEnvironmentStore runtimeSigningCredentials];
+        if (!credentials[@"p12"]) {
+            [fm removeItemAtPath:base error:nil];
+            dispatch_async(dispatch_get_main_queue(), ^{ self.importing = NO; [self showExtensions];
+                [self showError:@"Import a signing identity first (Signing)."]; });
+            return;
+        }
+        NSString *processIdentifier = [KGCSigner identifierOfFileAt:NSBundle.mainBundle.executablePath]
+            ?: NSBundle.mainBundle.bundleIdentifier;
+        NSString *result = [KGCSigner ensureSignedFileAt:binary p12:credentials[@"p12"]
+            pass:credentials[@"password"] expectedTeam:nil identifier:processIdentifier force:YES error:&error];
+        NSString *hostTeam = [KGCSigner teamIDOfFileAt:NSBundle.mainBundle.executablePath];
+        NSString *fileTeam = [KGCSigner teamIDOfFileAt:binary];
+        if (!result || (hostTeam.length && fileTeam.length && ![hostTeam isEqual:fileTeam])) {
+            [fm removeItemAtPath:base error:nil];
+            NSString *message = result ? [NSString stringWithFormat:
+                @"The dylib is signed for team %@, but KAGURA is signed for %@.", fileTeam, hostTeam]
+                : (error.localizedDescription ?: @"The dylib could not be signed.");
+            dispatch_async(dispatch_get_main_queue(), ^{ self.importing = NO; [self showExtensions];
+                [self showError:message]; });
+            return;
+        }
+        NSDictionary *manifest = @{
+            @"schema": @1, @"id": identifier, @"version": @"0.0.0-user",
+            @"minHost": @(KGExtensionHostVersion), @"binary": binaryName,
+            @"load": @"eager", @"required": @NO, @"after": @[], @"provides": @[],
+            @"scope": @"host",
+        };
+        NSData *json = [NSJSONSerialization dataWithJSONObject:manifest
+            options:NSJSONWritingPrettyPrinted error:&error];
+        BOOL written = json && [json writeToFile:[current stringByAppendingPathComponent:@"extension.json"]
+            options:NSDataWritingAtomic error:&error];
+        if (!written) {
+            [fm removeItemAtPath:base error:nil];
+            dispatch_async(dispatch_get_main_queue(), ^{ self.importing = NO; [self showExtensions];
+                [self showError:error.localizedDescription ?: @"Could not write extension.json."]; });
+            return;
+        }
+        NSMutableArray<NSString *> *order = [self extensionOrder];
+        if (![order containsObject:identifier]) [order addObject:identifier];
+        KGExtensionWriteOrder(KGBootExtensionUserRoot(), order, nil);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.importing = NO;
+            [self showExtensions];
+            [self showNotice:@"Extension added" message:[NSString stringWithFormat:
+                @"%@ will load on the next launch.", identifier]];
+        });
+    });
+}
+
 // AltStore (2.2.1+) / SideStore (0.6.2+) certificate share: open the store's
 // certificate route with a callback template; the store substitutes its current
 // signing certificate and password and opens kagura://certificate, which the
@@ -402,6 +681,12 @@ static UIFont *KGBootFont(CGFloat size, BOOL light, UIFontTextStyle style) {
 - (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     NSURL *url = urls.firstObject;
     if (!url || self.importing) return;
+    if (self.pickingExtensionID != nil) {
+        NSString *overrideID = self.pickingExtensionID;
+        self.pickingExtensionID = nil;
+        [self installExtensionAtURL:url overrideID:overrideID.length ? overrideID : nil];
+        return;
+    }
     if (self.pickingIPA) {
         self.pickingIPA = NO;
         [self importIPAURL:url];
