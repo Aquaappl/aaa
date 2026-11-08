@@ -153,11 +153,15 @@ class HostPolicy(unittest.TestCase):
     def test_store_certificate_callback_imports_through_the_validated_path(self):
         settings = block(HOST, "static BOOL KGHandleIPAURL", "NSString *remote = nil;")
         self.assertIn('isEqualToString:@"certificate"', settings)
-        # The import must go through KGEnvironmentStore, never straight to the
-        # signer, so team/validity/key checks stay in one place.
-        self.assertIn("importIdentity:", settings)
+        # The route hands the decoded payload to the shared callback importer,
+        # which goes through KGEnvironmentStore (never straight to the signer),
+        # so team/validity/key checks stay in one place.
+        self.assertIn("KGImportP12Callback", settings)
+        importer = block(HOST, "static BOOL KGImportP12Callback", "static BOOL KGHandleIPAURL")
+        self.assertIn("importIdentity:", importer)
         # '+' can arrive as a form-encoded space from the store's substitution.
-        self.assertIn('stringByReplacingOccurrencesOfString:@" " withString:@"+"', settings)
+        decoder = block(HOST, "static NSData *KGDecodeP12CallbackValue", "static BOOL KGImportP12Callback")
+        self.assertIn('stringByReplacingOccurrencesOfString:@" " withString:@"+"', decoder)
         bootloader = (ROOT / "Sources/Runtime/KGBootloader.m").read_text()
         bootloader = (ROOT / "Sources/Runtime/KGBootloader.m").read_text()
         self.assertIn("callback_template=", bootloader)

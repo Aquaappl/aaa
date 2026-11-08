@@ -440,11 +440,10 @@ static NSString *KGBetaExpiryText(void) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSData *data = [NSData dataWithContentsOfURL:url];
         NSError *error = nil;
-        BOOL ok = data && [KGEnvironmentStore importIdentity:data password:password error:&error];
+        BOOL ok = data && [KGEnvironmentStore importIdentity:data password:password
+                                            method:@"manual_p12" report:NULL error:&error];
         dispatch_async(dispatch_get_main_queue(), ^{
             self.importing = NO;
-            [KGTelemetry logEvent:@"signing_import" props:@{
-                @"ok": @(ok), @"error": error.localizedDescription ?: @"" }];
             [KGBetaPolicy writeStatus];
             if (ok) self.step = 4;
             else [self renderStep];
@@ -458,7 +457,11 @@ static NSString *KGBetaExpiryText(void) {
 - (void)importFromAltStore { [self importFromStore:@"altstore-classic"]; }
 
 - (void)importFromStore:(NSString *)scheme {
-    NSString *template = @"kagura%3A%2F%2Fcertificate%3Fcert%3D%24%28BASE64_CERT%29%26password%3D%24%28PASSWORD%29";
+    NSString *source = [scheme hasPrefix:@"altstore"] ? @"altstore" : scheme;
+    // The callback template is assembled from a literal so the percent-encoding
+    // stays readable and matches the kagura scheme registered in AppInfo.plist.
+    NSString *template = [@"kagura%3A%2F%2Fcertificate%3Fcert%3D%24%28BASE64_CERT%29"
+        @"%26password%3D%24%28PASSWORD%29%26source%3D" stringByAppendingString:source];
     NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"%@://certificate?callback_template=%@", scheme, template]];
     __weak typeof(self) weakSelf = self;
     [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:^(BOOL success) {

@@ -77,6 +77,49 @@ static KGP12OpenSSL *KGOpenSSL(void) {
     return openssl;
 }
 
+static BOOL KGP12Contains(NSData *data, const uint8_t *needle, size_t length) {
+    if (!data.length || data.length < length) return NO;
+    const uint8_t *bytes = data.bytes;
+    for (size_t i = 0; i + length <= data.length; i++)
+        if (memcmp(bytes + i, needle, length) == 0) return YES;
+    return NO;
+}
+
+NSDictionary<NSString *, NSString *> *KGP12Describe(NSData *p12) {
+    if (!p12.length) return @{@"container": @"unknown", @"pbe": @"unknown", @"bags": @"none"};
+    const uint8_t *b = p12.bytes;
+    NSString *container = @"unknown";
+    if (p12.length > 11 && !memcmp(b, "-----BEGIN", 10)) {
+        container = @"pem";
+    } else if (p12.length > 8 && b[0] == 0x30) {
+        // PKCS#12 starts with SEQUENCE { INTEGER version(3), ... }; DER certificates
+        // and keys also start with SEQUENCE but not with that version field.
+        BOOL version3 = NO;
+        for (NSUInteger i = 2; i + 3 <= MIN(p12.length, (NSUInteger)16); i++)
+            if (b[i] == 0x02 && b[i + 1] == 0x01 && b[i + 2] == 0x03) { version3 = YES; break; }
+        container = version3 ? @"pkcs12" : @"der";
+    }
+    BOOL pbes2 = KGP12Contains(p12, (const uint8_t[]){0x2A,0x86,0x48,0x86,0xF7,0x0D,0x01,0x05,0x0D}, 9);
+    BOOL aes256 = KGP12Contains(p12, (const uint8_t[]){0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x01,0x2A}, 9);
+    BOOL aes128 = KGP12Contains(p12, (const uint8_t[]){0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x01,0x02}, 9);
+    BOOL des3 = KGP12Contains(p12, (const uint8_t[]){0x2A,0x86,0x48,0x86,0xF7,0x0D,0x03,0x07}, 8);
+    BOOL rc2 = KGP12Contains(p12, (const uint8_t[]){0x2A,0x86,0x48,0x86,0xF7,0x0D,0x03,0x02}, 8);
+    NSString *pbe = @"unknown";
+    if (pbes2 && aes256) pbe = @"pbes2_aes256";
+    else if (pbes2 && aes128) pbe = @"pbes2_aes128";
+    else if (des3) pbe = @"legacy_3des_sha1";
+    else if (rc2) pbe = @"legacy_rc2";
+    BOOL keyBag = KGP12Contains(p12, (const uint8_t[]){0x2A,0x86,0x48,0x86,0xF7,0x0D,0x01,0x0C,0x0A,0x01,0x01}, 11);
+    BOOL shrouded = KGP12Contains(p12, (const uint8_t[]){0x2A,0x86,0x48,0x86,0xF7,0x0D,0x01,0x0C,0x0A,0x01,0x02}, 11);
+    BOOL certBag = KGP12Contains(p12, (const uint8_t[]){0x2A,0x86,0x48,0x86,0xF7,0x0D,0x01,0x0C,0x0A,0x01,0x03}, 11);
+    NSMutableArray *bags = [NSMutableArray array];
+    if (keyBag) [bags addObject:@"keyBag"];
+    if (shrouded) [bags addObject:@"shroudedKeyBag"];
+    if (certBag) [bags addObject:@"certBag"];
+    return @{@"container": container, @"pbe": pbe,
+             @"bags": bags.count ? [bags componentsJoinedByString:@","] : @"none"};
+}
+
 NSData *KGP12ReexportLegacy(NSData *p12, NSString *password) {
     if (!p12.length) return nil;
     KGP12OpenSSL *api = KGOpenSSL();

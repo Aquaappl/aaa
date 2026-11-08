@@ -1,5 +1,6 @@
 #import "KGEnvironmentStore.h"
 #import "KGP12Legacy.h"
+#import <objc/message.h>
 #import "KGLanguage.h"
 
 extern void CLOG(const char *format, ...);
@@ -625,39 +626,78 @@ static BOOL KGDeviceCPUIsArm64e(void) {
     return ok;
 }
 + (BOOL)importIdentity:(NSData *)p12 password:(NSString *)password error:(NSError **)error {
-    if (!p12.length || p12.length > 4 * 1024 * 1024) return StoreError(error, @"Invalid p12 file size.");
+    return [self importIdentity:p12 password:password method:@"manual_p12" report:NULL error:error];
+}
++ (BOOL)importIdentity:(NSData *)p12 password:(NSString *)password method:(NSString *)method
+                report:(NSDictionary<NSString *,id> **)report error:(NSError **)error {
+    NSMutableDictionary<NSString *, id> *info = [@{
+        @"method": method.length ? method : @"unknown",
+        @"container": @"unknown", @"pbe": @"unknown", @"key": @"unknown",
+        @"chain": @"unknown", @"identities": @0, @"normalized": @"direct",
+        @"result": @"error", @"error_stage": @"decode",
+    } mutableCopy];
+    NSDictionary<NSString *, NSString *> *described = KGP12Describe(p12);
+    if (described[@"container"]) info[@"container"] = described[@"container"];
+    if (described[@"pbe"]) info[@"pbe"] = described[@"pbe"];
+    void (^finish)(void) = ^{
+        if (report) *report = [info copy];
+        CLOG("[signing-import] method=%s container=%s pbe=%s key=%s chain=%s identities=%ld normalized=%s result=%s stage=%s",
+             [info[@"method"] UTF8String] ?: "-", [info[@"container"] UTF8String] ?: "-",
+             [info[@"pbe"] UTF8String] ?: "-", [info[@"key"] UTF8String] ?: "-",
+             [info[@"chain"] UTF8String] ?: "-", (long)[info[@"identities"] integerValue],
+             [info[@"normalized"] UTF8String] ?: "-", [info[@"result"] UTF8String] ?: "-",
+             [info[@"error_stage"] UTF8String] ?: "-");
+        Class telemetry = NSClassFromString(@"KGTelemetry");
+        SEL selector = NSSelectorFromString(@"logEvent:props:");
+        if (telemetry && [telemetry respondsToSelector:selector])
+            ((void(*)(id,SEL,id,id))objc_msgSend)(telemetry, selector, @"signing_import", info);
+    };
+    if (!p12.length || p12.length > 4 * 1024 * 1024) {
+        info[@"error_stage"] = @"io";
+        finish();
+        return StoreError(error, @"Invalid p12 file size.");
+    }
     NSError *identityError = nil;
     NSDictionary *identity = nil;
     NSData *storedP12 = p12;
     if (getenv("KAGURA_FORCE_P12_LEGACY")) {
         NSData *forced = KGP12ReexportLegacy(p12, password ?: @"");
-        if (forced.length)
+        if (forced.length) {
             identity = [KGCSigner identityInfoForP12:forced pass:password ?: @"" error:&identityError];
+            if (identity) { info[@"normalized"] = @"openssl_legacy"; storedP12 = forced; }
+        }
     }
     if (!identity)
         identity = [KGCSigner identityInfoForP12:p12 pass:password ?: @"" error:&identityError];
     if (!identity) {
-        // SecPKCS12Import rejects PBES2/AES-256 archives on iOS. Re-export the
-        // key/certificate with OpenSSL as a 3DES/SHA1 PKCS#12 and retry.
         NSData *legacy = KGP12ReexportLegacy(p12, password ?: @"");
         if (legacy.length) {
             identity = [KGCSigner identityInfoForP12:legacy pass:password ?: @"" error:&identityError];
-            if (identity) {
-                storedP12 = legacy;
-                CLOG("[p12] imported after legacy re-export");
-            }
+            if (identity) { info[@"normalized"] = @"openssl_legacy"; storedP12 = legacy; }
         }
     }
     if (!identity) {
+        info[@"key"] = @"missing";
         NSString *detail = identityError.localizedDescription ?: @"unknown";
+        info[@"error_stage"] = [detail containsString:@"-26275"] ? @"algorithm"
+            : ([detail containsString:@"-25293"] ? @"password" : @"decode");
+        finish();
         return StoreError(error, [NSString stringWithFormat:
             @"Could not open p12. Check the file and password. (%@)", detail]);
     }
+    info[@"identities"] = @1;
     NSArray *dates = Validity(identity[@"leafDER"]);
-    if (!dates || [dates[0] timeIntervalSinceNow] > 0 || [dates[1] timeIntervalSinceNow] <= 0)
+    if (!dates || [dates[0] timeIntervalSinceNow] > 0 || [dates[1] timeIntervalSinceNow] <= 0) {
+        info[@"error_stage"] = @"expiry";
+        finish();
         return StoreError(error, @"Certificate is expired or not yet valid.");
+    }
     NSString *team = identity[@"team"];
-    if (!team.length) return StoreError(error, @"An Apple development signing identity is required.");
+    if (!team.length) {
+        info[@"error_stage"] = @"team";
+        finish();
+        return StoreError(error, @"An Apple development signing identity is required.");
+    }
     NSData *profile = [NSData dataWithContentsOfFile:[HostBundle stringByAppendingPathComponent:@"embedded.mobileprovision"]];
     NSString *text = [[NSString alloc] initWithData:profile encoding:NSISOLatin1StringEncoding];
     NSRange begin = [text rangeOfString:@"<plist"], end = [text rangeOfString:@"</plist>"];
@@ -665,11 +705,11 @@ static BOOL KGDeviceCPUIsArm64e(void) {
         NSData *xml = [[text substringWithRange:NSMakeRange(begin.location, NSMaxRange(end) - begin.location)] dataUsingEncoding:NSISOLatin1StringEncoding];
         NSDictionary *plist = [NSPropertyListSerialization propertyListWithData:xml options:0 format:nil error:nil];
         NSString *hostTeam = [plist[@"TeamIdentifier"] firstObject];
-        if (hostTeam && ![hostTeam isEqual:team]) return StoreError(error, @"Certificate team does not match KAGURA's provisioning profile.");
-        // AMFI selects the profile by team AND certificate. A different
-        // certificate from the same team signs successfully but dyld rejects
-        // every guest with "code signature invalid", so require the exact
-        // certificate in KAGURA's own profile.
+        if (hostTeam && ![hostTeam isEqual:team]) {
+            info[@"error_stage"] = @"team";
+            finish();
+            return StoreError(error, @"Certificate team does not match KAGURA's provisioning profile.");
+        }
         NSArray *developerCertificates = plist[@"DeveloperCertificates"];
         if ([developerCertificates isKindOfClass:NSArray.class] && developerCertificates.count) {
             BOOL matches = NO;
@@ -678,29 +718,50 @@ static BOOL KGDeviceCPUIsArm64e(void) {
                     matches = YES;
                     break;
                 }
-            if (!matches) return StoreError(error, KGLocalized(
-                @"This certificate is not the one that signed KAGURA. Import the AltStore certificate, or reinstall KAGURA with this certificate.",
-                @"この証明書は KAGURA の署名証明書と一致しません。AltStore の証明書をインポートするか、この証明書で KAGURA を入れ直してください。"));
+            if (!matches) {
+                info[@"error_stage"] = @"profile";
+                finish();
+                return StoreError(error, KGLocalized(
+                    @"This certificate is not the one that signed KAGURA. Import the AltStore certificate, or reinstall KAGURA with this certificate.",
+                    @"この証明書は KAGURA の署名証明書と一致しません。AltStore の証明書をインポートするか、この証明書で KAGURA を入れ直してください。"));
+            }
         }
     }
     SecIdentityRef ident = (__bridge SecIdentityRef)identity[@"identity"];
     SecKeyRef key = NULL; SecIdentityCopyPrivateKey(ident, &key);
     BOOL supported = key && SecKeyIsAlgorithmSupported(key, kSecKeyOperationTypeSign, kSecKeyAlgorithmRSASignatureDigestPKCS1v15SHA256);
     if (key) CFRelease(key);
-    if (!supported) return StoreError(error, @"This signer requires an RSA private key.");
+    info[@"key"] = supported ? @"rsa" : @"ec";
+    if (!supported) {
+        info[@"error_stage"] = @"key";
+        finish();
+        return StoreError(error, @"This signer requires an RSA private key.");
+    }
+    NSArray *chain = identity[@"chain"];
+    if ([identity[@"chainCompleted"] boolValue]) info[@"chain"] = @"completed";
+    else info[@"chain"] = chain.count > 1 ? @"included" : @"missing";
     SecCertificateRef cert = SecCertificateCreateWithData(NULL, (__bridge CFDataRef)identity[@"leafDER"]);
     NSString *name = CFBridgingRelease(SecCertificateCopySubjectSummary(cert)); CFRelease(cert);
-    NSDictionary *info = @{@"name":name ?: @"Signing identity", @"team":team, @"expires":dates[1], @"fingerprint":Digest(identity[@"leafDER"])};
-    NSData *encoded = [NSPropertyListSerialization dataWithPropertyList:@{@"p12":storedP12, @"password":password, @"info":info}
+    NSDictionary *metadata = @{@"name":name ?: @"Signing identity", @"team":team, @"expires":dates[1], @"fingerprint":Digest(identity[@"leafDER"])};
+    NSData *encoded = [NSPropertyListSerialization dataWithPropertyList:@{
+        @"p12": storedP12, @"password": password, @"info": metadata}
         format:NSPropertyListBinaryFormat_v1_0 options:0 error:error];
-    if (!encoded) return NO;
+    if (!encoded) { info[@"error_stage"] = @"io"; finish(); return NO; }
     NSDictionary *attrs = @{(__bridge id)kSecValueData:encoded, (__bridge id)kSecAttrAccessible:(__bridge id)kSecAttrAccessibleWhenUnlockedThisDeviceOnly};
     OSStatus status = SecItemUpdate((__bridge CFDictionaryRef)KeyQuery(), (__bridge CFDictionaryRef)attrs);
     if (status == errSecItemNotFound) {
         NSMutableDictionary *add = [KeyQuery() mutableCopy]; [add addEntriesFromDictionary:attrs];
         status = SecItemAdd((__bridge CFDictionaryRef)add, NULL);
     }
-    return status == errSecSuccess || StoreError(error, @"Could not save signing identity to Keychain.");
+    if (status != errSecSuccess) {
+        info[@"error_stage"] = @"io";
+        finish();
+        return StoreError(error, @"Could not save signing identity to Keychain.");
+    }
+    info[@"result"] = @"ok";
+    info[@"error_stage"] = @"";
+    finish();
+    return YES;
 }
 + (BOOL)removeIdentity:(NSError **)error {
     OSStatus status = SecItemDelete((__bridge CFDictionaryRef)KeyQuery());

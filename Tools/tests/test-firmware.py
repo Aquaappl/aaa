@@ -19,6 +19,7 @@ subprocess.run(["clang", "-fobjc-arc", "-g", "-fsanitize=address,undefined",
                 "-Wno-deprecated-declarations", "-framework", "Foundation", "-framework", "Security", "-lz", *includes,
                 str(root / "Tools/tests/firmware-import.m"), str(root / "Sources/Environment/KGFirmwareArchive.m"),
                 str(root / "Sources/Environment/KGEnvironmentStore.m"), str(root / "Sources/Signing/KGCSigner.m"),
+                str(root / "Sources/Signing/KGP12Legacy.m"),
                 str(root / "Sources/Environment/KGDpkgDatabase.m"),
                 str(root / "Sources/Environment/KGSetupRunner.m"), str(root / "Tools/minish/minish.c"), "-o", str(binary)], check=True)
 

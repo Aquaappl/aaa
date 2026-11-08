@@ -7,6 +7,11 @@ NS_ASSUME_NONNULL_BEGIN
 + (nullable NSDictionary *)signingInfo;
 + (BOOL)hasImportedIdentity;
 + (BOOL)importIdentity:(NSData *)p12 password:(NSString *)password error:(NSError * _Nullable * _Nullable)error;
+// method: manual_p12 / sidestore / altstore / feather / store_callback.
+// report contains only non-secret format metadata (never the password or p12 bytes).
++ (BOOL)importIdentity:(NSData *)p12 password:(NSString *)password method:(nullable NSString *)method
+                report:(NSDictionary<NSString *, id> * _Nullable * _Nullable)report
+                 error:(NSError * _Nullable * _Nullable)error;
 + (BOOL)removeIdentity:(NSError * _Nullable * _Nullable)error;
 + (BOOL)importFirmware:(NSURL *)url error:(NSError * _Nullable * _Nullable)error;
 + (BOOL)hasImportedFirmware;

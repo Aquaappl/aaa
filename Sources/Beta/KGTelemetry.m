@@ -112,6 +112,22 @@ void KGBetaRecordCrash(int sig, const char *detail) {
     [self flush];
 }
 
+// Only non-secret format metadata leaves the device for signing imports. Keep a
+// key allowlist so a future caller cannot accidentally attach the password, the
+// p12 bytes, a fingerprint or a team to this event.
+static NSDictionary *KGSanitizedProps(NSString *event, NSDictionary *props) {
+    if (![event isEqualToString:@"signing_import"]) return props;
+    NSSet *keys = [NSSet setWithArray:@[@"method", @"container", @"pbe", @"key", @"chain",
+                                       @"identities", @"normalized", @"result", @"error_stage"]];
+    NSMutableDictionary *safe = [NSMutableDictionary dictionary];
+    for (NSString *key in keys) {
+        id value = props[key];
+        if ([value isKindOfClass:NSString.class] || [value isKindOfClass:NSNumber.class])
+            safe[key] = value;
+    }
+    return safe;
+}
+
 + (BOOL)consent {
 #if DEBUG
     if (getenv("KAGURA_BETA_FORCE_CONSENT")) return YES;
@@ -134,7 +150,7 @@ void KGBetaRecordCrash(int sig, const char *detail) {
 + (void)logEvent:(NSString *)name props:(NSDictionary *)props {
     if (![self consent]) return;
     NSString *eventName = name.length ? name : @"event";
-    NSDictionary *safeProps = [props isKindOfClass:NSDictionary.class] ? props : @{};
+    NSDictionary *safeProps = KGSanitizedProps(eventName, [props isKindOfClass:NSDictionary.class] ? props : @{});
     dispatch_async([self queue], ^{
         NSDictionary *event = @{
             @"name": eventName,

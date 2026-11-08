@@ -7,4 +7,7 @@ NS_ASSUME_NONNULL_BEGIN
 /// OpenSSL is unavailable or the password does not open the input.
 NSData * _Nullable KGP12ReexportLegacy(NSData *p12, NSString *password);
 
+/// Non-secret format description: container, pbe and bag OIDs.
+NSDictionary<NSString *, NSString *> *KGP12Describe(NSData *p12);
+
 NS_ASSUME_NONNULL_END

@@ -255,7 +255,9 @@ static const uint8_t OID_ou[]            = {0x55, 0x04, 0x0B};   // 2.5.4.11 OU
 
     // A P12 exported without its issuer (and an iOS keychain without WWDR in the
     // import path) yields a chain of only the leaf. codesign always embeds the issuer.
+    NSUInteger chainBefore = chain.count;
     chain = [[self completeChain:chain leafDER:leafDER candidates:[self appleIntermediateCandidates]] mutableCopy];
+    BOOL chainCompleted = chain.count > chainBefore;
 
     if (err) *err = nil;
     unsigned char leafSha[CC_SHA256_DIGEST_LENGTH]; CC_SHA256(leafDER.bytes, (CC_LONG)leafDER.length, leafSha);
@@ -265,6 +267,7 @@ static const uint8_t OID_ou[]            = {0x55, 0x04, 0x0B};   // 2.5.4.11 OU
               @"fingerprint": fingerprint,
               @"leafDER": leafDER,
               @"chain": chain,
+              @"chainCompleted": @(chainCompleted),
               @"team": team ?: @"" };
     CFRelease(items);
     return result;

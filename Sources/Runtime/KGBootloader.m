@@ -785,7 +785,11 @@ static NSArray<NSString *> *KGBootExtensionIDs(NSString *root) {
 // signing certificate and password and opens kagura://certificate, which the
 // host URL router imports. Same flow LiveContainer uses.
 - (void)importIdentityFromStoreScheme:(NSString *)scheme {
-    NSString *template = @"kagura%3A%2F%2Fcertificate%3Fcert%3D%24%28BASE64_CERT%29%26password%3D%24%28PASSWORD%29";
+    NSString *source = [scheme hasPrefix:@"altstore"] ? @"altstore" : scheme;
+    // The callback template is assembled from a literal so the percent-encoding
+    // stays readable and matches the kagura scheme registered in AppInfo.plist.
+    NSString *template = [@"kagura%3A%2F%2Fcertificate%3Fcert%3D%24%28BASE64_CERT%29"
+        @"%26password%3D%24%28PASSWORD%29%26source%3D" stringByAppendingString:source];
     NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"%@://certificate?callback_template=%@", scheme, template]];
     __weak typeof(self) weakSelf = self;
     [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:^(BOOL success) {
@@ -952,7 +956,8 @@ static NSArray<NSString *> *KGBootExtensionIDs(NSString *root) {
             if (size && size.unsignedLongLongValue <= 4 * 1024 * 1024) p12 = [NSData dataWithContentsOfURL:readingURL];
         }];
         if (scoped) [url stopAccessingSecurityScopedResource];
-        BOOL ok = p12 && [KGEnvironmentStore importIdentity:p12 password:password error:&error];
+        BOOL ok = p12 && [KGEnvironmentStore importIdentity:p12 password:password
+                                              method:@"manual_p12" report:NULL error:&error];
         dispatch_async(dispatch_get_main_queue(), ^{
             self.importing = NO;
             [self showSigning];

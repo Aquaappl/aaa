@@ -1,4 +1,9 @@
 #import <Foundation/Foundation.h>
+
+// The host defines CLOG and KGLocalized; the test binary provides stubs.
+void CLOG(const char *format, ...) { (void)format; }
+NSString *KGLocalized(NSString *english, NSString *japanese) { (void)japanese; return english; }
+
 #import "../../Sources/Environment/KGFirmwareArchive.h"
 #import "../../Sources/Environment/KGEnvironmentStore.h"
 #import "../../Sources/Environment/KGDpkgDatabase.h"

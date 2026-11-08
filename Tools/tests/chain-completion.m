@@ -17,7 +17,7 @@ int main(int argc, char **argv) {
 
         // bundled public Apple intermediates: parse, distinct, WWDR-named, not self-issued
         NSArray *bundled = [KGCSigner appleIntermediateCandidates];
-        CHECK(bundled.count == 3, "three bundled WWDR intermediates");
+        CHECK(bundled.count == 5, "five bundled WWDR intermediates (G3, G4, G5, G6, G7)");
         NSMutableSet *seen = [NSMutableSet set];
         for (NSData *der in bundled) {
             SecCertificateRef c = SecCertificateCreateWithData(NULL, (__bridge CFDataRef)der);
