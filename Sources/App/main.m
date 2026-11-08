@@ -6289,10 +6289,16 @@ static BOOL KGHandleIPAURL(NSURL *url) {
         NSData *p12 = KGDecodeP12CallbackValue(certBase64);
         if (!p12.length || p12.length > 4 * 1024 * 1024) p12 = nil;
         if (p12) {
-            const uint8_t *head = p12.bytes;
-            CLOG("[p12] callback cert=%lu decoded=%lu passwordLen=%lu head=%02x%02x%02x%02x",
+            const uint8_t *bytes = p12.bytes;
+            NSMutableString *hex = [NSMutableString string];
+            for (NSUInteger i = 0; i < MIN(p12.length, (NSUInteger)16); i++)
+                [hex appendFormat:@"%02x", bytes[i]];
+            // PFX ::= SEQUENCE { version INTEGER (3), authSafe ContentInfo, ... }
+            BOOL pfx = p12.length > 6 && bytes[0] == 0x30 && bytes[4] == 0x02 &&
+                       bytes[5] == 0x01 && bytes[6] == 0x03;
+            CLOG("[p12] callback cert=%lu decoded=%lu passwordLen=%lu pfx=%d head=%@",
                  (unsigned long)certBase64.length, (unsigned long)p12.length,
-                 (unsigned long)(password.length), head[0], head[1], head[2], head[3]);
+                 (unsigned long)(password.length), (int)pfx, hex);
         }
         if (!p12) {
             KGIPAAlert(@"Import Identity", @"The certificate callback did not include a usable p12.");
