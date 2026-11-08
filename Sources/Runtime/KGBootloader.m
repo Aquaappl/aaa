@@ -2,6 +2,7 @@
 #import "KGBootGate.h"
 #import "KGRuntime.h"
 #import "KGEnvironmentStore.h"
+#import "KGFirmwareDownload.h"
 #import "KGIPAInstaller.h"
 #import "KGExtension.h"
 #import "KGLanguage.h"
@@ -544,6 +545,7 @@ static UIFont *KGBootFont(CGFloat size, BOOL light, UIFontTextStyle style) {
     [self detail:info ? [NSString stringWithFormat:@"Version %@", info[@"version"]] : @"Not imported" in:stack];
     __weak typeof(self) weakSelf = self;
     [self action:@"Import ZIP" in:stack handler:^{ [weakSelf pickFirmware:YES]; }];
+    [self action:@"Download from URL" in:stack handler:^{ [weakSelf promptFirmwareURL]; }];
     if (info) [self action:@"Run Setup" in:stack handler:^{ [weakSelf runSetup]; }];
     if ([KGEnvironmentStore hasImportedFirmware]) [self action:@"Uninstall Firmware" in:stack handler:^{
         UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Uninstall firmware?"
@@ -556,6 +558,68 @@ static UIFont *KGBootFont(CGFloat size, BOOL light, UIFontTextStyle style) {
         [weakSelf presentViewController:alert animated:YES completion:nil];
     }];
     UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, nil);
+}
+- (void)promptFirmwareURL {
+    if (self.importing) return;
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Download firmware"
+        message:@"Enter the URL of a KAGURA firmware ZIP." preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.placeholder = @"https://example.com/KAGURA-firmware.zip";
+        field.keyboardType = UIKeyboardTypeURL;
+        field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        field.autocorrectionType = UITextAutocorrectionTypeNo;
+        field.clearButtonMode = UITextFieldViewModeWhileEditing;
+    }];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    __weak UIAlertController *weakAlert = alert;
+    [alert addAction:[UIAlertAction actionWithTitle:@"Download" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+        NSString *text = [weakAlert.textFields.firstObject.text
+            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        NSURL *url = text.length ? [NSURL URLWithString:text] : nil;
+        if (![KGFirmwareDownload isSupportedURL:url]) {
+            [weakSelf showError:@"Enter an http:// or https:// URL without credentials."];
+            return;
+        }
+        [weakSelf downloadFirmwareFromURL:url];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+- (void)downloadFirmwareFromURL:(NSURL *)url {
+    [self busy:@"Downloading Firmware"];
+    __weak typeof(self) weakSelf = self;
+    [KGFirmwareDownload downloadFromURL:url completion:^(NSURL *fileURL, NSError *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            typeof(self) self = weakSelf;
+            if (!self) {
+                if (fileURL) [NSFileManager.defaultManager removeItemAtURL:fileURL error:nil];
+                return;
+            }
+            if (!fileURL) {
+                self.importing = NO;
+                [self showFirmware];
+                [self showError:error.localizedDescription ?: @"Could not download the firmware."];
+                return;
+            }
+            [self importDownloadedFirmwareAtURL:fileURL];
+        });
+    }];
+}
+- (void)importDownloadedFirmwareAtURL:(NSURL *)url {
+    [self busy:@"Installing Firmware"];
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *error = nil;
+        BOOL ok = [KGEnvironmentStore importFirmware:url error:&error];
+        [NSFileManager.defaultManager removeItemAtURL:url error:nil];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            typeof(self) self = weakSelf;
+            if (!self) return;
+            self.importing = NO;
+            [self showFirmware];
+            if (!ok) [self showError:error.localizedDescription ?: @"Could not install the firmware."];
+        });
+    });
 }
 - (void)uninstallFirmware {
     if (self.importing) return;

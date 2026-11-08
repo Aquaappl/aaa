@@ -4,6 +4,7 @@
 #import "KGBetaPolicy.h"
 #import "KGTelemetry.h"
 #import "KGEnvironmentStore.h"
+#import "KGFirmwareDownload.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <stdlib.h>
 
@@ -57,6 +58,7 @@ static NSString *KGBetaExpiryText(void) {
 @property (nonatomic) NSInteger step;
 @property (nonatomic) BOOL pickingFirmware;
 @property (nonatomic) BOOL importing;
+@property (nonatomic) BOOL downloading;
 @property (nonatomic, strong) UIScrollView *scroll;
 @property (nonatomic, strong) UIStackView *stack;
 @property (nonatomic, strong) UILabel *progressLabel;
@@ -232,11 +234,11 @@ static NSString *KGBetaExpiryText(void) {
     [self.stack addArrangedSubview:KGBetaLabel(status, 16, UIFontWeightSemibold,
                                                info ? UIColor.systemGreenColor : UIColor.systemOrangeColor)];
     [self.stack addArrangedSubview:KGBetaLabel(KGBetaText(
-        @"1. Discord のβチャンネルから KAGURA-firmware-*.zip をダウンロードします。\n"
-         "2. 下の「ZIPを選択」からそのファイルを選びます。\n"
+        @"1. Discord のβチャンネル、または URL から KAGURA-firmware-*.zip を取得します。\n"
+         "2. 「ZIPを選択」でファイルを選ぶか、「URLからダウンロード」に URL を入力します。\n"
          "3. 完了まで数分かかることがあります。",
-        @"1. Download KAGURA-firmware-*.zip from the beta Discord.\n"
-         "2. Tap “Choose ZIP” and select it.\n"
+        @"1. Get KAGURA-firmware-*.zip from the beta Discord, or from a URL.\n"
+         "2. Tap “Choose ZIP”, or “Download from URL” and paste the URL.\n"
          "3. Import can take a few minutes."), 15, UIFontWeightRegular,
         [UIColor colorWithWhite:0.86 alpha:1])];
     [self.stack addArrangedSubview:KGBetaButton(KGBetaText(@"ログを見る", @"View logs"),
@@ -246,7 +248,9 @@ static NSString *KGBetaExpiryText(void) {
         spinner.color = UIColor.whiteColor;
         [spinner startAnimating];
         [self.stack addArrangedSubview:spinner];
-        [self.stack addArrangedSubview:KGBetaLabel(KGBetaText(@"導入中…", @"Importing…"), 15,
+        NSString *busyText = self.downloading ? KGBetaText(@"ダウンロード中…", @"Downloading…")
+                                             : KGBetaText(@"導入中…", @"Importing…");
+        [self.stack addArrangedSubview:KGBetaLabel(busyText, 15,
                                                    UIFontWeightRegular, UIColor.whiteColor)];
         return;
     }
@@ -255,6 +259,8 @@ static NSString *KGBetaExpiryText(void) {
             UIColor.systemIndigoColor, self, @selector(openFirmwareURL))];
     [self.stack addArrangedSubview:KGBetaButton(KGBetaText(@"ZIPを選択", @"Choose ZIP"),
         UIColor.systemBlueColor, self, @selector(pickFirmware))];
+    [self.stack addArrangedSubview:KGBetaButton(KGBetaText(@"URLからダウンロード", @"Download from URL"),
+        UIColor.systemTealColor, self, @selector(promptFirmwareURL))];
     BOOL ready = info != nil && ![[KGEnvironmentStore bootError] hasPrefix:@"Firmware"];
     if (ready)
         [self.stack addArrangedSubview:KGBetaButton(KGBetaText(@"次へ", @"Continue"),
@@ -362,6 +368,66 @@ static NSString *KGBetaExpiryText(void) {
     [self presentViewController:picker animated:YES completion:nil];
 }
 
+- (void)promptFirmwareURL {
+    if (self.importing) return;
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:
+        KGBetaText(@"ファームウェアのURL", @"Firmware URL")
+        message:KGBetaText(@"KAGURA-firmware-*.zip の URL を入力してください。",
+                           @"Enter the URL of a KAGURA firmware ZIP.")
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.placeholder = @"https://example.com/KAGURA-firmware.zip";
+        field.keyboardType = UIKeyboardTypeURL;
+        field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        field.autocorrectionType = UITextAutocorrectionTypeNo;
+        field.clearButtonMode = UITextFieldViewModeWhileEditing;
+    }];
+    [alert addAction:[UIAlertAction actionWithTitle:KGBetaText(@"キャンセル", @"Cancel")
+        style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    __weak UIAlertController *weakAlert = alert;
+    [alert addAction:[UIAlertAction actionWithTitle:KGBetaText(@"ダウンロード", @"Download")
+        style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+        NSString *text = [weakAlert.textFields.firstObject.text
+            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        NSURL *url = text.length ? [NSURL URLWithString:text] : nil;
+        if (![KGFirmwareDownload isSupportedURL:url]) {
+            [weakSelf alert:KGBetaText(@"URLが正しくありません", @"Invalid URL")
+                    message:KGBetaText(@"http:// または https:// の URL を入力してください。",
+                                       @"Enter an http:// or https:// URL without credentials.")];
+            return;
+        }
+        [weakSelf downloadFirmwareFromURL:url];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)downloadFirmwareFromURL:(NSURL *)url {
+    self.downloading = YES;
+    self.importing = YES;
+    [self renderStep];
+    __weak typeof(self) weakSelf = self;
+    [KGFirmwareDownload downloadFromURL:url completion:^(NSURL *fileURL, NSError *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            typeof(self) self = weakSelf;
+            if (!self) {
+                if (fileURL) [NSFileManager.defaultManager removeItemAtURL:fileURL error:nil];
+                return;
+            }
+            if (!fileURL) {
+                self.downloading = NO;
+                self.importing = NO;
+                [self renderStep];
+                [self alert:KGBetaText(@"ダウンロード失敗", @"Download failed")
+                    message:error.localizedDescription ?: KGBetaText(@"URLを確認してください。", @"Check the URL.")];
+                return;
+            }
+            self.downloading = NO;
+            [self importFirmwareAtURL:fileURL];
+        });
+    }];
+}
+
 - (void)pickIdentity {
     if (self.importing) return;
     self.pickingFirmware = NO;
@@ -407,6 +473,7 @@ static NSString *KGBetaExpiryText(void) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSError *error = nil;
         BOOL ok = [KGEnvironmentStore importFirmware:url error:&error];
+        [NSFileManager.defaultManager removeItemAtURL:url error:nil];
         dispatch_async(dispatch_get_main_queue(), ^{
             self.importing = NO;
             [KGTelemetry logEvent:@"firmware_import" props:@{

@@ -26,3 +26,6 @@ DerivedData-*/
 # Closed-beta secrets (telemetry endpoint/token) and local overrides.
 Sources/Beta/KGBetaConfig.local.h
 beta.local.xcconfig
+
+# Python bytecode from local tools and tests.
+__pycache__/

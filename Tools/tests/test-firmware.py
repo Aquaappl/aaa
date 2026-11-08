@@ -23,6 +23,14 @@ subprocess.run(["clang", "-fobjc-arc", "-g", "-fsanitize=address,undefined",
                 str(root / "Sources/Environment/KGDpkgDatabase.m"),
                 str(root / "Sources/Environment/KGSetupRunner.m"), str(root / "Tools/minish/minish.c"), "-o", str(binary)], check=True)
 
+download_test = build / "firmware-download"
+subprocess.run(["clang", "-fobjc-arc", "-g", "-fsanitize=address,undefined",
+                "-Wno-deprecated-declarations", "-framework", "Foundation", *includes,
+                str(root / "Tools/tests/firmware-download.m"),
+                str(root / "Sources/Environment/KGFirmwareDownload.m"),
+                "-o", str(download_test)], check=True)
+subprocess.run([str(download_test)], check=True)
+
 files = {"ProcursusBootstrap/usr/bin/dpkg": b"test-dpkg", "SileoPayload/Sileo": b"test-sileo",
          "SileoPayload/Info.plist": plistlib.dumps({"CFBundleExecutable": "Sileo"}),
          "APTPayload/apt-get": b"test-apt"}

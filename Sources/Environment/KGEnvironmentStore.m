@@ -639,8 +639,8 @@ static BOOL KGDeviceCPUIsArm64e(void) {
     NSDictionary<NSString *, NSString *> *described = KGP12Describe(p12);
     if (described[@"container"]) info[@"container"] = described[@"container"];
     if (described[@"pbe"]) info[@"pbe"] = described[@"pbe"];
-    void (^finish)(void) = ^{
-        if (report) *report = [info copy];
+    void (^finish)(NSDictionary<NSString *, id> **) = ^(NSDictionary<NSString *, id> **out) {
+        if (out) *out = [info copy];
         CLOG("[signing-import] method=%s container=%s pbe=%s key=%s chain=%s identities=%ld normalized=%s result=%s stage=%s",
              [info[@"method"] UTF8String] ?: "-", [info[@"container"] UTF8String] ?: "-",
              [info[@"pbe"] UTF8String] ?: "-", [info[@"key"] UTF8String] ?: "-",
@@ -654,7 +654,7 @@ static BOOL KGDeviceCPUIsArm64e(void) {
     };
     if (!p12.length || p12.length > 4 * 1024 * 1024) {
         info[@"error_stage"] = @"io";
-        finish();
+        finish(report);
         return StoreError(error, @"Invalid p12 file size.");
     }
     NSError *identityError = nil;
@@ -681,7 +681,7 @@ static BOOL KGDeviceCPUIsArm64e(void) {
         NSString *detail = identityError.localizedDescription ?: @"unknown";
         info[@"error_stage"] = [detail containsString:@"-26275"] ? @"algorithm"
             : ([detail containsString:@"-25293"] ? @"password" : @"decode");
-        finish();
+        finish(report);
         return StoreError(error, [NSString stringWithFormat:
             @"Could not open p12. Check the file and password. (%@)", detail]);
     }
@@ -689,13 +689,13 @@ static BOOL KGDeviceCPUIsArm64e(void) {
     NSArray *dates = Validity(identity[@"leafDER"]);
     if (!dates || [dates[0] timeIntervalSinceNow] > 0 || [dates[1] timeIntervalSinceNow] <= 0) {
         info[@"error_stage"] = @"expiry";
-        finish();
+        finish(report);
         return StoreError(error, @"Certificate is expired or not yet valid.");
     }
     NSString *team = identity[@"team"];
     if (!team.length) {
         info[@"error_stage"] = @"team";
-        finish();
+        finish(report);
         return StoreError(error, @"An Apple development signing identity is required.");
     }
     NSData *profile = [NSData dataWithContentsOfFile:[HostBundle stringByAppendingPathComponent:@"embedded.mobileprovision"]];
@@ -707,7 +707,7 @@ static BOOL KGDeviceCPUIsArm64e(void) {
         NSString *hostTeam = [plist[@"TeamIdentifier"] firstObject];
         if (hostTeam && ![hostTeam isEqual:team]) {
             info[@"error_stage"] = @"team";
-            finish();
+            finish(report);
             return StoreError(error, @"Certificate team does not match KAGURA's provisioning profile.");
         }
         NSArray *developerCertificates = plist[@"DeveloperCertificates"];
@@ -720,7 +720,7 @@ static BOOL KGDeviceCPUIsArm64e(void) {
                 }
             if (!matches) {
                 info[@"error_stage"] = @"profile";
-                finish();
+                finish(report);
                 return StoreError(error, KGLocalized(
                     @"This certificate is not the one that signed KAGURA. Import the AltStore certificate, or reinstall KAGURA with this certificate.",
                     @"この証明書は KAGURA の署名証明書と一致しません。AltStore の証明書をインポートするか、この証明書で KAGURA を入れ直してください。"));
@@ -734,7 +734,7 @@ static BOOL KGDeviceCPUIsArm64e(void) {
     info[@"key"] = supported ? @"rsa" : @"ec";
     if (!supported) {
         info[@"error_stage"] = @"key";
-        finish();
+        finish(report);
         return StoreError(error, @"This signer requires an RSA private key.");
     }
     NSArray *chain = identity[@"chain"];
@@ -746,7 +746,7 @@ static BOOL KGDeviceCPUIsArm64e(void) {
     NSData *encoded = [NSPropertyListSerialization dataWithPropertyList:@{
         @"p12": storedP12, @"password": password, @"info": metadata}
         format:NSPropertyListBinaryFormat_v1_0 options:0 error:error];
-    if (!encoded) { info[@"error_stage"] = @"io"; finish(); return NO; }
+    if (!encoded) { info[@"error_stage"] = @"io"; finish(report); return NO; }
     NSDictionary *attrs = @{(__bridge id)kSecValueData:encoded, (__bridge id)kSecAttrAccessible:(__bridge id)kSecAttrAccessibleWhenUnlockedThisDeviceOnly};
     OSStatus status = SecItemUpdate((__bridge CFDictionaryRef)KeyQuery(), (__bridge CFDictionaryRef)attrs);
     if (status == errSecItemNotFound) {
@@ -755,12 +755,12 @@ static BOOL KGDeviceCPUIsArm64e(void) {
     }
     if (status != errSecSuccess) {
         info[@"error_stage"] = @"io";
-        finish();
+        finish(report);
         return StoreError(error, @"Could not save signing identity to Keychain.");
     }
     info[@"result"] = @"ok";
     info[@"error_stage"] = @"";
-    finish();
+    finish(report);
     return YES;
 }
 + (BOOL)removeIdentity:(NSError **)error {
