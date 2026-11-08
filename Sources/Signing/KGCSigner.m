@@ -164,7 +164,9 @@ static const uint8_t OID_ou[]            = {0x55, 0x04, 0x0B};   // 2.5.4.11 OU
 + (NSArray<NSData *> *)appleIntermediateCandidates {
     return @[[NSData dataWithBytes:kKGAppleWWDRG3 length:sizeof(kKGAppleWWDRG3)],
              [NSData dataWithBytes:kKGAppleWWDRG6 length:sizeof(kKGAppleWWDRG6)],
-             [NSData dataWithBytes:kKGAppleWWDRG5 length:sizeof(kKGAppleWWDRG5)]];
+             [NSData dataWithBytes:kKGAppleWWDRG5 length:sizeof(kKGAppleWWDRG5)],
+             [NSData dataWithBytes:kKGAppleWWDRG4 length:sizeof(kKGAppleWWDRG4)],
+             [NSData dataWithBytes:kKGAppleWWDRG7 length:sizeof(kKGAppleWWDRG7)]];
 }
 
 // Returns `chain` unchanged when it already holds the certificate that signed the leaf;
