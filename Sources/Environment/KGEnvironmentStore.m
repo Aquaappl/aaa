@@ -1,4 +1,7 @@
 #import "KGEnvironmentStore.h"
+#import "KGP12Legacy.h"
+
+extern void CLOG(const char *format, ...);
 #import "KGFirmwareArchive.h"
 #import "KGCSigner.h"
 #import "KGSetupRunner.h"
@@ -592,7 +595,23 @@ static BOOL KGDeviceCPUIsArm64e(void) {
 + (BOOL)importIdentity:(NSData *)p12 password:(NSString *)password error:(NSError **)error {
     if (!p12.length || p12.length > 4 * 1024 * 1024) return StoreError(error, @"Invalid p12 file size.");
     NSError *identityError = nil;
-    NSDictionary *identity = [KGCSigner identityInfoForP12:p12 pass:password ?: @"" error:&identityError];
+    NSDictionary *identity = nil;
+    if (getenv("KAGURA_FORCE_P12_LEGACY")) {
+        NSData *forced = KGP12ReexportLegacy(p12, password ?: @"");
+        if (forced.length)
+            identity = [KGCSigner identityInfoForP12:forced pass:password ?: @"" error:&identityError];
+    }
+    if (!identity)
+        identity = [KGCSigner identityInfoForP12:p12 pass:password ?: @"" error:&identityError];
+    if (!identity) {
+        // SecPKCS12Import rejects PBES2/AES-256 archives on iOS. Re-export the
+        // key/certificate with OpenSSL as a 3DES/SHA1 PKCS#12 and retry.
+        NSData *legacy = KGP12ReexportLegacy(p12, password ?: @"");
+        if (legacy.length) {
+            identity = [KGCSigner identityInfoForP12:legacy pass:password ?: @"" error:&identityError];
+            if (identity) CLOG("[p12] imported after legacy re-export");
+        }
+    }
     if (!identity) {
         NSString *detail = identityError.localizedDescription ?: @"unknown";
         return StoreError(error, [NSString stringWithFormat:

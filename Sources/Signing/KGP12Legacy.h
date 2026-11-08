@@ -1,0 +1,10 @@
+#import <Foundation/Foundation.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+/// Re-exports a modern PKCS#12 (PBES2/AES) as a legacy 3DES/SHA1 PKCS#12
+/// using the OpenSSL dylib shipped by the KAGURA firmware. Returns nil when
+/// OpenSSL is unavailable or the password does not open the input.
+NSData * _Nullable KGP12ReexportLegacy(NSData *p12, NSString *password);
+
+NS_ASSUME_NONNULL_END

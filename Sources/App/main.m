@@ -6104,6 +6104,37 @@ static NSData *KGDecodeP12CallbackValue(NSString *value) {
     }
     return data;
 }
+static BOOL KGDataContains(NSData *data, const uint8_t *needle, size_t length) {
+    if (!data.length || data.length < length) return NO;
+    const uint8_t *bytes = data.bytes;
+    for (size_t i = 0; i + length <= data.length; i++)
+        if (memcmp(bytes + i, needle, length) == 0) return YES;
+    return NO;
+}
+static NSString *KGP12AlgorithmSummary(NSData *data) {
+    struct { const char *name; const uint8_t *oid; size_t length; } oids[] = {
+        {"PBES2", (const uint8_t[]){0x2A,0x86,0x48,0x86,0xF7,0x0D,0x01,0x05,0x0D}, 9},
+        {"PBKDF2", (const uint8_t[]){0x2A,0x86,0x48,0x86,0xF7,0x0D,0x01,0x05,0x0C}, 9},
+        {"AES256", (const uint8_t[]){0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x01,0x2A}, 9},
+        {"AES128", (const uint8_t[]){0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x01,0x02}, 9},
+        {"3DES",   (const uint8_t[]){0x2A,0x86,0x48,0x86,0xF7,0x0D,0x03,0x07}, 8},
+        {"RC2",    (const uint8_t[]){0x2A,0x86,0x48,0x86,0xF7,0x0D,0x03,0x02}, 8},
+        {"SHA1",   (const uint8_t[]){0x2B,0x0E,0x03,0x02,0x1A}, 5},
+        {"SHA256", (const uint8_t[]){0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x01}, 9},
+        {"HMAC-SHA1", (const uint8_t[]){0x2A,0x86,0x48,0x86,0xF7,0x0D,0x02,0x07}, 8},
+        {"HMAC-SHA256", (const uint8_t[]){0x2A,0x86,0x48,0x86,0xF7,0x0D,0x02,0x09}, 8},
+        // PKCS#12 bag OIDs: a p12 without keyBag/pkcs8ShroudedKeyBag cannot sign.
+        {"keyBag", (const uint8_t[]){0x2A,0x86,0x48,0x86,0xF7,0x0D,0x01,0x0C,0x0A,0x01,0x01}, 11},
+        {"shroudedKeyBag", (const uint8_t[]){0x2A,0x86,0x48,0x86,0xF7,0x0D,0x01,0x0C,0x0A,0x01,0x02}, 11},
+        {"certBag", (const uint8_t[]){0x2A,0x86,0x48,0x86,0xF7,0x0D,0x01,0x0C,0x0A,0x01,0x03}, 11},
+        {"x509Certificate", (const uint8_t[]){0x2A,0x86,0x48,0x86,0xF7,0x0D,0x01,0x09,0x16,0x01}, 10},
+    };
+    NSMutableArray<NSString *> *found = [NSMutableArray array];
+    for (size_t i = 0; i < sizeof(oids)/sizeof(oids[0]); i++)
+        if (KGDataContains(data, oids[i].oid, oids[i].length))
+            [found addObject:@(oids[i].name)];
+    return found.count ? [found componentsJoinedByString:@","] : @"none";
+}
 static BOOL KGImportP12Callback(NSData *p12, NSString *password, NSError **outError) {
     NSMutableArray<NSString *> *candidates = [NSMutableArray array];
     if (password) [candidates addObject:password];
@@ -6296,9 +6327,10 @@ static BOOL KGHandleIPAURL(NSURL *url) {
             // PFX ::= SEQUENCE { version INTEGER (3), authSafe ContentInfo, ... }
             BOOL pfx = p12.length > 6 && bytes[0] == 0x30 && bytes[4] == 0x02 &&
                        bytes[5] == 0x01 && bytes[6] == 0x03;
-            CLOG("[p12] callback cert=%lu decoded=%lu passwordLen=%lu pfx=%d head=%@",
+            CLOG("[p12] callback cert=%lu decoded=%lu passwordLen=%lu pfx=%d head=%s alg=%s",
                  (unsigned long)certBase64.length, (unsigned long)p12.length,
-                 (unsigned long)(password.length), (int)pfx, hex);
+                 (unsigned long)(password.length), (int)pfx, hex.UTF8String,
+                 KGP12AlgorithmSummary(p12).UTF8String);
         }
         if (!p12) {
             KGIPAAlert(@"Import Identity", @"The certificate callback did not include a usable p12.");

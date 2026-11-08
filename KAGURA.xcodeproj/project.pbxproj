@@ -170,6 +170,7 @@
 		D7D10FA4CF53131FEF8234EA /* LCMachOUtils.m in Sources */ = {isa = PBXBuildFile; fileRef = 898A08240230AE2C733E94CA /* LCMachOUtils.m */; };
 		D9660F1BA7EF6E1A6D1ABC4F /* KGImagePaths.m in Sources */ = {isa = PBXBuildFile; fileRef = FC50B8C003A7CFE8F7F9058B /* KGImagePaths.m */; };
 		DA46DD66EC2DC429B4946B98 /* eval.c in Sources */ = {isa = PBXBuildFile; fileRef = 40842CEEDC5320E710C0B975 /* eval.c */; };
+		DB8AFFE618734D53874438B9 /* KGP12Legacy.m in Sources */ = {isa = PBXBuildFile; fileRef = 7E59E948C6648C9B433DD315 /* KGP12Legacy.m */; };
 		DD0F834905B233A5DF633E20 /* output.c in Sources */ = {isa = PBXBuildFile; fileRef = 3A233965BCD041D26234B9B8 /* output.c */; };
 		DE546A45039339DB4058B311 /* KGAppexEnvironmentStore.m in Sources */ = {isa = PBXBuildFile; fileRef = 50377D9974BE8A3EA1332CF3 /* KGAppexEnvironmentStore.m */; };
 		DE6D91E262E82342F311CEAE /* error.c in Sources */ = {isa = PBXBuildFile; fileRef = A8053B73663EC722D51232BD /* error.c */; };
@@ -397,6 +398,7 @@
 		7A454197598D9DA351D08045 /* mach_excServer.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = mach_excServer.h; sourceTree = "<group>"; };
 		7A7467228D179F84B05BDC18 /* options.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = options.c; sourceTree = "<group>"; };
 		7C9394624B6563EA0E6A3B4E /* exec.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = exec.h; sourceTree = "<group>"; };
+		7E59E948C6648C9B433DD315 /* KGP12Legacy.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGP12Legacy.m; sourceTree = "<group>"; };
 		7E8BB08EA26D78C3E6D08A02 /* KGObjCHook.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGObjCHook.h; sourceTree = "<group>"; };
 		7F749554BCDF415D3B6CAB8B /* KGSwiftFileIO.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KGSwiftFileIO.swift; sourceTree = "<group>"; };
 		7F9FD87F20645B3C60A50A1B /* KGElfPackager.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGElfPackager.m; sourceTree = "<group>"; };
@@ -460,6 +462,7 @@
 		B583D2EC77B4E1FC542BE415 /* KGBootExtensionStore.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGBootExtensionStore.m; sourceTree = "<group>"; };
 		B5D74AC5564F2FAB831904A1 /* KGLogViewController.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGLogViewController.h; sourceTree = "<group>"; };
 		B73EA74DC7E16F519AA243A9 /* output.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = output.h; sourceTree = "<group>"; };
+		B8768E9B8BAB9CE6AFE8330B /* KGP12Legacy.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGP12Legacy.h; sourceTree = "<group>"; };
 		B9FA0163DB637360977408EB /* KGSwizzle.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGSwizzle.m; sourceTree = "<group>"; };
 		BA78BD56BDDD6B283574BC4D /* KGImageGuard.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGImageGuard.m; sourceTree = "<group>"; };
 		BB7715F723FD65C0813280DD /* KGTelemetry.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGTelemetry.m; sourceTree = "<group>"; };
@@ -985,6 +988,8 @@
 				D200AA117769F16EE9191F15 /* KGGuestSigning.m */,
 				D127225DA24485BDDC702E14 /* KGInstalledTweaks.h */,
 				D6764355B7682A98C5E22C02 /* KGInstalledTweaks.m */,
+				B8768E9B8BAB9CE6AFE8330B /* KGP12Legacy.h */,
+				7E59E948C6648C9B433DD315 /* KGP12Legacy.m */,
 			);
 			path = Signing;
 			sourceTree = "<group>";
@@ -1685,6 +1690,7 @@
 				1F013B364554BE1742D05C18 /* KGNativeIconInput.m in Sources */,
 				8A3B284FDEA196596CF12580 /* KGObjCHook.m in Sources */,
 				50EDCD99B53314B440FE804F /* KGOnboardingController.m in Sources */,
+				DB8AFFE618734D53874438B9 /* KGP12Legacy.m in Sources */,
 				84A31E2FB8C4FDC526A09C7F /* KGPosterRenderer.m in Sources */,
 				AE3950901C3B58F55C3DD2AF /* KGSSHInputWriter.swift in Sources */,
 				D773E3008BC7511A5D834347 /* KGSSHServer.swift in Sources */,
