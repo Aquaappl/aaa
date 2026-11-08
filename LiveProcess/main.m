@@ -53,7 +53,8 @@ static NSString *KGAppInfoLogSummary(NSDictionary *info) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         allowed = @[@"selected", @"selectedContainer", @"hostUrlScheme", @"launchAppUrlScheme",
-                    @"noExecBridge", @"execProbe", @"urlBridgePort", @"customPayloadEntry"];
+                    @"noExecBridge", @"execProbe", @"urlBridgePort", @"customPayloadEntry",
+                    @"hostIdentifier"];
     });
     NSMutableArray<NSString *> *parts = [NSMutableArray array];
     for (NSString *key in allowed) {
@@ -77,6 +78,8 @@ static const char *KGLogStr(NSString *value) {
     return value.UTF8String ?: "";
 }
 
+extern NSString *KGAppexHostIdentifier;
+
 @interface LiveProcessHandler : NSObject<NSExtensionRequestHandling>
 @end
 @implementation LiveProcessHandler
@@ -93,6 +96,11 @@ static NSDictionary *retrievedAppInfo;
 - (void)beginRequestWithExtensionContext:(NSExtensionContext *)context {
     extensionContext = context;
     retrievedAppInfo = [context.inputItems.firstObject userInfo];
+    {
+        NSString *hostIdentifier = retrievedAppInfo[@"hostIdentifier"];
+        if ([hostIdentifier isKindOfClass:NSString.class] && hostIdentifier.length)
+            KGAppexHostIdentifier = hostIdentifier;
+    }
     NSString *exitNotification = retrievedAppInfo[@"exitNotification"];
     if ([exitNotification isKindOfClass:NSString.class] && exitNotification.length) {
         int token = 0;
@@ -389,7 +397,10 @@ static NSString *KGInstallGuestPayload(NSString *appName) {
 }
 
 // Team ID this extension is signed with: the one a guest must carry for library validation.
+extern NSString *KGAppexHostIdentifier;
+
 static NSString *KGProcessIdentifier(void) {
+    if (KGAppexHostIdentifier.length) return KGAppexHostIdentifier;
     NSString *executable = NSBundle.mainBundle.executablePath;
     NSString *identifier = executable.length ? [KGCSigner identifierOfFileAt:executable] : nil;
     return identifier.length ? identifier : NSBundle.mainBundle.bundleIdentifier;

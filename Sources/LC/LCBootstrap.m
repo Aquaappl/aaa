@@ -1048,8 +1048,13 @@ static void KGResolveGuestSigning(NSData **p12, NSString **pass) {
 
 // The appex CodeDirectory identifier (.LiveProcess) is not the identifier in
 // the containing app's provisioning profile. AMFI selects the profile by the
-// signed identifier, so guests must use the host app's identifier.
+// signed identifier, so guests must use the host app's identifier. The host
+// passes its CFBundleIdentifier in the launch request; this is more reliable
+// than walking up from the extension bundle inside PluginKit.
+NSString *KGAppexHostIdentifier = nil;
+
 static NSString *KGContainingAppIdentifier(void) {
+    if (KGAppexHostIdentifier.length) return KGAppexHostIdentifier;
     NSURL *bundle = NSBundle.mainBundle.bundleURL;
     NSURL *app = [[bundle URLByDeletingLastPathComponent] URLByDeletingLastPathComponent];
     NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:

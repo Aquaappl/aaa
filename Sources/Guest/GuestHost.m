@@ -671,6 +671,7 @@ static NSString *KGHostLiveProcessIdentifier(NSError **error) {
     NSMutableDictionary *userInfo = [NSMutableDictionary dictionary];
     if (self.selectedApp) userInfo[@"selected"] = self.selectedApp;
     userInfo[@"preparedIPA"] = @(preparedIPA);
+    userInfo[@"hostIdentifier"] = NSBundle.mainBundle.bundleIdentifier ?: @"";
     if (preparedIPA) {
         NSDictionary *receipt = [NSDictionary dictionaryWithContentsOfFile:[bundlePath stringByAppendingPathComponent:@".kagura-prepared.plist"]];
         userInfo[@"preparedGeneration"] = receipt[@"generation"];
