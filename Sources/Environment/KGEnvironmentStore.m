@@ -85,6 +85,37 @@ static NSDictionary *Credentials(void) {
     id credentials = [NSPropertyListSerialization propertyListWithData:data options:0 format:nil error:nil];
     return [credentials isKindOfClass:NSDictionary.class] ? credentials : nil;
 }
+// Older imports stored the original PBES2/AES p12. SecPKCS12Import can open it
+// only through the legacy conversion, so migrate it once and persist the legacy
+// copy; every signing path then gets a p12 the Security framework accepts.
+static NSDictionary *KGMigratedCredentials(void) {
+    NSDictionary *credentials = Credentials();
+    NSData *p12 = credentials[@"p12"];
+    if (!p12.length) return credentials;
+    NSString *password = credentials[@"password"] ?: @"";
+    NSError *error = nil;
+    if ([KGCSigner identityInfoForP12:p12 pass:password error:&error]) return credentials;
+    NSData *legacy = KGP12ReexportLegacy(p12, password);
+    if (!legacy.length) return credentials;
+    NSError *legacyError = nil;
+    if (![KGCSigner identityInfoForP12:legacy pass:password error:&legacyError]) return credentials;
+    NSMutableDictionary *updated = [credentials mutableCopy];
+    updated[@"p12"] = legacy;
+    NSData *encoded = [NSPropertyListSerialization dataWithPropertyList:updated
+        format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
+    if (!encoded) return updated;
+    NSDictionary *attrs = @{(__bridge id)kSecValueData:encoded,
+        (__bridge id)kSecAttrAccessible:(__bridge id)kSecAttrAccessibleWhenUnlockedThisDeviceOnly};
+    OSStatus status = SecItemUpdate((__bridge CFDictionaryRef)KeyQuery(), (__bridge CFDictionaryRef)attrs);
+    if (status == errSecItemNotFound) {
+        NSMutableDictionary *add = [KeyQuery() mutableCopy];
+        [add addEntriesFromDictionary:attrs];
+        status = SecItemAdd((__bridge CFDictionaryRef)add, NULL);
+    }
+    CLOG("[p12] migrated stored identity to legacy format status=%d", (int)status);
+    return updated;
+}
+
 // Decode the certificate's validity sequence, not arbitrary date-looking DER bytes.
 static NSData *TLV(NSData *data, NSUInteger *offset, uint8_t *tag) {
     const uint8_t *b = data.bytes; NSUInteger p = *offset;
@@ -596,6 +627,7 @@ static BOOL KGDeviceCPUIsArm64e(void) {
     if (!p12.length || p12.length > 4 * 1024 * 1024) return StoreError(error, @"Invalid p12 file size.");
     NSError *identityError = nil;
     NSDictionary *identity = nil;
+    NSData *storedP12 = p12;
     if (getenv("KAGURA_FORCE_P12_LEGACY")) {
         NSData *forced = KGP12ReexportLegacy(p12, password ?: @"");
         if (forced.length)
@@ -609,7 +641,10 @@ static BOOL KGDeviceCPUIsArm64e(void) {
         NSData *legacy = KGP12ReexportLegacy(p12, password ?: @"");
         if (legacy.length) {
             identity = [KGCSigner identityInfoForP12:legacy pass:password ?: @"" error:&identityError];
-            if (identity) CLOG("[p12] imported after legacy re-export");
+            if (identity) {
+                storedP12 = legacy;
+                CLOG("[p12] imported after legacy re-export");
+            }
         }
     }
     if (!identity) {
@@ -639,7 +674,7 @@ static BOOL KGDeviceCPUIsArm64e(void) {
     SecCertificateRef cert = SecCertificateCreateWithData(NULL, (__bridge CFDataRef)identity[@"leafDER"]);
     NSString *name = CFBridgingRelease(SecCertificateCopySubjectSummary(cert)); CFRelease(cert);
     NSDictionary *info = @{@"name":name ?: @"Signing identity", @"team":team, @"expires":dates[1], @"fingerprint":Digest(identity[@"leafDER"])};
-    NSData *encoded = [NSPropertyListSerialization dataWithPropertyList:@{@"p12":p12, @"password":password, @"info":info}
+    NSData *encoded = [NSPropertyListSerialization dataWithPropertyList:@{@"p12":storedP12, @"password":password, @"info":info}
         format:NSPropertyListBinaryFormat_v1_0 options:0 error:error];
     if (!encoded) return NO;
     NSDictionary *attrs = @{(__bridge id)kSecValueData:encoded, (__bridge id)kSecAttrAccessible:(__bridge id)kSecAttrAccessibleWhenUnlockedThisDeviceOnly};
@@ -663,13 +698,13 @@ static NSString *KGLoadingProcessIdentifier(void) {
     return identifier.length ? identifier : NSBundle.mainBundle.bundleIdentifier;
 }
 + (BOOL)signGuestAt:(NSString *)path error:(NSError **)error {
-    NSDictionary *credentials = Credentials();
+    NSDictionary *credentials = KGMigratedCredentials();
     if (!credentials) return StoreError(error, @"Import a signing identity first.");
     if ([credentials[@"info"][@"expires"] timeIntervalSinceNow] <= 0) return StoreError(error, @"Signing certificate has expired.");
     return [KGCSigner signFileAt:path p12:credentials[@"p12"] pass:credentials[@"password"] identifier:KGLoadingProcessIdentifier() error:error] != nil;
 }
 + (BOOL)signMachOFilesAt:(NSString *)directory error:(NSError **)error {
-    NSDictionary *credentials = Credentials();
+    NSDictionary *credentials = KGMigratedCredentials();
     if (!credentials) return StoreError(error, @"Import a signing identity first.");
     if ([credentials[@"info"][@"expires"] timeIntervalSinceNow] <= 0) return StoreError(error, @"Signing certificate has expired.");
     // Every Mach-O is re-signed through a verified sibling candidate that is renamed into
@@ -685,14 +720,14 @@ static NSString *KGLoadingProcessIdentifier(void) {
 // builds ship neither, and setup fails with an explicit message instead of
 // producing a runtime whose binaries dyld rejects.
 + (NSDictionary *)runtimeSigningCredentials {
-    NSDictionary *credentials = Credentials();
+    NSDictionary *credentials = KGMigratedCredentials();
     if (credentials[@"p12"]) return credentials;
     NSData *bundled = [NSData dataWithContentsOfFile:[HostBundle stringByAppendingPathComponent:@"P12/devidentity.p12"]];
     if (!bundled) return nil;
     return @{@"p12": bundled, @"password": @"7216"};
 }
 + (NSDictionary *)signingCredentials {
-    NSDictionary *credentials = Credentials();
+    NSDictionary *credentials = KGMigratedCredentials();
     if (!credentials[@"p12"]) return nil;
     return @{@"p12": credentials[@"p12"], @"password": credentials[@"password"] ?: @""};
 }
