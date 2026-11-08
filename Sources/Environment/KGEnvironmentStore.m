@@ -591,8 +591,13 @@ static BOOL KGDeviceCPUIsArm64e(void) {
 }
 + (BOOL)importIdentity:(NSData *)p12 password:(NSString *)password error:(NSError **)error {
     if (!p12.length || p12.length > 4 * 1024 * 1024) return StoreError(error, @"Invalid p12 file size.");
-    NSDictionary *identity = [KGCSigner identityInfoForP12:p12 pass:password error:nil];
-    if (!identity) return StoreError(error, @"Could not open p12. Check the file and password.");
+    NSError *identityError = nil;
+    NSDictionary *identity = [KGCSigner identityInfoForP12:p12 pass:password ?: @"" error:&identityError];
+    if (!identity) {
+        NSString *detail = identityError.localizedDescription ?: @"unknown";
+        return StoreError(error, [NSString stringWithFormat:
+            @"Could not open p12. Check the file and password. (%@)", detail]);
+    }
     NSArray *dates = Validity(identity[@"leafDER"]);
     if (!dates || [dates[0] timeIntervalSinceNow] > 0 || [dates[1] timeIntervalSinceNow] <= 0)
         return StoreError(error, @"Certificate is expired or not yet valid.");

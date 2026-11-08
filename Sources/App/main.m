@@ -4261,6 +4261,65 @@ static UIViewController *KGPresentingController(void) {
 
 static NSString *gPendingAlertTitle;
 static NSString *gPendingAlertMessage;
+static void KGIPAAlert(NSString *title, NSString *message);
+static void KGIPAShowIdentityImported(void) {
+    NSDictionary *info = [KGEnvironmentStore signingInfo];
+    NSDateFormatter *format = [[NSDateFormatter alloc] init];
+    format.locale = [NSLocale localeWithLocaleIdentifier:@"en_US"];
+    format.dateStyle = NSDateFormatterMediumStyle;
+    KGIPAAlert(KGLocalized(@"Identity Imported", @"署名IDをインポートしました"),
+        [NSString stringWithFormat:KGLocalized(@"%@\nExpires %@\nRestart KAGURA to re-sign staged guests.",
+            @"%@\n有効期限 %@\n反映には KAGURA の再起動が必要です。"),
+            info[@"name"] ?: @"Certificate", info[@"expires"] ? [format stringFromDate:info[@"expires"]] : @""]);
+}
+static void KGIPAPromptP12Password(NSData *p12, NSString *reason) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        __block void (^attempt)(int);
+        attempt = ^(int remaining) {
+            if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) {
+                if (remaining > 0) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                    dispatch_get_main_queue(), ^{ attempt(remaining - 1); });
+                return;
+            }
+            UIViewController *presenter = KGPresentingController();
+            if (!presenter || presenter.presentedViewController) {
+                if (remaining > 0) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
+                    dispatch_get_main_queue(), ^{ attempt(remaining - 1); });
+                return;
+            }
+            UIAlertController *alert = [UIAlertController alertControllerWithTitle:
+                KGLocalized(@"Certificate password", @"証明書のパスワード")
+                message:[NSString stringWithFormat:
+                    KGLocalized(@"The store certificate could not be opened. Enter its password.\n\n%@",
+                                @"ストアの証明書を開けませんでした。パスワードを入力してください。\n\n%@"),
+                    reason ?: @""]
+                preferredStyle:UIAlertControllerStyleAlert];
+            [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+                field.placeholder = KGLocalized(@"p12 password", @"p12 パスワード");
+                field.secureTextEntry = YES;
+                field.autocorrectionType = UITextAutocorrectionTypeNo;
+                field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+            }];
+            __weak UIAlertController *weakAlert = alert;
+            [alert addAction:[UIAlertAction actionWithTitle:KGLocalized(@"Cancel", @"キャンセル")
+                style:UIAlertActionStyleCancel handler:nil]];
+            [alert addAction:[UIAlertAction actionWithTitle:KGLocalized(@"Import", @"インポート")
+                style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+                    NSString *password = weakAlert.textFields.firstObject.text ?: @"";
+                    NSError *error = nil;
+                    if ([KGEnvironmentStore importIdentity:p12 password:password error:&error]) {
+                        KGIPAShowIdentityImported();
+                        CLOG("[ipa] certificate imported with prompted password");
+                    } else {
+                        KGIPAAlert(KGLocalized(@"Import Identity", @"署名IDのインポート"),
+                                   error.localizedDescription ?: @"Could not import the certificate.");
+                    }
+                }]];
+            [presenter presentViewController:alert animated:YES completion:nil];
+        };
+        attempt(12);
+    });
+}
 static void KGIPAAlert(NSString *title, NSString *message) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) {
@@ -6004,6 +6063,68 @@ static const KAGURAURLAPI *KGURLExtension(void) {
 
 static void KGURLRouterPresentBrowserSettings(void);
 
+// SideStore/AltStore callback values are base64 in practice, but producers
+// differ: '+' can arrive as a space, URL-safe '-'/'_' may be used, the value
+// may be a PEM wrapper, and some stores base64 the base64. Normalize all of
+// those before SecPKCS12Import.
+static NSData *KGDecodeP12CallbackValue(NSString *value) {
+    if (!value.length) return nil;
+    NSString *text = value;
+    if ([text containsString:@"%"]) text = text.stringByRemovingPercentEncoding ?: text;
+    text = [text stringByReplacingOccurrencesOfString:@" " withString:@"+"];
+    text = [text stringByReplacingOccurrencesOfString:@"-" withString:@"+"];
+    text = [text stringByReplacingOccurrencesOfString:@"_" withString:@"/"];
+    NSData *data = [[NSData alloc] initWithBase64EncodedString:text
+                                                        options:NSDataBase64DecodingIgnoreUnknownCharacters];
+    if (!data.length) return nil;
+    NSString *decodedText = [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding];
+    if ([decodedText containsString:@"-----BEGIN"]) {
+        NSMutableString *body = [NSMutableString string];
+        for (NSString *line in [decodedText componentsSeparatedByString:@"\n"]) {
+            NSString *trim = [line stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            if (!trim.length || [trim hasPrefix:@"-----"]) continue;
+            [body appendString:trim];
+        }
+        if (body.length) {
+            NSData *pem = [[NSData alloc] initWithBase64EncodedString:body
+                                                              options:NSDataBase64DecodingIgnoreUnknownCharacters];
+            if (pem.length) data = pem;
+        }
+    }
+    // A p12 DER starts with 0x30 0x82. "MI" means the callback base64-encoded
+    // the base64 string again.
+    if (data.length > 16) {
+        const uint8_t *bytes = data.bytes;
+        if (bytes[0] == 'M' && bytes[1] == 'I') {
+            NSString *inner = [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding];
+            NSData *twice = inner ? [[NSData alloc] initWithBase64EncodedString:inner
+                                                                        options:NSDataBase64DecodingIgnoreUnknownCharacters] : nil;
+            if (twice.length > 16) data = twice;
+        }
+    }
+    return data;
+}
+static BOOL KGImportP12Callback(NSData *p12, NSString *password, NSError **outError) {
+    NSMutableArray<NSString *> *candidates = [NSMutableArray array];
+    if (password) [candidates addObject:password];
+    if (![candidates containsObject:@""]) [candidates addObject:@""];
+    if ([password containsString:@" "]) {
+        NSString *plus = [password stringByReplacingOccurrencesOfString:@" " withString:@"+"];
+        if (![candidates containsObject:plus]) [candidates addObject:plus];
+    }
+    NSString *percent = password.stringByRemovingPercentEncoding;
+    if (percent.length && ![candidates containsObject:percent]) [candidates addObject:percent];
+    NSError *lastError = nil;
+    for (NSString *candidate in candidates) {
+        NSError *error = nil;
+        if ([KGEnvironmentStore importIdentity:p12 password:candidate error:&error]) return YES;
+        if (error) lastError = error;
+    }
+    if (outError) *outError = lastError ?: [NSError errorWithDomain:@"KAGURA.IPA" code:1
+        userInfo:@{NSLocalizedDescriptionKey: @"Could not open p12. Check the file and password."}];
+    return NO;
+}
+
 static BOOL KGHandleIPAURL(NSURL *url) {
     if (url.isFileURL) return KGHandleSharedIPA(url);
     CLOG("[ipa] URL scheme=%s host=%s", url.scheme.UTF8String ?: "-", url.host.UTF8String ?: "-");
@@ -6165,28 +6286,32 @@ static BOOL KGHandleIPAURL(NSURL *url) {
             if ([item.name isEqualToString:@"cert"]) certBase64 = item.value;
             else if ([item.name isEqualToString:@"password"]) password = item.value;
         }
-        NSData *p12 = nil;
-        if (certBase64.length) {
-            NSString *tolerant = [certBase64 stringByReplacingOccurrencesOfString:@" " withString:@"+"];
-            NSData *decoded = [[NSData alloc] initWithBase64EncodedString:tolerant
-                                                                  options:NSDataBase64DecodingIgnoreUnknownCharacters];
-            if (decoded.length && decoded.length <= 4 * 1024 * 1024) p12 = decoded;
+        NSData *p12 = KGDecodeP12CallbackValue(certBase64);
+        if (!p12.length || p12.length > 4 * 1024 * 1024) p12 = nil;
+        if (p12) {
+            const uint8_t *head = p12.bytes;
+            CLOG("[p12] callback cert=%lu decoded=%lu passwordLen=%lu head=%02x%02x%02x%02x",
+                 (unsigned long)certBase64.length, (unsigned long)p12.length,
+                 (unsigned long)(password.length), head[0], head[1], head[2], head[3]);
         }
         if (!p12) {
             KGIPAAlert(@"Import Identity", @"The certificate callback did not include a usable p12.");
             return YES;
         }
         NSError *error = nil;
-        if ([KGEnvironmentStore importIdentity:p12 password:password ?: @"" error:&error]) {
-            NSDictionary *info = [KGEnvironmentStore signingInfo];
-            NSDateFormatter *format = [[NSDateFormatter alloc] init];
-            format.locale = [NSLocale localeWithLocaleIdentifier:@"en_US"];
-            format.dateStyle = NSDateFormatterMediumStyle;
-            KGIPAAlert(@"Identity Imported", [NSString stringWithFormat:@"%@\nExpires %@\nRestart KAGURA to re-sign staged guests.",
-                info[@"name"] ?: @"Certificate", info[@"expires"] ? [format stringFromDate:info[@"expires"]] : @""]);
+        if (KGImportP12Callback(p12, password ?: @"", &error)) {
+            KGIPAShowIdentityImported();
             CLOG("[ipa] certificate imported from store callback");
         } else {
-            KGIPAAlert(@"Import Identity", error.localizedDescription ?: @"Could not import the certificate.");
+            NSString *detail = error.localizedDescription ?: @"";
+            CLOG("[ipa] certificate callback failed: %s", detail.UTF8String ?: "-");
+            if ([detail containsString:@"-25293"] || [detail containsString:@"-25264"] ||
+                [detail containsString:@"-25265"]) {
+                KGIPAPromptP12Password(p12, detail);
+            } else {
+                KGIPAAlert(KGLocalized(@"Import Identity", @"署名IDのインポート"),
+                           detail.length ? detail : @"Could not import the certificate.");
+            }
         }
         return YES;
     }
