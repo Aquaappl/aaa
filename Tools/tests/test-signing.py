@@ -9,6 +9,7 @@ What this exercises (and what it does not):
     OpenSSL check that the CMS signature verifies and names the imported signer.
   NOT covered: Apple trust evaluation or kernel/AMFI acceptance (needs a real Apple
   certificate and a device)."""
+import json
 import pathlib
 import shutil
 import subprocess
@@ -41,6 +42,15 @@ guest_test = build / "guest-signing"
 run(*cflags, root / "Tools/tests/guest-signing.m", *guest_sources, "-o", guest_test)
 preparation_test = build / "guest-preparation"
 run(*cflags, root / "Tools/tests/guest-preparation.m", *guest_sources, "-o", preparation_test)
+describe_test = build / "p12-describe"
+describe_flags = ["clang", "-fobjc-arc", "-g", "-fsanitize=address,undefined",
+                  "-Wno-deprecated-declarations", "-framework", "Foundation", *includes]
+run(*describe_flags, root / "Tools/tests/p12-describe.m", str(root / "Sources/Signing/KGP12Legacy.m"),
+    "-o", describe_test)
+
+
+def describe(path):
+    return json.loads(run(describe_test, path, capture_output=True, text=True).stdout)
 
 with tempfile.TemporaryDirectory(dir=build) as temporary:
     d = pathlib.Path(temporary)
@@ -55,6 +65,18 @@ with tempfile.TemporaryDirectory(dir=build) as temporary:
     run("openssl", "pkcs12", "-export", "-inkey", d / "key.pem", "-in", d / "cert.pem",
         "-out", d / "test.p12", "-passout", "pass:test-only", capture_output=True)
     run(import_test, d / "test.p12", timeout=60)
+    modern = describe(d / "test.p12")
+    assert modern["container"] == "pkcs12" and modern["pbe"].startswith("pbes2_"), modern
+    run("openssl", "pkcs12", "-export", "-legacy", "-inkey", d / "key.pem", "-in", d / "cert.pem",
+        "-out", d / "legacy.p12", "-passout", "pass:test-only", capture_output=True)
+    legacy = describe(d / "legacy.p12")
+    assert legacy["container"] == "pkcs12" and legacy["pbe"].startswith("legacy_"), legacy
+    pem = describe(d / "cert.pem")
+    assert pem["container"] == "pem" and pem["pbe"] == "unknown", pem
+    run("openssl", "x509", "-in", d / "cert.pem", "-outform", "DER", "-out", d / "cert.der", capture_output=True)
+    der = describe(d / "cert.der")
+    assert der["container"] == "der" and der["pbe"] == "unknown", der
+    print("PASS: p12 format description (PKCS#12 PBES2, legacy PBES1, PEM, DER)", flush=True)
 
     # --- CA-issued identity so the CMS certificate list has more than one entry
     run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
