@@ -135,6 +135,18 @@ targets:
               "${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}" \
               "$EXPANDED_CODE_SIGN_IDENTITY"
           fi
+      - name: Sign bundled crypto payload
+        basedOnDependencyAnalysis: false
+        script: |
+          set -eu
+          if [ "${CODE_SIGNING_ALLOWED:-NO}" = YES ] && [ -n "${EXPANDED_CODE_SIGN_IDENTITY:-}" ]; then
+            for library in \
+              "${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/CryptoPayload/libcrypto.3.dylib" \
+              "${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/CryptoPayload/libiosexec.1.dylib" \
+              "${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/CryptoPayload/ossl-modules/legacy.dylib"; do
+              /usr/bin/codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" "$library"
+            done
+          fi
       - name: Build KAGURA theme extension
         basedOnDependencyAnalysis: false
         script: |

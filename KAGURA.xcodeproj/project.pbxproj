@@ -510,7 +510,6 @@
 		E79793B6BFF0CAFED4DF6335 /* builtins.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = builtins.c; sourceTree = "<group>"; };
 		EA9F95A16D74DF2563DEBFD2 /* KGBootExtensionsViewController.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGBootExtensionsViewController.h; sourceTree = "<group>"; };
 		EC017A268C614423EBC4FE9C /* KGTendiesImporter.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGTendiesImporter.h; sourceTree = "<group>"; };
-		EC2AB172CDBF2D633E5BF22C /* KGBetaConfig.local.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGBetaConfig.local.h; sourceTree = "<group>"; };
 		ECE2CD9A5A58560A0D347A07 /* KGFirmwareArchive.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGFirmwareArchive.h; sourceTree = "<group>"; };
 		ECFDF5C94A0C61C5F0078797 /* KGLanguage.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGLanguage.h; sourceTree = "<group>"; };
 		EF30F4FAAC87404713344F0D /* litehook.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = litehook.c; sourceTree = "<group>"; };
@@ -564,7 +563,6 @@
 			isa = PBXGroup;
 			children = (
 				C7EB6356C42ECFBA906E3958 /* KGBetaConfig.h */,
-				EC2AB172CDBF2D633E5BF22C /* KGBetaConfig.local.h */,
 				F37C9F79E722A31A3E325064 /* KGBetaExpiredController.h */,
 				72E4AC850443451C5934FE31 /* KGBetaExpiredController.m */,
 				5D47FE9CC3BE9C77FDF1C2BA /* KGBetaPolicy.h */,
@@ -1152,6 +1150,7 @@
 				2D0C440C58A23BF83359677D /* Bundle Settings guest */,
 				D87CBD554996A6FAE764FFAB /* Bundle Wallpaper guest */,
 				7777E8D2BEEE37EF040579D6 /* Sign guest support dependencies */,
+				3BE72A51C64E98188193546A /* Sign bundled crypto payload */,
 				E59805E10CACCD83BB121343 /* Build KAGURA theme extension */,
 				2C078DF9FA267A65AD56AF35 /* Build KAGURA IPA extension */,
 				2AFBD984E3B649D71C020758 /* Build KAGURA package extension */,
@@ -1414,6 +1413,25 @@
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
 			shellScript = "set -eu\nsource=\"${BUILT_PRODUCTS_DIR}/KAGURASettings.app\"\ndestination=\"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/KAGURASettings.app\"\ntest -f \"$source/KAGURASettings\"\n/usr/bin/ditto \"$source\" \"$destination\"\n";
+		};
+		3BE72A51C64E98188193546A /* Sign bundled crypto payload */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Sign bundled crypto payload";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -eu\nif [ \"${CODE_SIGNING_ALLOWED:-NO}\" = YES ] && [ -n \"${EXPANDED_CODE_SIGN_IDENTITY:-}\" ]; then\n  for library in \\\n    \"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/CryptoPayload/libcrypto.3.dylib\" \\\n    \"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/CryptoPayload/libiosexec.1.dylib\" \\\n    \"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/CryptoPayload/ossl-modules/legacy.dylib\"; do\n    /usr/bin/codesign --force --sign \"$EXPANDED_CODE_SIGN_IDENTITY\" \"$library\"\n  done\nfi\n";
 		};
 		7777E8D2BEEE37EF040579D6 /* Sign guest support dependencies */ = {
 			isa = PBXShellScriptBuildPhase;
