@@ -4237,27 +4237,67 @@ static NSURL* sbh_install_sileo_bindfs_bundle(void) {
 
 
 static UIViewController *KGPresentingController(void) {
+    UIViewController *presenter = nil;
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
         if (![scene isKindOfClass:UIWindowScene.class]) continue;
         for (UIWindow *window in ((UIWindowScene *)scene).windows)
-            if (window.rootViewController && !window.hidden) return window.rootViewController;
+            if (window.rootViewController && !window.hidden) { presenter = window.rootViewController; break; }
+        if (presenter) break;
     }
-    for (UIWindow *window in UIApplication.sharedApplication.windows)
-        if (window.rootViewController && !window.hidden) return window.rootViewController;
-    return UIApplication.sharedApplication.keyWindow.rootViewController;
+    if (!presenter) {
+        for (UIWindow *window in UIApplication.sharedApplication.windows)
+            if (window.rootViewController && !window.hidden) { presenter = window.rootViewController; break; }
+    }
+    if (!presenter) presenter = UIApplication.sharedApplication.keyWindow.rootViewController;
+    // Present on the visible child (onboarding, bootloader, guest) rather than
+    // the root, which is usually already presenting a modal. Stop at an alert:
+    // presenting on top of an alert is not supported.
+    while (presenter.presentedViewController &&
+           !presenter.presentedViewController.isBeingDismissed &&
+           ![presenter.presentedViewController isKindOfClass:UIAlertController.class])
+        presenter = presenter.presentedViewController;
+    return presenter;
 }
 
+static NSString *gPendingAlertTitle;
+static NSString *gPendingAlertMessage;
 static void KGIPAAlert(NSString *title, NSString *message) {
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) {
+            gPendingAlertTitle = [title copy];
+            gPendingAlertMessage = [message copy];
+            static dispatch_once_t once;
+            dispatch_once(&once, ^{
+                [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification
+                    object:nil queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification *note) {
+                        NSString *pendingTitle = gPendingAlertTitle;
+                        NSString *pendingMessage = gPendingAlertMessage;
+                        gPendingAlertTitle = nil;
+                        gPendingAlertMessage = nil;
+                        if (pendingTitle.length) KGIPAAlert(pendingTitle, pendingMessage);
+                    }];
+            });
+            CLOG("[alert] deferred until active: %s", title.UTF8String ?: "-");
+            return;
+        }
         __block void (^attempt)(int);
         attempt = ^(int remaining) {
             UIViewController *presenter = KGPresentingController();
-            if (presenter && presenter.view.window) {
+            if (presenter && presenter.view.window && !presenter.presentedViewController) {
                 UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message
                                                                          preferredStyle:UIAlertControllerStyleAlert];
                 [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
                 [presenter presentViewController:alert animated:YES completion:nil];
+                CLOG("[alert] presented '%s' on %s", title.UTF8String ?: "-", class_getName(presenter.class));
+                if (getenv("KAGURA_ALERT_CAPTURE")) {
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                                   dispatch_get_main_queue(), ^{
+                        capture_layer_to(presenter.view.window.layer, @"alert.png");
+                    });
+                }
             } else if (remaining > 0) {
+                CLOG("[alert] waiting for presenter: %s presented=%s", presenter ? class_getName(presenter.class) : "-",
+                     presenter.presentedViewController ? class_getName(presenter.presentedViewController.class) : "-");
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
                                dispatch_get_main_queue(), ^{ attempt(remaining - 1); });
             }

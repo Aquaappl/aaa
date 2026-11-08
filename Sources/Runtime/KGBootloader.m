@@ -817,12 +817,28 @@ static NSArray<NSString *> *KGBootExtensionIDs(NSString *root) {
 - (void)showError:(NSString *)message {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Error" message:message preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
-    [self presentViewController:alert animated:YES completion:nil];
+    [self presentAlertWhenReady:alert attempts:8];
 }
 - (void)showNotice:(NSString *)title message:(NSString *)message {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
-    [self presentViewController:alert animated:YES completion:nil];
+    [self presentAlertWhenReady:alert attempts:8];
+}
+- (void)presentAlertWhenReady:(UIAlertController *)alert attempts:(int)attempts {
+    UIViewController *presenter = self;
+    while (presenter.presentedViewController &&
+           !presenter.presentedViewController.isBeingDismissed &&
+           ![presenter.presentedViewController isKindOfClass:UIAlertController.class])
+        presenter = presenter.presentedViewController;
+    if (presenter.presentedViewController) {
+        if (attempts > 0)
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                [self presentAlertWhenReady:alert attempts:attempts - 1];
+            });
+        return;
+    }
+    [presenter presentViewController:alert animated:YES completion:nil];
 }
 - (void)busy:(NSString *)title {
     self.importing = YES;
