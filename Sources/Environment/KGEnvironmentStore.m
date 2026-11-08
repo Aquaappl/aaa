@@ -1,5 +1,6 @@
 #import "KGEnvironmentStore.h"
 #import "KGP12Legacy.h"
+#import "KGLanguage.h"
 
 extern void CLOG(const char *format, ...);
 #import "KGFirmwareArchive.h"
@@ -665,6 +666,22 @@ static BOOL KGDeviceCPUIsArm64e(void) {
         NSDictionary *plist = [NSPropertyListSerialization propertyListWithData:xml options:0 format:nil error:nil];
         NSString *hostTeam = [plist[@"TeamIdentifier"] firstObject];
         if (hostTeam && ![hostTeam isEqual:team]) return StoreError(error, @"Certificate team does not match KAGURA's provisioning profile.");
+        // AMFI selects the profile by team AND certificate. A different
+        // certificate from the same team signs successfully but dyld rejects
+        // every guest with "code signature invalid", so require the exact
+        // certificate in KAGURA's own profile.
+        NSArray *developerCertificates = plist[@"DeveloperCertificates"];
+        if ([developerCertificates isKindOfClass:NSArray.class] && developerCertificates.count) {
+            BOOL matches = NO;
+            for (id certData in developerCertificates)
+                if ([certData isKindOfClass:NSData.class] && [certData isEqualToData:identity[@"leafDER"]]) {
+                    matches = YES;
+                    break;
+                }
+            if (!matches) return StoreError(error, KGLocalized(
+                @"This certificate is not the one that signed KAGURA. Import the AltStore certificate, or reinstall KAGURA with this certificate.",
+                @"この証明書は KAGURA の署名証明書と一致しません。AltStore の証明書をインポートするか、この証明書で KAGURA を入れ直してください。"));
+        }
     }
     SecIdentityRef ident = (__bridge SecIdentityRef)identity[@"identity"];
     SecKeyRef key = NULL; SecIdentityCopyPrivateKey(ident, &key);
