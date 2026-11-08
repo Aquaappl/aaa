@@ -1,5 +1,6 @@
 #import "KGP12Legacy.h"
 #import <dlfcn.h>
+#import <mach-o/dyld.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -39,23 +40,55 @@ typedef void (*KGOpenSSLFreeFn)(void *, const char *, int);
 @implementation KGP12OpenSSL
 @end
 
+static NSString *g_cryptoSource;
+static BOOL g_cryptoLogged;
+
+// Search the app bundle first: signing import must work before firmware setup
+// installs /var/jb, and p12 normalization is needed to reach that setup.
+static NSArray<NSString *> *KGCryptoDirectories(void) {
+    NSMutableArray *directories = [NSMutableArray array];
+    const char *exe = _dyld_get_image_name(0);
+    if (exe) {
+        NSString *bundle = [@(exe) stringByDeletingLastPathComponent];
+        [directories addObject:[bundle stringByAppendingPathComponent:@"CryptoPayload"]];
+    }
+    NSString *home = NSHomeDirectory();
+    [directories addObject:[home stringByAppendingPathComponent:
+        @"Documents/bindfs/var/jb/usr/lib"]];
+    [directories addObject:@"/var/jb/usr/lib"];
+    return directories;
+}
+
 static KGP12OpenSSL *KGOpenSSL(void) {
     static KGP12OpenSSL *openssl;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        NSString *home = NSHomeDirectory();
-        NSString *libDir = [home stringByAppendingPathComponent:
-            @"Documents/bindfs/var/jb/usr/lib"];
-        NSString *modules = [libDir stringByAppendingPathComponent:@"ossl-modules"];
-        setenv("OPENSSL_MODULES", modules.fileSystemRepresentation, 1);
-        // libcrypto declares @rpath/libiosexec.1.dylib; load that first so the
-        // dependent lookup can reuse the already-loaded image.
-        NSString *iosexec = [libDir stringByAppendingPathComponent:@"libiosexec.1.dylib"];
-        dlopen(iosexec.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL);
-        NSString *crypto = [libDir stringByAppendingPathComponent:@"libcrypto.3.dylib"];
-        void *handle = dlopen(crypto.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL);
-        if (!handle) handle = dlopen("/var/jb/usr/lib/libcrypto.3.dylib", RTLD_NOW | RTLD_GLOBAL);
-        if (!handle) { CLOG("[p12] libcrypto unavailable: %s", dlerror() ?: "-"); return; }
+        void *handle = NULL;
+        NSString *loadedFrom = nil;
+        for (NSString *libDir in KGCryptoDirectories()) {
+            NSString *modules = [libDir stringByAppendingPathComponent:@"ossl-modules"];
+            BOOL isDirectory = NO;
+            if ([NSFileManager.defaultManager fileExistsAtPath:modules isDirectory:&isDirectory] && isDirectory)
+                setenv("OPENSSL_MODULES", modules.fileSystemRepresentation, 1);
+            else
+                unsetenv("OPENSSL_MODULES");
+            // libcrypto declares @rpath/libiosexec.1.dylib; load that first so the
+            // dependent lookup can reuse the already-loaded image.
+            NSString *iosexec = [libDir stringByAppendingPathComponent:@"libiosexec.1.dylib"];
+            dlopen(iosexec.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL);
+            NSString *crypto = [libDir stringByAppendingPathComponent:@"libcrypto.3.dylib"];
+            handle = dlopen(crypto.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL);
+            if (handle) { loadedFrom = libDir; break; }
+        }
+        if (!handle) {
+            g_cryptoSource = @"unavailable";
+            if (!g_cryptoLogged) {
+                g_cryptoLogged = YES;
+                CLOG("[p12] libcrypto unavailable: %s", dlerror() ?: "-");
+            }
+            return;
+        }
+        g_cryptoSource = [loadedFrom hasSuffix:@"CryptoPayload"] ? @"bundled" : @"firmware";
         KGP12OpenSSL *api = [KGP12OpenSSL new];
         api.handle = handle;
         api.d2i = (KGP12D2IFn)dlsym(handle, "d2i_PKCS12");
@@ -75,6 +108,12 @@ static KGP12OpenSSL *KGOpenSSL(void) {
         openssl = api;
     });
     return openssl;
+}
+
+BOOL KGP12CryptoAvailable(void) { return KGOpenSSL() != nil; }
+NSString *KGP12CryptoSource(void) {
+    KGOpenSSL();
+    return g_cryptoSource ?: @"unavailable";
 }
 
 static BOOL KGP12Contains(NSData *data, const uint8_t *needle, size_t length) {
@@ -102,27 +141,39 @@ NSDictionary<NSString *, NSString *> *KGP12Describe(NSData *p12) {
     BOOL pbes2 = KGP12Contains(p12, (const uint8_t[]){0x2A,0x86,0x48,0x86,0xF7,0x0D,0x01,0x05,0x0D}, 9);
     BOOL aes256 = KGP12Contains(p12, (const uint8_t[]){0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x01,0x2A}, 9);
     BOOL aes128 = KGP12Contains(p12, (const uint8_t[]){0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x01,0x02}, 9);
+    BOOL aes192 = KGP12Contains(p12, (const uint8_t[]){0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x01,0x16}, 9);
     // PKCS#12 PBES1 uses 1.2.840.113549.1.12.1.x, not the 1.2.840.113549.3.x
     // cipher OIDs that appear inside PBES2 parameters.
     BOOL pbes1Des3 = KGP12Contains(p12, (const uint8_t[]){0x2A,0x86,0x48,0x86,0xF7,0x0D,0x01,0x0C,0x01,0x03}, 10) ||
                      KGP12Contains(p12, (const uint8_t[]){0x2A,0x86,0x48,0x86,0xF7,0x0D,0x01,0x0C,0x01,0x04}, 10);
     BOOL pbes1RC2 = KGP12Contains(p12, (const uint8_t[]){0x2A,0x86,0x48,0x86,0xF7,0x0D,0x01,0x0C,0x01,0x05}, 10) ||
                     KGP12Contains(p12, (const uint8_t[]){0x2A,0x86,0x48,0x86,0xF7,0x0D,0x01,0x0C,0x01,0x06}, 10);
+    BOOL pbes1RC4 = KGP12Contains(p12, (const uint8_t[]){0x2A,0x86,0x48,0x86,0xF7,0x0D,0x01,0x0C,0x01,0x01}, 10) ||
+                    KGP12Contains(p12, (const uint8_t[]){0x2A,0x86,0x48,0x86,0xF7,0x0D,0x01,0x0C,0x01,0x02}, 10);
     BOOL des3 = KGP12Contains(p12, (const uint8_t[]){0x2A,0x86,0x48,0x86,0xF7,0x0D,0x03,0x07}, 8);
     BOOL rc2 = KGP12Contains(p12, (const uint8_t[]){0x2A,0x86,0x48,0x86,0xF7,0x0D,0x03,0x02}, 8);
-    NSString *pbe = @"unknown";
-    if (pbes2 && aes256) pbe = @"pbes2_aes256";
-    else if (pbes2 && aes128) pbe = @"pbes2_aes128";
-    else if (pbes1Des3 || des3) pbe = @"legacy_3des_sha1";
-    else if (pbes1RC2 || rc2) pbe = @"legacy_rc2";
+    BOOL rc4 = KGP12Contains(p12, (const uint8_t[]){0x2A,0x86,0x48,0x86,0xF7,0x0D,0x03,0x04}, 8);
     BOOL keyBag = KGP12Contains(p12, (const uint8_t[]){0x2A,0x86,0x48,0x86,0xF7,0x0D,0x01,0x0C,0x0A,0x01,0x01}, 11);
     BOOL shrouded = KGP12Contains(p12, (const uint8_t[]){0x2A,0x86,0x48,0x86,0xF7,0x0D,0x01,0x0C,0x0A,0x01,0x02}, 11);
     BOOL certBag = KGP12Contains(p12, (const uint8_t[]){0x2A,0x86,0x48,0x86,0xF7,0x0D,0x01,0x0C,0x0A,0x01,0x03}, 11);
+    NSString *pbe = @"unknown";
+    if (pbes2 && aes256) pbe = @"pbes2_aes256";
+    else if (pbes2 && aes192) pbe = @"pbes2_aes192";
+    else if (pbes2 && aes128) pbe = @"pbes2_aes128";
+    else if (pbes1Des3 || des3) pbe = @"legacy_3des_sha1";
+    else if (pbes1RC2 || rc2) pbe = @"legacy_rc2";
+    else if (pbes2 && rc4) pbe = @"pbes2_rc4";
+    else if (pbes1RC4) pbe = @"legacy_rc4";
+    else if (keyBag || shrouded || certBag) pbe = @"none";
     NSMutableArray *bags = [NSMutableArray array];
     if (keyBag) [bags addObject:@"keyBag"];
     if (shrouded) [bags addObject:@"shroudedKeyBag"];
     if (certBag) [bags addObject:@"certBag"];
-    return @{@"container": container, @"pbe": pbe,
+    // The key bag's type OID is plaintext, but the certificate bag may live
+    // inside encrypted content. Absence therefore means "unknown", not "no key";
+    // KGCSigner's missing-identity error is authoritative for that case.
+    NSString *key = (keyBag || shrouded) ? @"present" : @"unknown";
+    return @{@"container": container, @"pbe": pbe, @"key": key,
              @"bags": bags.count ? [bags componentsJoinedByString:@","] : @"none"};
 }
 

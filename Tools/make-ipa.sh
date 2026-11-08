@@ -64,7 +64,7 @@ fi
 # here, BEFORE the sideloading tool signs the IPA, so they are covered by its signing.
 /bin/zsh "$ROOT/Tools/place-epochs.sh" "$APP"
 
-for required in Frameworks/KGTools.framework/KGTools SileoPayload SileoPayload/Sileo PlugIns/LiveProcess.appex/LiveProcess PlugIns/LiveProcess.appex/Frameworks/KGTools.framework/KGTools Frameworks/KGProbeTool.framework/KGProbeTool; do
+for required in Frameworks/KGTools.framework/KGTools SileoPayload SileoPayload/Sileo PlugIns/LiveProcess.appex/LiveProcess PlugIns/LiveProcess.appex/Frameworks/KGTools.framework/KGTools Frameworks/KGProbeTool.framework/KGProbeTool CryptoPayload/libcrypto.3.dylib CryptoPayload/ossl-modules/legacy.dylib; do
     if [ ! -e "$APP/$required" ]; then
         echo "release payload is missing $required" >&2
         exit 1

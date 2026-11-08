@@ -165,6 +165,7 @@
 		D1F532A9C0C9846478A669D3 /* tools.c in Sources */ = {isa = PBXBuildFile; fileRef = 6D9F535103F4E9CE8988B094 /* tools.c */; };
 		D234AC2AAA2BD92627711B60 /* lc_stubs.m in Sources */ = {isa = PBXBuildFile; fileRef = 21B238117AEC758CABC74D97 /* lc_stubs.m */; };
 		D254E72579BE1F4320E3C904 /* main.m in Sources */ = {isa = PBXBuildFile; fileRef = 610D0F20396FB07C0CF3A572 /* main.m */; };
+		D307E6422CF0069437EC8ECE /* CryptoPayload in Resources */ = {isa = PBXBuildFile; fileRef = 9EFDEEBA62E347BD771D7147 /* CryptoPayload */; };
 		D3A411409B45DB5ACC271521 /* memalloc.c in Sources */ = {isa = PBXBuildFile; fileRef = 25B0C2679014711505BDB4B0 /* memalloc.c */; };
 		D3A50764239F227C73655CC1 /* mystring.c in Sources */ = {isa = PBXBuildFile; fileRef = 159D5C0D0F1977687233104C /* mystring.c */; };
 		D773E3008BC7511A5D834347 /* KGSSHServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D309B0F679309E530795EBF /* KGSSHServer.swift */; };
@@ -441,6 +442,7 @@
 		9E3D427F237CEEC9B4517420 /* KGPosterRenderer.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGPosterRenderer.h; sourceTree = "<group>"; };
 		9E96F74EDDF1B11EE44139F3 /* fixup-chains.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "fixup-chains.h"; sourceTree = "<group>"; };
 		9EB77C25F2AE5604684B2334 /* KGVirtualSession.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = KGVirtualSession.c; sourceTree = "<group>"; };
+		9EFDEEBA62E347BD771D7147 /* CryptoPayload */ = {isa = PBXFileReference; lastKnownFileType = folder; name = CryptoPayload; path = Resources/CryptoPayload; sourceTree = SOURCE_ROOT; };
 		A05301885DCD37C07AD6280A /* KGSSHInputWriter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KGSSHInputWriter.swift; sourceTree = "<group>"; };
 		A0635971C9B4C05AFDF77193 /* dpkg-shims.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "dpkg-shims.c"; sourceTree = "<group>"; };
 		A15C25B5EB150E7EEA49040A /* KGLanguage.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGLanguage.m; sourceTree = "<group>"; };
@@ -596,6 +598,7 @@
 				8FE3F22665894381700EA798 /* APTPayload */,
 				CBA838C86F0FC214B6D1C44E /* Assets.xcassets */,
 				C062BEB403AAD98AC06401F1 /* BashPayload */,
+				9EFDEEBA62E347BD771D7147 /* CryptoPayload */,
 				4F2CC862700829F9A94992E5 /* Extensions */,
 				75FB8709CBD2624A56058F72 /* Fonts */,
 				F5C5746D10E3C3F9365D4B8B /* libBusyBox.dylib */,
@@ -1302,6 +1305,7 @@
 			files = (
 				7B0F398626C81F4734A7D819 /* Assets.xcassets in Resources */,
 				F118F41FAA30467EE5C901CA /* BashPayload in Resources */,
+				D307E6422CF0069437EC8ECE /* CryptoPayload in Resources */,
 				5087739C9994F85D3A23E56F /* Extensions in Resources */,
 				77114334AF2F437C2FFED350 /* Fonts in Resources */,
 				BD80B95A43CE329ABE0CC963 /* LinuxBinaries in Resources */,

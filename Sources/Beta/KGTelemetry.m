@@ -118,7 +118,8 @@ void KGBetaRecordCrash(int sig, const char *detail) {
 static NSDictionary *KGSanitizedProps(NSString *event, NSDictionary *props) {
     if (![event isEqualToString:@"signing_import"]) return props;
     NSSet *keys = [NSSet setWithArray:@[@"method", @"container", @"pbe", @"key", @"chain",
-                                       @"identities", @"normalized", @"result", @"error_stage"]];
+                                       @"identities", @"normalized", @"crypto", @"bags",
+                                       @"legacy", @"result", @"error_stage"]];
     NSMutableDictionary *safe = [NSMutableDictionary dictionary];
     for (NSString *key in keys) {
         id value = props[key];

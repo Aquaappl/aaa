@@ -635,18 +635,22 @@ static BOOL KGDeviceCPUIsArm64e(void) {
         @"container": @"unknown", @"pbe": @"unknown", @"key": @"unknown",
         @"chain": @"unknown", @"identities": @0, @"normalized": @"direct",
         @"result": @"error", @"error_stage": @"decode",
+        @"crypto": KGP12CryptoSource(), @"bags": @"none", @"legacy": @"not_needed",
     } mutableCopy];
     NSDictionary<NSString *, NSString *> *described = KGP12Describe(p12);
     if (described[@"container"]) info[@"container"] = described[@"container"];
     if (described[@"pbe"]) info[@"pbe"] = described[@"pbe"];
+    if (described[@"bags"]) info[@"bags"] = described[@"bags"];
+    if (described[@"key"]) info[@"key"] = described[@"key"];
     void (^finish)(NSDictionary<NSString *, id> **) = ^(NSDictionary<NSString *, id> **out) {
         if (out) *out = [info copy];
-        CLOG("[signing-import] method=%s container=%s pbe=%s key=%s chain=%s identities=%ld normalized=%s result=%s stage=%s",
+        CLOG("[signing-import] method=%s container=%s pbe=%s key=%s chain=%s identities=%ld normalized=%s crypto=%s bags=%s legacy=%s result=%s stage=%s",
              [info[@"method"] UTF8String] ?: "-", [info[@"container"] UTF8String] ?: "-",
              [info[@"pbe"] UTF8String] ?: "-", [info[@"key"] UTF8String] ?: "-",
              [info[@"chain"] UTF8String] ?: "-", (long)[info[@"identities"] integerValue],
-             [info[@"normalized"] UTF8String] ?: "-", [info[@"result"] UTF8String] ?: "-",
-             [info[@"error_stage"] UTF8String] ?: "-");
+             [info[@"normalized"] UTF8String] ?: "-", [info[@"crypto"] UTF8String] ?: "-",
+             [info[@"bags"] UTF8String] ?: "-", [info[@"legacy"] UTF8String] ?: "-",
+             [info[@"result"] UTF8String] ?: "-", [info[@"error_stage"] UTF8String] ?: "-");
         Class telemetry = NSClassFromString(@"KGTelemetry");
         SEL selector = NSSelectorFromString(@"logEvent:props:");
         if (telemetry && [telemetry respondsToSelector:selector])
@@ -662,6 +666,7 @@ static BOOL KGDeviceCPUIsArm64e(void) {
     NSData *storedP12 = p12;
     if (getenv("KAGURA_FORCE_P12_LEGACY")) {
         NSData *forced = KGP12ReexportLegacy(p12, password ?: @"");
+        info[@"legacy"] = forced.length ? @"ok" : @"fail";
         if (forced.length) {
             identity = [KGCSigner identityInfoForP12:forced pass:password ?: @"" error:&identityError];
             if (identity) { info[@"normalized"] = @"openssl_legacy"; storedP12 = forced; }
@@ -671,19 +676,25 @@ static BOOL KGDeviceCPUIsArm64e(void) {
         identity = [KGCSigner identityInfoForP12:p12 pass:password ?: @"" error:&identityError];
     if (!identity) {
         NSData *legacy = KGP12ReexportLegacy(p12, password ?: @"");
+        info[@"legacy"] = legacy.length ? @"ok" : @"fail";
         if (legacy.length) {
             identity = [KGCSigner identityInfoForP12:legacy pass:password ?: @"" error:&identityError];
             if (identity) { info[@"normalized"] = @"openssl_legacy"; storedP12 = legacy; }
         }
     }
     if (!identity) {
-        info[@"key"] = @"missing";
         NSString *detail = identityError.localizedDescription ?: @"unknown";
-        info[@"error_stage"] = [detail containsString:@"-26275"] ? @"algorithm"
+        BOOL missingIdentity = [identityError.domain isEqualToString:@"KGCSigner"] && identityError.code == 2;
+        info[@"key"] = @"missing";
+        info[@"error_stage"] = missingIdentity ? @"key"
             : ([detail containsString:@"-25293"] ? @"password" : @"decode");
         finish(report);
-        return StoreError(error, [NSString stringWithFormat:
-            @"Could not open p12. Check the file and password. (%@)", detail]);
+        NSString *message = [info[@"error_stage"] isEqualToString:@"key"]
+            ? @"This p12 contains a certificate but no private key."
+            : ([info[@"error_stage"] isEqualToString:@"password"]
+                ? @"The p12 password did not match."
+                : @"The p12 could not be decoded. It may use an unsupported format or be damaged.");
+        return StoreError(error, [NSString stringWithFormat:@"%@ (%@)", message, detail]);
     }
     info[@"identities"] = @1;
     NSArray *dates = Validity(identity[@"leafDER"]);

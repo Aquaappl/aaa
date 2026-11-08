@@ -71,12 +71,31 @@ with tempfile.TemporaryDirectory(dir=build) as temporary:
         "-out", d / "legacy.p12", "-passout", "pass:test-only", capture_output=True)
     legacy = describe(d / "legacy.p12")
     assert legacy["container"] == "pkcs12" and legacy["pbe"].startswith("legacy_"), legacy
+    run("openssl", "pkcs12", "-export", "-inkey", d / "key.pem", "-in", d / "cert.pem",
+        "-keypbe", "AES-192-CBC", "-certpbe", "AES-192-CBC",
+        "-out", d / "aes192.p12", "-passout", "pass:test-only", capture_output=True)
+    aes192 = describe(d / "aes192.p12")
+    assert aes192["container"] == "pkcs12" and aes192["pbe"] == "pbes2_aes192", aes192
+    run("openssl", "pkcs12", "-export", "-inkey", d / "key.pem", "-in", d / "cert.pem",
+        "-keypbe", "NONE", "-certpbe", "NONE",
+        "-out", d / "plain.p12", "-passout", "pass:test-only", capture_output=True)
+    plain = describe(d / "plain.p12")
+    assert plain["container"] == "pkcs12" and plain["pbe"] == "none" and plain["key"] == "present", plain
+    run("openssl", "pkcs12", "-export", "-nokeys", "-in", d / "cert.pem",
+        "-out", d / "certonly.p12", "-passout", "pass:test-only", capture_output=True)
+    certonly = describe(d / "certonly.p12")
+    assert certonly["container"] == "pkcs12" and certonly["bags"] == "none", certonly
+    run("openssl", "pkcs12", "-export", "-inkey", d / "key.pem", "-in", d / "cert.pem",
+        "-provider", "legacy", "-provider", "default", "-keypbe", "RC4", "-certpbe", "RC4",
+        "-out", d / "rc4.p12", "-passout", "pass:test-only", capture_output=True)
+    rc4 = describe(d / "rc4.p12")
+    assert rc4["container"] == "pkcs12" and rc4["pbe"] == "pbes2_rc4", rc4
     pem = describe(d / "cert.pem")
     assert pem["container"] == "pem" and pem["pbe"] == "unknown", pem
     run("openssl", "x509", "-in", d / "cert.pem", "-outform", "DER", "-out", d / "cert.der", capture_output=True)
     der = describe(d / "cert.der")
     assert der["container"] == "der" and der["pbe"] == "unknown", der
-    print("PASS: p12 format description (PKCS#12 PBES2, legacy PBES1, PEM, DER)", flush=True)
+    print("PASS: p12 format description (PBES2 AES/RC4, PBES1, none, cert-only, PEM, DER)", flush=True)
 
     # --- CA-issued identity so the CMS certificate list has more than one entry
     run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",

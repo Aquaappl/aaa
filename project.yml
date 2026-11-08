@@ -62,6 +62,11 @@ targets:
       - path: Resources/BashPayload
         type: folder
         buildPhase: resources
+      # OpenSSL for p12 normalization. The firmware also carries these, but p12
+      # import must work before firmware setup or a modern p12 cannot be opened.
+      - path: Resources/CryptoPayload
+        type: folder
+        buildPhase: resources
       # Built Sileo payload with the rootless dpkg path fix. The appex prefers
       # this over a stale host-bindfs copy.
       - path: Resources/SileoPayload
