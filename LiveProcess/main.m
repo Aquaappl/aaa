@@ -433,8 +433,9 @@ static BOOL KGFinalizeGuestSignatures(NSString *appPath, NSString *appName, NSDi
                                   processTeam:KGProcessTeamID() processIdentifier:KGProcessIdentifier()
                                        report:&report error:&error];
     if (ok) {
-        KGGuestLogf("signing: %s identity=%d gen=%lu %s", KGLogStr(appName), p12.length > 0,
-                    (unsigned long)KGCSigner.signerGeneration, KGLogStr(report ?: @""));
+        KGGuestLogf("signing: %s identity=%d gen=%lu id=%s %s", KGLogStr(appName), p12.length > 0,
+                    (unsigned long)KGCSigner.signerGeneration, KGLogStr(KGProcessIdentifier()),
+                    KGLogStr(report ?: @""));
         return YES;
     }
     if (reason) *reason = error.localizedDescription ?: @"signing failed";

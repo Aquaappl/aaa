@@ -26,7 +26,10 @@ static NSDictionary *IPAPreparationContext(void) {
         NSString *exe = info[@"CFBundleExecutable"];
         if (![exe isKindOfClass:NSString.class] || ![exe.lastPathComponent isEqual:exe]) continue;
         NSString *binary = [path stringByAppendingPathComponent:exe];
-        NSString *team = [KGCSigner teamIDOfFileAt:binary], *identifier = [KGCSigner identifierOfFileAt:binary];
+        NSString *team = [KGCSigner teamIDOfFileAt:binary];
+        // Guests are loaded inside the main app's process profile; the nested
+        // appex identifier is not in that profile.
+        NSString *identifier = NSBundle.mainBundle.bundleIdentifier;
         NSDictionary *credentials = [KGEnvironmentStore signingCredentials] ?: [KGIPAInstaller debugFallbackSigningCredentials];
         NSDictionary *identity = credentials ? [KGCSigner identityInfoForP12:credentials[@"p12"] pass:credentials[@"password"] error:nil] : nil;
         NSDate *expires = credentials[@"info"][@"expires"];

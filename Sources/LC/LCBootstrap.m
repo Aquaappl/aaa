@@ -1046,6 +1046,18 @@ static void KGResolveGuestSigning(NSData **p12, NSString **pass) {
     if (bundled) { *p12 = bundled; *pass = @"7216"; }
 }
 
+// The appex CodeDirectory identifier (.LiveProcess) is not the identifier in
+// the containing app's provisioning profile. AMFI selects the profile by the
+// signed identifier, so guests must use the host app's identifier.
+static NSString *KGContainingAppIdentifier(void) {
+    NSURL *bundle = NSBundle.mainBundle.bundleURL;
+    NSURL *app = [[bundle URLByDeletingLastPathComponent] URLByDeletingLastPathComponent];
+    NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:
+        [[app URLByAppendingPathComponent:@"Info.plist"] path]];
+    NSString *identifier = info[@"CFBundleIdentifier"];
+    return identifier.length ? identifier : NSBundle.mainBundle.bundleIdentifier;
+}
+
 // Final gate before invokeAppMain/dlopen on EVERY route (dpkg-staged, Sileo payload, IPA
 // guests, cached copies): see KGGuestSigning. NO means the guest must not be loaded.
 static BOOL KGFinalizeStagedGuest(NSString *appPath, NSString *appsDir, NSString *appNameStr, NSString **reason) {
@@ -1055,9 +1067,7 @@ static BOOL KGFinalizeStagedGuest(NSString *appPath, NSString *appsDir, NSString
         ? [KGCSigner teamIDOfFileAt:NSBundle.mainBundle.executablePath] : nil;
     // Mapped guests run with this process's rights: sign under its own identifier so AMFI
     // selects this process's provisioning profile for them.
-    NSString *processIdentifier = NSBundle.mainBundle.executablePath.length
-        ? [KGCSigner identifierOfFileAt:NSBundle.mainBundle.executablePath] : nil;
-    if (!processIdentifier.length) processIdentifier = NSBundle.mainBundle.bundleIdentifier;
+    NSString *processIdentifier = KGContainingAppIdentifier();
     NSString *stamp = [appsDir stringByAppendingPathComponent:[NSString stringWithFormat:@".KAGURA-%@.signed", appNameStr]];
     NSString *report = nil; NSError *error = nil;
     BOOL ok = [KGGuestSigning finalizeGuestAt:appPath stampPath:stamp p12:p12 pass:pass processTeam:processTeam
