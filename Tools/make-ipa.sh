@@ -9,7 +9,13 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 # KAGURA_IPA_CONFIG=Debug ./Tools/make-ipa.sh builds the debug configuration
 # (useful while a release-configuration defect is under investigation).
+# KAGURA_EXTRA_EXTENSIONS=/a/ext:/b/ext stages local extension directories into
+# Extensions/ before packaging; KAGURA_IPA_SUFFIX=-foo names the output
+# KAGURA-<version>-foo.ipa. Both exist for locally supplied, non-redistributable
+# extensions that must not enter the repository.
 CONFIG="${KAGURA_IPA_CONFIG:-Release}"
+EXTRA_EXTENSIONS="${KAGURA_EXTRA_EXTENSIONS:-}"
+IPA_SUFFIX="${KAGURA_IPA_SUFFIX:-}"
 DERIVED="$ROOT/build"
 OUT="$ROOT/dist"
 
@@ -59,6 +65,25 @@ if [ -n "$(find "$APP" -path '*/PreferenceBundles/*' -name '*.bundle' -print -qu
     exit 1
 fi
 
+# Optional local extensions. Their binaries are not redistributable, so they are
+# staged from outside the repository and removed again after packaging. The
+# sideloading tool signs everything inside the bundle, including these dylibs.
+staged_extensions=()
+if [ -n "$EXTRA_EXTENSIONS" ]; then
+    for extension_dir in ${(s.:.)EXTRA_EXTENSIONS}; do
+        [ -d "$extension_dir" ] || { echo "extra extension is missing: $extension_dir" >&2; exit 1; }
+        [ -f "$extension_dir/extension.json" ] || { echo "extra extension has no extension.json: $extension_dir" >&2; exit 1; }
+        extension_id=$(basename "$extension_dir")
+        [ -n "$extension_id" ] || { echo "extra extension has no id: $extension_dir" >&2; exit 1; }
+        destination="$APP/Extensions/$extension_id"
+        rm -rf "$destination"
+        cp -R "$extension_dir" "$destination"
+        find "$destination" -type d -name _CodeSignature -prune -exec rm -rf {} +
+        staged_extensions+=("$destination")
+        echo "staged extension $extension_id from $extension_dir" >&2
+    done
+fi
+
 # The isolated-guest engine loads per-guest copies of KGTools by path from inside
 # the bundle (host and appex each have their own Frameworks directory). Create them
 # here, BEFORE the sideloading tool signs the IPA, so they are covered by its signing.
@@ -93,7 +118,7 @@ for dylib in $(otool -L "$APP/KAGURA" | awk '$1 ~ /^@rpath\// {print $1}'); do
 done
 
 VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist")
-IPA="$OUT/KAGURA-$VERSION.ipa"
+IPA="$OUT/KAGURA-$VERSION$IPA_SUFFIX.ipa"
 
 rm -rf "$OUT/Payload"
 mkdir -p "$OUT/Payload"
@@ -104,5 +129,10 @@ rm -f "$IPA"
 # written; cleanup failure must not fail an otherwise complete IPA.
 find "$OUT/Payload" -name .DS_Store -delete 2>/dev/null || true
 rm -rf "$OUT/Payload" 2>/dev/null || true
+
+# Do not let a local extension leak into the next build product.
+for staged in "${staged_extensions[@]:-}"; do
+    [ -n "$staged" ] && rm -rf "$staged"
+done
 
 echo "$IPA"
