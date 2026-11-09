@@ -1310,9 +1310,12 @@ static void KGWritePackageStatus(NSString *path, NSString *value) {
     KGAppexPkgLog(@"status %@", value);
     if (![path isKindOfClass:NSString.class] || !path.length) return;
     NSError *error = nil;
-    if (![value writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&error])
+    if (![value writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&error]) {
         KGGuestLogf("pkg: status write failed %s: %s", value.UTF8String,
                     error.localizedDescription.UTF8String ?: "-");
+        KGAppexPkgLog(@"status write FAILED value=%@ path=%@ err=%@", value, path,
+                      error.localizedDescription ?: @"-");
+    }
 }
 
 static int KGRunPackageCommand(NSDictionary *appInfo, NSString *resolvedBindfsRoot, NSString *resolvedDocumentsRoot) {
@@ -1356,8 +1359,18 @@ static int KGRunPackageCommand(NSDictionary *appInfo, NSString *resolvedBindfsRo
     int fd = outputPath.length ? open(outputPath.fileSystemRepresentation,
         O_CREAT | O_TRUNC | O_WRONLY, 0644) : -1;
     KGGuestLogf("pkg: run %s", command.firstObject.UTF8String ?: "-");
+    KGAppexPkgLog(@"run argv0=%@ fdexists=%d fd=%d dpkg_exists=%d", command.firstObject,
+                  outputPath.length > 0, fd,
+                  access("/var/jb/usr/bin/dpkg", F_OK) == 0);
     int status = KGExecBridgeRunCaptured(argv[0], argv, envp, fd, fd);
     if (fd >= 0) close(fd);
+    if (outputPath.length) {
+        NSString *text = [NSString stringWithContentsOfFile:outputPath
+            encoding:NSUTF8StringEncoding error:nil] ?: @"";
+        if (text.length > 2000) text = [[text substringToIndex:2000] stringByAppendingString:@"…"];
+        KGAppexPkgLog(@"output status=%d bytes=%lu %@", status,
+                      (unsigned long)text.length, text);
+    }
     for (NSUInteger i = 0; i < count; i++) free(argv[i]);
     free(argv);
     KGWritePackageStatus(statusPath, [NSString stringWithFormat:@"%d", status]);

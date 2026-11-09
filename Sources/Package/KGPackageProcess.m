@@ -39,6 +39,7 @@ extern void CLOG(const char *format, ...);
         });
         return;
     }
+    NSString *home = NSHomeDirectory();
     NSURL *packageRoot = [group URLByAppendingPathComponent:@"PackageRoot"];
     NSURL *directory = [[group URLByAppendingPathComponent:@"PackageProcess"]
         URLByAppendingPathComponent:NSUUID.UUID.UUIDString];
@@ -51,6 +52,21 @@ extern void CLOG(const char *format, ...);
             });
             return;
         }
+    }
+    // The appex cannot see the host's Documents tree. Seed the shared package
+    // root from the host bindfs once so dpkg has /var/jb/usr/bin and the dpkg
+    // database. Later package changes must be synced back explicitly.
+    NSString *hostJb = [home stringByAppendingPathComponent:@"Documents/bindfs/var/jb"];
+    NSString *sharedJb = [[packageRoot URLByAppendingPathComponent:@"var/jb"] path];
+    NSString *sharedDpkg = [sharedJb stringByAppendingPathComponent:@"usr/bin/dpkg"];
+    if (access(sharedDpkg.fileSystemRepresentation, F_OK) != 0 &&
+        [[NSFileManager defaultManager] fileExistsAtPath:hostJb]) {
+        [[NSFileManager defaultManager] removeItemAtPath:sharedJb error:nil];
+        NSError *copyError = nil;
+        if (![[NSFileManager defaultManager] copyItemAtPath:hostJb toPath:sharedJb error:&copyError])
+            CLOG("[pkg-process] package root sync failed: %s", copyError.localizedDescription.UTF8String ?: "-");
+        else
+            CLOG("[pkg-process] package root synced from %s", hostJb.UTF8String);
     }
     NSString *outputPath = [directory URLByAppendingPathComponent:@"output.txt"].path;
     NSString *statusPath = [directory URLByAppendingPathComponent:@"status.txt"].path;
@@ -105,7 +121,7 @@ extern void CLOG(const char *format, ...);
         });
     };
 
-    NSTimeInterval timeout = 20.0;
+    NSTimeInterval timeout = 60.0;
     const char *timeoutEnv = getenv("KAGURA_PKG_TIMEOUT");
     if (timeoutEnv && timeoutEnv[0]) {
         double requested = atof(timeoutEnv);
@@ -142,6 +158,7 @@ extern void CLOG(const char *format, ...);
                 if (raw.length) {
                     NSString *trim = [raw stringByTrimmingCharactersInSet:
                         NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                    CLOG("[pkg-process] poll raw=%s", trim.UTF8String ?: "-");
                     if (trim.length && ![trim isEqualToString:@"RUNNING"] &&
                         ![trim isEqualToString:@"BINDFS"] && ![trim isEqualToString:@"APT"]) {
                         status = trim.intValue;
