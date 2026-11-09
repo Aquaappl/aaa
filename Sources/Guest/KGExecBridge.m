@@ -187,9 +187,6 @@ typedef struct {
     // the method's protocol pipe ("Get:1 ... InRelease" read back as a partial message, then a
     // blocking WaitFd). Such a guest only ever uses its private descriptors.
     int privateStdio;
-    // Optional descriptor owned by this guest (dup of Sileo's status pipe). It is
-    // closed when the guest reaps so the reader sees EOF and the UI completes.
-    int extraFd;
     int inheritsPackageIoLock;
     int ownsPackageIoLock;
 } EBProc;
@@ -1069,23 +1066,6 @@ static void ebPrefetchAptArchives(char *const argv[]) {
               (unsigned long)failed, (unsigned long)plan.count);
 }
 
-// Source fd behind a dup2 action in this spawn (Sileo passes the status pipe as
-// dup2(<write end>, 5)). Reading it lets apt write its status without ever touching
-// Sileo's guarded fd 5.
-static int ebSpawnActionSource(const posix_spawn_file_actions_t *fa, int target) {
-    if (!fa) return -1;
-    int source = -1;
-    pthread_mutex_lock(&g_faLock);
-    NSArray<NSValue *> *shadow = [g_faShadow objectForKey:[NSValue valueWithPointer:(void *)fa]];
-    for (NSValue *value in shadow) {
-        EBAction action;
-        [value getValue:&action];
-        if (action.type == 2 && action.fd == target) { source = action.newfd; break; }
-    }
-    pthread_mutex_unlock(&g_faLock);
-    return source;
-}
-
 // Exposed for the appex diagnostic probe: run the apt archive prefetch without apt.
 void KGExecBridgePrefetchAptInstall(char *const argv[]) {
     ebPrefetchAptArchives(argv);
@@ -1094,7 +1074,6 @@ void KGExecBridgePrefetchAptInstall(char *const argv[]) {
 static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_actions_t *fa,
                        const posix_spawnattr_t *attr, char *const argv[], char *const envp[]) {
     char **ownedArgv __attribute__((cleanup(ebFreeSpawnArgv))) = NULL;
-    int aptStatusFd = -1;
     if (path && strstr(path, "dpkg")) {
         ebRepairIdenticalDpkgDuplicates();
     }
@@ -1169,14 +1148,6 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
     if (path && argv && (strstr(path, "apt-get") || strcmp(path, "/var/jb/usr/bin/apt") == 0 ||
                          strcmp(path, "/usr/bin/apt") == 0)) {
         if (argv[1] && !strcmp(argv[1], "install")) ebPrefetchAptArchives(argv);
-        // Sileo passes its status pipe as dup2(<write end>, 5) and asks apt to write
-        // progress to fd 5. Touching fd 5 itself trips Sileo's EXC_GUARD, but the
-        // spawn's source descriptor is the unguarded write end. Duplicate it and point
-        // apt at the copy so Sileo still receives progress/completion and sees EOF.
-        int statusSource = ebSpawnActionSource(fa, 5);
-        int statusDup = statusSource > 2 ? fcntl(statusSource, F_DUPFD, 64) : -1;
-        if (statusDup >= 0)
-            EBLOG(@"apt status fd %d -> %d (guard-safe dup of %d)", 5, statusDup, statusSource);
         // apt's libc++ file calls bypass the bindfs GOT rebinds. Rewrite absolute
         // /var/jb paths inside -o options to the physical bootstrap path before apt
         // sees them; otherwise -oDir::State::lists=/var/jb/... asks the kernel for a
@@ -1193,20 +1164,6 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
         size_t ap = 0;
         for (size_t i = 0; i < argc; i++) {
             const char *a = argv[i];
-            if (!strncmp(a, "-oAPT::Status-Fd=", 17)) {
-                if (statusDup >= 0) {
-                    char option[64];
-                    snprintf(option, sizeof(option), "-oAPT::Status-Fd=%d", statusDup);
-                    ownedArgv[ap] = strdup(option);
-                    if (!ownedArgv[ap++]) {
-                        if (pid) *pid = -1;
-                        errno = ENOMEM;
-                        return ENOMEM;
-                    }
-                }
-                continue;
-            }
-            if (!strncmp(a, "-oAPT::Keep-Fds", 15)) continue;
             // The status-fd stripping branch calls bridgeSpawn recursively with the
             // already-rewritten argv. Never translate a physical bindfs path again:
             // doing so produced .../Documents/bindfs/var/mobile/.../Documents/bindfs/...
@@ -1273,10 +1230,25 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
             ap++;
         }
 
-        // Hand the duplicated status descriptor to the apt guest; it is closed when
-        // apt reaps, which is what lets Sileo's reader see EOF and finish the item.
-        aptStatusFd = statusDup;
-        statusDup = -1;
+        BOOL strip = NO;
+        for (int i = 1; argv[i]; i++) {
+            if (!strncmp(argv[i], "-oAPT::Status-Fd=", 17) ||
+                !strncmp(argv[i], "-oAPT::Keep-Fds", 15)) { strip = YES; break; }
+        }
+        if (strip) {
+            size_t n = ap ? 1 : 0;
+            for (size_t i = 1; i < ap; i++) {
+                if (!strncmp(argv[i], "-oAPT::Status-Fd=", 17) ||
+                    !strncmp(argv[i], "-oAPT::Keep-Fds", 15)) {
+                    free(ownedArgv[i]);
+                    continue;
+                }
+                ownedArgv[n++] = ownedArgv[i];
+            }
+            ownedArgv[n] = NULL;
+            EBLOG(@"stripped apt status-fd options for in-process install (%zu args)", n - 1);
+            return bridgeSpawn(pid, path, fa, attr, ownedArgv, envp);
+        }
     }
     NSString *key = [NSString stringWithUTF8String:path ?: "(null)"];
     // Isolated paths (dpkg family) take precedence: each spawn must get a fresh
@@ -1370,7 +1342,6 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
             // stay until the guest exits, so keep it referenced and do not preload it away
             EBLOG(@"isolated guest %@ copy=%p (globals fresh)", key, copy);
             p = (EBProc *)calloc(1, sizeof(EBProc));
-            if (p) p->extraFd = -1;
             EBProc *parentRunner = tlsProc();
             p->inheritsPackageIoLock = parentRunner &&
                 (parentRunner->ownsPackageIoLock || parentRunner->inheritsPackageIoLock);
@@ -1486,16 +1457,11 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
         posix_spawnattr_init(&fresh);   // drop any root-persona attributes from the caller
         int st = o_posix_spawn ? o_posix_spawn(pid, path, fa, &fresh, argv, envp) : -1;
         EBLOG(@"spawn %@ -> real (unregistered) st=%d errno=%d", key, st, errno);
-        if (aptStatusFd >= 0) { close(aptStatusFd); aptStatusFd = -1; }
         return st;
     }
 
     // Non-isolated registered guest: direct main pointer from the registry.
     p = (EBProc *)calloc(1, sizeof(EBProc));
-    if (p) {
-        p->extraFd = aptStatusFd;
-        aptStatusFd = -1;
-    }
     EBProc *parentRunner = tlsProc();
     p->inheritsPackageIoLock = parentRunner &&
         (parentRunner->ownsPackageIoLock || parentRunner->inheritsPackageIoLock);
@@ -1877,7 +1843,6 @@ static void restoreChildFds(EBChild *c) {
 
 static pid_t finishForkChildWithoutExec(int code) {
     EBProc *q = (EBProc *)calloc(1, sizeof(EBProc));
-    if (q) q->extraFd = -1;
     if (!q) return -1;
     pthread_mutex_init(&q->lock, NULL);
     pthread_cond_init(&q->cond, NULL);
@@ -2422,7 +2387,6 @@ static void freeProc(EBProc *p) {
         for (int i = 0; i < p->nActions; i++) { free(p->actions[i].path); p->actions[i].path = NULL; }
         free(p->actions); p->actions = NULL;
     }
-    if (p->extraFd >= 0) { close(p->extraFd); p->extraFd = -1; }
     free(p->guestCopy); p->guestCopy = NULL;
     if (p->guestHandle) { dlclose(p->guestHandle); p->guestHandle = NULL; }
     EBLOG(@"free p %p done", (void*)p);
