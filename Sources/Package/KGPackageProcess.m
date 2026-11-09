@@ -40,11 +40,17 @@ extern void CLOG(const char *format, ...);
         return;
     }
     NSString *home = NSHomeDirectory();
-    NSURL *packageRoot = [group URLByAppendingPathComponent:@"PackageRoot"];
+    BOOL useHostBindfs = getenv("KAGURA_PKG_HOST_BINDFS") != NULL;
+    NSURL *packageRoot = useHostBindfs
+        ? [NSURL fileURLWithPath:[home stringByAppendingPathComponent:@"Documents/bindfs"]]
+        : [group URLByAppendingPathComponent:@"PackageRoot"];
     NSURL *directory = [[group URLByAppendingPathComponent:@"PackageProcess"]
         URLByAppendingPathComponent:NSUUID.UUID.UUIDString];
     NSError *error = nil;
-    for (NSURL *url in @[packageRoot, [packageRoot URLByAppendingPathComponent:@"var/jb"], directory]) {
+    NSArray<NSURL *> *required = useHostBindfs
+        ? @[directory]
+        : @[packageRoot, [packageRoot URLByAppendingPathComponent:@"var/jb"], directory];
+    for (NSURL *url in required) {
         if (![NSFileManager.defaultManager createDirectoryAtURL:url
                 withIntermediateDirectories:YES attributes:nil error:&error]) {
             dispatch_async(dispatch_get_main_queue(), ^{
@@ -59,7 +65,7 @@ extern void CLOG(const char *format, ...);
     NSString *hostJb = [home stringByAppendingPathComponent:@"Documents/bindfs/var/jb"];
     NSString *sharedJb = [[packageRoot URLByAppendingPathComponent:@"var/jb"] path];
     NSString *sharedDpkg = [sharedJb stringByAppendingPathComponent:@"usr/bin/dpkg"];
-    if (access(sharedDpkg.fileSystemRepresentation, F_OK) != 0 &&
+    if (!useHostBindfs && access(sharedDpkg.fileSystemRepresentation, F_OK) != 0 &&
         [[NSFileManager defaultManager] fileExistsAtPath:hostJb]) {
         [[NSFileManager defaultManager] removeItemAtPath:sharedJb error:nil];
         NSError *copyError = nil;
@@ -79,6 +85,13 @@ extern void CLOG(const char *format, ...);
         @"packageContainer": @"SileoData",
         @"bindfsRoot": packageRoot.path,
     } mutableCopy];
+    if (useHostBindfs) {
+        // Diagnostic: run the package command against the same bindfs tree the
+        // Sileo guest uses, instead of the App Group copy.
+        NSData *bookmark = [self bookmarkForURL:packageRoot];
+        if (bookmark) userInfo[@"bookmarks"] = @[bookmark];
+        CLOG("[pkg-process] host bindfs mode root=%s", packageRoot.path.UTF8String);
+    }
 
     // A completed guest keeps the LiveProcess instance alive. The extension
     // cannot re-enter LiveProcessMain for a second request, so stop it first.

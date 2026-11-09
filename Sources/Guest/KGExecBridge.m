@@ -756,7 +756,26 @@ static char *ebWriteMaintScriptCopy(const char *realScript, const char *path) {
     char dirMap[2048];
     const char *dir = KGBindfsMapPath("/var/lib/kagura/maintscripts", dirMap, sizeof(dirMap), 1);
     if (!dir) return NULL;
-    if (mkdir(dir, 0755) != 0 && errno != EEXIST) return NULL;
+    // The mapped root carries /var/lib but not /var/lib/kagura. mkdir(2) creates
+    // only the last component, so the wrapper silently failed and dpkg ran the
+    // package-owned script without PATH, stderr log or the SpringBoard guards.
+    {
+        char parent[2048];
+        snprintf(parent, sizeof(parent), "%s", dir);
+        for (size_t i = 1; parent[i]; i++) {
+            if (parent[i] != '/') continue;
+            parent[i] = 0;
+            if (mkdir(parent, 0755) != 0 && errno != EEXIST) {
+                EBLOG(@"maintainer dir %s failed errno=%d", parent, errno);
+                return NULL;
+            }
+            parent[i] = '/';
+        }
+        if (mkdir(parent, 0755) != 0 && errno != EEXIST) {
+            EBLOG(@"maintainer dir %s failed errno=%d", parent, errno);
+            return NULL;
+        }
+    }
     char logMap[2048];
     const char *logDir = KGBindfsMapPath("/var/jb/var/log", logMap, sizeof(logMap), 1);
     if (logDir) mkdir(logDir, 0755);
