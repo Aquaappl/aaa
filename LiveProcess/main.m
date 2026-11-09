@@ -30,6 +30,15 @@
 #import <dirent.h>
 #import <sys/resource.h>
 #import <poll.h>
+#import <xpc/xpc.h>
+// iOS hides the bootstrap/XPC pipe entry points; the symbols still exist.
+extern mach_port_t bootstrap_port;
+extern kern_return_t bootstrap_look_up(mach_port_t bootstrap, const char *name, mach_port_t *port);
+extern xpc_object_t KGPipeCreateFromPort(mach_port_t port, uint32_t flags)
+    __asm("_xpc_pipe_create_from_port");
+extern int KGPipeRoutine(xpc_object_t pipe, xpc_object_t message, xpc_object_t *reply)
+    __asm("_xpc_pipe_routine");
+
 #import <notify.h>
 #import <sys/socket.h>
 #import <netinet/in.h>
@@ -1438,6 +1447,49 @@ static void KGRunAptPrefetchProbe(void) {
     KGExecBridgePrefetchAptInstall(argv);
 }
 
+// PoC: receive a pipe end from the host's App Group Mach service and run dpkg
+// with it as stdout. This validates cross-appex FD transfer and a separate
+// process running the command instead of the Sileo guest.
+static void KGRunSpawnFDProbe(NSString *bindfsRoot) {
+    KGAppexPkgLog(@"spawn-fd-probe start root=%@", bindfsRoot);
+    mach_port_t service = MACH_PORT_NULL;
+    kern_return_t lookup = bootstrap_look_up(bootstrap_port,
+        "group.jp.amania.kagura.spawn", &service);
+    KGAppexPkgLog(@"spawn-fd-probe look_up=%d port=%u", lookup, service);
+    int fd = -1;
+    if (lookup == KERN_SUCCESS) {
+        xpc_object_t pipe = KGPipeCreateFromPort(service, 0);
+        xpc_object_t request = xpc_dictionary_create(NULL, NULL, 0);
+        xpc_dictionary_set_string(request, "kind", "hello");
+        xpc_object_t reply = NULL;
+        int error = pipe ? KGPipeRoutine(pipe, request, &reply) : -1;
+        KGAppexPkgLog(@"spawn-fd-probe routine=%d reply=%s", error,
+                      reply ? xpc_type_get_name(xpc_get_type(reply)) : "nil");
+        if (!error && reply && xpc_get_type(reply) == XPC_TYPE_DICTIONARY)
+            fd = xpc_dictionary_dup_fd(reply, "fd");
+    }
+    KGAppexPkgLog(@"spawn-fd-probe fd=%d", fd);
+
+    int status = -1;
+    if (fd >= 0) {
+        const char *banner = "spawn-fd-ok\n";
+        ssize_t ignored = write(fd, banner, strlen(banner));
+        (void)ignored;
+        char *argv[] = {(char *)"/var/jb/usr/bin/dpkg", (char *)"--version", NULL};
+        char *envp[] = {
+            (char *)"PATH=/var/jb/usr/bin:/usr/bin:/bin",
+            (char *)"HOME=/var/jb/var/mobile",
+            NULL
+        };
+        status = KGExecBridgeRunCaptured(argv[0], argv, envp, fd, fd);
+        char tail[80];
+        int length = snprintf(tail, sizeof(tail), "\ndpkg-status=%d\n", status);
+        if (length > 0) (void)write(fd, tail, (size_t)length);
+        close(fd);
+    }
+    KGAppexPkgLog(@"spawn-fd-probe dpkg status=%d", status);
+}
+
 static int KGRunPackageCommand(NSDictionary *appInfo, NSString *resolvedBindfsRoot, NSString *resolvedDocumentsRoot) {    (void)resolvedDocumentsRoot;
     NSString *statusPath = appInfo[@"packageStatusPath"];
     NSString *bindfsRoot = appInfo[@"bindfsRoot"] ?: resolvedBindfsRoot;
@@ -1464,6 +1516,13 @@ static int KGRunPackageCommand(NSDictionary *appInfo, NSString *resolvedBindfsRo
     KGWritePackageFD(statusFD, @"BINDFS");
     KGAPTPayloadInstall();
     KGWritePackageFD(statusFD, @"APT");
+    if ([appInfo[@"spawnFDProbe"] boolValue]) {
+        KGRunSpawnFDProbe(bindfsRoot);
+        KGWritePackageFD(statusFD, @"0");
+        if (statusFD >= 0) close(statusFD);
+        if (outputFD >= 0) close(outputFD);
+        return 0;
+    }
     NSArray<NSString *> *command = appInfo[@"packageCommand"];
     if ([command isKindOfClass:NSArray.class] && command.count &&
         [command.firstObject isEqualToString:@"__apt_method_probe__"]) {

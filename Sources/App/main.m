@@ -18,6 +18,12 @@ extern char g_sbhHostAppBundle[1024];
 #import "KGCoverSheetHost.h"
 #import <Foundation/Foundation.h>
 #import <AVFoundation/AVFoundation.h>
+#import <mach/mach.h>
+// iOS does not ship <servers/bootstrap.h>; libSystem exports the launchd
+// bootstrap calls, and LiveSimBooter relies on the same private declarations.
+extern mach_port_t bootstrap_port;
+extern kern_return_t bootstrap_check_in(mach_port_t bootstrap, const char *name, mach_port_t *port);
+extern kern_return_t bootstrap_look_up(mach_port_t bootstrap, const char *name, mach_port_t *port);
 
 // SecStaticCode APIs exist on iOS but aren't in the SDK headers
 typedef struct OpaqueSecStaticCodeRef *SecStaticCodeRefI;
@@ -1224,6 +1230,46 @@ static void KGRunPackageProbeIfRequested(void) {
     });
 }
 
+// PoC gate for a native package process: can this signing profile register a
+// Mach service that a second appex can look up? LiveSimBooter derives the name
+// from its App Group, so test the same shape before porting the spawn transport.
+static void KGRunSpawnServiceProbe(void) {
+    if (!KGRGetenv("KAGURA_SPAWN_SERVICE_PROBE")) return;
+    static int ran = 0;
+    if (ran) return;
+    ran = 1;
+    static const char *names[] = {
+        "group.jp.amania.kagura.spawn",
+        "group.jp.amania.kagura.LiveSimBooter.spawn",
+        "jp.amania.kagura.spawn",
+        NULL
+    };
+    NSMutableString *report = [NSMutableString string];
+    for (int i = 0; names[i]; i++) {
+        mach_port_t service = MACH_PORT_NULL;
+        kern_return_t checkIn = bootstrap_check_in(bootstrap_port, names[i], &service);
+        mach_port_t looked = MACH_PORT_NULL;
+        kern_return_t lookup = checkIn == KERN_SUCCESS
+            ? bootstrap_look_up(bootstrap_port, names[i], &looked) : (kern_return_t)-1;
+        [report appendFormat:@"%s check_in=%d lookup=%d service=%u looked=%u\n",
+            names[i], checkIn, lookup, service, looked];
+        if (looked != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), looked);
+        if (service != MACH_PORT_NULL)
+            mach_port_mod_refs(mach_task_self(), service, MACH_PORT_RIGHT_RECEIVE, -1);
+    }
+    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"kagura-spawn-probe.txt"];
+    [report writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    CLOG("[spawn-probe] %s", report.UTF8String);
+}
+
+static void KGRunSpawnFDProbeIfRequested(void) {
+    if (!KGRGetenv("KAGURA_SPAWN_FD_PROBE")) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [KGPackageProcess runSpawnFDProbe];
+    });
+}
+
 @implementation KGAppDelegate
 // Development convenience: pin the SSH password from the environment so the Mac
 // side can script the connection (production keeps the generated one). Must run
@@ -1238,6 +1284,8 @@ static void sbh_pin_ssh_password_from_env(void) {
 - (BOOL)application:(UIApplication*)app didFinishLaunchingWithOptions:(NSDictionary*)opts {
     sbh_pin_ssh_password_from_env();
     KGRunPackageProbeIfRequested();
+    KGRunSpawnServiceProbe();
+    KGRunSpawnFDProbeIfRequested();
     CLOG("[min] didFinishLaunching; scenes=%lu windows=%lu", (unsigned long)app.connectedScenes.count, (unsigned long)app.windows.count);
     return YES;
 }
@@ -10702,6 +10750,8 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
 - (BOOL)application:(UIApplication*)app didFinishLaunchingWithOptions:(NSDictionary*)o {
     CLOG("[show] didFinishLaunching class=%@", NSStringFromClass([app class]));
     KGRunPackageProbeIfRequested();
+    KGRunSpawnServiceProbe();
+    KGRunSpawnFDProbeIfRequested();
     self.win = [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 402, 874)];
     UIViewController* root = [[KGStatusBarHostVC alloc] init];
     self.win.rootViewController = root;

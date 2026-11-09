@@ -13,6 +13,10 @@ NS_ASSUME_NONNULL_BEGIN
 + (void)runCommand:(NSArray<NSString *> *)argv
         completion:(void (^)(int status, NSString *output))completion;
 
+// Diagnostic PoC: launch the extension and pass a pipe end through the App
+// Group Mach service. Result is written to tmp/kagura-spawn-fd.txt.
++ (void)runSpawnFDProbe;
+
 @end
 
 NS_ASSUME_NONNULL_END

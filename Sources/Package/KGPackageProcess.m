@@ -3,9 +3,31 @@
 #import <signal.h>
 #import <unistd.h>
 #import <stdlib.h>
+#import <string.h>
+#import <xpc/xpc.h>
+// iOS does not ship <servers/bootstrap.h>, and XPC's Mach-service entry points
+// are marked unavailable. libSystem still exports them; LiveSimBooter uses the
+// same private names (bootstrap_check_in + xpc_pipe_*).
+extern mach_port_t bootstrap_port;
+extern kern_return_t bootstrap_check_in(mach_port_t bootstrap, const char *name, mach_port_t *port);
+extern xpc_object_t KGPipeCreateFromPort(mach_port_t port, uint32_t flags)
+    __asm("_xpc_pipe_create_from_port");
+extern int KGPipeRoutine(xpc_object_t pipe, xpc_object_t message, xpc_object_t *reply)
+    __asm("_xpc_pipe_routine");
+extern int KGPipeReceive(mach_port_t port, xpc_object_t *message, uint64_t flags)
+    __asm("_xpc_pipe_receive");
+extern int KGPipeRoutineReply(xpc_object_t reply)
+    __asm("_xpc_pipe_routine_reply");
+
 #import <objc/message.h>
 
 extern void CLOG(const char *format, ...);
+
+static const char *KGPackageSpawnService = "group.jp.amania.kagura.spawn";
+static mach_port_t gSpawnServicePort = MACH_PORT_NULL;
+static int gSpawnReadFD = -1;
+static int gSpawnWriteFD = -1;
+static BOOL gSpawnFDProbeMode = NO;
 
 // Private PlugInKit surface shared with KGGuestHost. Declared locally so this
 // helper does not depend on the guest host object graph.
@@ -21,6 +43,67 @@ extern void CLOG(const char *format, ...);
 + (NSData *)bookmarkForURL:(NSURL *)url {
     return [url bookmarkDataWithOptions:(1 << 11) // NSURLBookmarkCreationWithSecurityScope
          includingResourceValuesForKeys:nil relativeToURL:nil error:nil];
+}
+
+// PoC for the native process boundary: register the App Group Mach service and
+// hand one pipe end to a freshly launched LiveProcess appex.
++ (void)startSpawnFDProbeListener {
+    if (gSpawnServicePort != MACH_PORT_NULL) return;
+    kern_return_t status = bootstrap_check_in(bootstrap_port, KGPackageSpawnService,
+                                              &gSpawnServicePort);
+    if (status != KERN_SUCCESS) {
+        CLOG("[spawn-fd] check-in failed status=%d", status);
+        gSpawnServicePort = MACH_PORT_NULL;
+        return;
+    }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        for (;;) {
+            xpc_object_t request = NULL;
+            int receiveError = KGPipeReceive(gSpawnServicePort, &request, 0);
+            if (receiveError || !request) {
+                CLOG("[spawn-fd] receive ended error=%d", receiveError);
+                break;
+            }
+            const char *kind = xpc_dictionary_get_string(request, "kind");
+            if (kind && !strcmp(kind, "hello")) {
+                xpc_object_t reply = xpc_dictionary_create_reply(request);
+                xpc_dictionary_set_string(reply, "kind", "fd");
+                if (gSpawnWriteFD >= 0) {
+                    xpc_dictionary_set_fd(reply, "fd", gSpawnWriteFD);
+                    close(gSpawnWriteFD);
+                    gSpawnWriteFD = -1;
+                }
+                int replyError = KGPipeRoutineReply(reply);
+                CLOG("[spawn-fd] hello reply=%d", replyError);
+            } else if (kind && !strcmp(kind, "done")) {
+                CLOG("[spawn-fd] appex done status=%lld",
+                     xpc_dictionary_get_int64(request, "status"));
+            }
+        }
+    });
+    CLOG("[spawn-fd] listener ready service=%s", KGPackageSpawnService);
+}
+
++ (void)runSpawnFDProbe {
+    if (gSpawnFDProbeMode) return;
+    int fds[2] = {-1, -1};
+    if (pipe(fds) != 0) { CLOG("[spawn-fd] pipe failed errno=%d", errno); return; }
+    gSpawnReadFD = fds[0];
+    gSpawnWriteFD = fds[1];
+    gSpawnFDProbeMode = YES;
+    [self startSpawnFDProbeListener];
+    [self runCommand:@[@"__spawn_fd_probe__"] completion:^(int status, NSString *output) {
+        char buffer[8192] = {0};
+        ssize_t got = read(gSpawnReadFD, buffer, sizeof(buffer) - 1);
+        if (got < 0) got = 0;
+        NSString *report = [NSString stringWithFormat:@"status=%d\npipe=%s\nappex_output=%@\n",
+                            status, buffer, output ?: @""];
+        NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"kagura-spawn-fd.txt"];
+        [report writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        CLOG("[spawn-fd] result status=%d pipe_bytes=%ld %s", status, (long)got, buffer);
+        if (gSpawnReadFD >= 0) { close(gSpawnReadFD); gSpawnReadFD = -1; }
+        gSpawnFDProbeMode = NO;
+    }];
 }
 
 + (void)runCommand:(NSArray<NSString *> *)argv
@@ -85,6 +168,7 @@ extern void CLOG(const char *format, ...);
         @"packageContainer": @"SileoData",
         @"bindfsRoot": packageRoot.path,
     } mutableCopy];
+    if (gSpawnFDProbeMode) userInfo[@"spawnFDProbe"] = @YES;
     if (useHostBindfs) {
         // Diagnostic: run the package command against the same bindfs tree the
         // Sileo guest uses, instead of the App Group copy.
