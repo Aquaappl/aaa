@@ -78,6 +78,21 @@ static const char *KGLogStr(NSString *value) {
     return value.UTF8String ?: "";
 }
 
+// Package-process diagnostics live in the extension's own temporary directory.
+// The appex sandbox is separate from the host; devicectl can copy this file
+// from the appex data container after a probe.
+static void KGAppexPkgLog(NSString *format, ...) {
+    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"kagura-pkg.log"];
+    FILE *file = fopen(path.fileSystemRepresentation, "a");
+    if (!file) return;
+    va_list args;
+    va_start(args, format);
+    NSString *message = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
+    fprintf(file, "%s\n", message.UTF8String ?: "");
+    fclose(file);
+}
+
 extern NSString *KGAppexHostIdentifier;
 
 @interface LiveProcessHandler : NSObject<NSExtensionRequestHandling>
@@ -96,6 +111,8 @@ static NSDictionary *retrievedAppInfo;
 - (void)beginRequestWithExtensionContext:(NSExtensionContext *)context {
     extensionContext = context;
     retrievedAppInfo = [context.inputItems.firstObject userInfo];
+    KGAppexPkgLog(@"handler keys=%lu package=%d", (unsigned long)retrievedAppInfo.count,
+                  [retrievedAppInfo[@"packageCommand"] isKindOfClass:NSArray.class]);
     {
         NSString *hostIdentifier = retrievedAppInfo[@"hostIdentifier"];
         if ([hostIdentifier isKindOfClass:NSString.class] && hostIdentifier.length)
@@ -1290,6 +1307,7 @@ static void KGScheduleGuestDiagnostics(void) {
 // instead of a guest app. The command and its children run here, so apt/dpkg
 // globals, stdio and crashes never touch the KAGURA host process.
 static void KGWritePackageStatus(NSString *path, NSString *value) {
+    KGAppexPkgLog(@"status %@", value);
     if (![path isKindOfClass:NSString.class] || !path.length) return;
     NSError *error = nil;
     if (![value writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&error])
@@ -1297,10 +1315,27 @@ static void KGWritePackageStatus(NSString *path, NSString *value) {
                     error.localizedDescription.UTF8String ?: "-");
 }
 
-static int KGRunPackageCommand(NSDictionary *appInfo, NSString *resolvedBindfsRoot) {
+static int KGRunPackageCommand(NSDictionary *appInfo, NSString *resolvedBindfsRoot, NSString *resolvedDocumentsRoot) {
     NSString *statusPath = appInfo[@"packageStatusPath"];
+    NSString *relativeDirectory = appInfo[@"packageRelativeDirectory"];
+    NSString *fallbackStatusPath = nil;
+    NSString *fallbackOutputPath = nil;
+    if ([resolvedDocumentsRoot isKindOfClass:NSString.class] && resolvedDocumentsRoot.length &&
+        [relativeDirectory isKindOfClass:NSString.class] && relativeDirectory.length) {
+        NSString *directory = [resolvedDocumentsRoot stringByAppendingPathComponent:relativeDirectory];
+        [[NSFileManager defaultManager] createDirectoryAtPath:directory
+            withIntermediateDirectories:YES attributes:nil error:nil];
+        fallbackStatusPath = [directory stringByAppendingPathComponent:@"status.txt"];
+        fallbackOutputPath = [directory stringByAppendingPathComponent:@"output.txt"];
+    }
+    KGAppexPkgLog(@"branch root=%@ docs=%@ status=%@ fallback=%@",
+                  appInfo[@"bindfsRoot"] ?: resolvedBindfsRoot, resolvedDocumentsRoot,
+                  statusPath, fallbackStatusPath);
     KGWritePackageStatus(statusPath, @"RUNNING");
-    NSString *bindfsRoot = appInfo[@"bindfsRoot"] ?: resolvedBindfsRoot;
+    if (fallbackStatusPath) KGWritePackageStatus(fallbackStatusPath, @"RUNNING");
+    NSString *bindfsRoot = resolvedDocumentsRoot.length ?
+        [resolvedDocumentsRoot stringByAppendingPathComponent:@"bindfs"] :
+        (appInfo[@"bindfsRoot"] ?: resolvedBindfsRoot);
     NSString *hostHome = appInfo[@"lcHomePath"];
     if (!bindfsRoot.length || ![bindfsRoot isKindOfClass:NSString.class]) {
         KGGuestLogf("pkg: no bindfs root");
@@ -1318,8 +1353,10 @@ static int KGRunPackageCommand(NSDictionary *appInfo, NSString *resolvedBindfsRo
     KGAppexBindfsStart(bindfsRoot, @(getenv("HOME") ?: "/tmp"),
                        appInfo[@"packageContainer"] ?: @"SileoData");
     KGWritePackageStatus(statusPath, @"BINDFS");
+    if (fallbackStatusPath) KGWritePackageStatus(fallbackStatusPath, @"BINDFS");
     KGAPTPayloadInstall();
     KGWritePackageStatus(statusPath, @"APT");
+    if (fallbackStatusPath) KGWritePackageStatus(fallbackStatusPath, @"APT");
     NSArray<NSString *> *command = appInfo[@"packageCommand"];
     if (![command isKindOfClass:NSArray.class] || !command.count) {
         KGGuestLogf("pkg: empty command");
@@ -1336,7 +1373,7 @@ static int KGRunPackageCommand(NSDictionary *appInfo, NSString *resolvedBindfsRo
         (char *)"HOME=/var/jb/var/mobile",
         NULL
     };
-    NSString *outputPath = appInfo[@"packageOutputPath"];
+    NSString *outputPath = fallbackOutputPath.length ? fallbackOutputPath : appInfo[@"packageOutputPath"];
     int fd = outputPath.length ? open(outputPath.fileSystemRepresentation,
         O_CREAT | O_TRUNC | O_WRONLY, 0644) : -1;
     KGGuestLogf("pkg: run %s", command.firstObject.UTF8String ?: "-");
@@ -1345,6 +1382,7 @@ static int KGRunPackageCommand(NSDictionary *appInfo, NSString *resolvedBindfsRo
     for (NSUInteger i = 0; i < count; i++) free(argv[i]);
     free(argv);
     KGWritePackageStatus(statusPath, [NSString stringWithFormat:@"%d", status]);
+    if (fallbackStatusPath) KGWritePackageStatus(fallbackStatusPath, [NSString stringWithFormat:@"%d", status]);
     KGGuestLogf("pkg: status=%d", status);
     return 0;
 }
@@ -1362,8 +1400,11 @@ int LiveProcessMain(int argc, char *argv[]) {
     KGGuestLogf("liveprocess: enter #%d appInfo=%s", entry, appInfo ? "present" : "nil");
     if (!appInfo) {
         KGGuestLogf("liveprocess: no app info delivered (entry #%d)", entry);
+        KGAppexPkgLog(@"main no-appinfo entry=%d", entry);
         return 1;
     }
+    KGAppexPkgLog(@"main entry=%d keys=%lu package=%d", entry, (unsigned long)appInfo.count,
+                  [appInfo[@"packageCommand"] isKindOfClass:NSArray.class]);
 
     NSString *customPayloadDylib = appInfo[@"customPayloadDylib"];
     if (customPayloadDylib) {
@@ -1403,6 +1444,7 @@ int LiveProcessMain(int argc, char *argv[]) {
     static NSMutableArray<NSURL *> *accessedURLs;
     accessedURLs = [NSMutableArray array];
     NSString *resolvedBindfsRoot = nil;
+    NSString *resolvedDocumentsRoot = nil;
     for (NSData *bookmark in appInfo[@"bookmarks"]) {
         if (![bookmark isKindOfClass:NSData.class]) continue;
         BOOL stale = NO;
@@ -1419,12 +1461,14 @@ int LiveProcessMain(int argc, char *argv[]) {
         BOOL accessed = [url startAccessingSecurityScopedResource];
         KGGuestLogf("bookmark: path=%s last=%s accessed=%d stale=%d",
                     url.path.UTF8String, url.lastPathComponent.UTF8String, accessed, stale);
+        KGAppexPkgLog(@"bookmark %@ -> %@", url.lastPathComponent, url.path);
         if ([url.lastPathComponent isEqualToString:@"bindfs"]) resolvedBindfsRoot = url.path;
+        if ([url.lastPathComponent isEqualToString:@"Documents"]) resolvedDocumentsRoot = url.path;
         if (accessed) [accessedURLs addObject:url];
     }
     if ([appInfo[@"packageCommand"] isKindOfClass:NSArray.class] &&
         [appInfo[@"packageCommand"] count]) {
-        return KGRunPackageCommand(appInfo, resolvedBindfsRoot);
+        return KGRunPackageCommand(appInfo, resolvedBindfsRoot, resolvedDocumentsRoot);
     }
     [KGGuestSigning configureLaunchReport:appInfo];
     [KGGuestSigning reportLaunchStage:@"requestReceived" code:0];

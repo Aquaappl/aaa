@@ -2,6 +2,9 @@
 #import <signal.h>
 #import <unistd.h>
 #import <stdlib.h>
+#import <objc/message.h>
+
+extern void CLOG(const char *format, ...);
 
 // Private PlugInKit surface shared with KGGuestHost. Declared locally so this
 // helper does not depend on the guest host object graph.
@@ -58,7 +61,19 @@
     } mutableCopy];
     userInfo[@"packageContainer"] = @"SileoData";
 
+    // A completed guest keeps the LiveProcess instance alive. The extension
+    // cannot re-enter LiveProcessMain for a second request, so stop it first;
+    // otherwise the request is accepted but no status is ever written.
+    Class guestHostClass = NSClassFromString(@"KGGuestHost");
+    id guestHost = [guestHostClass respondsToSelector:@selector(shared)] ?
+        ((id(*)(id, SEL))objc_msgSend)(guestHostClass, @selector(shared)) : nil;
+    if (guestHost && [guestHost respondsToSelector:@selector(terminateGuest)])
+        ((void(*)(id, SEL))objc_msgSend)(guestHost, @selector(terminateGuest));
+    if (guestHost) usleep(300 * 1000);
+
     NSString *extensionIdentifier = [NSBundle.mainBundle.bundleIdentifier stringByAppendingString:@".LiveProcess"];
+    CLOG("[pkg-process] extension=%s command=%s", extensionIdentifier.UTF8String,
+         [[argv componentsJoinedByString:@" "] UTF8String] ?: "-");
     NSExtension *extension = [NSExtension extensionWithIdentifier:extensionIdentifier error:&error];
     if (!extension) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -81,6 +96,7 @@
         NSString *output = [NSString stringWithContentsOfFile:outputPath
             encoding:NSUTF8StringEncoding error:nil] ?: @"";
         if (!output.length) output = message ?: @"";
+        CLOG("[pkg-process] finish status=%d state=%@", status, lastState);
         if (requestedPid > 0) [extension _kill:SIGKILL];
         dispatch_async(dispatch_get_main_queue(), ^{
             completion(status, output);
@@ -113,6 +129,7 @@
             return;
         }
         requestedPid = [extension pidForRequestIdentifier:identifier];
+        CLOG("[pkg-process] pid=%d status=%s", requestedPid, statusPath.UTF8String);
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             int status = -1;
             NSString *state = @"appex started";

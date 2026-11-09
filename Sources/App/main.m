@@ -99,6 +99,7 @@ static NSArray<NSString *> *KGTendiesValidDescriptorNames(NSURL *store) {
 #import "KGNativeIconInput.h"
 #import "KAGURA-Swift.h"
 #import "KGLinuxRuntime.h"
+#import "KGPackageProcess.h"
 #import "KGExecBridge.h"
 #import "KAGURAThemeAPI.h"
 #import "KAGURAURLAPI.h"
@@ -1192,6 +1193,21 @@ static void sblc_bind(UIWindowScene* ws) {
 
 // ---------- control experiment: SB-free minimal app ----------
 @interface KGAppDelegate : UIResponder <UIApplicationDelegate> @end
+static void KGRunPackageProbeIfRequested(void) {
+    if (!KGRGetenv("KAGURA_PKG_PROBE")) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        CLOG("[pkg-probe] starting");
+        [KGPackageProcess runCommand:@[@"/var/jb/usr/bin/dpkg", @"--version"]
+            completion:^(int status, NSString *output) {
+            CLOG("[pkg-probe] status=%d output=%s", status, output.UTF8String ?: "");
+            NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"kagura-pkg-probe.txt"];
+            NSString *report = [NSString stringWithFormat:@"status=%d\n%@\n", status, output ?: @""];
+            [report writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        }];
+    });
+}
+
 @implementation KGAppDelegate
 // Development convenience: pin the SSH password from the environment so the Mac
 // side can script the connection (production keeps the generated one). Must run
@@ -1205,6 +1221,7 @@ static void sbh_pin_ssh_password_from_env(void) {
 
 - (BOOL)application:(UIApplication*)app didFinishLaunchingWithOptions:(NSDictionary*)opts {
     sbh_pin_ssh_password_from_env();
+    KGRunPackageProbeIfRequested();
     CLOG("[min] didFinishLaunching; scenes=%lu windows=%lu", (unsigned long)app.connectedScenes.count, (unsigned long)app.windows.count);
     return YES;
 }
@@ -10666,6 +10683,7 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
 }
 - (BOOL)application:(UIApplication*)app didFinishLaunchingWithOptions:(NSDictionary*)o {
     CLOG("[show] didFinishLaunching class=%@", NSStringFromClass([app class]));
+    KGRunPackageProbeIfRequested();
     self.win = [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 402, 874)];
     UIViewController* root = [[KGStatusBarHostVC alloc] init];
     self.win.rootViewController = root;
