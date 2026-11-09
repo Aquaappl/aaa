@@ -187,6 +187,11 @@ typedef struct {
     // the method's protocol pipe ("Get:1 ... InRelease" read back as a partial message, then a
     // blocking WaitFd). Such a guest only ever uses its private descriptors.
     int privateStdio;
+    // Leaked status/progress pipe write ends from Sileo's spawn actions. The bridge
+    // skips closing them, so close them when this guest reaps: that is what lets
+    // Sileo's reader see EOF and leave the "queued" state.
+    int statusSourceFd;
+    int progressSourceFd;
     int inheritsPackageIoLock;
     int ownsPackageIoLock;
 } EBProc;
@@ -1066,6 +1071,22 @@ static void ebPrefetchAptArchives(char *const argv[]) {
               (unsigned long)failed, (unsigned long)plan.count);
 }
 
+// Source fd behind a dup2 action in this spawn (Sileo passes the status pipe as
+// dup2(<write end>, 5)).
+static int ebSpawnActionSource(const posix_spawn_file_actions_t *fa, int target) {
+    if (!fa) return -1;
+    int source = -1;
+    pthread_mutex_lock(&g_faLock);
+    NSArray<NSValue *> *shadow = [g_faShadow objectForKey:[NSValue valueWithPointer:(void *)fa]];
+    for (NSValue *value in shadow) {
+        EBAction action;
+        [value getValue:&action];
+        if (action.type == 2 && action.fd == target) { source = action.newfd; break; }
+    }
+    pthread_mutex_unlock(&g_faLock);
+    return source;
+}
+
 // Exposed for the appex diagnostic probe: run the apt archive prefetch without apt.
 void KGExecBridgePrefetchAptInstall(char *const argv[]) {
     ebPrefetchAptArchives(argv);
@@ -1074,6 +1095,8 @@ void KGExecBridgePrefetchAptInstall(char *const argv[]) {
 static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_actions_t *fa,
                        const posix_spawnattr_t *attr, char *const argv[], char *const envp[]) {
     char **ownedArgv __attribute__((cleanup(ebFreeSpawnArgv))) = NULL;
+    int aptStatusSource = -1;
+    int aptProgressSource = -1;
     if (path && strstr(path, "dpkg")) {
         ebRepairIdenticalDpkgDuplicates();
     }
@@ -1148,6 +1171,13 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
     if (path && argv && (strstr(path, "apt-get") || strcmp(path, "/var/jb/usr/bin/apt") == 0 ||
                          strcmp(path, "/usr/bin/apt") == 0)) {
         if (argv[1] && !strcmp(argv[1], "install")) ebPrefetchAptArchives(argv);
+        // Sileo's status/progress write ends are left open by the skipped close
+        // actions. Remember them so the guest's reap closes the last writer and
+        // Sileo's reader gets EOF (without writing anything into the pipe).
+        aptStatusSource = ebSpawnActionSource(fa, 5);
+        aptProgressSource = ebSpawnActionSource(fa, 6);
+        if (aptStatusSource > 2 || aptProgressSource > 2)
+            EBLOG(@"apt status pipe sources status=%d progress=%d", aptStatusSource, aptProgressSource);
         // apt's libc++ file calls bypass the bindfs GOT rebinds. Rewrite absolute
         // /var/jb paths inside -o options to the physical bootstrap path before apt
         // sees them; otherwise -oDir::State::lists=/var/jb/... asks the kernel for a
@@ -1342,6 +1372,7 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
             // stay until the guest exits, so keep it referenced and do not preload it away
             EBLOG(@"isolated guest %@ copy=%p (globals fresh)", key, copy);
             p = (EBProc *)calloc(1, sizeof(EBProc));
+            if (p) { p->statusSourceFd = -1; p->progressSourceFd = -1; }
             EBProc *parentRunner = tlsProc();
             p->inheritsPackageIoLock = parentRunner &&
                 (parentRunner->ownsPackageIoLock || parentRunner->inheritsPackageIoLock);
@@ -1462,6 +1493,12 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
 
     // Non-isolated registered guest: direct main pointer from the registry.
     p = (EBProc *)calloc(1, sizeof(EBProc));
+    if (p) {
+        p->statusSourceFd = aptStatusSource;
+        aptStatusSource = -1;
+        p->progressSourceFd = aptProgressSource;
+        aptProgressSource = -1;
+    }
     EBProc *parentRunner = tlsProc();
     p->inheritsPackageIoLock = parentRunner &&
         (parentRunner->ownsPackageIoLock || parentRunner->inheritsPackageIoLock);
@@ -1843,6 +1880,7 @@ static void restoreChildFds(EBChild *c) {
 
 static pid_t finishForkChildWithoutExec(int code) {
     EBProc *q = (EBProc *)calloc(1, sizeof(EBProc));
+    if (q) { q->statusSourceFd = -1; q->progressSourceFd = -1; }
     if (!q) return -1;
     pthread_mutex_init(&q->lock, NULL);
     pthread_cond_init(&q->cond, NULL);
@@ -2387,6 +2425,8 @@ static void freeProc(EBProc *p) {
         for (int i = 0; i < p->nActions; i++) { free(p->actions[i].path); p->actions[i].path = NULL; }
         free(p->actions); p->actions = NULL;
     }
+    if (p->statusSourceFd >= 0) { close(p->statusSourceFd); p->statusSourceFd = -1; }
+    if (p->progressSourceFd >= 0) { close(p->progressSourceFd); p->progressSourceFd = -1; }
     free(p->guestCopy); p->guestCopy = NULL;
     if (p->guestHandle) { dlclose(p->guestHandle); p->guestHandle = NULL; }
     EBLOG(@"free p %p done", (void*)p);
