@@ -74,6 +74,15 @@ class PackageProcessContracts(unittest.TestCase):
         self.assertIn("gotFinal", PKG)
 
 
+class AptInstallContracts(unittest.TestCase):
+    def test_apt_may_fetch_archives_missing_from_sileo_cache(self):
+        # Sileo downloads selected packages itself and runs apt with --no-download.
+        # A dependency that its downloader skipped must not abort the install:
+        # the bridge drops the flag so apt's in-process method can fetch it.
+        self.assertIn("removed apt --no-download", EXEC)
+        self.assertIn('!strcmp(a, "--no-download")', EXEC)
+
+
 class MaintainerScriptContracts(unittest.TestCase):
     def test_scripts_are_wrapped_not_mutated(self):
         self.assertIn("ebWriteMaintScriptCopy", EXEC)

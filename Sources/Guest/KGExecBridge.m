@@ -916,6 +916,16 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
         size_t ap = 0;
         for (size_t i = 0; i < argc; i++) {
             const char *a = argv[i];
+            // Sileo downloads archives with its own URLSession downloader and then
+            // asks apt not to fetch. If a dependency (or a retry) is missing from
+            // that cache, apt aborts the whole install with "Unable to fetch some
+            // archives". KAGURA implements apt's http/https methods in-process, so
+            // letting apt fetch anything the cache lacks is safe and keeps the
+            // install moving.
+            if (i > 0 && !strcmp(a, "--no-download")) {
+                EBLOG(@"removed apt --no-download for in-process archive fetch");
+                continue;
+            }
             // The status-fd stripping branch calls bridgeSpawn recursively with the
             // already-rewritten argv. Never translate a physical bindfs path again:
             // doing so produced .../Documents/bindfs/var/mobile/.../Documents/bindfs/...
