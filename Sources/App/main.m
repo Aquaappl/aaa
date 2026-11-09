@@ -1198,7 +1198,23 @@ static void KGRunPackageProbeIfRequested(void) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         CLOG("[pkg-probe] starting");
-        [KGPackageProcess runCommand:@[@"/var/jb/usr/bin/dpkg", @"--version"]
+        NSArray<NSString *> *argv = @[@"/var/jb/usr/bin/dpkg", @"--version"];
+        // Diagnostic: let a probe exercise another command (for example
+        // dpkg-query -W) without rebuilding the host.
+        const char *custom = KGRGetenv("KAGURA_PKG_PROBE_ARGS");
+        if (custom && custom[0]) {
+            NSData *data = [@(custom) dataUsingEncoding:NSUTF8StringEncoding];
+            id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            if ([parsed isKindOfClass:NSArray.class] && [parsed count]) {
+                NSMutableArray<NSString *> *items = [NSMutableArray array];
+                for (id item in parsed)
+                    if ([item isKindOfClass:NSString.class] && [item length]) [items addObject:item];
+                if (items.count) argv = items;
+            }
+        }
+        CLOG("[pkg-probe] argv=%s", [[argv componentsJoinedByString:@" "]
+            UTF8String] ?: "-");
+        [KGPackageProcess runCommand:argv
             completion:^(int status, NSString *output) {
             CLOG("[pkg-probe] status=%d output=%s", status, output.UTF8String ?: "");
             NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"kagura-pkg-probe.txt"];
