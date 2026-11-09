@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""Package-manager stability contracts.
+
+These are source-level checks for the two regressions that made dpkg installs
+unreliable on device: missing bindfs hooks for the calls dpkg/tar use, and
+maintainer scripts being rewritten in place. Behaviour that needs a device is
+covered by the package probes; this file catches the contract drifting.
+"""
+import pathlib
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+BINDFS = (ROOT / "Sources/BindFS/KGBindFS.m").read_text()
+EXEC = (ROOT / "Sources/Guest/KGExecBridge.m").read_text()
+
+
+class BindFSContracts(unittest.TestCase):
+    def test_dpkg_critical_paths_are_hooked(self):
+        for hook in (
+            "h_openat", "h_fstatat", "h_faccessat", "h_mkdirat", "h_unlinkat",
+            "h_renameat", "h_readlinkat", "h_realpath", "h_symlink", "h_link",
+            "h_utimensat", "h_chmod", "h_fchmod",
+            "h_chown", "h_lchown", "h_fchownat", "h_fchmodat",
+            "h_linkat", "h_symlinkat", "h_getattrlist",
+            "h_renameatx_np", "h_copyfile", "h_clonefile",
+            "h_mkfifo", "h_mknod", "h_truncate",
+        ):
+            self.assertIn(hook, BINDFS, hook)
+
+    def test_dpkg_critical_hooks_are_rebound(self):
+        for symbol in (
+            "chown", "lchown", "fchownat", "fchmodat", "linkat", "symlinkat",
+            "getattrlist", "renameatx_np", "copyfile", "clonefile",
+            "mkfifo", "mknod", "truncate",
+        ):
+            self.assertIn(f'o_{symbol.replace("at", "at")} = sbh_real_fn("{symbol}")',
+                          BINDFS, symbol)
+
+
+class MaintainerScriptContracts(unittest.TestCase):
+    def test_scripts_are_wrapped_not_mutated(self):
+        self.assertIn("ebWriteMaintScriptCopy", EXEC)
+        self.assertIn("/var/lib/kagura/maintscripts", EXEC)
+        # The old helpers opened the package-owned file for writing and replaced
+        # its contents. Reintroducing either would make dpkg installs destructive.
+        self.assertNotIn("KGEnsureGawkPostinstNoop", EXEC)
+        self.assertNotIn("KGNeutralizeSpringBoardRestartScripts", EXEC)
+
+    def test_wrapper_keeps_the_springboard_guard(self):
+        self.assertIn("sbreload()", EXEC)
+        self.assertIn("launchctl()", EXEC)
+        self.assertIn("killall()", EXEC)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

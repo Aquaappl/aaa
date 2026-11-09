@@ -466,6 +466,29 @@ static int (*o_select)(int, fd_set*, fd_set*, fd_set*, struct timeval*);
 static int (*o_chmod)(const char*, mode_t);
 static int (*o_fchmod)(int, mode_t);
 static int (*o_rename)(const char*, const char*);
+// dpkg / tar / Foundation need these to operate on the mapped tree. They were
+// missing, so ownership, atomic writes, link handling and metadata queries
+// silently used the real /var/jb path or the host's own files.
+static int (*o_chown)(const char*, uid_t, gid_t);
+static int (*o_lchown)(const char*, uid_t, gid_t);
+static int (*o_fchownat)(int, const char*, uid_t, gid_t, int);
+static int (*o_fchmodat)(int, const char*, mode_t, int);
+static int (*o_linkat)(int, const char*, int, const char*, int);
+static int (*o_symlinkat)(const char*, int, const char*);
+static int (*o_getattrlist)(const char*, void*, void*, size_t, unsigned long);
+static int (*o_renamex_np)(const char*, const char*, unsigned int);
+static int (*o_renameatx_np)(int, const char*, int, const char*, unsigned int);
+static int (*o_copyfile)(const char*, const char*, void*, uint32_t);
+static int (*o_clonefile)(const char*, const char*, int);
+static ssize_t (*o_getxattr)(const char*, const char*, void*, size_t, uint32_t, int);
+static int (*o_setxattr)(const char*, const char*, const void*, size_t, uint32_t, int);
+static ssize_t (*o_listxattr)(const char*, char*, size_t, int);
+static int (*o_removexattr)(const char*, const char*, int);
+static int (*o_chflags)(const char*, uint32_t);
+static int (*o_lchflags)(const char*, uint32_t);
+static int (*o_mkfifo)(const char*, mode_t);
+static int (*o_mknod)(const char*, mode_t, dev_t);
+static int (*o_truncate)(const char*, off_t);
 
 // Write-mode mapping: bindfs-prefix paths ALWAYS resolve into the fake tree for
 // writers (create) even when the file/dir does not exist yet — otherwise dpkg's
@@ -925,6 +948,99 @@ static int h_renameat(int a, const char* o, int b2, const char* nn) {
     return o_renameat ? o_renameat(a, qo, b2, qn) : (errno = ENOSYS, -1);
 }
 
+static int h_chown(const char* p, uid_t u, gid_t g) {
+    char b[1024]; const char* q = sbh_bind_w(p, b, sizeof(b));
+    return o_chown ? o_chown(q, u, g) : (errno = ENOSYS, -1);
+}
+static int h_lchown(const char* p, uid_t u, gid_t g) {
+    char b[1024]; const char* q = sbh_bind_w(p, b, sizeof(b));
+    return o_lchown ? o_lchown(q, u, g) : (errno = ENOSYS, -1);
+}
+static int h_fchownat(int fd, const char* p, uid_t u, gid_t g, int flags) {
+    char b[1024]; const char* q = sbh_bind_w(p, b, sizeof(b));
+    return o_fchownat ? o_fchownat(fd, q, u, g, flags) : (errno = ENOSYS, -1);
+}
+static int h_fchmodat(int fd, const char* p, mode_t m, int flags) {
+    char b[1024]; const char* q = sbh_bind_w(p, b, sizeof(b));
+    return o_fchmodat ? o_fchmodat(fd, q, m, flags) : (errno = ENOSYS, -1);
+}
+static int h_linkat(int oldfd, const char* oldp, int newfd, const char* newp, int flags) {
+    char bo[1024], bn[1024];
+    const char* qo = sbh_bind(oldp, bo, sizeof(bo));
+    const char* qn = sbh_bind_w(newp, bn, sizeof(bn));
+    return o_linkat ? o_linkat(oldfd, qo, newfd, qn, flags) : (errno = ENOSYS, -1);
+}
+static int h_symlinkat(const char* target, int fd, const char* linkp) {
+    char b[1024]; const char* q = sbh_bind_w(linkp, b, sizeof(b));
+    return o_symlinkat ? o_symlinkat(target, fd, q) : (errno = ENOSYS, -1);
+}
+static int h_getattrlist(const char* p, void* al, void* buf, size_t n, unsigned long opt) {
+    char b[1024]; const char* q = sbh_bind(p, b, sizeof(b));
+    return o_getattrlist ? o_getattrlist(q, al, buf, n, opt) : (errno = ENOSYS, -1);
+}
+static int h_renamex_np(const char* from, const char* to, unsigned int flags) {
+    char b1[1024], b2[1024];
+    const char* q1 = sbh_bind_w(from, b1, sizeof(b1));
+    const char* q2 = sbh_bind_w(to, b2, sizeof(b2));
+    return o_renamex_np ? o_renamex_np(q1, q2, flags) : (errno = ENOSYS, -1);
+}
+static int h_renameatx_np(int fromfd, const char* from, int tofd, const char* to, unsigned int flags) {
+    char b1[1024], b2[1024];
+    const char* q1 = sbh_bind_w(from, b1, sizeof(b1));
+    const char* q2 = sbh_bind_w(to, b2, sizeof(b2));
+    return o_renameatx_np ? o_renameatx_np(fromfd, q1, tofd, q2, flags) : (errno = ENOSYS, -1);
+}
+static int h_copyfile(const char* from, const char* to, void* state, uint32_t flags) {
+    char b1[1024], b2[1024];
+    const char* q1 = sbh_bind(from, b1, sizeof(b1));
+    const char* q2 = sbh_bind_w(to, b2, sizeof(b2));
+    return o_copyfile ? o_copyfile(q1, q2, state, flags) : (errno = ENOSYS, -1);
+}
+static int h_clonefile(const char* from, const char* to, int flags) {
+    char b1[1024], b2[1024];
+    const char* q1 = sbh_bind(from, b1, sizeof(b1));
+    const char* q2 = sbh_bind_w(to, b2, sizeof(b2));
+    return o_clonefile ? o_clonefile(q1, q2, flags) : (errno = ENOSYS, -1);
+}
+static ssize_t h_getxattr(const char* p, const char* name, void* value, size_t size, uint32_t pos, int opt) {
+    char b[1024]; const char* q = sbh_bind(p, b, sizeof(b));
+    return o_getxattr ? o_getxattr(q, name, value, size, pos, opt) : (errno = ENOSYS, -1);
+}
+static int h_setxattr(const char* p, const char* name, const void* value, size_t size, uint32_t pos, int opt) {
+    char b[1024]; const char* q = sbh_bind_w(p, b, sizeof(b));
+    return o_setxattr ? o_setxattr(q, name, value, size, pos, opt) : (errno = ENOSYS, -1);
+}
+static ssize_t h_listxattr(const char* p, char* buf, size_t size, int opt) {
+    char b[1024]; const char* q = sbh_bind(p, b, sizeof(b));
+    return o_listxattr ? o_listxattr(q, buf, size, opt) : (errno = ENOSYS, -1);
+}
+static int h_removexattr(const char* p, const char* name, int opt) {
+    char b[1024]; const char* q = sbh_bind_w(p, b, sizeof(b));
+    return o_removexattr ? o_removexattr(q, name, opt) : (errno = ENOSYS, -1);
+}
+static int h_chflags(const char* p, uint32_t flags) {
+    char b[1024]; const char* q = sbh_bind_w(p, b, sizeof(b));
+    return o_chflags ? o_chflags(q, flags) : (errno = ENOSYS, -1);
+}
+static int h_lchflags(const char* p, uint32_t flags) {
+    char b[1024]; const char* q = sbh_bind_w(p, b, sizeof(b));
+    return o_lchflags ? o_lchflags(q, flags) : (errno = ENOSYS, -1);
+}
+static int h_mkfifo(const char* p, mode_t m) {
+    char b[1024]; const char* q = sbh_bind_w(p, b, sizeof(b));
+    if (q != p) sbh_ensure_parent(q);
+    return o_mkfifo ? o_mkfifo(q, m) : (errno = ENOSYS, -1);
+}
+static int h_mknod(const char* p, mode_t m, dev_t d) {
+    char b[1024]; const char* q = sbh_bind_w(p, b, sizeof(b));
+    if (q != p) sbh_ensure_parent(q);
+    return o_mknod ? o_mknod(q, m, d) : (errno = ENOSYS, -1);
+}
+static int h_truncate(const char* p, off_t length) {
+    char b[1024]; const char* q = sbh_bind_w(p, b, sizeof(b));
+    return o_truncate ? o_truncate(q, length) : (errno = ENOSYS, -1);
+}
+
 // Resolve the ORIGINAL implementation, skipping this image. The app has a
 // __DATA,__interpose table whose replacees (sbh_fs_*) are themselves broken (their r_*
 // originals are NULL), and dlsym(RTLD_DEFAULT) can hand those back — so use RTLD_NEXT,
@@ -993,6 +1109,26 @@ static void sbh_bindfs_rebind_c(void) {
     o_chmod = sbh_real_fn("chmod");
     o_fchmod = sbh_real_fn("fchmod");
     o_rename = sbh_real_fn("rename");
+    o_chown = sbh_real_fn("chown");
+    o_lchown = sbh_real_fn("lchown");
+    o_fchownat = sbh_real_fn("fchownat");
+    o_fchmodat = sbh_real_fn("fchmodat");
+    o_linkat = sbh_real_fn("linkat");
+    o_symlinkat = sbh_real_fn("symlinkat");
+    o_getattrlist = sbh_real_fn("getattrlist");
+    o_renamex_np = sbh_real_fn("renamex_np");
+    o_renameatx_np = sbh_real_fn("renameatx_np");
+    o_copyfile = sbh_real_fn("copyfile");
+    o_clonefile = sbh_real_fn("clonefile");
+    o_getxattr = sbh_real_fn("getxattr");
+    o_setxattr = sbh_real_fn("setxattr");
+    o_listxattr = sbh_real_fn("listxattr");
+    o_removexattr = sbh_real_fn("removexattr");
+    o_chflags = sbh_real_fn("chflags");
+    o_lchflags = sbh_real_fn("lchflags");
+    o_mkfifo = sbh_real_fn("mkfifo");
+    o_mknod = sbh_real_fn("mknod");
+    o_truncate = sbh_real_fn("truncate");
     {
         Dl_info di = {0};
         if (o_opendir && dladdr((void *)o_opendir, &di))
@@ -1036,6 +1172,26 @@ static void sbh_bindfs_rebind_c(void) {
     litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_chmod, (void *)h_chmod, NULL);
     litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_fchmod, (void *)h_fchmod, NULL);
     litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_rename, (void *)h_rename, NULL);
+    if (o_chown) litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_chown, (void *)h_chown, NULL);
+    if (o_lchown) litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_lchown, (void *)h_lchown, NULL);
+    if (o_fchownat) litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_fchownat, (void *)h_fchownat, NULL);
+    if (o_fchmodat) litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_fchmodat, (void *)h_fchmodat, NULL);
+    if (o_linkat) litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_linkat, (void *)h_linkat, NULL);
+    if (o_symlinkat) litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_symlinkat, (void *)h_symlinkat, NULL);
+    if (o_getattrlist) litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_getattrlist, (void *)h_getattrlist, NULL);
+    if (o_renamex_np) litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_renamex_np, (void *)h_renamex_np, NULL);
+    if (o_renameatx_np) litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_renameatx_np, (void *)h_renameatx_np, NULL);
+    if (o_copyfile) litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_copyfile, (void *)h_copyfile, NULL);
+    if (o_clonefile) litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_clonefile, (void *)h_clonefile, NULL);
+    if (o_getxattr) litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_getxattr, (void *)h_getxattr, NULL);
+    if (o_setxattr) litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_setxattr, (void *)h_setxattr, NULL);
+    if (o_listxattr) litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_listxattr, (void *)h_listxattr, NULL);
+    if (o_removexattr) litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_removexattr, (void *)h_removexattr, NULL);
+    if (o_chflags) litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_chflags, (void *)h_chflags, NULL);
+    if (o_lchflags) litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_lchflags, (void *)h_lchflags, NULL);
+    if (o_mkfifo) litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_mkfifo, (void *)h_mkfifo, NULL);
+    if (o_mknod) litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_mknod, (void *)h_mknod, NULL);
+    if (o_truncate) litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)o_truncate, (void *)h_truncate, NULL);
     if (!g_kgfslog_path[0]) {
         const char* hostHome = getenv("HOME");
         if (hostHome) snprintf(g_kgfslog_path, sizeof(g_kgfslog_path),
@@ -1339,6 +1495,15 @@ void KGBindfsRebindImageNow(void *header) {
         { (void *)o_symlink, (void *)h_symlink }, { (void *)o_link, (void *)h_link },
         { (void *)o_lutimes, (void *)h_lutimes }, { (void *)o_utimes, (void *)h_utimes },
         { (void *)o_utimensat, (void *)h_utimensat },
+        { (void *)o_chown, (void *)h_chown }, { (void *)o_lchown, (void *)h_lchown },
+        { (void *)o_fchownat, (void *)h_fchownat }, { (void *)o_fchmodat, (void *)h_fchmodat },
+        { (void *)o_linkat, (void *)h_linkat }, { (void *)o_symlinkat, (void *)h_symlinkat },
+        { (void *)o_getattrlist, (void *)h_getattrlist },
+        { (void *)o_renamex_np, (void *)h_renamex_np }, { (void *)o_renameatx_np, (void *)h_renameatx_np },
+        { (void *)o_copyfile, (void *)h_copyfile }, { (void *)o_clonefile, (void *)h_clonefile },
+        { (void *)o_chflags, (void *)h_chflags }, { (void *)o_lchflags, (void *)h_lchflags },
+        { (void *)o_mkfifo, (void *)h_mkfifo }, { (void *)o_mknod, (void *)h_mknod },
+        { (void *)o_truncate, (void *)h_truncate },
     };
     // libSystem.B re-exports these from libsystem_kernel; the guest image may
     // bind the kernel implementation directly, which is a different address.

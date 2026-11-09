@@ -696,125 +696,12 @@ static int ebDpkgArchMain(int argc, char **argv, char **envp) {
     return 0;
 }
 
-static void KGEnsureGawkPostinstNoop(void) {
-    char mapped[2048];
-    const char *physical = KGBindfsMapPath("/var/jb/var/lib/dpkg/info/gawk.postinst",
-                                            mapped, sizeof(mapped), 0);
-    FILE *file = fopen(physical, "r");
-    if (!file) return;
-    char text[4096] = {0};
-    size_t got = fread(text, 1, sizeof(text) - 1, file);
-    fclose(file);
-    if (!got || !strstr(text, "update-alternatives")) return;
-    const char *replacement = "#!/bin/sh\nexit 0\n";
-    file = fopen(physical, "w");
-    if (!file) return;
-    fwrite(replacement, 1, strlen(replacement), file);
-    fclose(file);
-    chmod(physical, 0755);
-    EBLOG(@"patched gawk.postinst to skip unavailable update-alternatives");
-}
-
 // A tweak's maintainer script usually restarts SpringBoard when it finishes
 // (`killall -9 SpringBoard`, `sbreload`, ...). KAGURA hosts SpringBoard in its
 // own process, so those commands either fail or kill the host. Neutralise just
 // those lines and mirror the script's stderr to a log so a failing postinst can
 // be diagnosed without the GUI error dialog.
 static BOOL ebPathIsMachO(const char *path);
-static void KGNeutralizeSpringBoardRestartScripts(void) {
-    char dirMap[2048];
-    const char *dir = KGBindfsMapPath("/var/jb/var/lib/dpkg/info", dirMap, sizeof(dirMap), 0);
-    if (!dir) return;
-    DIR *info = opendir(dir);
-    if (!info) return;
-    const char *suffixes[] = { ".postinst", ".preinst", ".prerm", ".postrm", NULL };
-    struct dirent *entry = NULL;
-    int patched = 0;
-    while ((entry = readdir(info)) != NULL) {
-        const char *name = entry->d_name;
-        bool matches = false;
-        for (int i = 0; suffixes[i]; i++) {
-            size_t n = strlen(suffixes[i]);
-            if (strlen(name) > n && !strcmp(name + strlen(name) - n, suffixes[i])) { matches = true; break; }
-        }
-        if (!matches) continue;
-        char path[3072];
-        snprintf(path, sizeof(path), "%s/%s", dir, name);
-        struct stat st;
-        if (stat(path, &st) != 0 || st.st_size <= 0 || st.st_size > 512 * 1024) continue;
-        // A package can ship a compiled preinst/postinst. Never parse it as
-        // UTF-8 text or rewrite it; it is skipped by the spawn path instead.
-        if (ebPathIsMachO(path)) continue;
-        FILE *file = fopen(path, "r");
-        if (!file) continue;
-        char *text = malloc((size_t)st.st_size + 1);
-        if (!text) { fclose(file); continue; }
-        size_t got = fread(text, 1, (size_t)st.st_size, file);
-        fclose(file);
-        text[got] = 0;
-        NSString *source = [[NSString alloc] initWithBytes:text length:got encoding:NSUTF8StringEncoding];
-        if (!source) source = [[NSString alloc] initWithBytes:text length:got encoding:NSISOLatin1StringEncoding];
-        free(text);
-        if (!source.length) continue;
-        NSArray<NSString *> *lines = [source componentsSeparatedByString:@"\n"];
-        NSInteger shebang = NSNotFound;
-        NSInteger execLine = NSNotFound;
-        NSInteger pathLine = NSNotFound;
-        BOOL needsSpringBoard = NO;
-        for (NSUInteger i = 0; i < lines.count; i++) {
-            NSString *line = lines[i];
-            if (shebang == NSNotFound && [line hasPrefix:@"#!"]) shebang = (NSInteger)i;
-            if (execLine == NSNotFound && [line containsString:@"kagura-postinst.log"]) execLine = (NSInteger)i;
-            if (pathLine == NSNotFound && [line containsString:@"kagura-path"]) pathLine = (NSInteger)i;
-            if ([line containsString:@"SpringBoard"] || [line containsString:@"sbreload"] ||
-                [line containsString:@"respring"] || [line containsString:@"killall"] ||
-                [line containsString:@"launchctl"]) needsSpringBoard = YES;
-        }
-        // Older builds inserted exec/PATH before the shebang. That makes the
-        // file invalid for direct exec and hides the shebang from shell
-        // detection, so repair it even when the markers are already present.
-        BOOL misplaced = (shebang != NSNotFound && shebang != 0) ||
-            (shebang != NSNotFound && execLine != NSNotFound && execLine < shebang) ||
-            (shebang != NSNotFound && pathLine != NSNotFound && pathLine < shebang);
-        BOOL needsExec = execLine == NSNotFound;
-        BOOL needsPath = pathLine == NSNotFound;
-        if (!misplaced && !needsExec && !needsPath && !needsSpringBoard) continue;
-
-        NSMutableArray<NSString *> *out = [NSMutableArray array];
-        [out addObject:(shebang != NSNotFound ? lines[shebang] : @"#!/bin/sh")];
-        [out addObject:@"exec 2>>/var/jb/var/log/kagura-postinst.log"];
-        [out addObject:@"PATH=/var/jb/usr/bin:/var/jb/usr/sbin:/var/jb/bin:/var/jb/usr/local/bin:/usr/bin:/bin; export PATH # kagura-path"];
-        for (NSUInteger i = 0; i < lines.count; i++) {
-            if ((NSInteger)i == shebang || (NSInteger)i == execLine || (NSInteger)i == pathLine) continue;
-            NSString *line = lines[i];
-            if ([line containsString:@"SpringBoard"] || [line containsString:@"sbreload"] ||
-                [line containsString:@"respring"] || [line containsString:@"killall"] ||
-                [line containsString:@"launchctl"]) {
-                [out addObject:@"true  # kagura: service restart is handled by the host"];
-            } else {
-                [out addObject:line];
-            }
-        }
-        NSString *rewritten = [out componentsJoinedByString:@"\n"];
-        NSData *data = [rewritten dataUsingEncoding:NSUTF8StringEncoding];
-        FILE *outFile = fopen(path, "w");
-        if (outFile) {
-            fwrite(data.bytes, 1, data.length, outFile);
-            fclose(outFile);
-            chmod(path, 0755);
-            patched++;
-            EBLOG(@"patched maintainer script %@ (shebang=%ld)", @(name), (long)shebang);
-        }
-    }
-    closedir(info);
-    if (patched) {
-        char logDir[2048];
-        const char *logPath = KGBindfsMapPath("/var/jb/var/log", logDir, sizeof(logDir), 1);
-        if (logPath) mkdir(logPath, 0755);
-        EBLOG(@"patched %d maintainer script(s) for SpringBoard restarts", patched);
-    }
-}
-
 // Maintainer scripts are not always POSIX sh: some packages ship a compiled
 // Mach-O preinst, and some use bash arrays/[[ ]]. Detect both before choosing an
 // interpreter. A compiled preinst cannot run through the in-process guest
@@ -859,21 +746,54 @@ static const char *ebFallbackShell(void) {
     return g_dashEntry ? "/var/jb/usr/bin/dash"
          : (g_bashMain ? "/var/jb/bin/bash" : "/bin/sh");
 }
-static const char *ebShellForScript(const char *path) {
-    char header[256] = {0};
-    int fd = open(path, O_RDONLY);
-    if (fd >= 0) {
-        ssize_t got = read(fd, header, sizeof(header) - 1);
-        close(fd);
-        if (got <= 0) header[0] = 0;
+// Maintainer scripts are package-owned. Do not rewrite them in place: copy the
+// body to a scratch wrapper under the bindfs, prepend the environment and the
+// SpringBoard-safe helpers, and run that. Re-running dpkg then always sees the
+// original script, and a failed edit cannot corrupt the package database.
+static char *ebWriteMaintScriptCopy(const char *realScript, const char *path) {
+    const char *base = strrchr(path ?: "", '/');
+    base = base ? base + 1 : (path ?: "maintscript");
+    char dirMap[2048];
+    const char *dir = KGBindfsMapPath("/var/lib/kagura/maintscripts", dirMap, sizeof(dirMap), 1);
+    if (!dir) return NULL;
+    if (mkdir(dir, 0755) != 0 && errno != EEXIST) return NULL;
+    char logMap[2048];
+    const char *logDir = KGBindfsMapPath("/var/jb/var/log", logMap, sizeof(logMap), 1);
+    if (logDir) mkdir(logDir, 0755);
+    NSData *data = [NSData dataWithContentsOfFile:@(realScript ?: "")];
+    if (!data.length || data.length > 512 * 1024) return NULL;
+    const uint8_t *magic = data.bytes;
+    if (data.length >= 4 && (magic[0] == 0xCF || magic[0] == 0xCE ||
+        (magic[0] == 0xCA && magic[1] == 0xFE) || (magic[0] == 0xFE && magic[1] == 0xED))) return NULL;
+    NSString *body = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (!body) body = [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding];
+    if (!body.length) return NULL;
+    NSMutableArray<NSString *> *lines = [[body componentsSeparatedByString:@"\n"] mutableCopy];
+    if (lines.count && [lines[0] hasPrefix:@"#!"]) [lines removeObjectAtIndex:0];
+    NSString *joined = [lines componentsJoinedByString:@"\n"];
+    if ([@(base) containsString:@"gawk.postinst"] && [joined containsString:@"update-alternatives"]) {
+        EBLOG(@"gawk.postinst keeps the existing update-alternatives workaround");
+        joined = @"exit 0\n";
     }
-    // Maintainer scripts are run in-process. The bash payload's exit path
-    // terminates the host, so always prefer the bridge's POSIX shell (dash).
-    // It supports the mkdir/chmod/killall-style scripts used by packages.
-    if (strstr(header, "bash"))
-        EBLOG(@"maintainer script uses bash shebang; using POSIX shell to keep the host alive");
-    return ebFallbackShell();
+    NSString *prelude =
+        @"#!/bin/sh\n"
+         "export PATH=/var/jb/usr/bin:/var/jb/usr/sbin:/var/jb/bin:/var/jb/usr/local/bin:/usr/bin:/bin\n"
+         "exec 2>>/var/jb/var/log/kagura-postinst.log\n"
+         "killall() { case \\\"$*\\\" in *SpringBoard*|*sbreload*|*respring*) return 0;; esac; command killall \\\"$@\\\" 2>/dev/null || return 0; }\n"
+         "launchctl() { case \\\"$*\\\" in *SpringBoard*|*sbreload*|*respring*) return 0;; esac; command launchctl \\\"$@\\\" 2>/dev/null || return 0; }\n"
+         "sbreload() { return 0; }\n"
+         "respring() { return 0; }\n";
+    NSString *wrapped = [prelude stringByAppendingString:joined];
+    NSString *outPath = [@(dir) stringByAppendingPathComponent:@(base)];
+    NSError *error = nil;
+    if (![wrapped writeToFile:outPath atomically:YES encoding:NSUTF8StringEncoding error:&error]) {
+        EBLOG(@"maintainer wrapper write failed for %@: %@", @(base), error.localizedDescription);
+        return NULL;
+    }
+    chmod(outPath.fileSystemRepresentation, 0755);
+    return strdup([[@"/var/lib/kagura/maintscripts" stringByAppendingPathComponent:@(base)] UTF8String]);
 }
+
 // A rewrite belongs to one bridgeSpawn invocation, including while a recursive
 // spawn borrows it. Preserve errno because cleanup also runs on error returns.
 static void ebFreeSpawnArgv(char ***owned) {
@@ -889,8 +809,6 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
                        const posix_spawnattr_t *attr, char *const argv[], char *const envp[]) {
     char **ownedArgv __attribute__((cleanup(ebFreeSpawnArgv))) = NULL;
     if (path && strstr(path, "dpkg")) {
-        KGEnsureGawkPostinstNoop();
-        KGNeutralizeSpringBoardRestartScripts();
         ebRepairIdenticalDpkgDuplicates();
     }
     if (bridgeIsAptKeyVerify(path, argv)) {
@@ -1241,37 +1159,10 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
                 char *trueArgv[] = {(char *)"true", NULL};
                 return bridgeSpawn(pid, "/var/jb/usr/bin/true", fa, attr, trueArgv, envp);
             }
-            const char *shell = ebShellForScript(realScript);
-            // The shell's open() uses the guest namespace. Convert a physical
-            // bindfs path back to /var/jb/... so bash/dash can open the script.
-            // /private/var and /var are the same container on iOS but only one
-            // spelling matches the bindfs root, so normalize before stripping.
-            char guestScript[4096];
-            const char *guestPath = path;
-            const char *root = KGBindfsRoot();
-            const char *candidate = realScript;
-            const char *rootCandidate = root;
-            if (candidate && !strncmp(candidate, "/private/var/", 13)) candidate += 8;
-            if (rootCandidate && !strncmp(rootCandidate, "/private/var/", 13)) rootCandidate += 8;
-            size_t rootLen = rootCandidate ? strlen(rootCandidate) : 0;
-            while (rootLen > 1 && rootCandidate[rootLen - 1] == '/') rootLen--;
-            if (rootLen && candidate && !strncmp(candidate, rootCandidate, rootLen) &&
-                (candidate[rootLen] == '/' || candidate[rootLen] == '\0')) {
-                snprintf(guestScript, sizeof(guestScript), "%s", candidate + rootLen);
-                if (guestScript[0] == '/') guestPath = guestScript;
-            } else if (realScript && (!strncmp(realScript, "/var/jb", 7) ||
-                                      !strncmp(realScript, "/var/mobile", 11) ||
-                                      !strncmp(realScript, "/Library", 8) ||
-                                      !strncmp(realScript, "/Applications", 13))) {
-                guestPath = realScript;
-            }
-            // If the converted guest path cannot be opened, fall back to the
-            // physical path handed to us by dpkg.
-            if (guestPath != path) {
-                char checkMap[4096];
-                const char *check = KGBindfsMapPath(guestPath, checkMap, sizeof(checkMap), 0);
-                if (!check || access(check, R_OK) != 0) guestPath = path;
-            }
+            const char *shell = ebFallbackShell();
+            char *wrappedGuest = ebWriteMaintScriptCopy(realScript, path);
+            const char *guestPath = wrappedGuest ?: path;
+            EBLOG(@"maintainer wrapper %s -> %s", path, guestPath);
             char *prefix[] = {(char *)shell, (char *)guestPath};
             // dpkg calls the maintainer script with argv[0] = "postinst" (basename),
             // not the full path. minish treats argv[1] as the script to open.
@@ -1279,7 +1170,7 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
             if (!shArgv) return errno;
             EBLOG(@"maintainer script %s -> %s script=%s", path, shell, guestPath);
             int result = bridgeSpawn(pid, shell, fa, attr, shArgv, envp);
-            int saved = errno; free(shArgv); errno = saved; return result;
+            int saved = errno; free(shArgv); free(wrappedGuest); errno = saved; return result;
         }
         // Not converted (yet). If the caller exec'd a #!/bin/sh script (dpkg maintainer
         // scripts), rewrite to the registered interpreter and retry the lookup once.

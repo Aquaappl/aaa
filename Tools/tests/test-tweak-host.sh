@@ -73,3 +73,7 @@ bash "$ROOT/Tools/tests/test-packaging.sh"
 python3 "$ROOT/Tools/tests/test-virtual-fd.py"
 python3 "$ROOT/Tools/tests/test-virtual-session.py"
 python3 "$ROOT/Tools/tests/test-ssh-input.py"
+
+# dpkg bindfs hooks and non-destructive maintainer-script wrapping.
+python3 "$ROOT/Tools/tests/test-pkg-stability.py" > /dev/null
+echo "PASS: package-manager stability contracts"
