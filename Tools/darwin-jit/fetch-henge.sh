@@ -1,0 +1,15 @@
+#!/bin/zsh
+# Fetch the pinned Henge source used by the Darwin user-mode harness.
+# Henge is GPL-2.0-or-later; it is not vendored into this repository.
+set -euo pipefail
+ROOT="${0:A:h}"
+PIN="b537dbb918c3220a1886cf25d1725ffa218f885e"
+DEST="$ROOT/third_party/Henge"
+
+mkdir -p "$ROOT/third_party"
+if [ ! -d "$DEST/.git" ]; then
+    git clone https://github.com/Leviidev/Henge.git "$DEST"
+fi
+git -C "$DEST" fetch origin "$PIN"
+git -C "$DEST" checkout --detach "$PIN"
+echo "Henge at $(git -C "$DEST" rev-parse HEAD)"
