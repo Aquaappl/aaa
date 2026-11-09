@@ -1316,47 +1316,26 @@ static void KGWritePackageStatus(NSString *path, NSString *value) {
 }
 
 static int KGRunPackageCommand(NSDictionary *appInfo, NSString *resolvedBindfsRoot, NSString *resolvedDocumentsRoot) {
+    (void)resolvedDocumentsRoot;
     NSString *statusPath = appInfo[@"packageStatusPath"];
-    NSString *relativeDirectory = appInfo[@"packageRelativeDirectory"];
-    NSString *fallbackStatusPath = nil;
-    NSString *fallbackOutputPath = nil;
-    if ([resolvedDocumentsRoot isKindOfClass:NSString.class] && resolvedDocumentsRoot.length &&
-        [relativeDirectory isKindOfClass:NSString.class] && relativeDirectory.length) {
-        NSString *directory = [resolvedDocumentsRoot stringByAppendingPathComponent:relativeDirectory];
-        [[NSFileManager defaultManager] createDirectoryAtPath:directory
-            withIntermediateDirectories:YES attributes:nil error:nil];
-        fallbackStatusPath = [directory stringByAppendingPathComponent:@"status.txt"];
-        fallbackOutputPath = [directory stringByAppendingPathComponent:@"output.txt"];
-    }
-    KGAppexPkgLog(@"branch root=%@ docs=%@ status=%@ fallback=%@",
-                  appInfo[@"bindfsRoot"] ?: resolvedBindfsRoot, resolvedDocumentsRoot,
-                  statusPath, fallbackStatusPath);
+    NSString *bindfsRoot = appInfo[@"bindfsRoot"] ?: resolvedBindfsRoot;
+    KGAppexPkgLog(@"branch root=%@ status=%@", bindfsRoot, statusPath);
     KGWritePackageStatus(statusPath, @"RUNNING");
-    if (fallbackStatusPath) KGWritePackageStatus(fallbackStatusPath, @"RUNNING");
-    NSString *bindfsRoot = resolvedDocumentsRoot.length ?
-        [resolvedDocumentsRoot stringByAppendingPathComponent:@"bindfs"] :
-        (appInfo[@"bindfsRoot"] ?: resolvedBindfsRoot);
-    NSString *hostHome = appInfo[@"lcHomePath"];
     if (!bindfsRoot.length || ![bindfsRoot isKindOfClass:NSString.class]) {
         KGGuestLogf("pkg: no bindfs root");
         KGWritePackageStatus(statusPath, @"-2");
         return 2;
     }
     setenv("KAGURA_BINDFS_ROOT", bindfsRoot.fileSystemRepresentation, 1);
-    if ([hostHome isKindOfClass:NSString.class] && hostHome.length) {
-        setenv("LC_HOME_PATH", hostHome.fileSystemRepresentation, 1);
-        KGAppexBindfsSetHostHome(hostHome);
-    }
     NSString *cwd = appInfo[@"packageCwd"];
     if ([cwd isKindOfClass:NSString.class] && cwd.length)
         chdir(cwd.fileSystemRepresentation);
+    KGAppexBindfsSetHostHome(@(getenv("HOME") ?: "/tmp"));
     KGAppexBindfsStart(bindfsRoot, @(getenv("HOME") ?: "/tmp"),
                        appInfo[@"packageContainer"] ?: @"SileoData");
     KGWritePackageStatus(statusPath, @"BINDFS");
-    if (fallbackStatusPath) KGWritePackageStatus(fallbackStatusPath, @"BINDFS");
     KGAPTPayloadInstall();
     KGWritePackageStatus(statusPath, @"APT");
-    if (fallbackStatusPath) KGWritePackageStatus(fallbackStatusPath, @"APT");
     NSArray<NSString *> *command = appInfo[@"packageCommand"];
     if (![command isKindOfClass:NSArray.class] || !command.count) {
         KGGuestLogf("pkg: empty command");
@@ -1373,7 +1352,7 @@ static int KGRunPackageCommand(NSDictionary *appInfo, NSString *resolvedBindfsRo
         (char *)"HOME=/var/jb/var/mobile",
         NULL
     };
-    NSString *outputPath = fallbackOutputPath.length ? fallbackOutputPath : appInfo[@"packageOutputPath"];
+    NSString *outputPath = appInfo[@"packageOutputPath"];
     int fd = outputPath.length ? open(outputPath.fileSystemRepresentation,
         O_CREAT | O_TRUNC | O_WRONLY, 0644) : -1;
     KGGuestLogf("pkg: run %s", command.firstObject.UTF8String ?: "-");
@@ -1382,7 +1361,6 @@ static int KGRunPackageCommand(NSDictionary *appInfo, NSString *resolvedBindfsRo
     for (NSUInteger i = 0; i < count; i++) free(argv[i]);
     free(argv);
     KGWritePackageStatus(statusPath, [NSString stringWithFormat:@"%d", status]);
-    if (fallbackStatusPath) KGWritePackageStatus(fallbackStatusPath, [NSString stringWithFormat:@"%d", status]);
     KGGuestLogf("pkg: status=%d", status);
     return 0;
 }

@@ -1,4 +1,5 @@
 #import "KGPackageProcess.h"
+#import "KGPackageGroup.h"
 #import <signal.h>
 #import <unistd.h>
 #import <stdlib.h>
@@ -29,41 +30,42 @@ extern void CLOG(const char *format, ...);
         dispatch_async(dispatch_get_main_queue(), ^{ completion(-1, @"No command was supplied."); });
         return;
     }
-    NSString *home = NSHomeDirectory();
-    NSString *directory = [[home stringByAppendingPathComponent:@"Documents/PackageProcess"]
-        stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
-    NSError *error = nil;
-    if (![NSFileManager.defaultManager createDirectoryAtPath:directory
-            withIntermediateDirectories:YES attributes:nil error:&error]) {
+    NSURL *group = KGPackageGroupURL();
+    if (!group) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            completion(-1, error.localizedDescription ?: @"Could not create the package-process directory.");
+            completion(-1, [NSString stringWithFormat:
+                @"App Group %@ is unavailable. The signing profile must include it.",
+                KGPackageGroupIdentifier]);
         });
         return;
     }
-    NSString *outputPath = [directory stringByAppendingPathComponent:@"output.txt"];
-    NSString *statusPath = [directory stringByAppendingPathComponent:@"status.txt"];
-    NSString *bindfs = [home stringByAppendingPathComponent:@"Documents/bindfs"];
-    NSMutableArray *bookmarks = [NSMutableArray array];
-    for (NSURL *url in @[[NSURL fileURLWithPath:[home stringByAppendingPathComponent:@"Documents"]],
-                         [NSURL fileURLWithPath:bindfs]]) {
-        NSData *bookmark = [self bookmarkForURL:url];
-        if (bookmark) [bookmarks addObject:bookmark];
+    NSURL *packageRoot = [group URLByAppendingPathComponent:@"PackageRoot"];
+    NSURL *directory = [[group URLByAppendingPathComponent:@"PackageProcess"]
+        URLByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    NSError *error = nil;
+    for (NSURL *url in @[packageRoot, [packageRoot URLByAppendingPathComponent:@"var/jb"], directory]) {
+        if (![NSFileManager.defaultManager createDirectoryAtURL:url
+                withIntermediateDirectories:YES attributes:nil error:&error]) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(-1, error.localizedDescription ?: @"Could not create the App Group package root.");
+            });
+            return;
+        }
     }
+    NSString *outputPath = [directory URLByAppendingPathComponent:@"output.txt"].path;
+    NSString *statusPath = [directory URLByAppendingPathComponent:@"status.txt"].path;
     NSMutableDictionary *userInfo = [@{
         @"hostIdentifier": NSBundle.mainBundle.bundleIdentifier ?: @"",
         @"packageCommand": argv,
-        @"packageCwd": [bindfs stringByAppendingPathComponent:@"var/jb"],
+        @"packageCwd": [packageRoot URLByAppendingPathComponent:@"var/jb"].path,
         @"packageOutputPath": outputPath,
         @"packageStatusPath": statusPath,
-        @"bindfsRoot": bindfs,
-        @"lcHomePath": home,
-        @"bookmarks": bookmarks,
+        @"packageContainer": @"SileoData",
+        @"bindfsRoot": packageRoot.path,
     } mutableCopy];
-    userInfo[@"packageContainer"] = @"SileoData";
 
     // A completed guest keeps the LiveProcess instance alive. The extension
-    // cannot re-enter LiveProcessMain for a second request, so stop it first;
-    // otherwise the request is accepted but no status is ever written.
+    // cannot re-enter LiveProcessMain for a second request, so stop it first.
     Class guestHostClass = NSClassFromString(@"KGGuestHost");
     id guestHost = [guestHostClass respondsToSelector:@selector(shared)] ?
         ((id(*)(id, SEL))objc_msgSend)(guestHostClass, @selector(shared)) : nil;

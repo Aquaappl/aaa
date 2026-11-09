@@ -40,6 +40,15 @@ class BindFSContracts(unittest.TestCase):
 
 
 class PackageProcessContracts(unittest.TestCase):
+    def test_host_and_appex_share_an_app_group(self):
+        group = (ROOT / "Sources/Package/KGPackageGroup.h").read_text()
+        self.assertIn("group.jp.amania.kagura", group)
+        for path in ("entitlements_device.plist", "LiveProcess/LiveProcess.entitlements"):
+            self.assertIn("com.apple.security.application-groups", (ROOT / path).read_text(), path)
+            self.assertIn("group.jp.amania.kagura", (ROOT / path).read_text(), path)
+        self.assertIn("KGPackageGroupURL", PKG)
+        self.assertIn("packageRoot", PKG)
+
     def test_host_launches_the_extension_instead_of_dlopen(self):
         self.assertIn("NSExtension", PKG)
         self.assertIn("packageCommand", PKG)
