@@ -190,3 +190,22 @@ Optional:
 - Sileo の APTWrapper をどこで乗っ取るか
 - iOS 27 で LiveSimBooter のプロセス層がどこまで動くか
 - LinuxRunner を入れる場合の GPL / notices の整理
+
+
+### Free account での App Group
+
+`amzon 0021`(team `ZV6WP7HMLZ`)の無料アカウントでは、ホスト App ID
+`ZV6WP7HMLZ.jp.amania.kagura` の profile には App Group が自動作成されました。
+しかし `jp.amania.kagura.LiveProcess` の profile には入っていません。
+
+- ホスト: そのまま動く
+- LiveProcess: Xcode の Signing & Capabilities で App Groups を追加し、
+  `group.jp.amania.kagura` を有効化して profile を再生成する
+- 無料アカウントは App ID が 7 日で 10 個まで。新しい App ID を作らず、
+  既存の `jp.amania.kagura.LiveProcess` を編集する
+
+ホストの `KAGURA_BUNDLE_IDENTIFIER` は xcodebuild で上書きできます:
+
+```sh
+KAGURA_BUNDLE_IDENTIFIER=jp.amania.kagura.ZV6WP7HMLZ
+```

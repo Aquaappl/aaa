@@ -348,6 +348,7 @@
 		40842CEEDC5320E710C0B975 /* eval.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = eval.c; sourceTree = "<group>"; };
 		412FD3EC387BCA249B90278B /* KGBindFS.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGBindFS.h; sourceTree = "<group>"; };
 		417DF445888C7C68AF3A06DF /* KGSharedPreferencesPath.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGSharedPreferencesPath.h; sourceTree = "<group>"; };
+		43E7F5772F206F36E77199D9 /* KGPackageGroup.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGPackageGroup.h; sourceTree = "<group>"; };
 		4441D05932B595E111B00C32 /* KGAPTPayload.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGAPTPayload.h; sourceTree = "<group>"; };
 		4545F38CEA9BF4A90A51E247 /* input.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = input.h; sourceTree = "<group>"; };
 		4694443072B47DB3FCF0B080 /* KGHostShared.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGHostShared.h; sourceTree = "<group>"; };
@@ -598,6 +599,7 @@
 		0F27FD6EBA4BE3FD45EF6854 /* Package */ = {
 			isa = PBXGroup;
 			children = (
+				43E7F5772F206F36E77199D9 /* KGPackageGroup.h */,
 				558E14E1DAF3F1F02479DC86 /* KGPackageProcess.h */,
 				5F77C632123B43BD68065115 /* KGPackageProcess.m */,
 			);
@@ -1850,7 +1852,7 @@
 					"@executable_path/Frameworks",
 				);
 				OTHER_LDFLAGS = "-lz -Wl,-export_dynamic -Wl,-u,_MSHookFunction -Wl,-u,_MSHookMessageEx -Wl,-u,_MSFindSymbol -Wl,-u,_MSGetImageByName";
-				PRODUCT_BUNDLE_IDENTIFIER = jp.amania.kagura;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(KAGURA_BUNDLE_IDENTIFIER)";
 				PRODUCT_NAME = KAGURA;
 				SDKROOT = iphoneos;
 				SWIFT_OBJC_BRIDGING_HEADER = "Sources/App/KAGURA-Bridging-Header.h";
@@ -1913,7 +1915,7 @@
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
 				OTHER_LDFLAGS = "$(inherited) -Wl,-export_dynamic";
-				PRODUCT_BUNDLE_IDENTIFIER = jp.amania.kagura.LiveProcess;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(KAGURA_BUNDLE_IDENTIFIER).LiveProcess";
 				SDKROOT = iphoneos;
 				SKIP_INSTALL = YES;
 				TARGETED_DEVICE_FAMILY = 1;
@@ -1929,7 +1931,7 @@
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
 				OTHER_LDFLAGS = "$(inherited) -Wl,-export_dynamic";
-				PRODUCT_BUNDLE_IDENTIFIER = jp.amania.kagura.LiveProcess;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(KAGURA_BUNDLE_IDENTIFIER).LiveProcess";
 				SDKROOT = iphoneos;
 				SKIP_INSTALL = YES;
 				TARGETED_DEVICE_FAMILY = 1;
@@ -1950,7 +1952,7 @@
 					"@executable_path/Frameworks",
 				);
 				OTHER_LDFLAGS = "-lz -Wl,-export_dynamic -Wl,-u,_MSHookFunction -Wl,-u,_MSHookMessageEx -Wl,-u,_MSFindSymbol -Wl,-u,_MSGetImageByName";
-				PRODUCT_BUNDLE_IDENTIFIER = jp.amania.kagura;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(KAGURA_BUNDLE_IDENTIFIER)";
 				PRODUCT_NAME = KAGURA;
 				SDKROOT = iphoneos;
 				SWIFT_OBJC_BRIDGING_HEADER = "Sources/App/KAGURA-Bridging-Header.h";
@@ -2105,6 +2107,7 @@
 				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
+				KAGURA_BUNDLE_IDENTIFIER = jp.amania.kagura;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
@@ -2187,6 +2190,7 @@
 				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
+				KAGURA_BUNDLE_IDENTIFIER = jp.amania.kagura;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				PRODUCT_NAME = "$(TARGET_NAME)";

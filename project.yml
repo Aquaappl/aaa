@@ -14,6 +14,9 @@ options:
   createIntermediateGroups: true
 settings:
   base:
+    # Bundle identifier is parameterised so a test build can use the store's
+    # team-suffixed identifier without editing the project.
+    KAGURA_BUNDLE_IDENTIFIER: jp.amania.kagura
     # Signing is per-developer: pass KAGURA_TEAM_ID=<your team> to xcodebuild (or set it in
     # Xcode's Signing & Capabilities pane). Nothing team-specific is checked in.
     DEVELOPMENT_TEAM: $(KAGURA_TEAM_ID)
@@ -208,7 +211,7 @@ targets:
           done
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: jp.amania.kagura
+        PRODUCT_BUNDLE_IDENTIFIER: $(KAGURA_BUNDLE_IDENTIFIER)
         PRODUCT_NAME: KAGURA
         INFOPLIST_FILE: AppInfo.plist
         SWIFT_OBJC_BRIDGING_HEADER: Sources/App/KAGURA-Bridging-Header.h
@@ -327,7 +330,7 @@ targets:
         codeSign: true
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: jp.amania.kagura.LiveProcess
+        PRODUCT_BUNDLE_IDENTIFIER: $(KAGURA_BUNDLE_IDENTIFIER).LiveProcess
         INFOPLIST_FILE: LiveProcess/Info.plist
         CODE_SIGN_ENTITLEMENTS: LiveProcess/LiveProcess.entitlements
         TARGETED_DEVICE_FAMILY: "1"
