@@ -24,6 +24,14 @@
 //
 
 #import <Foundation/Foundation.h>
+#import <xpc/xpc.h>
+// Private launchd/XPC entry points (same symbols LiveSimBooter uses).
+extern mach_port_t bootstrap_port;
+extern kern_return_t bootstrap_look_up(mach_port_t bootstrap, const char *name, mach_port_t *port);
+extern xpc_object_t KGPipeCreateFromPort(mach_port_t port, uint32_t flags)
+    __asm("_xpc_pipe_create_from_port");
+extern int KGPipeRoutine(xpc_object_t pipe, xpc_object_t message, xpc_object_t *reply)
+    __asm("_xpc_pipe_routine");
 #import "KGRuntime.h"
 #import <dlfcn.h>
 #import <execinfo.h>
@@ -473,7 +481,8 @@ static EBSavedFd *applyActions(EBProc *p, int *nSavedOut, int *changedCwd, char 
         // apt/dpkg spawns inherit status/progress descriptors there, and even a
         // dup() of the destination aborts the whole appex. We already strip apt's
         // status-fd options, so ignore high-numbered fd actions for these tools.
-        if (p->path && (strstr(p->path, "apt") || strstr(p->path, "dpkg"))) {
+        if (!KGRGetenv("KAGURA_REMOTE_PKG") && p->path &&
+            (strstr(p->path, "apt") || strstr(p->path, "dpkg"))) {
             if (target == 5 || target == 6) {
                 EBLOG(@"skip guarded fd action type=%d target=%d src=%d for %s",
                       a->type, target, a->newfd, p->path);
@@ -830,6 +839,74 @@ static void ebFreeSpawnArgv(char ***owned) {
 }
 
 // ------------------------------------------------------------------------------------------
+// Route Sileo's apt process to the persistent package worker. The worker has its
+// own fd table, so the status/progress pipes Sileo created work there without the
+// EXC_GUARD and EOF problems of the in-process bridge.
+static pid_t finishForkChildWithoutExec(int code);
+
+static int ebRemoteAptWorker(const posix_spawn_file_actions_t *fa, char *const argv[],
+                             char *const envp[]) {
+    if (KGRGetenv("KAGURA_REMOTE_PKG")) return INT_MIN;   // already inside the worker
+    static mach_port_t worker = MACH_PORT_NULL;
+    static time_t retryAfter = 0;
+    if (worker == MACH_PORT_NULL) {
+        time_t now = time(NULL);
+        if (now < retryAfter) return INT_MIN;
+        for (int attempt = 0; attempt < 20; attempt++) {
+            if (bootstrap_look_up(bootstrap_port, "group.jp.amania.kagura.pkg", &worker) == KERN_SUCCESS)
+                break;
+            worker = MACH_PORT_NULL;
+            usleep(100 * 1000);
+        }
+        if (worker == MACH_PORT_NULL) {
+            retryAfter = now + 10;
+            return INT_MIN;
+        }
+    }
+    xpc_object_t pipe = KGPipeCreateFromPort(worker, 0);
+    if (!pipe) return INT_MIN;
+    xpc_object_t request = xpc_dictionary_create(NULL, NULL, 0);
+    xpc_object_t argvArray = xpc_array_create(NULL, 0);
+    for (size_t i = 0; argv && argv[i]; i++)
+        xpc_array_set_string(argvArray, XPC_ARRAY_APPEND, argv[i]);
+    xpc_object_t envArray = xpc_array_create(NULL, 0);
+    for (size_t i = 0; envp && envp[i]; i++)
+        xpc_array_set_string(envArray, XPC_ARRAY_APPEND, envp[i]);
+    xpc_object_t fdsArray = xpc_array_create(NULL, 0);
+    xpc_object_t targetsArray = xpc_array_create(NULL, 0);
+    if (fa) {
+        pthread_mutex_lock(&g_faLock);
+        NSArray *shadow = [[g_faShadow objectForKey:[NSValue valueWithPointer:(void *)fa]] copy];
+        pthread_mutex_unlock(&g_faLock);
+        for (NSValue *value in shadow) {
+            EBAction action;
+            [value getValue:&action];
+            if (action.type != 2) continue;
+            if (action.fd != 0 && action.fd != 1 && action.fd != 2 &&
+                action.fd != 5 && action.fd != 6) continue;
+            xpc_object_t descriptor = xpc_fd_create(action.newfd);
+            if (!descriptor) continue;
+            xpc_array_append_value(fdsArray, descriptor);
+            xpc_array_set_int64(targetsArray, XPC_ARRAY_APPEND, action.fd);
+        }
+    }
+    xpc_dictionary_set_value(request, "argv", argvArray);
+    xpc_dictionary_set_value(request, "env", envArray);
+    xpc_dictionary_set_value(request, "fds", fdsArray);
+    xpc_dictionary_set_value(request, "targets", targetsArray);
+    char cwd[PATH_MAX];
+    if (getcwd(cwd, sizeof(cwd))) xpc_dictionary_set_string(request, "cwd", cwd);
+    xpc_object_t reply = NULL;
+    int error = KGPipeRoutine(pipe, request, &reply);
+    if (error || !reply || xpc_get_type(reply) != XPC_TYPE_DICTIONARY) {
+        EBLOG(@"remote apt worker failed error=%d", error);
+        return -1;   // do not fall back: the worker may already have run the command
+    }
+    int status = (int)xpc_dictionary_get_int64(reply, "status");
+    EBLOG(@"remote apt %s -> status=%d", (argv && argv[0]) ? argv[0] : "-", status);
+    return status;
+}
+
 // Sileo's apt install path.
 //
 // Sileo downloads the packages it selected and then runs apt with --no-download. Its downloader
@@ -1154,7 +1231,7 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
         BOOL hasStatusFd = NO;
         for (int i = 1; argv[i]; i++)
             if (KGExecArgumentIsOption(argv[i], "--status-fd")) { hasStatusFd = YES; break; }
-        if (hasStatusFd) {
+        if (hasStatusFd && !KGRGetenv("KAGURA_REMOTE_PKG")) {
             char **rewritten = KGExecArgumentsWithoutOption(argv, "--status-fd");
             if (!rewritten) return errno;
             EBLOG(@"stripped dpkg --status-fd for in-process install");
@@ -1168,6 +1245,20 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
     // extra status pipe also kept Sileo's DispatchSource from seeing EOF. The install
     // itself does not need either fd, so drop the two options and let apt use normal
     // stdout progress. This is the in-process equivalent of a terminal session.
+    if (path && argv && (strstr(path, "apt-get") || strcmp(path, "/var/jb/usr/bin/apt") == 0 ||
+                         strcmp(path, "/usr/bin/apt") == 0)) {
+        int remote = ebRemoteAptWorker(fa, argv, envp);
+        if (remote != INT_MIN) {
+            if (remote < 0) {
+                if (pid) *pid = -1;
+                errno = EIO;
+                return EIO;
+            }
+            pid_t vpid = finishForkChildWithoutExec(remote);
+            if (pid) *pid = vpid;
+            return 0;
+        }
+    }
     if (path && argv && (strstr(path, "apt-get") || strcmp(path, "/var/jb/usr/bin/apt") == 0 ||
                          strcmp(path, "/usr/bin/apt") == 0)) {
         if (argv[1] && !strcmp(argv[1], "install")) ebPrefetchAptArchives(argv);
@@ -1261,9 +1352,11 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
         }
 
         BOOL strip = NO;
-        for (int i = 1; argv[i]; i++) {
-            if (!strncmp(argv[i], "-oAPT::Status-Fd=", 17) ||
-                !strncmp(argv[i], "-oAPT::Keep-Fds", 15)) { strip = YES; break; }
+        if (!KGRGetenv("KAGURA_REMOTE_PKG")) {
+            for (int i = 1; argv[i]; i++) {
+                if (!strncmp(argv[i], "-oAPT::Status-Fd=", 17) ||
+                    !strncmp(argv[i], "-oAPT::Keep-Fds", 15)) { strip = YES; break; }
+            }
         }
         if (strip) {
             size_t n = ap ? 1 : 0;

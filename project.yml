@@ -366,6 +366,20 @@ targets:
             /usr/bin/codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" \
               "${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/libBusyBox.dylib"
           fi
+      - name: Sign bundled apt payload
+        basedOnDependencyAnalysis: false
+        script: |
+          set -eu
+          if [ "${CODE_SIGNING_ALLOWED:-NO}" = YES ] && [ -n "${EXPANDED_CODE_SIGN_IDENTITY:-}" ]; then
+            payload="${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/APTPayload"
+            if [ -d "$payload" ]; then
+              /usr/bin/find "$payload" -type f | while IFS= read -r binary; do
+                case "$(/usr/bin/file -b "$binary")" in
+                  *Mach-O*) /usr/bin/codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" "$binary" ;;
+                esac
+              done
+            fi
+          fi
       - name: Place isolated guest tool epochs
         basedOnDependencyAnalysis: false
         script: |

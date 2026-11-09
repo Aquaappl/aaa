@@ -17,6 +17,10 @@ NS_ASSUME_NONNULL_BEGIN
 // Group Mach service. Result is written to tmp/kagura-spawn-fd.txt.
 + (void)runSpawnFDProbe;
 
+// Persistent package worker (apt/dpkg) and its diagnostic probe.
++ (BOOL)startWorker;
++ (void)runWorkerProbe;
+
 @end
 
 NS_ASSUME_NONNULL_END

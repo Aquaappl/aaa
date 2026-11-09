@@ -1145,6 +1145,7 @@
 				CE7A49BF7F8D34958578CA8D /* Frameworks */,
 				4DAB46D731670366F7B00EC4 /* Embed Frameworks */,
 				C505058A511DA0051B431399 /* Sign bundled busybox */,
+				E23F5823E06374CE7DE7EE7D /* Sign bundled apt payload */,
 				262DD890D0662319F3A9486B /* Place isolated guest tool epochs */,
 			);
 			buildRules = (
@@ -1645,6 +1646,25 @@
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
 			shellScript = "set -eu\n/usr/bin/python3 \"${SRCROOT}/SettingsApp/convert-executable.py\" \"${TARGET_BUILD_DIR}/${EXECUTABLE_PATH}\"\n";
+		};
+		E23F5823E06374CE7DE7EE7D /* Sign bundled apt payload */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Sign bundled apt payload";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -eu\nif [ \"${CODE_SIGNING_ALLOWED:-NO}\" = YES ] && [ -n \"${EXPANDED_CODE_SIGN_IDENTITY:-}\" ]; then\n  payload=\"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/APTPayload\"\n  if [ -d \"$payload\" ]; then\n    /usr/bin/find \"$payload\" -type f | while IFS= read -r binary; do\n      case \"$(/usr/bin/file -b \"$binary\")\" in\n        *Mach-O*) /usr/bin/codesign --force --sign \"$EXPANDED_CODE_SIGN_IDENTITY\" \"$binary\" ;;\n      esac\n    done\n  fi\nfi\n";
 		};
 		E59805E10CACCD83BB121343 /* Build KAGURA theme extension */ = {
 			isa = PBXShellScriptBuildPhase;

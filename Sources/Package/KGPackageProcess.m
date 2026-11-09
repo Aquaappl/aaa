@@ -10,6 +10,7 @@
 // same private names (bootstrap_check_in + xpc_pipe_*).
 extern mach_port_t bootstrap_port;
 extern kern_return_t bootstrap_check_in(mach_port_t bootstrap, const char *name, mach_port_t *port);
+extern kern_return_t bootstrap_look_up(mach_port_t bootstrap, const char *name, mach_port_t *port);
 extern xpc_object_t KGPipeCreateFromPort(mach_port_t port, uint32_t flags)
     __asm("_xpc_pipe_create_from_port");
 extern int KGPipeRoutine(xpc_object_t pipe, xpc_object_t message, xpc_object_t *reply)
@@ -23,11 +24,16 @@ extern int KGPipeRoutineReply(xpc_object_t reply)
 
 extern void CLOG(const char *format, ...);
 
+@class NSExtension;
+
 static const char *KGPackageSpawnService = "group.jp.amania.kagura.spawn";
+static const char *KGPackageWorkerService = "group.jp.amania.kagura.pkg";
 static mach_port_t gSpawnServicePort = MACH_PORT_NULL;
 static int gSpawnReadFD = -1;
 static int gSpawnWriteFD = -1;
 static BOOL gSpawnFDProbeMode = NO;
+static NSExtension *gWorkerExtension;
+static NSUUID *gWorkerRequestID;
 
 // Private PlugInKit surface shared with KGGuestHost. Declared locally so this
 // helper does not depend on the guest host object graph.
@@ -104,6 +110,121 @@ static BOOL gSpawnFDProbeMode = NO;
         if (gSpawnReadFD >= 0) { close(gSpawnReadFD); gSpawnReadFD = -1; }
         gSpawnFDProbeMode = NO;
     }];
+}
+
+// Start one persistent package worker. The extension request is retained for the
+// host lifetime; the worker registers group.jp.amania.kagura.pkg and serves apt/dpkg.
++ (BOOL)startWorker {
+    if (gWorkerExtension && gWorkerRequestID) return YES;
+    NSError *error = nil;
+    NSString *identifier = [NSBundle.mainBundle.bundleIdentifier stringByAppendingString:@".LiveProcess"];
+    NSExtension *extension = [NSExtension extensionWithIdentifier:identifier error:&error];
+    if (!extension) {
+        CLOG("[worker] extension unavailable: %s", error.localizedDescription.UTF8String ?: "-");
+        return NO;
+    }
+    NSString *home = NSHomeDirectory();
+    NSURL *root = [NSURL fileURLWithPath:[home stringByAppendingPathComponent:@"Documents/bindfs"]];
+    NSData *bookmark = [self bookmarkForURL:root];
+    NSMutableDictionary *info = [@{
+        @"hostIdentifier": NSBundle.mainBundle.bundleIdentifier ?: @"",
+        @"bindfsRoot": root.path,
+        @"packageContainer": @"SileoData",
+        @"spawnWorker": @YES,
+    } mutableCopy];
+    if (bookmark) info[@"bookmarks"] = @[bookmark];
+    Class environment = NSClassFromString(@"KGEnvironmentStore");
+    if (environment) {
+        NSDictionary *credentials = ((NSDictionary *(*)(id, SEL))objc_msgSend)(
+            environment, sel_registerName("signingCredentials"));
+        if ([credentials isKindOfClass:NSDictionary.class]) {
+            info[@"signingP12"] = credentials[@"p12"];
+            info[@"signingPass"] = credentials[@"password"];
+            CLOG("[worker] signing credentials present bytes=%lu",
+                 (unsigned long)[credentials[@"p12"] length]);
+        }
+    }
+    NSExtensionItem *item = [NSExtensionItem new];
+    item.userInfo = info;
+    [extension beginExtensionRequestWithInputItems:@[item] completion:^(NSUUID *identifierUUID) {
+        if (!identifierUUID) {
+            CLOG("[worker] request rejected");
+            return;
+        }
+        gWorkerExtension = extension;
+        gWorkerRequestID = identifierUUID;
+        CLOG("[worker] started pid=%d", [extension pidForRequestIdentifier:identifierUUID]);
+    }];
+    return YES;
+}
+
++ (int)runWorkerCommand:(NSArray<NSString *> *)argv outFd:(int)outFd {
+    mach_port_t service = MACH_PORT_NULL;
+    for (int attempt = 0; attempt < 100; attempt++) {
+        if (bootstrap_look_up(bootstrap_port, KGPackageWorkerService, &service) == KERN_SUCCESS)
+            break;
+        service = MACH_PORT_NULL;
+        usleep(200 * 1000);
+    }
+    if (service == MACH_PORT_NULL) {
+        CLOG("[worker] service not found");
+        return -1;
+    }
+    xpc_object_t pipe = KGPipeCreateFromPort(service, 0);
+    if (!pipe) return -2;
+    xpc_object_t request = xpc_dictionary_create(NULL, NULL, 0);
+    xpc_object_t argvArray = xpc_array_create(NULL, 0);
+    for (NSString *argument in argv)
+        xpc_array_set_string(argvArray, XPC_ARRAY_APPEND, argument.UTF8String);
+    xpc_object_t envArray = xpc_array_create(NULL, 0);
+    xpc_array_set_string(envArray, XPC_ARRAY_APPEND, "PATH=/var/jb/usr/bin:/var/jb/usr/sbin:/var/jb/bin:/usr/bin:/bin");
+    xpc_array_set_string(envArray, XPC_ARRAY_APPEND, "HOME=/var/jb/var/mobile");
+    xpc_object_t fdsArray = xpc_array_create(NULL, 0);
+    xpc_object_t targetsArray = xpc_array_create(NULL, 0);
+    if (outFd >= 0) {
+        xpc_object_t descriptor = xpc_fd_create(outFd);
+        if (descriptor) {
+            xpc_array_append_value(fdsArray, descriptor);
+            xpc_array_set_int64(targetsArray, XPC_ARRAY_APPEND, 1);
+            xpc_array_append_value(fdsArray, descriptor);
+            xpc_array_set_int64(targetsArray, XPC_ARRAY_APPEND, 2);
+        }
+    }
+    xpc_dictionary_set_value(request, "argv", argvArray);
+    xpc_dictionary_set_value(request, "env", envArray);
+    xpc_dictionary_set_value(request, "fds", fdsArray);
+    xpc_dictionary_set_value(request, "targets", targetsArray);
+    NSString *cwd = [[NSHomeDirectory() stringByAppendingPathComponent:@"Documents/bindfs"]
+        stringByAppendingPathComponent:@"var/jb"];
+    xpc_dictionary_set_string(request, "cwd", cwd.fileSystemRepresentation);
+    xpc_object_t reply = NULL;
+    int error = KGPipeRoutine(pipe, request, &reply);
+    int status = -3;
+    if (!error && reply && xpc_get_type(reply) == XPC_TYPE_DICTIONARY)
+        status = (int)xpc_dictionary_get_int64(reply, "status");
+    CLOG("[worker] command=%s routine=%d status=%d",
+         [argv componentsJoinedByString:@" "].UTF8String ?: "-", error, status);
+    return status;
+}
+
++ (void)runWorkerProbe {
+    [self startWorker];
+    NSMutableString *report = [NSMutableString string];
+    for (NSArray<NSString *> *command in @[@[@"/var/jb/usr/bin/dpkg", @"--version"],
+                                           @[@"/var/jb/usr/bin/apt-get", @"--version"]]) {
+        int fds[2] = {-1, -1};
+        if (pipe(fds) != 0) continue;
+        int status = [self runWorkerCommand:command outFd:fds[1]];
+        close(fds[1]);
+        char buffer[8192] = {0};
+        ssize_t got = read(fds[0], buffer, sizeof(buffer) - 1);
+        if (got < 0) got = 0;
+        close(fds[0]);
+        [report appendFormat:@"%@ status=%d\n%s\n", command.firstObject, status, buffer];
+    }
+    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"kagura-worker-probe.txt"];
+    [report writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    CLOG("[worker] probe finished:\n%s", report.UTF8String);
 }
 
 + (void)runCommand:(NSArray<NSString *> *)argv

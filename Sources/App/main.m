@@ -1270,6 +1270,20 @@ static void KGRunSpawnFDProbeIfRequested(void) {
     });
 }
 
+static void KGRunWorkerIfRequested(void) {
+    // The package worker is part of the normal host startup now: Sileo's apt
+    // spawns are routed to it when the service is available.
+    [KGPackageProcess startWorker];
+}
+
+static void KGRunWorkerProbeIfRequested(void) {
+    if (!KGRGetenv("KAGURA_WORKER_PROBE")) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [KGPackageProcess runWorkerProbe];
+    });
+}
+
 @implementation KGAppDelegate
 // Development convenience: pin the SSH password from the environment so the Mac
 // side can script the connection (production keeps the generated one). Must run
@@ -1286,6 +1300,8 @@ static void sbh_pin_ssh_password_from_env(void) {
     KGRunPackageProbeIfRequested();
     KGRunSpawnServiceProbe();
     KGRunSpawnFDProbeIfRequested();
+    KGRunWorkerProbeIfRequested();
+    KGRunWorkerIfRequested();
     CLOG("[min] didFinishLaunching; scenes=%lu windows=%lu", (unsigned long)app.connectedScenes.count, (unsigned long)app.windows.count);
     return YES;
 }
@@ -10752,6 +10768,8 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
     KGRunPackageProbeIfRequested();
     KGRunSpawnServiceProbe();
     KGRunSpawnFDProbeIfRequested();
+    KGRunWorkerProbeIfRequested();
+    KGRunWorkerIfRequested();
     self.win = [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 402, 874)];
     UIViewController* root = [[KGStatusBarHostVC alloc] init];
     self.win.rootViewController = root;

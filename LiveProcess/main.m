@@ -34,10 +34,15 @@
 // iOS hides the bootstrap/XPC pipe entry points; the symbols still exist.
 extern mach_port_t bootstrap_port;
 extern kern_return_t bootstrap_look_up(mach_port_t bootstrap, const char *name, mach_port_t *port);
+extern kern_return_t bootstrap_check_in(mach_port_t bootstrap, const char *name, mach_port_t *port);
 extern xpc_object_t KGPipeCreateFromPort(mach_port_t port, uint32_t flags)
     __asm("_xpc_pipe_create_from_port");
 extern int KGPipeRoutine(xpc_object_t pipe, xpc_object_t message, xpc_object_t *reply)
     __asm("_xpc_pipe_routine");
+extern int KGPipeReceive(mach_port_t port, xpc_object_t *message, uint64_t flags)
+    __asm("_xpc_pipe_receive");
+extern int KGPipeRoutineReply(xpc_object_t reply)
+    __asm("_xpc_pipe_routine_reply");
 
 #import <notify.h>
 #import <sys/socket.h>
@@ -1490,6 +1495,91 @@ static void KGRunSpawnFDProbe(NSString *bindfsRoot) {
     KGAppexPkgLog(@"spawn-fd-probe dpkg status=%d", status);
 }
 
+static int KGWorkerRunRequest(xpc_object_t request) {
+    xpc_object_t argvValue = xpc_dictionary_get_value(request, "argv");
+    if (!argvValue || xpc_get_type(argvValue) != XPC_TYPE_ARRAY) return EINVAL;
+    xpc_object_t envValue = xpc_dictionary_get_value(request, "env");
+    xpc_object_t fdsValue = xpc_dictionary_get_value(request, "fds");
+    xpc_object_t targetsValue = xpc_dictionary_get_value(request, "targets");
+    const char *cwd = xpc_dictionary_get_string(request, "cwd");
+
+    if (fdsValue && targetsValue &&
+        xpc_get_type(fdsValue) == XPC_TYPE_ARRAY && xpc_get_type(targetsValue) == XPC_TYPE_ARRAY) {
+        size_t count = MIN(xpc_array_get_count(fdsValue), xpc_array_get_count(targetsValue));
+        for (size_t i = 0; i < count && i < 16; i++) {
+            xpc_object_t object = xpc_array_get_value(fdsValue, i);
+            if (!object || xpc_get_type(object) != XPC_TYPE_FD) continue;
+            int fd = xpc_fd_dup(object);
+            int64_t target = xpc_array_get_int64(targetsValue, i);
+            if (fd < 0) continue;
+            if (target >= 0 && target < 64 && target != fd) {
+                if (dup2(fd, (int)target) < 0)
+                    KGAppexPkgLog(@"worker dup2 %d->%lld failed errno=%d", fd, target, errno);
+                close(fd);
+            } else if (target != fd) {
+                close(fd);
+            }
+        }
+    }
+
+    size_t argc = xpc_array_get_count(argvValue);
+    char **argv = calloc(argc + 1, sizeof(char *));
+    if (!argv) return ENOMEM;
+    for (size_t i = 0; i < argc; i++) {
+        const char *value = xpc_array_get_string(argvValue, i);
+        argv[i] = strdup(value ?: "");
+    }
+    char **envp = NULL;
+    size_t envc = 0;
+    if (envValue && xpc_get_type(envValue) == XPC_TYPE_ARRAY) {
+        envc = xpc_array_get_count(envValue);
+        envp = calloc(envc + 1, sizeof(char *));
+        for (size_t i = 0; i < envc; i++) {
+            const char *value = xpc_array_get_string(envValue, i);
+            envp[i] = strdup(value ?: "");
+        }
+    }
+    if (!envp) {
+        envp = calloc(3, sizeof(char *));
+        envp[0] = strdup("PATH=/var/jb/usr/bin:/var/jb/usr/sbin:/var/jb/bin:/usr/bin:/bin");
+        envp[1] = strdup("HOME=/var/jb/var/mobile");
+        envc = 2;
+    }
+    if (cwd) chdir(cwd);
+    int status = KGExecBridgeRunCaptured(argv[0], argv, envp, 1, 2);
+    KGAppexPkgLog(@"worker run %s status=%d", argv[0], status);
+    for (size_t i = 0; i < argc; i++) free(argv[i]);
+    free(argv);
+    for (size_t i = 0; i < envc; i++) free(envp[i]);
+    free(envp);
+    return status;
+}
+
+// Persistent worker used by the Sileo guest for apt/dpkg. It owns its own fd
+// table, so the status/progress descriptors Sileo passes reach apt without the
+// guard/EOF problems of the in-process bridge.
+static void KGRunPackageWorker(NSDictionary *appInfo, NSString *bindfsRoot) {
+    setenv("KAGURA_REMOTE_PKG", "1", 1);
+    mach_port_t service = MACH_PORT_NULL;
+    kern_return_t checkIn = bootstrap_check_in(bootstrap_port,
+        "group.jp.amania.kagura.pkg", &service);
+    KGAppexPkgLog(@"worker check-in=%d port=%u root=%@", checkIn, service, bindfsRoot);
+    if (checkIn != KERN_SUCCESS) return;
+    for (;;) {
+        xpc_object_t request = NULL;
+        int receiveError = KGPipeReceive(service, &request, 0);
+        if (receiveError || !request) {
+            KGAppexPkgLog(@"worker receive ended error=%d", receiveError);
+            break;
+        }
+        int status = KGWorkerRunRequest(request);
+        xpc_object_t reply = xpc_dictionary_create_reply(request);
+        xpc_dictionary_set_int64(reply, "status", status);
+        int replyError = KGPipeRoutineReply(reply);
+        if (replyError) KGAppexPkgLog(@"worker reply failed error=%d", replyError);
+    }
+}
+
 static int KGRunPackageCommand(NSDictionary *appInfo, NSString *resolvedBindfsRoot, NSString *resolvedDocumentsRoot) {    (void)resolvedDocumentsRoot;
     NSString *statusPath = appInfo[@"packageStatusPath"];
     NSString *bindfsRoot = appInfo[@"bindfsRoot"] ?: resolvedBindfsRoot;
@@ -1514,8 +1604,24 @@ static int KGRunPackageCommand(NSDictionary *appInfo, NSString *resolvedBindfsRo
     KGAppexBindfsStart(bindfsRoot, @(getenv("HOME") ?: "/tmp"),
                        appInfo[@"packageContainer"] ?: @"SileoData");
     KGWritePackageFD(statusFD, @"BINDFS");
+    {
+        // The worker must stage/sign the apt payload with the same identity as
+        // this extension, or dlopen rejects it with a Team ID mismatch.
+        NSData *p12 = appInfo[@"signingP12"];
+        NSString *pass = appInfo[@"signingPass"];
+        if ([p12 isKindOfClass:NSData.class]) {
+            KGSetGuestSigningCredentials(p12, [pass isKindOfClass:NSString.class] ? pass : @"");
+            KGAppexPkgLog(@"worker signing credentials applied bytes=%lu", (unsigned long)p12.length);
+        }
+    }
     KGAPTPayloadInstall();
     KGWritePackageFD(statusFD, @"APT");
+    if ([appInfo[@"spawnWorker"] boolValue]) {
+        KGRunPackageWorker(appInfo, bindfsRoot);
+        if (statusFD >= 0) close(statusFD);
+        if (outputFD >= 0) close(outputFD);
+        return 0;
+    }
     if ([appInfo[@"spawnFDProbe"] boolValue]) {
         KGRunSpawnFDProbe(bindfsRoot);
         KGWritePackageFD(statusFD, @"0");
@@ -1700,8 +1806,8 @@ int LiveProcessMain(int argc, char *argv[]) {
         if ([url.lastPathComponent isEqualToString:@"Documents"]) resolvedDocumentsRoot = url.path;
         if (accessed) [accessedURLs addObject:url];
     }
-    if ([appInfo[@"packageCommand"] isKindOfClass:NSArray.class] &&
-        [appInfo[@"packageCommand"] count]) {
+    if (([appInfo[@"packageCommand"] isKindOfClass:NSArray.class] &&
+         [appInfo[@"packageCommand"] count]) || [appInfo[@"spawnWorker"] boolValue]) {
         return KGRunPackageCommand(appInfo, resolvedBindfsRoot, resolvedDocumentsRoot);
     }
     [KGGuestSigning configureLaunchReport:appInfo];
