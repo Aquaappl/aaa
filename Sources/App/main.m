@@ -1271,9 +1271,10 @@ static void KGRunSpawnFDProbeIfRequested(void) {
 }
 
 static void KGRunWorkerIfRequested(void) {
-    // The package worker is part of the normal host startup now: Sileo's apt
-    // spawns are routed to it when the service is available.
-    [KGPackageProcess startWorker];
+    // Start the native package worker only when the remote apt path is enabled;
+    // otherwise it would sit idle for every KAGURA launch.
+    if (KGRGetenv("KAGURA_REMOTE_APT") || KGRGetenv("KAGURA_PKG_WORKER"))
+        [KGPackageProcess startWorker];
 }
 
 static void KGRunWorkerProbeIfRequested(void) {

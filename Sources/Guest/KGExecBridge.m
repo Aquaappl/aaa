@@ -846,6 +846,10 @@ static pid_t finishForkChildWithoutExec(int code);
 
 static int ebRemoteAptWorker(const posix_spawn_file_actions_t *fa, char *const argv[],
                              char *const envp[]) {
+    // Opt-in only: Sileo's APTWrapper does not reap the completed virtual pid the
+    // way this proxy returns it, so the package action never reaches the queue.
+    // Keep the worker transport available for the next spawn-shim step.
+    if (!KGRGetenv("KAGURA_REMOTE_APT")) return INT_MIN;
     if (KGRGetenv("KAGURA_REMOTE_PKG")) return INT_MIN;   // already inside the worker
     static mach_port_t worker = MACH_PORT_NULL;
     static time_t retryAfter = 0;
