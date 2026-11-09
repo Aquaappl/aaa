@@ -1144,6 +1144,8 @@
 				B9BC1A3D037893D95282292C /* Resources */,
 				CE7A49BF7F8D34958578CA8D /* Frameworks */,
 				4DAB46D731670366F7B00EC4 /* Embed Frameworks */,
+				C505058A511DA0051B431399 /* Sign bundled busybox */,
+				262DD890D0662319F3A9486B /* Place isolated guest tool epochs */,
 			);
 			buildRules = (
 			);
@@ -1169,6 +1171,8 @@
 				2D0C440C58A23BF83359677D /* Bundle Settings guest */,
 				D87CBD554996A6FAE764FFAB /* Bundle Wallpaper guest */,
 				7777E8D2BEEE37EF040579D6 /* Sign guest support dependencies */,
+				310140B7DF31C153B30810D5 /* Sign bundled busybox */,
+				B894AB7DF805EB0660F58F0E /* Place isolated guest tool epochs */,
 				3BE72A51C64E98188193546A /* Sign bundled crypto payload */,
 				E59805E10CACCD83BB121343 /* Build KAGURA theme extension */,
 				2C078DF9FA267A65AD56AF35 /* Build KAGURA IPA extension */,
@@ -1376,6 +1380,25 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXShellScriptBuildPhase section */
+		262DD890D0662319F3A9486B /* Place isolated guest tool epochs */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Place isolated guest tool epochs";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -eu\nidentity=\"\"\nif [ \"${CODE_SIGNING_ALLOWED:-NO}\" = YES ]; then\n  identity=\"${EXPANDED_CODE_SIGN_IDENTITY:-}\"\nfi\n/bin/zsh \"${SRCROOT}/Tools/place-epochs-frameworks.sh\" \\\n  \"${TARGET_BUILD_DIR}/${WRAPPER_NAME}/Frameworks\" \"$identity\"\n";
+		};
 		2AFBD984E3B649D71C020758 /* Build KAGURA package extension */ = {
 			isa = PBXShellScriptBuildPhase;
 			alwaysOutOfDate = 1;
@@ -1432,6 +1455,25 @@
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
 			shellScript = "set -eu\nsource=\"${BUILT_PRODUCTS_DIR}/KAGURASettings.app\"\ndestination=\"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/KAGURASettings.app\"\ntest -f \"$source/KAGURASettings\"\n/usr/bin/ditto \"$source\" \"$destination\"\n";
+		};
+		310140B7DF31C153B30810D5 /* Sign bundled busybox */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Sign bundled busybox";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -eu\nif [ \"${CODE_SIGNING_ALLOWED:-NO}\" = YES ] && [ -n \"${EXPANDED_CODE_SIGN_IDENTITY:-}\" ]; then\n  /usr/bin/codesign --force --sign \"$EXPANDED_CODE_SIGN_IDENTITY\" \\\n    \"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/libBusyBox.dylib\"\nfi\n";
 		};
 		3BE72A51C64E98188193546A /* Sign bundled crypto payload */ = {
 			isa = PBXShellScriptBuildPhase;
@@ -1527,6 +1569,44 @@
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
 			shellScript = "set -eu\n/usr/bin/python3 \"${SRCROOT}/SettingsApp/convert-executable.py\" \"${TARGET_BUILD_DIR}/${EXECUTABLE_PATH}\"\n";
+		};
+		B894AB7DF805EB0660F58F0E /* Place isolated guest tool epochs */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Place isolated guest tool epochs";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -eu\nidentity=\"\"\nif [ \"${CODE_SIGNING_ALLOWED:-NO}\" = YES ]; then\n  identity=\"${EXPANDED_CODE_SIGN_IDENTITY:-}\"\nfi\n/bin/zsh \"${SRCROOT}/Tools/place-epochs-frameworks.sh\" \\\n  \"${TARGET_BUILD_DIR}/${WRAPPER_NAME}/Frameworks\" \"$identity\"\n";
+		};
+		C505058A511DA0051B431399 /* Sign bundled busybox */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Sign bundled busybox";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -eu\nif [ \"${CODE_SIGNING_ALLOWED:-NO}\" = YES ] && [ -n \"${EXPANDED_CODE_SIGN_IDENTITY:-}\" ]; then\n  /usr/bin/codesign --force --sign \"$EXPANDED_CODE_SIGN_IDENTITY\" \\\n    \"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/libBusyBox.dylib\"\nfi\n";
 		};
 		D87CBD554996A6FAE764FFAB /* Bundle Wallpaper guest */ = {
 			isa = PBXShellScriptBuildPhase;

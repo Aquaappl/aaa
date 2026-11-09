@@ -1318,12 +1318,29 @@ static void KGWritePackageStatus(NSString *path, NSString *value) {
     }
 }
 
+static void KGWritePackageFD(int fd, NSString *value) {
+    if (fd < 0) return;
+    const char *bytes = value.UTF8String ?: "";
+    size_t length = strlen(bytes);
+    ftruncate(fd, 0);
+    lseek(fd, 0, SEEK_SET);
+    ssize_t ignored = write(fd, bytes, length);
+    (void)ignored;
+    fsync(fd);
+}
+
 static int KGRunPackageCommand(NSDictionary *appInfo, NSString *resolvedBindfsRoot, NSString *resolvedDocumentsRoot) {
     (void)resolvedDocumentsRoot;
     NSString *statusPath = appInfo[@"packageStatusPath"];
     NSString *bindfsRoot = appInfo[@"bindfsRoot"] ?: resolvedBindfsRoot;
     KGAppexPkgLog(@"branch root=%@ status=%@", bindfsRoot, statusPath);
-    KGWritePackageStatus(statusPath, @"RUNNING");
+    NSString *outputPath = appInfo[@"packageOutputPath"];
+    int statusFD = statusPath.length ? open(statusPath.fileSystemRepresentation,
+        O_CREAT | O_TRUNC | O_WRONLY, 0644) : -1;
+    int outputFD = outputPath.length ? open(outputPath.fileSystemRepresentation,
+        O_CREAT | O_TRUNC | O_RDWR, 0644) : -1;
+    KGWritePackageFD(statusFD, @"RUNNING");
+    if (statusFD < 0) KGWritePackageStatus(statusPath, @"RUNNING");
     if (!bindfsRoot.length || ![bindfsRoot isKindOfClass:NSString.class]) {
         KGGuestLogf("pkg: no bindfs root");
         KGWritePackageStatus(statusPath, @"-2");
@@ -1336,9 +1353,9 @@ static int KGRunPackageCommand(NSDictionary *appInfo, NSString *resolvedBindfsRo
     KGAppexBindfsSetHostHome(@(getenv("HOME") ?: "/tmp"));
     KGAppexBindfsStart(bindfsRoot, @(getenv("HOME") ?: "/tmp"),
                        appInfo[@"packageContainer"] ?: @"SileoData");
-    KGWritePackageStatus(statusPath, @"BINDFS");
+    KGWritePackageFD(statusFD, @"BINDFS");
     KGAPTPayloadInstall();
-    KGWritePackageStatus(statusPath, @"APT");
+    KGWritePackageFD(statusFD, @"APT");
     NSArray<NSString *> *command = appInfo[@"packageCommand"];
     if (![command isKindOfClass:NSArray.class] || !command.count) {
         KGGuestLogf("pkg: empty command");
@@ -1355,25 +1372,60 @@ static int KGRunPackageCommand(NSDictionary *appInfo, NSString *resolvedBindfsRo
         (char *)"HOME=/var/jb/var/mobile",
         NULL
     };
-    NSString *outputPath = appInfo[@"packageOutputPath"];
-    int fd = outputPath.length ? open(outputPath.fileSystemRepresentation,
-        O_CREAT | O_TRUNC | O_WRONLY, 0644) : -1;
+    int fd = outputFD;
     KGGuestLogf("pkg: run %s", command.firstObject.UTF8String ?: "-");
     KGAppexPkgLog(@"run argv0=%@ fdexists=%d fd=%d dpkg_exists=%d", command.firstObject,
                   outputPath.length > 0, fd,
                   access("/var/jb/usr/bin/dpkg", F_OK) == 0);
+    errno = 0;
     int status = KGExecBridgeRunCaptured(argv[0], argv, envp, fd, fd);
-    if (fd >= 0) close(fd);
-    if (outputPath.length) {
-        NSString *text = [NSString stringWithContentsOfFile:outputPath
-            encoding:NSUTF8StringEncoding error:nil] ?: @"";
+    int runErrno = errno;
+    NSString *tools = [NSBundle.mainBundle.bundlePath
+        stringByAppendingPathComponent:@"Frameworks/KGTools.framework/KGTools"];
+    KGAppexPkgLog(@"run status=%d errno=%d tools_exists=%d tools=%@",
+                  status, runErrno, access(tools.fileSystemRepresentation, F_OK) == 0, tools);
+    {
+        // The isolated guest path dlopens Frameworks/KGToolsEpochN.dylib. Report
+        // why it failed instead of leaving only ENOEXEC: a wrong team, a stale
+        // CodeResources seal and a missing file all look identical there.
+        if (status < 0) {
+            NSString *frameworks = [[tools stringByDeletingLastPathComponent] stringByDeletingLastPathComponent];
+            for (int i = 1; i <= 3; i++) {
+                NSString *epoch = [frameworks stringByAppendingPathComponent:
+                    [NSString stringWithFormat:@"KGToolsEpoch%d.dylib", i]];
+                void *handle = dlopen(epoch.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
+                KGAppexPkgLog(@"epoch%d exists=%d dlopen=%s err=%s", i,
+                              access(epoch.fileSystemRepresentation, F_OK) == 0,
+                              handle ? "ok" : "fail", handle ? "-" : (dlerror() ?: "-"));
+                if (handle) dlclose(handle);
+            }
+        }
+    }
+    if (fd >= 0) {
+        off_t end = lseek(fd, 0, SEEK_END);
+        NSMutableData *captured = [NSMutableData data];
+        if (end > 0) {
+            lseek(fd, 0, SEEK_SET);
+            uint8_t buffer[4096];
+            off_t remaining = MIN(end, (off_t)8192);
+            while (remaining > 0) {
+                ssize_t got = read(fd, buffer, (size_t)MIN(remaining, (off_t)sizeof(buffer)));
+                if (got <= 0) break;
+                [captured appendBytes:buffer length:(NSUInteger)got];
+                remaining -= got;
+            }
+        }
+        NSString *text = [[NSString alloc] initWithData:captured encoding:NSUTF8StringEncoding] ?: @"";
         if (text.length > 2000) text = [[text substringToIndex:2000] stringByAppendingString:@"…"];
         KGAppexPkgLog(@"output status=%d bytes=%lu %@", status,
-                      (unsigned long)text.length, text);
+                      (unsigned long)captured.length, text);
+        close(fd);
     }
     for (NSUInteger i = 0; i < count; i++) free(argv[i]);
     free(argv);
-    KGWritePackageStatus(statusPath, [NSString stringWithFormat:@"%d", status]);
+    KGWritePackageFD(statusFD, [NSString stringWithFormat:@"%d", status]);
+    if (statusFD < 0) KGWritePackageStatus(statusPath, [NSString stringWithFormat:@"%d", status]);
+    if (statusFD >= 0) close(statusFD);
     KGGuestLogf("pkg: status=%d", status);
     return 0;
 }

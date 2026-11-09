@@ -139,6 +139,24 @@ targets:
               "${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}" \
               "$EXPANDED_CODE_SIGN_IDENTITY"
           fi
+      - name: Sign bundled busybox
+        basedOnDependencyAnalysis: false
+        script: |
+          set -eu
+          if [ "${CODE_SIGNING_ALLOWED:-NO}" = YES ] && [ -n "${EXPANDED_CODE_SIGN_IDENTITY:-}" ]; then
+            /usr/bin/codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" \
+              "${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/libBusyBox.dylib"
+          fi
+      - name: Place isolated guest tool epochs
+        basedOnDependencyAnalysis: false
+        script: |
+          set -eu
+          identity=""
+          if [ "${CODE_SIGNING_ALLOWED:-NO}" = YES ]; then
+            identity="${EXPANDED_CODE_SIGN_IDENTITY:-}"
+          fi
+          /bin/zsh "${SRCROOT}/Tools/place-epochs-frameworks.sh" \
+            "${TARGET_BUILD_DIR}/${WRAPPER_NAME}/Frameworks" "$identity"
       - name: Sign bundled crypto payload
         basedOnDependencyAnalysis: false
         script: |
@@ -339,6 +357,25 @@ targets:
         ENABLE_DEBUG_DYLIB: NO
         LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks"
         OTHER_LDFLAGS: "$(inherited) -Wl,-export_dynamic"
+    postBuildScripts:
+      - name: Sign bundled busybox
+        basedOnDependencyAnalysis: false
+        script: |
+          set -eu
+          if [ "${CODE_SIGNING_ALLOWED:-NO}" = YES ] && [ -n "${EXPANDED_CODE_SIGN_IDENTITY:-}" ]; then
+            /usr/bin/codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" \
+              "${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/libBusyBox.dylib"
+          fi
+      - name: Place isolated guest tool epochs
+        basedOnDependencyAnalysis: false
+        script: |
+          set -eu
+          identity=""
+          if [ "${CODE_SIGNING_ALLOWED:-NO}" = YES ]; then
+            identity="${EXPANDED_CODE_SIGN_IDENTITY:-}"
+          fi
+          /bin/zsh "${SRCROOT}/Tools/place-epochs-frameworks.sh" \
+            "${TARGET_BUILD_DIR}/${WRAPPER_NAME}/Frameworks" "$identity"
   KGProbeTool:
     type: framework
     platform: iOS

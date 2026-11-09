@@ -21,6 +21,11 @@ fi
 for i in $(seq 1 $N); do
     codesign -f -s "$IDENT" "$FW/KGToolsEpoch$i.dylib" >/dev/null 2>&1
 done
+# KGTools resolves _busybox_main from the flat namespace, so a busybox copy that
+# carries another team's signature makes every epoch dlopen fail with ENOEXEC.
+for bb in "$APP/libBusyBox.dylib" "$APP/PlugIns/LiveProcess.appex/libBusyBox.dylib"; do
+    [ -f "$bb" ] && codesign -f -s "$IDENT" "$bb" >/dev/null 2>&1
+done
 echo "epochs placed ($N)"
 
 # The LiveProcess appex runs the same isolated-guest engine for Sileo/dpkg. Its

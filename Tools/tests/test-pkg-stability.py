@@ -64,9 +64,14 @@ class PackageProcessContracts(unittest.TestCase):
         self.assertIn("KGExecBridgeRunCaptured", APPEX)
         self.assertIn("packageStatusPath", APPEX)
         self.assertIn("KGWritePackageStatus", APPEX)
-        self.assertIn('KGWritePackageStatus(statusPath, @"RUNNING")', APPEX)
-        self.assertIn('KGWritePackageStatus(statusPath, @"BINDFS")', APPEX)
-        self.assertIn('KGWritePackageStatus(statusPath, @"APT")', APPEX)
+        # Status is written through a descriptor opened once before bindfs starts,
+        # so the appex does not depend on the shared container staying writable.
+        self.assertIn("KGWritePackageFD", APPEX)
+        self.assertIn("KGWritePackageFD(statusFD, @\"RUNNING\")", APPEX)
+        self.assertIn("KGWritePackageFD(statusFD, @\"BINDFS\")", APPEX)
+        self.assertIn("KGWritePackageFD(statusFD, @\"APT\")", APPEX)
+        # A final non-zero status is still a result, not a timeout.
+        self.assertIn("gotFinal", PKG)
 
 
 class MaintainerScriptContracts(unittest.TestCase):

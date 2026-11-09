@@ -150,6 +150,7 @@ extern void CLOG(const char *format, ...);
         CLOG("[pkg-process] pid=%d status=%s", requestedPid, statusPath.UTF8String);
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             int status = -1;
+            BOOL gotFinal = NO;
             NSString *state = @"appex started";
             NSUInteger steps = (NSUInteger)(timeout * 10.0);
             for (NSUInteger i = 0; i < steps; i++) {
@@ -162,13 +163,14 @@ extern void CLOG(const char *format, ...);
                     if (trim.length && ![trim isEqualToString:@"RUNNING"] &&
                         ![trim isEqualToString:@"BINDFS"] && ![trim isEqualToString:@"APT"]) {
                         status = trim.intValue;
+                        gotFinal = YES;
                         break;
                     }
                     if (trim.length) state = trim;
                 }
                 usleep(100 * 1000);
             }
-            if (status < 0) {
+            if (!gotFinal) {
                 finish(-1, [NSString stringWithFormat:
                     @"The package process did not finish (state=%@). Check Logs.", state]);
                 return;
