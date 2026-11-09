@@ -96,6 +96,9 @@ targets:
       - target: KGTools
         embed: true
         codeSign: true
+      - framework: ThirdParty/StikJIT/StikJIT.xcframework
+        embed: true
+        codeSign: true
       - target: KAGURASettings
         embed: false
       - target: KAGURAWallpaper
@@ -353,9 +356,12 @@ targets:
       - target: KGTools
         embed: true
         codeSign: true
+      - framework: ThirdParty/StikJIT/StikJIT.xcframework
+        embed: false
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(KAGURA_BUNDLE_IDENTIFIER).LiveProcess
+        SWIFT_VERSION: "5.0"
         INFOPLIST_FILE: LiveProcess/Info.plist
         CODE_SIGN_ENTITLEMENTS: LiveProcess/LiveProcess.entitlements
         TARGETED_DEVICE_FAMILY: "1"

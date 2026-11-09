@@ -24,6 +24,7 @@
 		12DFC2569DC46E90AB8BB8AF /* exec.c in Sources */ = {isa = PBXBuildFile; fileRef = 2352226CCC782C236D9F92AC /* exec.c */; };
 		13FBA5578DCC90B1B49170A3 /* KGTools.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = D4AC0C05157600C48479D370 /* KGTools.framework */; };
 		148BA3D2295B6EE9A7343F4C /* main.c in Sources */ = {isa = PBXBuildFile; fileRef = A8AA2B808C353FC61CB67F27 /* main.c */; };
+		15CDACC0F4E3E152F134C03F /* StikJIT.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = FFCDF8D8AB41673138F19B21 /* StikJIT.xcframework */; };
 		15D0871B3DE402395DB56ECC /* KGTweakSettingsBridge.m in Sources */ = {isa = PBXBuildFile; fileRef = 047701E537C9AA0F7981D6A9 /* KGTweakSettingsBridge.m */; };
 		1671461AD90A7BD1F0B142A7 /* cd.h in Headers */ = {isa = PBXBuildFile; fileRef = 8C9CCD9D0AAFC82851F3D046 /* cd.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		176CA4A4AB9149CD70783DFC /* KGImagePaths.m in Sources */ = {isa = PBXBuildFile; fileRef = FC50B8C003A7CFE8F7F9058B /* KGImagePaths.m */; };
@@ -35,6 +36,7 @@
 		1C7A7E65F253C05865580461 /* KGAPTPayload.m in Sources */ = {isa = PBXBuildFile; fileRef = B3A952D67D50B2BA329C265A /* KGAPTPayload.m */; };
 		1DB5C5171A19161FDF5F01C1 /* shell.h in Headers */ = {isa = PBXBuildFile; fileRef = 550D3E470162BDA33CBB2F58 /* shell.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		1E3B1B648DB94CA948269FB7 /* system.h in Headers */ = {isa = PBXBuildFile; fileRef = 681BB3B23EFBD6C0045C7DC7 /* system.h */; settings = {ATTRIBUTES = (Public, ); }; };
+		1EF7121407AD0FE15869D0BB /* KAGURAJITHelper.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1E4E2F955EBEA4D76258CB02 /* KAGURAJITHelper.swift */; };
 		1F013B364554BE1742D05C18 /* KGNativeIconInput.m in Sources */ = {isa = PBXBuildFile; fileRef = 66E5ED84E271AC159DBC118A /* KGNativeIconInput.m */; };
 		20AA0D4784BF10A0D7D5A75D /* KGTools.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = D4AC0C05157600C48479D370 /* KGTools.framework */; };
 		246871CFB45999F0E08CFD82 /* KGCSigner.m in Sources */ = {isa = PBXBuildFile; fileRef = 1C68C52855624DB7C2A75453 /* KGCSigner.m */; };
@@ -44,6 +46,7 @@
 		2B5AC8B660918065A54C8CBB /* KGTweakHost.m in Sources */ = {isa = PBXBuildFile; fileRef = 7A326BE31BA3A4456C49D3B0 /* KGTweakHost.m */; };
 		2DAFB5694B1A7BB99A9F708F /* AppIcon60x60@3x.png in Resources */ = {isa = PBXBuildFile; fileRef = 6EA178802AEF26EAC740BE03 /* AppIcon60x60@3x.png */; };
 		2FC47D5E1A70CEF2B07CE514 /* fishhook.c in Sources */ = {isa = PBXBuildFile; fileRef = 87D0DC8919DEC73D12A40B28 /* fishhook.c */; };
+		2FCE90446A6887F5F1049682 /* KGJITSetup.m in Sources */ = {isa = PBXBuildFile; fileRef = AF11107319D61C3175F33F88 /* KGJITSetup.m */; };
 		30BBC8E6DEBC1659FFDD5AD0 /* LCSharedUtils.m in Sources */ = {isa = PBXBuildFile; fileRef = 0457F4C34B1F7FE0D06A5FB5 /* LCSharedUtils.m */; };
 		3461C98DE4853060FB0F9115 /* KGAPTMethods.m in Sources */ = {isa = PBXBuildFile; fileRef = 843902B075A29D82010AC9BF /* KGAPTMethods.m */; };
 		3684518C94A1290BB48FFD5C /* main.m in Sources */ = {isa = PBXBuildFile; fileRef = 74E22E3460018BDDBBDC8DEB /* main.m */; };
@@ -191,6 +194,7 @@
 		EB379E8D33296FBEC2DED7F1 /* KGVirtualCommand.c in Sources */ = {isa = PBXBuildFile; fileRef = 2A728F04CAB823B99B9DC6A7 /* KGVirtualCommand.c */; };
 		ECC5676046E42E16D8B90926 /* SileoPayload in Resources */ = {isa = PBXBuildFile; fileRef = 64E76A6A9CAA7D049360D0F4 /* SileoPayload */; };
 		EEDA8D4752F780AC44F04449 /* KGAPTMethods.m in Sources */ = {isa = PBXBuildFile; fileRef = 843902B075A29D82010AC9BF /* KGAPTMethods.m */; };
+		EF636DF56F887EDC37A6F8F8 /* StikJIT.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = FFCDF8D8AB41673138F19B21 /* StikJIT.xcframework */; };
 		EF8F5928AFA68F5E52E3E7F8 /* KGInstalledTweaks.m in Sources */ = {isa = PBXBuildFile; fileRef = D6764355B7682A98C5E22C02 /* KGInstalledTweaks.m */; };
 		F00E05838EEE36CA0AAD207A /* main.m in Sources */ = {isa = PBXBuildFile; fileRef = 6F9994DB5F51AB1FF7D7A3A5 /* main.m */; };
 		F118F41FAA30467EE5C901CA /* BashPayload in Resources */ = {isa = PBXBuildFile; fileRef = C062BEB403AAD98AC06401F1 /* BashPayload */; };
@@ -199,6 +203,7 @@
 		F415EDED86ED84E6B94A3F66 /* KGGuestDyldHooks.m in Sources */ = {isa = PBXBuildFile; fileRef = AB1AAD65A309879FD7D7E056 /* KGGuestDyldHooks.m */; };
 		F49D9719F16AF26CDBE7CDBC /* config.h in Headers */ = {isa = PBXBuildFile; fileRef = A9DB78421A179641766AD4EF /* config.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		F4E03D05B59726197176A7D4 /* output.h in Headers */ = {isa = PBXBuildFile; fileRef = B73EA74DC7E16F519AA243A9 /* output.h */; settings = {ATTRIBUTES = (Public, ); }; };
+		FB5773BF81D7C16156F4FF2D /* StikJIT.xcframework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = FFCDF8D8AB41673138F19B21 /* StikJIT.xcframework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		FCF21457EF81EACFFD93EBC6 /* KGIPAInstaller.m in Sources */ = {isa = PBXBuildFile; fileRef = 0C9DDF4885A4DFED9F2B048C /* KGIPAInstaller.m */; };
 		FD9B7DE73B9FDCFBEA54D37D /* trap.c in Sources */ = {isa = PBXBuildFile; fileRef = 9018A67B2EBB3F8A86B8DB44 /* trap.c */; };
 		FE13E6DF791D75BFAD6A578F /* builtins.c in Sources */ = {isa = PBXBuildFile; fileRef = E79793B6BFF0CAFED4DF6335 /* builtins.c */; };
@@ -281,6 +286,7 @@
 			files = (
 				655745D57BD4E837B0FD6754 /* KGProbeTool.framework in Embed Frameworks */,
 				749EF01E0BC5D5D5A1CE27E8 /* KGTools.framework in Embed Frameworks */,
+				FB5773BF81D7C16156F4FF2D /* StikJIT.xcframework in Embed Frameworks */,
 			);
 			name = "Embed Frameworks";
 			runOnlyForDeploymentPostprocessing = 0;
@@ -314,6 +320,7 @@
 		1C4DA43E14C837089F30B16B /* AppIcon60x60@2x.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = "AppIcon60x60@2x.png"; sourceTree = "<group>"; };
 		1C68C52855624DB7C2A75453 /* KGCSigner.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGCSigner.m; sourceTree = "<group>"; };
 		1E08258CAD5DEF133DED3DAB /* KGTweakPolicy.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGTweakPolicy.m; sourceTree = "<group>"; };
+		1E4E2F955EBEA4D76258CB02 /* KAGURAJITHelper.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KAGURAJITHelper.swift; sourceTree = "<group>"; };
 		1F00D778CD4360225BE7F06C /* redir.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = redir.h; sourceTree = "<group>"; };
 		21B238117AEC758CABC74D97 /* lc_stubs.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = lc_stubs.m; sourceTree = "<group>"; };
 		225396471F9EBC0A94D93458 /* KGExecBridge.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGExecBridge.m; sourceTree = "<group>"; };
@@ -385,6 +392,7 @@
 		631C8ED1E6ADD870E4319079 /* KGStatusBar.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGStatusBar.h; sourceTree = "<group>"; };
 		64E76A6A9CAA7D049360D0F4 /* SileoPayload */ = {isa = PBXFileReference; lastKnownFileType = folder; name = SileoPayload; path = Resources/SileoPayload; sourceTree = SOURCE_ROOT; };
 		66E5ED84E271AC159DBC118A /* KGNativeIconInput.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGNativeIconInput.m; sourceTree = "<group>"; };
+		67F9D5213D7ADE4E421275A0 /* KGJITSetup.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGJITSetup.h; sourceTree = "<group>"; };
 		681BB3B23EFBD6C0045C7DC7 /* system.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = system.h; sourceTree = "<group>"; };
 		6A3708F92C0B22DE0FAE1C51 /* KAGURASettings.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = KAGURASettings.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		6B33E020D163CD2CF94E5991 /* token.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = token.h; sourceTree = "<group>"; };
@@ -466,6 +474,7 @@
 		ADE484AD26DF1BC9337D3161 /* md5.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = md5.h; sourceTree = "<group>"; };
 		AE6626EEE66FC93450A4FC43 /* KGObjCHook.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGObjCHook.m; sourceTree = "<group>"; };
 		AF02043637146F95F9097F66 /* KGSetupRunner.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGSetupRunner.h; sourceTree = "<group>"; };
+		AF11107319D61C3175F33F88 /* KGJITSetup.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGJITSetup.m; sourceTree = "<group>"; };
 		B049B940AE6393ED205138AE /* main.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = main.h; sourceTree = "<group>"; };
 		B12B3175826AD8016BA274C2 /* KGBootTheme.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGBootTheme.m; sourceTree = "<group>"; };
 		B3A952D67D50B2BA329C265A /* KGAPTPayload.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGAPTPayload.m; sourceTree = "<group>"; };
@@ -540,6 +549,7 @@
 		FC219A46370BA2CD448311EA /* arith_yacc.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = arith_yacc.h; sourceTree = "<group>"; };
 		FC50B8C003A7CFE8F7F9058B /* KGImagePaths.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGImagePaths.m; sourceTree = "<group>"; };
 		FCE9F3A67260509AB63C7DCB /* KGCoverSheetHost.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGCoverSheetHost.h; sourceTree = "<group>"; };
+		FFCDF8D8AB41673138F19B21 /* StikJIT.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = StikJIT.xcframework; path = ThirdParty/StikJIT/StikJIT.xcframework; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -548,6 +558,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				20AA0D4784BF10A0D7D5A75D /* KGTools.framework in Frameworks */,
+				15CDACC0F4E3E152F134C03F /* StikJIT.xcframework in Frameworks */,
 				CF19484A27D541B64D47BF10 /* NIOCore in Frameworks */,
 				3EA7764AE11EBD78C8621E9F /* NIOPosix in Frameworks */,
 				3B13CAF7AA46192C9779E5C7 /* Crypto in Frameworks */,
@@ -560,6 +571,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				13FBA5578DCC90B1B49170A3 /* KGTools.framework in Frameworks */,
+				EF636DF56F887EDC37A6F8F8 /* StikJIT.xcframework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -714,6 +726,8 @@
 				45C34A7EB642B69430C6F105 /* KGDarwinJIT.h */,
 				880885737E54585D53814227 /* KGExtension.h */,
 				7A34C78F1A72359D490977EE /* KGExtension.m */,
+				67F9D5213D7ADE4E421275A0 /* KGJITSetup.h */,
+				AF11107319D61C3175F33F88 /* KGJITSetup.m */,
 				ECFDF5C94A0C61C5F0078797 /* KGLanguage.h */,
 				A15C25B5EB150E7EEA49040A /* KGLanguage.m */,
 				7E8BB08EA26D78C3E6D08A02 /* KGObjCHook.h */,
@@ -728,6 +742,14 @@
 				B9FA0163DB637360977408EB /* KGSwizzle.m */,
 			);
 			path = Runtime;
+			sourceTree = "<group>";
+		};
+		3A3E601A42F8774AB704D077 /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				FFCDF8D8AB41673138F19B21 /* StikJIT.xcframework */,
+			);
+			name = Frameworks;
 			sourceTree = "<group>";
 		};
 		45EE43FA9F77D826045C572C /* tools */ = {
@@ -896,6 +918,7 @@
 				CC52F69AF136EFD1392B84FF /* Sources */,
 				04A541CD461CC53E85C47220 /* Tools */,
 				714DA22FBBAEED1D0CAD0BAC /* WallpaperApp */,
+				3A3E601A42F8774AB704D077 /* Frameworks */,
 				1CEDD8F21ACE2B253CBF9928 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -904,6 +927,7 @@
 			isa = PBXGroup;
 			children = (
 				D1EC1889480787BE030AEFD0 /* Info.plist */,
+				1E4E2F955EBEA4D76258CB02 /* KAGURAJITHelper.swift */,
 				4CE77E4E6DB1F5F283DDE8C0 /* KGAppexBindfs.h */,
 				A7AD03E8F6250FB8C9EE16C2 /* KGAppexBindfs.m */,
 				25DAF62E561F086AC6BF0B55 /* KGAppexBindfsBridge.m */,
@@ -1733,6 +1757,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				1EF7121407AD0FE15869D0BB /* KAGURAJITHelper.swift in Sources */,
 				3461C98DE4853060FB0F9115 /* KGAPTMethods.m in Sources */,
 				1C7A7E65F253C05865580461 /* KGAPTPayload.m in Sources */,
 				45FEE0EF3D7D855FBDA5274D /* KGAppexBindfs.m in Sources */,
@@ -1855,6 +1880,7 @@
 				FCF21457EF81EACFFD93EBC6 /* KGIPAInstaller.m in Sources */,
 				D9660F1BA7EF6E1A6D1ABC4F /* KGImagePaths.m in Sources */,
 				EF8F5928AFA68F5E52E3E7F8 /* KGInstalledTweaks.m in Sources */,
+				2FCE90446A6887F5F1049682 /* KGJITSetup.m in Sources */,
 				067927286349EE529ED001E1 /* KGLanguage.m in Sources */,
 				F1C6DC838D0CA370F10E374A /* KGLinuxRuntime.m in Sources */,
 				BD1D96B708BCCBE6D8447A66 /* KGLogViewController.m in Sources */,
@@ -1969,6 +1995,10 @@
 				CODE_SIGN_ENTITLEMENTS = entitlements_device.plist;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				ENABLE_DEBUG_DYLIB = NO;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"\"ThirdParty/StikJIT\"",
+				);
 				INFOPLIST_FILE = AppInfo.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -2035,6 +2065,10 @@
 			buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = LiveProcess/LiveProcess.entitlements;
 				ENABLE_DEBUG_DYLIB = NO;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"\"ThirdParty/StikJIT\"",
+				);
 				INFOPLIST_FILE = LiveProcess/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
@@ -2042,6 +2076,7 @@
 				PRODUCT_BUNDLE_IDENTIFIER = "$(KAGURA_BUNDLE_IDENTIFIER).LiveProcess";
 				SDKROOT = iphoneos;
 				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = 1;
 			};
 			name = Release;
@@ -2051,6 +2086,10 @@
 			buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = LiveProcess/LiveProcess.entitlements;
 				ENABLE_DEBUG_DYLIB = NO;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"\"ThirdParty/StikJIT\"",
+				);
 				INFOPLIST_FILE = LiveProcess/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
@@ -2058,6 +2097,7 @@
 				PRODUCT_BUNDLE_IDENTIFIER = "$(KAGURA_BUNDLE_IDENTIFIER).LiveProcess";
 				SDKROOT = iphoneos;
 				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = 1;
 			};
 			name = Debug;
@@ -2069,6 +2109,10 @@
 				CODE_SIGN_ENTITLEMENTS = entitlements_device.plist;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				ENABLE_DEBUG_DYLIB = NO;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"\"ThirdParty/StikJIT\"",
+				);
 				INFOPLIST_FILE = AppInfo.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				LD_RUNPATH_SEARCH_PATHS = (

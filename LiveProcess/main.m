@@ -31,6 +31,7 @@
 #import <sys/resource.h>
 #import <poll.h>
 #import <xpc/xpc.h>
+#import "LiveProcess-Swift.h"
 // iOS hides the bootstrap/XPC pipe entry points; the symbols still exist.
 extern mach_port_t bootstrap_port;
 extern kern_return_t bootstrap_look_up(mach_port_t bootstrap, const char *name, mach_port_t *port);
@@ -1747,6 +1748,39 @@ static int KGRunPackageCommand(NSDictionary *appInfo, NSString *resolvedBindfsRo
     return 0;
 }
 
+static int KGJITHelperMain(NSDictionary *appInfo) {
+    NSString *operation = appInfo[@"jitOperation"];
+    NSData *pairing = appInfo[@"pairingData"];
+    NSString *script = appInfo[@"jitScript"];
+    NSNumber *targetPID = appInfo[@"jitTargetPID"];
+    NSNumber *rsdPort = appInfo[@"rsdPort"];
+    KGAppexPkgLog(@"jit-helper op=%@ pid=%@ pairing=%lu script=%lu", operation, targetPID,
+                  (unsigned long)pairing.length, (unsigned long)script.length);
+    __block NSString *status = nil;
+    dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if ([operation isEqualToString:@"prepare"]) {
+            status = [KAGURAJITHelper prepareWithPairingData:pairing rsdPort:rsdPort.intValue];
+        } else {
+            status = [KAGURAJITHelper enableWithTargetPID:targetPID.intValue
+                pairingData:pairing scriptBase64:script rsdPort:rsdPort.intValue];
+        }
+        dispatch_semaphore_signal(semaphore);
+    });
+    dispatch_semaphore_wait(semaphore, DISPATCH_TIME_FOREVER);
+    KGAppexPkgLog(@"jit-helper status=%@", status);
+    NSURL *group = [NSFileManager.defaultManager
+        containerURLForSecurityApplicationGroupIdentifier:@"group.jp.amania.kagura"];
+    if (group) {
+        NSString *directory = [group.path stringByAppendingPathComponent:@"JITStatus"];
+        [NSFileManager.defaultManager createDirectoryAtPath:directory
+            withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString *path = [directory stringByAppendingPathComponent:@"status.txt"];
+        [status writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    }
+    return 0;
+}
+
 int LiveProcessMain(int argc, char *argv[]) {
     static int entries;
     int entry = ++entries;
@@ -1763,6 +1797,7 @@ int LiveProcessMain(int argc, char *argv[]) {
         KGAppexPkgLog(@"main no-appinfo entry=%d", entry);
         return 1;
     }
+    if ([appInfo[@"jitHelper"] boolValue]) return KGJITHelperMain(appInfo);
     KGAppexPkgLog(@"main entry=%d keys=%lu package=%d", entry, (unsigned long)appInfo.count,
                   [appInfo[@"packageCommand"] isKindOfClass:NSArray.class]);
 

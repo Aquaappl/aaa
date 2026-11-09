@@ -65,6 +65,8 @@
 	</array>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
+	<key>UIFileSharingEnabled</key>
+	<true/>
 	<key>KAGURAURLScheme</key>
 	<string>$(KAGURA_URL_SCHEME)</string>
 	<key>CFBundleURLTypes</key>

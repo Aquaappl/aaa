@@ -3,6 +3,7 @@
 #import <UIKit/UIKit.h>
 #import "KGRuntime.h"
 #import "../Runtime/KGDarwinJIT.h"
+#import "../Runtime/KGJITSetup.h"
 #import "KGSharedPreferencesPath.h"
 #import "KGSharedPreferenceDomains.h"
 #import "KGInstalledTweaks.h"
@@ -1297,6 +1298,14 @@ static void KGRunDarwinJITProbeIfRequested(void) {
     });
 }
 
+static void KGRunJITSetupIfRequested(void) {
+    if (!KGRGetenv("KAGURA_JIT_ENABLE")) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [KGJITSetup enable];
+    });
+}
+
 @implementation KGAppDelegate
 // Development convenience: pin the SSH password from the environment so the Mac
 // side can script the connection (production keeps the generated one). Must run
@@ -1316,6 +1325,7 @@ static void sbh_pin_ssh_password_from_env(void) {
     KGRunWorkerProbeIfRequested();
     KGRunWorkerIfRequested();
     KGRunDarwinJITProbeIfRequested();
+    KGRunJITSetupIfRequested();
     CLOG("[min] didFinishLaunching; scenes=%lu windows=%lu", (unsigned long)app.connectedScenes.count, (unsigned long)app.windows.count);
     return YES;
 }
@@ -10785,6 +10795,7 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
     KGRunWorkerProbeIfRequested();
     KGRunWorkerIfRequested();
     KGRunDarwinJITProbeIfRequested();
+    KGRunJITSetupIfRequested();
     self.win = [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 402, 874)];
     UIViewController* root = [[KGStatusBarHostVC alloc] init];
     self.win.rootViewController = root;
