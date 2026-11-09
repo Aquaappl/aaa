@@ -50,6 +50,8 @@ int KGExecBridgeRunCaptured(const char *path, char *const argv[], char *const en
 // Convenience for the SSH server: run `bash -c command` with the kagura PATH/HOME.
 int KGSSHRunShellCommand(const char *command, int outFd, int errFd);
 
+// Diagnostic: run the apt install archive prefetch directly.
+void KGExecBridgePrefetchAptInstall(char *const argv[]);
 // Restrictive fast path for SSH exec: quoting + '|' pipelines over audited
 // session-capable builtins only, run in a throwaway virtual session with the
 // kagura PATH/HOME and the supplied guest cwd. inFd/outFd/errFd are borrowed

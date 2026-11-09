@@ -29,6 +29,7 @@
 #import <unistd.h>
 #import <dirent.h>
 #import <sys/resource.h>
+#import <poll.h>
 #import <notify.h>
 #import <sys/socket.h>
 #import <netinet/in.h>
@@ -1329,8 +1330,115 @@ static void KGWritePackageFD(int fd, NSString *value) {
     fsync(fd);
 }
 
-static int KGRunPackageCommand(NSDictionary *appInfo, NSString *resolvedBindfsRoot, NSString *resolvedDocumentsRoot) {
-    (void)resolvedDocumentsRoot;
+static int KGReadWithTimeout(int fd, void *buf, size_t cap, int timeoutMs) {
+    struct pollfd pfd = {.fd = fd, .events = POLLIN};
+    int ready = poll(&pfd, 1, timeoutMs);
+    if (ready <= 0) return ready;
+    return (int)read(fd, buf, cap);
+}
+
+// Diagnostic: exercise the in-process apt method exactly as apt does (caps banner,
+// then a 600 URI Acquire request) without needing Sileo. A failure here means the
+// bridge's pipe wiring is wrong; a success means libapt's fork path is.
+static void KGRunAptMethodProbe(NSString *bindfsRoot) {
+    const char *method = "/var/jb/usr/libexec/apt/methods/https";
+    char *argv[] = {(char *)method, NULL};
+    char *envp[] = {
+        (char *)"PATH=/var/jb/usr/bin:/var/jb/usr/bin:/usr/bin:/bin",
+        (char *)"HOME=/var/jb/var/mobile",
+        NULL
+    };
+    int inFd = -1, outFd = -1, errFd = -1;
+    pid_t pid = -1;
+    int spawn = KGExecBridgeSpawnShell(method, argv, envp, &inFd, &outFd, &errFd, &pid);
+    KGAppexPkgLog(@"apt-method-probe spawn=%d pid=%d in=%d out=%d err=%d",
+                  spawn, pid, inFd, outFd, errFd);
+    if (spawn != 0) return;
+
+    char banner[4096] = {0};
+    int got = KGReadWithTimeout(outFd, banner, sizeof(banner) - 1, 5000);
+    KGAppexPkgLog(@"apt-method-probe banner got=%d %.800s", got, banner);
+    if (got <= 0) return;
+
+    NSString *dest = [bindfsRoot stringByAppendingPathComponent:
+        @"var/jb/var/cache/apt/archives/probe-iconorder.deb"];
+    const char *uri = "https://havoc.app/api/download/package/6ad380a84ed1977c0adfebac/com.ichitaso.iconorder_1.0.5_iphoneos-arm64.deb";
+    NSString *request = [NSString stringWithFormat:
+        @"600 URI Acquire\nURI: %s\nFilename: /var/jb/var/cache/apt/archives/probe-iconorder.deb\n\n",
+        uri];
+    ssize_t wrote = write(inFd, request.UTF8String, strlen(request.UTF8String));
+    KGAppexPkgLog(@"apt-method-probe request wrote=%ld dest=%@", (long)wrote, dest);
+
+    char response[8192] = {0};
+    int total = 0;
+    for (int i = 0; i < 120 && total < (int)sizeof(response) - 1; i++) {
+        int n = KGReadWithTimeout(outFd, response + total,
+                                  sizeof(response) - 1 - (size_t)total, 1000);
+        if (n <= 0) continue;
+        total += n;
+    }
+    KGAppexPkgLog(@"apt-method-probe response bytes=%d %.3000s", total, response);
+    if (inFd >= 0) close(inFd);
+    if (outFd >= 0) close(outFd);
+    if (errFd >= 0) close(errFd);
+}
+
+// Diagnostic: reproduce libapt's exact fork+exec method launch. The direct-spawn
+// probe above can succeed while this fails, which isolates the fork fd wiring.
+static void KGRunAptMethodForkProbe(NSString *bindfsRoot) {
+    KGExecBridgeStart();
+    const char *method = "/var/jb/usr/libexec/apt/methods/https";
+    int inPipe[2] = {-1, -1}, outPipe[2] = {-1, -1};
+    if (pipe(inPipe) != 0 || pipe(outPipe) != 0) {
+        KGAppexPkgLog(@"apt-fork-probe pipe failed errno=%d", errno);
+        return;
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        dup2(inPipe[0], 0);
+        dup2(outPipe[1], 1);
+        char *argv[] = {(char *)method, NULL};
+        char *envp[] = {
+            (char *)"PATH=/var/jb/usr/bin:/usr/bin:/bin",
+            (char *)"HOME=/var/jb/var/mobile",
+            NULL
+        };
+        execve(method, argv, envp);
+        _exit(127);
+    }
+    close(inPipe[0]);
+    close(outPipe[1]);
+    KGAppexPkgLog(@"apt-fork-probe pid=%d in=%d out=%d", pid, inPipe[1], outPipe[0]);
+
+    char banner[4096] = {0};
+    int got = KGReadWithTimeout(outPipe[0], banner, sizeof(banner) - 1, 5000);
+    KGAppexPkgLog(@"apt-fork-probe banner got=%d %.800s", got, banner);
+    const char *uri = "https://havoc.app/api/download/package/6ad380a84ed1977c0adfebac/com.ichitaso.iconorder_1.0.5_iphoneos-arm64.deb";
+    NSString *request = [NSString stringWithFormat:
+        @"600 URI Acquire\nURI: %s\nFilename: /var/jb/var/cache/apt/archives/probe-fork-iconorder.deb\n\n",
+        uri];
+    ssize_t wrote = write(inPipe[1], request.UTF8String, strlen(request.UTF8String));
+    KGAppexPkgLog(@"apt-fork-probe request wrote=%ld root=%@", (long)wrote, bindfsRoot);
+    char response[8192] = {0};
+    int total = 0;
+    for (int i = 0; i < 120 && total < (int)sizeof(response) - 1; i++) {
+        int n = KGReadWithTimeout(outPipe[0], response + total,
+                                  sizeof(response) - 1 - (size_t)total, 1000);
+        if (n <= 0) continue;
+        total += n;
+    }
+    KGAppexPkgLog(@"apt-fork-probe response bytes=%d %.3000s", total, response);
+    close(inPipe[1]);
+    close(outPipe[0]);
+}
+
+static void KGRunAptPrefetchProbe(void) {
+    char *argv[] = {(char *)"apt-get", (char *)"install",
+                    (char *)"com.nightwind.boldersreborn=1.0.0", NULL};
+    KGExecBridgePrefetchAptInstall(argv);
+}
+
+static int KGRunPackageCommand(NSDictionary *appInfo, NSString *resolvedBindfsRoot, NSString *resolvedDocumentsRoot) {    (void)resolvedDocumentsRoot;
     NSString *statusPath = appInfo[@"packageStatusPath"];
     NSString *bindfsRoot = appInfo[@"bindfsRoot"] ?: resolvedBindfsRoot;
     KGAppexPkgLog(@"branch root=%@ status=%@", bindfsRoot, statusPath);
@@ -1357,6 +1465,30 @@ static int KGRunPackageCommand(NSDictionary *appInfo, NSString *resolvedBindfsRo
     KGAPTPayloadInstall();
     KGWritePackageFD(statusFD, @"APT");
     NSArray<NSString *> *command = appInfo[@"packageCommand"];
+    if ([command isKindOfClass:NSArray.class] && command.count &&
+        [command.firstObject isEqualToString:@"__apt_method_probe__"]) {
+        KGRunAptMethodProbe(bindfsRoot);
+        KGWritePackageFD(statusFD, @"0");
+        if (statusFD >= 0) close(statusFD);
+        if (outputFD >= 0) close(outputFD);
+        return 0;
+    }
+    if ([command isKindOfClass:NSArray.class] && command.count &&
+        [command.firstObject isEqualToString:@"__apt_prefetch_probe__"]) {
+        KGRunAptPrefetchProbe();
+        KGWritePackageFD(statusFD, @"0");
+        if (statusFD >= 0) close(statusFD);
+        if (outputFD >= 0) close(outputFD);
+        return 0;
+    }
+    if ([command isKindOfClass:NSArray.class] && command.count &&
+        [command.firstObject isEqualToString:@"__apt_method_forkprobe__"]) {
+        KGRunAptMethodForkProbe(bindfsRoot);
+        KGWritePackageFD(statusFD, @"0");
+        if (statusFD >= 0) close(statusFD);
+        if (outputFD >= 0) close(outputFD);
+        return 0;
+    }
     if (![command isKindOfClass:NSArray.class] || !command.count) {
         KGGuestLogf("pkg: empty command");
         KGWritePackageStatus(statusPath, @"-3");

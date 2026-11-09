@@ -824,6 +824,253 @@ static void ebFreeSpawnArgv(char ***owned) {
     errno = savedErrno;
 }
 
+// ------------------------------------------------------------------------------------------
+// Sileo's apt install path.
+//
+// Sileo downloads the packages it selected and then runs apt with --no-download. Its downloader
+// can pick a different version (or skip a dependency) than apt's resolver, so apt aborts with
+// "Unable to fetch some archives". KAGURA implements apt's http/https methods, but libapt starts
+// them with a fork/exec whose pipe lifetime the in-process bridge cannot reproduce reliably.
+// Prefetch the exact archives apt will ask for from the same list directory, then let apt install
+// them from the cache.
+// ------------------------------------------------------------------------------------------
+
+static NSInteger ebVersionCompare(NSString *a, NSString *b) {
+    // Good enough for Debian versions in a tweak repo: split digit and non-digit runs,
+    // compare numbers numerically and text lexically. Epochs and revisions are ignored.
+    NSUInteger ia = 0, ib = 0;
+    while (ia < a.length || ib < b.length) {
+        unichar ca = ia < a.length ? [a characterAtIndex:ia] : 0;
+        unichar cb = ib < b.length ? [b characterAtIndex:ib] : 0;
+        BOOL da = ca >= '0' && ca <= '9';
+        BOOL db = cb >= '0' && cb <= '9';
+        if (da && db) {
+            unsigned long long va = 0, vb = 0;
+            while (ia < a.length && [a characterAtIndex:ia] >= '0' && [a characterAtIndex:ia] <= '9')
+                va = va * 10 + ([a characterAtIndex:ia++] - '0');
+            while (ib < b.length && [b characterAtIndex:ib] >= '0' && [b characterAtIndex:ib] <= '9')
+                vb = vb * 10 + ([b characterAtIndex:ib++] - '0');
+            if (va != vb) return va < vb ? -1 : 1;
+            continue;
+        }
+        if (da != db) return da ? 1 : -1;   // a digit sorts after a letter
+        if (ca != cb) return ca < cb ? -1 : 1;
+        ia++; ib++;
+    }
+    return 0;
+}
+
+static BOOL ebAptArchScores(NSString *arch, NSInteger *score) {
+    if ([arch isEqualToString:@"iphoneos-arm64"]) { *score = 2; return YES; }
+    if ([arch isEqualToString:@"iphoneos-arm"]) { *score = 1; return YES; }
+    if ([arch isEqualToString:@"all"]) { *score = 1; return YES; }
+    return NO;
+}
+
+static NSString *ebAptDependsName(NSString *alternative) {
+    NSString *s = [alternative stringByTrimmingCharactersInSet:
+        NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSRange paren = [s rangeOfString:@" ("];
+    if (paren.location != NSNotFound) s = [s substringToIndex:paren.location];
+    NSRange colon = [s rangeOfString:@":"];
+    if (colon.location != NSNotFound) s = [s substringToIndex:colon.location];
+    return [s stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+}
+
+static void ebAptCollectDependencies(NSString *name, NSDictionary<NSString *, NSDictionary *> *byName,
+                                     NSMutableSet<NSString *> *installed, NSMutableSet<NSString *> *seen,
+                                     NSMutableArray<NSDictionary *> *out) {
+    if (!name.length || [seen containsObject:name] || [installed containsObject:name]) return;
+    NSDictionary *stanza = byName[name];
+    if (!stanza) return;
+    [seen addObject:name];
+    [out addObject:stanza];
+    NSString *depends = stanza[@"Depends"];
+    if (![depends isKindOfClass:NSString.class]) return;
+    for (NSString *group in [depends componentsSeparatedByString:@","]) {
+        for (NSString *alternative in [group componentsSeparatedByString:@"|"]) {
+            NSString *dep = ebAptDependsName(alternative);
+            if (dep.length && byName[dep]) {
+                ebAptCollectDependencies(dep, byName, installed, seen, out);
+                break;
+            }
+        }
+    }
+}
+
+static void ebPrefetchAptArchives(char *const argv[]) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    const char *rootC = KGBindfsRoot();
+    if (!rootC || !rootC[0]) return;
+    NSString *root = @(rootC);
+    // apt is pointed at sileolists but the appex redirects reads to the complete apt lists;
+    // parse the directory apt actually resolves.
+    NSString *listsDir = [root stringByAppendingPathComponent:@"var/jb/var/lib/apt/lists"];
+    NSString *archivesDir = [root stringByAppendingPathComponent:@"var/jb/var/cache/apt/archives"];
+    if (![fm fileExistsAtPath:listsDir]) return;
+
+    NSMutableSet<NSString *> *installed = [NSMutableSet set];
+    NSString *status = [NSString stringWithContentsOfFile:
+        [root stringByAppendingPathComponent:@"var/jb/var/lib/dpkg/status"]
+        encoding:NSUTF8StringEncoding error:nil];
+    if (!status) status = [NSString stringWithContentsOfFile:
+        [root stringByAppendingPathComponent:@"var/jb/var/lib/dpkg/status"]
+        encoding:NSISOLatin1StringEncoding error:nil];
+    for (NSString *stanza in [status componentsSeparatedByString:@"\n\n"]) {
+        if (![stanza containsString:@"Status: install ok installed"]) continue;
+        NSString *name = nil;
+        for (NSString *line in [stanza componentsSeparatedByString:@"\n"]) {
+            if ([line hasPrefix:@"Package: "]) {
+                name = [line substringFromIndex:9];
+                break;
+            }
+        }
+        if (name.length) [installed addObject:name];
+    }
+
+    NSMutableDictionary<NSString *, NSDictionary *> *byName = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSMutableArray<NSDictionary *> *> *allByName =
+        [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSString *> *repoHost = [NSMutableDictionary dictionary];
+    for (NSString *file in [fm contentsOfDirectoryAtPath:listsDir error:nil]) {
+        if (![file hasSuffix:@"_Packages"]) continue;
+        NSString *host = file;
+        NSRange dists = [file rangeOfString:@"_dists_"];
+        NSRange flat = [file rangeOfString:@"_._"];
+        if (dists.location != NSNotFound) host = [file substringToIndex:dists.location];
+        else if (flat.location != NSNotFound) host = [file substringToIndex:flat.location];
+        NSString *text = [NSString stringWithContentsOfFile:
+            [listsDir stringByAppendingPathComponent:file]
+            encoding:NSUTF8StringEncoding error:nil];
+        if (!text) text = [NSString stringWithContentsOfFile:
+            [listsDir stringByAppendingPathComponent:file]
+            encoding:NSISOLatin1StringEncoding error:nil];
+        if (!text.length) continue;
+        for (NSString *stanza in [text componentsSeparatedByString:@"\n\n"]) {
+            NSMutableDictionary *fields = [NSMutableDictionary dictionary];
+            for (NSString *line in [stanza componentsSeparatedByString:@"\n"]) {
+                NSRange colon = [line rangeOfString:@": "];
+                if (colon.location == NSNotFound) continue;
+                fields[[line substringToIndex:colon.location]] =
+                    [line substringFromIndex:NSMaxRange(colon)];
+            }
+            NSString *name = fields[@"Package"];
+            NSString *filename = fields[@"Filename"];
+            if (!name.length || !filename.length) continue;
+            NSInteger archScore = 0;
+            if (!ebAptArchScores(fields[@"Architecture"] ?: @"", &archScore)) continue;
+            if (!allByName[name]) allByName[name] = [NSMutableArray array];
+            [allByName[name] addObject:fields];
+            NSDictionary *old = byName[name];
+            BOOL better = NO;
+            if (!old) better = YES;
+            else {
+                NSInteger oldScore = 0;
+                ebAptArchScores(old[@"Architecture"] ?: @"", &oldScore);
+                NSInteger cmp = ebVersionCompare(fields[@"Version"] ?: @"", old[@"Version"] ?: @"");
+                better = cmp > 0 || (cmp == 0 && archScore > oldScore);
+            }
+            if (better) {
+                byName[name] = fields;
+                repoHost[name] = host;
+            }
+        }
+    }
+    if (!byName.count) return;
+
+    NSMutableArray<NSString *> *requested = [NSMutableArray array];
+    NSMutableDictionary<NSString *, NSString *> *pins = [NSMutableDictionary dictionary];
+    BOOL sawInstall = NO;
+    for (int i = 1; argv && argv[i]; i++) {
+        const char *a = argv[i];
+        if (!strcmp(a, "install")) { sawInstall = YES; continue; }
+        if (!sawInstall || a[0] == '-') continue;
+        NSString *spec = @(a);
+        NSRange cut = [spec rangeOfCharacterFromSet:
+            [NSCharacterSet characterSetWithCharactersInString:@"=/"]];
+        NSString *name = cut.location == NSNotFound ? spec : [spec substringToIndex:cut.location];
+        if (!name.length) continue;
+        [requested addObject:name];
+        // Sileo pins the selected version ("pkg=1.0.0"); apt installs exactly that,
+        // so prefetch that stanza rather than the repository's newest version.
+        if (cut.location != NSNotFound && [spec characterAtIndex:cut.location] == '=') {
+            NSString *version = [spec substringFromIndex:cut.location + 1];
+            if (version.length) pins[name] = version;
+        }
+    }
+    if (!requested.count) return;
+
+    [pins enumerateKeysAndObjectsUsingBlock:^(NSString *name, NSString *version, BOOL *stop) {
+        NSDictionary *chosen = nil;
+        NSInteger chosenScore = -1;
+        for (NSDictionary *stanza in allByName[name]) {
+            if (![stanza[@"Version"] isEqualToString:version]) continue;
+            NSInteger score = 0;
+            ebAptArchScores(stanza[@"Architecture"] ?: @"", &score);
+            if (score > chosenScore) {
+                chosen = stanza;
+                chosenScore = score;
+            }
+        }
+        if (chosen) byName[name] = chosen;
+    }];
+
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    NSMutableArray<NSDictionary *> *plan = [NSMutableArray array];
+    for (NSString *name in requested)
+        ebAptCollectDependencies(name, byName, installed, seen, plan);
+
+    NSUInteger prefetched = 0, failed = 0;
+    for (NSDictionary *stanza in plan) {
+        NSString *name = stanza[@"Package"];
+        NSString *filename = stanza[@"Filename"];
+        NSString *dest = [archivesDir stringByAppendingPathComponent:filename.lastPathComponent];
+        if (name.length && [installed containsObject:name]) continue;
+        if ([fm fileExistsAtPath:dest]) continue;
+        NSString *host = repoHost[name];
+        if (!host.length || !filename.length) continue;
+        NSString *address = [NSString stringWithFormat:@"https://%@/%@", host, filename];
+        NSURL *url = [NSURL URLWithString:address];
+        if (!url) { failed++; continue; }
+        NSURLSessionConfiguration *config = NSURLSessionConfiguration.ephemeralSessionConfiguration;
+        config.timeoutIntervalForRequest = 30;
+        config.timeoutIntervalForResource = 90;
+        NSURLSession *session = [NSURLSession sessionWithConfiguration:config];
+        dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
+        __block NSData *data = nil;
+        __block NSError *error = nil;
+        [[session dataTaskWithURL:url completionHandler:
+          ^(NSData *body, NSURLResponse *response, NSError *taskError) {
+            data = body;
+            error = taskError;
+            dispatch_semaphore_signal(semaphore);
+        }] resume];
+        dispatch_semaphore_wait(semaphore, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_SEC));
+        [session invalidateAndCancel];
+        if (data.length) {
+            [fm createDirectoryAtPath:archivesDir withIntermediateDirectories:YES attributes:nil error:nil];
+            if ([data writeToFile:dest atomically:YES]) {
+                prefetched++;
+                EBLOG(@"apt prefetch %@ (%lu bytes) -> %@", name, (unsigned long)data.length,
+                      dest.lastPathComponent);
+            } else {
+                failed++;
+            }
+        } else {
+            failed++;
+            EBLOG(@"apt prefetch %@ failed: %@", name, error.localizedDescription ?: @"no data");
+        }
+    }
+    if (prefetched || failed)
+        EBLOG(@"apt prefetch: %lu fetched, %lu failed, plan=%lu", (unsigned long)prefetched,
+              (unsigned long)failed, (unsigned long)plan.count);
+}
+
+// Exposed for the appex diagnostic probe: run the apt archive prefetch without apt.
+void KGExecBridgePrefetchAptInstall(char *const argv[]) {
+    ebPrefetchAptArchives(argv);
+}
+
 static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_actions_t *fa,
                        const posix_spawnattr_t *attr, char *const argv[], char *const envp[]) {
     char **ownedArgv __attribute__((cleanup(ebFreeSpawnArgv))) = NULL;
@@ -900,6 +1147,7 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
     // stdout progress. This is the in-process equivalent of a terminal session.
     if (path && argv && (strstr(path, "apt-get") || strcmp(path, "/var/jb/usr/bin/apt") == 0 ||
                          strcmp(path, "/usr/bin/apt") == 0)) {
+        if (argv[1] && !strcmp(argv[1], "install")) ebPrefetchAptArchives(argv);
         // apt's libc++ file calls bypass the bindfs GOT rebinds. Rewrite absolute
         // /var/jb paths inside -o options to the physical bootstrap path before apt
         // sees them; otherwise -oDir::State::lists=/var/jb/... asks the kernel for a
@@ -916,16 +1164,6 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
         size_t ap = 0;
         for (size_t i = 0; i < argc; i++) {
             const char *a = argv[i];
-            // Sileo downloads archives with its own URLSession downloader and then
-            // asks apt not to fetch. If a dependency (or a retry) is missing from
-            // that cache, apt aborts the whole install with "Unable to fetch some
-            // archives". KAGURA implements apt's http/https methods in-process, so
-            // letting apt fetch anything the cache lacks is safe and keeps the
-            // install moving.
-            if (i > 0 && !strcmp(a, "--no-download")) {
-                EBLOG(@"removed apt --no-download for in-process archive fetch");
-                continue;
-            }
             // The status-fd stripping branch calls bridgeSpawn recursively with the
             // already-rewritten argv. Never translate a physical bindfs path again:
             // doing so produced .../Documents/bindfs/var/mobile/.../Documents/bindfs/...

@@ -75,12 +75,14 @@ class PackageProcessContracts(unittest.TestCase):
 
 
 class AptInstallContracts(unittest.TestCase):
-    def test_apt_may_fetch_archives_missing_from_sileo_cache(self):
-        # Sileo downloads selected packages itself and runs apt with --no-download.
-        # A dependency that its downloader skipped must not abort the install:
-        # the bridge drops the flag so apt's in-process method can fetch it.
-        self.assertIn("removed apt --no-download", EXEC)
-        self.assertIn('!strcmp(a, "--no-download")', EXEC)
+    def test_apt_archives_are_prefetched_from_the_same_lists(self):
+        # Sileo runs apt with --no-download after its own downloader. When that
+        # downloader skipped or version-mismatched a dependency, apt must find the
+        # exact archive in its cache. Prefetch from the apt lists apt resolves.
+        self.assertIn("ebPrefetchAptArchives", EXEC)
+        self.assertIn("var/jb/var/lib/apt/lists", EXEC)
+        self.assertIn("var/jb/var/cache/apt/archives", EXEC)
+        self.assertNotIn("removed apt --no-download", EXEC)
 
 
 class MaintainerScriptContracts(unittest.TestCase):
