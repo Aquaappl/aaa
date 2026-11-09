@@ -6261,6 +6261,11 @@ static BOOL KGHandleIPAURL(NSURL *url) {
     NSString *routeHost = components.host;
     NSString *routePath = components.path ?: @"";
     CLOG("[ipa] route host=%s path=%s", routeHost.UTF8String ?: "-", routePath.UTF8String ?: "-");
+    if ([routeHost isEqualToString:@"jit"] || [routePath hasPrefix:@"/jit"]) {
+        CLOG("[ipa] JIT setup requested from URL");
+        [KGJITSetup enable];
+        return YES;
+    }
     if ([routeHost isEqualToString:@"settings"] || [routePath hasPrefix:@"/settings"]) {
         NSString *action = routePath.lastPathComponent;
         CLOG("[ipa] settings action=%s", action.UTF8String ?: "-");
