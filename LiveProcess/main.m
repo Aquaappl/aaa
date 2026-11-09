@@ -1535,11 +1535,23 @@ static int KGWorkerRunRequest(xpc_object_t request) {
     char **envp = NULL;
     size_t envc = 0;
     if (envValue && xpc_get_type(envValue) == XPC_TYPE_ARRAY) {
-        envc = xpc_array_get_count(envValue);
-        envp = calloc(envc + 1, sizeof(char *));
-        for (size_t i = 0; i < envc; i++) {
+        envp = calloc(xpc_array_get_count(envValue) + 3, sizeof(char *));
+        for (size_t i = 0; i < xpc_array_get_count(envValue); i++) {
             const char *value = xpc_array_get_string(envValue, i);
-            envp[i] = strdup(value ?: "");
+            if (!value) continue;
+            // Sileo's APT_CONFIG/TMPDIR name paths inside the *guest's*
+            // container, which do not exist in this process. Let the bridge
+            // inject the worker's own APT_CONFIG, and use the worker's TMPDIR.
+            if (!strncmp(value, "APT_CONFIG=", 11)) continue;
+            if (!strncmp(value, "TMPDIR=", 7)) continue;
+            if (!strncmp(value, "CFFIXED_USER_HOME=", 18)) continue;
+            envp[envc++] = strdup(value);
+        }
+        const char *tmpDir = getenv("TMPDIR");
+        if (tmpDir && tmpDir[0]) {
+            char temporary[PATH_MAX];
+            snprintf(temporary, sizeof(temporary), "TMPDIR=%s", tmpDir);
+            envp[envc++] = strdup(temporary);
         }
     }
     if (!envp) {

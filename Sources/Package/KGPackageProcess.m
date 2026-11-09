@@ -179,6 +179,10 @@ static NSUUID *gWorkerRequestID;
     xpc_object_t envArray = xpc_array_create(NULL, 0);
     xpc_array_set_string(envArray, XPC_ARRAY_APPEND, "PATH=/var/jb/usr/bin:/var/jb/usr/sbin:/var/jb/bin:/usr/bin:/bin");
     xpc_array_set_string(envArray, XPC_ARRAY_APPEND, "HOME=/var/jb/var/mobile");
+    // Simulate Sileo's guest environment: the worker must ignore an APT_CONFIG
+    // that points into a different container.
+    xpc_array_set_string(envArray, XPC_ARRAY_APPEND, "APT_CONFIG=/guest/container/apt.conf");
+    xpc_array_set_string(envArray, XPC_ARRAY_APPEND, "TMPDIR=/guest/plugin/container/tmp");
     xpc_object_t fdsArray = xpc_array_create(NULL, 0);
     xpc_object_t targetsArray = xpc_array_create(NULL, 0);
     if (outFd >= 0) {
@@ -210,8 +214,20 @@ static NSUUID *gWorkerRequestID;
 + (void)runWorkerProbe {
     [self startWorker];
     NSMutableString *report = [NSMutableString string];
-    for (NSArray<NSString *> *command in @[@[@"/var/jb/usr/bin/dpkg", @"--version"],
-                                           @[@"/var/jb/usr/bin/apt-get", @"--version"]]) {
+    NSArray<NSArray<NSString *> *> *commands = @[
+        @[@"/var/jb/usr/bin/dpkg", @"--version"],
+        @[@"/var/jb/usr/bin/apt-get", @"--version"],
+        @[@"/var/jb/usr/bin/apt-get", @"-sqf", @"--allow-remove-essential",
+          @"--allow-change-held-packages", @"--allow-downgrades",
+          @"-oquiet::NoUpdate=true", @"-oApt::Get::HideAutoRemove=true",
+          @"-oquiet::NoProgress=true", @"-oquiet::NoStatistic=true",
+          @"-oDir::State::lists=/var/jb/var/lib/apt/sileolists/",
+          @"-oAcquire::AllowUnsizedPackages=true",
+          @"-oAPT::Get::Show-User-Simulation-Note=False",
+          @"-oAPT::Format::for-sileo=true", @"-oAPT::Format::JSON=true",
+          @"install", @"--reinstall", @"com.emp0ry.localfence=0.2.1"],
+    ];
+    for (NSArray<NSString *> *command in commands) {
         int fds[2] = {-1, -1};
         if (pipe(fds) != 0) continue;
         int status = [self runWorkerCommand:command outFd:fds[1]];
