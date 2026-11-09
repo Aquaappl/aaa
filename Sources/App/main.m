@@ -2,6 +2,7 @@
 // main.m - KAGURA: launch the REAL SpringBoard as an app (iOS 27 simulator port)
 #import <UIKit/UIKit.h>
 #import "KGRuntime.h"
+#import "../Runtime/KGDarwinJIT.h"
 #import "KGSharedPreferencesPath.h"
 #import "KGSharedPreferenceDomains.h"
 #import "KGInstalledTweaks.h"
@@ -1285,6 +1286,17 @@ static void KGRunWorkerProbeIfRequested(void) {
     });
 }
 
+static void KGRunDarwinJITProbeIfRequested(void) {
+    uint32_t status = 0;
+    syscall(169 /* csops */, getpid(), 0 /* CS_OPS_STATUS */, &status, sizeof(status));
+    if (!KGRGetenv("KAGURA_DARWIN_JIT_PROBE") && !((status >> 28) & 1)) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        int result = KGDarwinJITProbeRun();
+        CLOG("[darwin-jit] probe result=%d", result);
+    });
+}
+
 @implementation KGAppDelegate
 // Development convenience: pin the SSH password from the environment so the Mac
 // side can script the connection (production keeps the generated one). Must run
@@ -1303,6 +1315,7 @@ static void sbh_pin_ssh_password_from_env(void) {
     KGRunSpawnFDProbeIfRequested();
     KGRunWorkerProbeIfRequested();
     KGRunWorkerIfRequested();
+    KGRunDarwinJITProbeIfRequested();
     CLOG("[min] didFinishLaunching; scenes=%lu windows=%lu", (unsigned long)app.connectedScenes.count, (unsigned long)app.windows.count);
     return YES;
 }
@@ -10771,6 +10784,7 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
     KGRunSpawnFDProbeIfRequested();
     KGRunWorkerProbeIfRequested();
     KGRunWorkerIfRequested();
+    KGRunDarwinJITProbeIfRequested();
     self.win = [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 402, 874)];
     UIViewController* root = [[KGStatusBarHostVC alloc] init];
     self.win.rootViewController = root;

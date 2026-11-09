@@ -351,6 +351,7 @@
 		43E7F5772F206F36E77199D9 /* KGPackageGroup.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGPackageGroup.h; sourceTree = "<group>"; };
 		4441D05932B595E111B00C32 /* KGAPTPayload.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGAPTPayload.h; sourceTree = "<group>"; };
 		4545F38CEA9BF4A90A51E247 /* input.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = input.h; sourceTree = "<group>"; };
+		45C34A7EB642B69430C6F105 /* KGDarwinJIT.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGDarwinJIT.h; sourceTree = "<group>"; };
 		4694443072B47DB3FCF0B080 /* KGHostShared.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGHostShared.h; sourceTree = "<group>"; };
 		46E520CEA223FBEC670A07BF /* KGTelemetry.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGTelemetry.h; sourceTree = "<group>"; };
 		483DDFD9BA76EBD0E50D3084 /* expand.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = expand.h; sourceTree = "<group>"; };
@@ -710,6 +711,7 @@
 				9BB9EAADAFAABC9D58220574 /* KGBootloader.m */,
 				625DBF9DE844F60037A9736E /* KGBootTheme.h */,
 				B12B3175826AD8016BA274C2 /* KGBootTheme.m */,
+				45C34A7EB642B69430C6F105 /* KGDarwinJIT.h */,
 				880885737E54585D53814227 /* KGExtension.h */,
 				7A34C78F1A72359D490977EE /* KGExtension.m */,
 				ECFDF5C94A0C61C5F0078797 /* KGLanguage.h */,
@@ -1164,6 +1166,7 @@
 			isa = PBXNativeTarget;
 			buildConfigurationList = A27CCB8D4F362C248978BD61 /* Build configuration list for PBXNativeTarget "KAGURA" */;
 			buildPhases = (
+				8EDC967738C81D91A57B7416 /* Build KGDarwinJIT static library */,
 				9736506FF345709926513CBE /* Sources */,
 				5DFA33990E01F18C4AF01E5C /* Resources */,
 				603D9E2EF1E54E745159DC72 /* Frameworks */,
@@ -1513,6 +1516,25 @@
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
 			shellScript = "set -eu\nif [ \"${CODE_SIGNING_ALLOWED:-NO}\" = YES ] && [ -n \"${EXPANDED_CODE_SIGN_IDENTITY:-}\" ]; then\n  /bin/bash \"${SRCROOT}/Tools/sign-guest-support.sh\" \\\n    \"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}\" \\\n    \"$EXPANDED_CODE_SIGN_IDENTITY\"\nfi\n";
+		};
+		8EDC967738C81D91A57B7416 /* Build KGDarwinJIT static library */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Build KGDarwinJIT static library";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -eu\n/bin/zsh \"${SRCROOT}/Tools/darwin-jit/build-ios-lib.sh\"\n";
 		};
 		9D3038C1FF685CFCA0E9C139 /* Build KAGURA TweakSettings extension */ = {
 			isa = PBXShellScriptBuildPhase;
@@ -1953,7 +1975,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				OTHER_LDFLAGS = "-lz -Wl,-export_dynamic -Wl,-u,_MSHookFunction -Wl,-u,_MSHookMessageEx -Wl,-u,_MSFindSymbol -Wl,-u,_MSGetImageByName";
+				OTHER_LDFLAGS = "-lz -Wl,-export_dynamic -Wl,-u,_MSHookFunction -Wl,-u,_MSHookMessageEx -Wl,-u,_MSFindSymbol -Wl,-u,_MSGetImageByName -L$(BUILT_PRODUCTS_DIR) -lKGDarwinJIT";
 				PRODUCT_BUNDLE_IDENTIFIER = "$(KAGURA_BUNDLE_IDENTIFIER)";
 				PRODUCT_NAME = KAGURA;
 				SDKROOT = iphoneos;
@@ -2053,7 +2075,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				OTHER_LDFLAGS = "-lz -Wl,-export_dynamic -Wl,-u,_MSHookFunction -Wl,-u,_MSHookMessageEx -Wl,-u,_MSFindSymbol -Wl,-u,_MSGetImageByName";
+				OTHER_LDFLAGS = "-lz -Wl,-export_dynamic -Wl,-u,_MSHookFunction -Wl,-u,_MSHookMessageEx -Wl,-u,_MSFindSymbol -Wl,-u,_MSGetImageByName -L$(BUILT_PRODUCTS_DIR) -lKGDarwinJIT";
 				PRODUCT_BUNDLE_IDENTIFIER = "$(KAGURA_BUNDLE_IDENTIFIER)";
 				PRODUCT_NAME = KAGURA;
 				SDKROOT = iphoneos;

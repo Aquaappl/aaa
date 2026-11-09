@@ -1,0 +1,71 @@
+#!/bin/zsh
+# Build libKGDarwinJIT.a for the current Xcode target.
+#
+# Henge is fetched at a pinned GPL-2.0-or-later commit rather than vendored.
+# If the fetch or compile fails, a stub library is produced so the normal
+# KAGURA build still links; the probe then reports "unavailable".
+set -u
+ROOT="${0:A:h}"
+REPO="${ROOT:A:h:h}"
+DEST="$ROOT/third_party/Henge"
+OUT_DIR="${BUILT_PRODUCTS_DIR:-$ROOT/build/ios}"
+OUT="$OUT_DIR/libKGDarwinJIT.a"
+mkdir -p "$OUT_DIR"
+
+fail_stub() {
+    echo "KGDarwinJIT: $1; building stub" >&2
+    local stub="$OUT_DIR/kgdarwinjit-stub.c"
+    printf 'int KGDarwinJITProbeRun(void) { return -1; }\n' > "$stub"
+    local cc=(xcrun --sdk "${PLATFORM_NAME:-iphoneos}" clang)
+    "${cc[@]}" -arch "${ARCHS%% *}" -mios-version-min="${IPHONEOS_DEPLOYMENT_TARGET:-17.0}" \
+        -isysroot "${SDKROOT:-$(xcrun --sdk "${PLATFORM_NAME:-iphoneos}" --show-sdk-path)}" \
+        -c "$stub" -o "$OUT_DIR/kgdarwinjit-stub.o" >/dev/null 2>&1 || return 1
+    /usr/bin/libtool -static -o "$OUT" "$OUT_DIR/kgdarwinjit-stub.o" >/dev/null 2>&1 || return 1
+    return 0
+}
+
+if [ ! -f "$DEST/core/cpu.h" ]; then
+    "$ROOT/fetch-henge.sh" >/dev/null 2>&1 || { fail_stub "Henge fetch failed"; exit $?; }
+fi
+
+CC=(xcrun --sdk "${PLATFORM_NAME:-iphoneos}" clang)
+ARCH="${ARCHS%% *}"; [ -n "$ARCH" ] || ARCH=arm64
+SDK="${SDKROOT:-$(xcrun --sdk "${PLATFORM_NAME:-iphoneos}" --show-sdk-path)}"
+DEPLOY="${IPHONEOS_DEPLOYMENT_TARGET:-17.0}"
+FLAGS=(-arch "$ARCH" -mios-version-min="$DEPLOY" -isysroot "$SDK" -std=c11 -O2
+       -I"$DEST/core" -I"$DEST/host" -I"$DEST/devices" -I"$REPO/Sources/Runtime")
+
+OBJ="$OUT_DIR/kgdarwinjit-obj"
+rm -rf "$OBJ"; mkdir -p "$OBJ"
+build_status=0
+for source in \
+    "$DEST/core/classify.c" "$DEST/core/operands.c" "$DEST/core/translate.c" \
+    "$DEST/core/dispatch.c" "$DEST/core/mmu.c" "$DEST/core/memop.c" \
+    "$DEST/core/exception.c" "$DEST/core/sysreg.c" "$DEST/core/machine.c" \
+    "$DEST/host/jit_region.c" "$DEST/host/disk.c"; do
+    name=$(basename "$source" .c)
+    extra=()
+    [ "$name" = "mmu" ] && extra=(-mgeneral-regs-only)
+    "${CC[@]}" "${FLAGS[@]}" "${extra[@]}" -c "$source" -o "$OBJ/$name.o" 2>"$OBJ/$name.err" || {
+        cat "$OBJ/$name.err" >&2; build_status=1; break;
+    }
+done
+for source in "$DEST/host/enter.S" "$ROOT/guest.S" "$ROOT/brk_ios.S"; do
+    [ $build_status -eq 0 ] || break
+    name=$(basename "$source" | sed 's/\.[^.]*$//')
+    "${CC[@]}" -arch "$ARCH" -mios-version-min="$DEPLOY" -isysroot "$SDK" \
+        -c "$source" -o "$OBJ/$name.o" 2>"$OBJ/$name.err" || {
+        cat "$OBJ/$name.err" >&2; build_status=1; break;
+    }
+done
+if [ $build_status -eq 0 ]; then
+    "${CC[@]}" "${FLAGS[@]}" -c "$ROOT/KGDarwinJITProbe.c" -o "$OBJ/probe.o" 2>"$OBJ/probe.err" || {
+        cat "$OBJ/probe.err" >&2; build_status=1;
+    }
+fi
+if [ $build_status -ne 0 ]; then
+    fail_stub "compile failed"
+    exit $?
+fi
+/usr/bin/libtool -static -o "$OUT" "$OBJ"/*.o >/dev/null 2>&1 || { fail_stub "libtool failed"; exit $?; }
+echo "KGDarwinJIT: built $OUT"

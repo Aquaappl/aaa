@@ -109,6 +109,27 @@ What it does not prove:
 - fork/exec, fd table, pipes, signals, process groups.
 - Anything about Sileo, apt or dpkg.
 
+## iOS probe (P1)
+
+`Tools/darwin-jit/build-ios-lib.sh` builds `libKGDarwinJIT.a` for the app:
+
+- Henge core + `host/jit_region.c` + `host/enter.S` + `host/disk.c`
+- `Tools/darwin-jit/brk_ios.S` — StikJIT `brk #0xf00d` / `brk #0x69` sequences
+- `Tools/darwin-jit/KGDarwinJITProbe.c` — trap guard, debugger RX request,
+  `vm_remap` RW alias, `hv_machine_init_jit`, and the same write/exit guest
+
+`project.yml` runs the script as a pre-build phase and links
+`-lKGDarwinJIT`. Henge is fetched, not vendored; if the fetch or compile fails,
+the script emits a stub so a normal KAGURA build still links.
+
+`Sources/App/main.m` calls `KGDarwinJITProbeRun()` when the process is already
+`CS_DEBUGGED` or `KAGURA_DARWIN_JIT_PROBE=1` is set. The result and allocation
+details go to `$TMPDIR/kagura-darwin-jit.txt`.
+
+This is the part that needs StikJIT attached. On a normal (non-debugged) launch
+the probe is skipped; with `KAGURA_DARWIN_JIT_PROBE=1` but no debugger, the
+trap guard makes the `brk` return 0 and the report says `result=no-jit`.
+
 ## Next milestones
 
 1. **iOS JIT region**: request a large region through the existing
