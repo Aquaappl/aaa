@@ -17,6 +17,7 @@ settings:
     # Bundle identifier is parameterised so a test build can use the store's
     # team-suffixed identifier without editing the project.
     KAGURA_BUNDLE_IDENTIFIER: jp.amania.kagura
+    KAGURA_URL_SCHEME: kagura
     # Signing is per-developer: pass KAGURA_TEAM_ID=<your team> to xcodebuild (or set it in
     # Xcode's Signing & Capabilities pane). Nothing team-specific is checked in.
     DEVELOPMENT_TEAM: $(KAGURA_TEAM_ID)

@@ -1,6 +1,7 @@
 #import "KGBootloader.h"
 #import "KGBootGate.h"
 #import "KGRuntime.h"
+#import "KGAppScheme.h"
 #import "KGEnvironmentStore.h"
 #import "KGFirmwareDownload.h"
 #import "KGPackageProcess.h"
@@ -870,8 +871,10 @@ static NSArray<NSString *> *KGBootExtensionIDs(NSString *root) {
     NSString *source = [scheme hasPrefix:@"altstore"] ? @"altstore" : scheme;
     // The callback template is assembled from a literal so the percent-encoding
     // stays readable and matches the kagura scheme registered in AppInfo.plist.
-    NSString *template = [@"kagura%3A%2F%2Fcertificate%3Fcert%3D%24%28BASE64_CERT%29"
-        @"%26password%3D%24%28PASSWORD%29%26source%3D" stringByAppendingString:source];
+    NSString *callbackScheme = KGAppURLScheme();
+    NSString *template = [NSString stringWithFormat:
+        @"%@%%3A%%2F%%2Fcertificate%%3Fcert%%3D%%24%%28BASE64_CERT%%29"
+         "%%26password%%3D%%24%%28PASSWORD%%29%%26source%%3D%@", callbackScheme, source];
     NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"%@://certificate?callback_template=%@", scheme, template]];
     __weak typeof(self) weakSelf = self;
     [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:^(BOOL success) {
@@ -894,7 +897,7 @@ static NSArray<NSString *> *KGBootExtensionIDs(NSString *root) {
     if (self.importing) return;
     self.pickingIPA = NO;
     self.pickingFirmware = firmware;
-    UTType *type = firmware ? UTTypeZIP : [UTType typeWithFilenameExtension:@"p12"];
+    UTType *type = firmware ? UTTypeZIP : UTTypeData;
     UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[type ?: UTTypeData] asCopy:NO];
     picker.delegate = self;
     picker.allowsMultipleSelection = NO;

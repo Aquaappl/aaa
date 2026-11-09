@@ -6151,7 +6151,8 @@ static BOOL KGImportP12Callback(NSData *p12, NSString *password, NSString *metho
 static BOOL KGHandleIPAURL(NSURL *url) {
     if (url.isFileURL) return KGHandleSharedIPA(url);
     CLOG("[ipa] URL scheme=%s host=%s", url.scheme.UTF8String ?: "-", url.host.UTF8String ?: "-");
-    if (![url.scheme.lowercaseString isEqual:@"kagura"]) return NO;
+    NSString *urlScheme = url.scheme.lowercaseString;
+    if (![urlScheme isEqual:@"kagura"] && ![urlScheme isEqual:@"kagurafree"]) return NO;
     NSURLComponents *components = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
     NSString *routeHost = components.host;
     NSString *routePath = components.path ?: @"";
@@ -6978,7 +6979,8 @@ static void KGURLRouterProcessNext(void) {
         });
         return;
     }
-    if ([url.scheme.lowercaseString isEqualToString:@"kagura"]) {
+    NSString *routerScheme = url.scheme.lowercaseString;
+    if ([routerScheme isEqualToString:@"kagura"] || [routerScheme isEqualToString:@"kagurafree"]) {
         if (!KGHandleIPAURL(url)) KGURLRouterAlert(@"KAGURA", @"このKAGURAリンクは未対応です。");
         done();
         return;

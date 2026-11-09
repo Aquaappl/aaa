@@ -144,7 +144,9 @@ class HostPolicy(unittest.TestCase):
 
     def test_kagura_scheme_is_an_internal_command(self):
         process = block(HOST, "static void KGURLRouterProcessNext", "static void KGURLRouterDrainRequests")
-        self.assertIn('isEqualToString:@"kagura"', process)
+        self.assertIn('routerScheme', process)
+        self.assertIn('@"kagura"', process)
+        self.assertIn('@"kagurafree"', process)
         self.assertIn("KGHandleIPAURL(url)", process)
         settings = block(HOST, "static BOOL KGHandleIPAURL", "NSString *remote = nil;")
         self.assertIn('isEqualToString:@"browser"', settings)
@@ -169,11 +171,13 @@ class HostPolicy(unittest.TestCase):
         self.assertIn('importIdentityFromStoreScheme:@"sidestore"', bootloader)
         self.assertIn('importIdentityFromStoreScheme:@"altstore-classic"', bootloader)
         self.assertIn('%@://certificate?callback_template=%@', bootloader)
-        # The callback template must target the kagura scheme that AppInfo.plist
-        # registers, or the store cannot hand the certificate back.
-        self.assertIn("kagura%3A%2F%2Fcertificate", bootloader)
+        # The callback template must target the scheme this build registers, or
+        # the store cannot hand the certificate back to this app.
+        self.assertIn("KGAppURLScheme()", bootloader)
+        self.assertIn("%@%%3A%%2F%%2Fcertificate", bootloader)
         info = (ROOT / "AppInfo.plist").read_text()
-        self.assertIn("<string>kagura</string>", info)
+        self.assertIn("<key>KAGURAURLScheme</key>", info)
+        self.assertIn("<string>$(KAGURA_URL_SCHEME)</string>", info)
 
     def test_large_or_malformed_requests_are_discarded(self):
         drain = block(HOST, "static void KGURLRouterDrainRequests", "static void KGURLRouterStart")

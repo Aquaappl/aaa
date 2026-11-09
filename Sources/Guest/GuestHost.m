@@ -12,6 +12,7 @@
 #import "KGIPAInstaller.h"
 #import "KGInstalledTweaks.h"
 #import "KGRuntime.h"
+#import "KGAppScheme.h"
 #import "KGHostPaths.h"
 #import <mach-o/dyld.h>
 #import <dlfcn.h>
@@ -746,6 +747,7 @@ static NSString *KGHostLiveProcessIdentifier(NSError **error) {
         }
         settings[@"ipa"] = @"Available from KAGURA host";
         settings[@"ssh"] = [NSUserDefaults.standardUserDefaults boolForKey:@"KAGURA_SSH_ENABLED"] ? @"Enabled" : @"Disabled";
+        settings[@"hostUrlScheme"] = KGAppURLScheme();
         settings[@"autoPrefs"] = @(KGRGetenv("KAGURA_SETTINGS_AUTO_PREFS") != NULL);
         userInfo[@"settingsConfig"] = settings;
     }

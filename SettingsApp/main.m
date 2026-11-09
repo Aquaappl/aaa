@@ -63,8 +63,18 @@ static void KGAlert(UIViewController *presenter, NSString *title, NSString *mess
     [presenter presentViewController:alert animated:YES completion:nil];
 }
 
+static NSString *KGConfiguredHostScheme(void) {
+    const char *configured = getenv("KAGURA_SETTINGS_CONFIG");
+    NSString *path = configured && configured[0] ? @(configured) :
+        [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/KAGURASettingsConfig.json"];
+    NSDictionary *config = [NSDictionary dictionaryWithContentsOfFile:path];
+    NSString *scheme = config[@"hostUrlScheme"];
+    return [scheme isKindOfClass:NSString.class] && scheme.length ? scheme : @"kagura";
+}
+
 static BOOL KGOpenHostCommand(UIViewController *presenter, NSString *command) {
-    NSURL *url = [NSURL URLWithString:[@"kagura://settings/" stringByAppendingString:command]];
+    NSURL *url = [NSURL URLWithString:[[KGConfiguredHostScheme() stringByAppendingString:@"://settings/"]
+        stringByAppendingString:command]];
     if (!url) return NO;
     [UIApplication.sharedApplication openURL:url options:@{} completionHandler:^(BOOL success) {
         if (!success) dispatch_async(dispatch_get_main_queue(), ^{

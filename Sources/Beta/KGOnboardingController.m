@@ -4,6 +4,7 @@
 #import "KGBetaPolicy.h"
 #import "KGTelemetry.h"
 #import "KGEnvironmentStore.h"
+#import "KGAppScheme.h"
 #import "KGFirmwareDownload.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <stdlib.h>
@@ -431,8 +432,10 @@ static NSString *KGBetaExpiryText(void) {
 - (void)pickIdentity {
     if (self.importing) return;
     self.pickingFirmware = NO;
-    UTType *type = [UTType typeWithFilenameExtension:@"p12"] ?: UTTypeData;
-    UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[type] asCopy:NO];
+    // Let the import path validate the file. Keychain exports can carry a UTI
+    // the p12 type does not match, which makes the picker hide the file.
+    UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc]
+        initForOpeningContentTypes:@[UTTypeData] asCopy:NO];
     picker.delegate = self;
     picker.allowsMultipleSelection = NO;
     [self presentViewController:picker animated:YES completion:nil];
@@ -527,8 +530,10 @@ static NSString *KGBetaExpiryText(void) {
     NSString *source = [scheme hasPrefix:@"altstore"] ? @"altstore" : scheme;
     // The callback template is assembled from a literal so the percent-encoding
     // stays readable and matches the kagura scheme registered in AppInfo.plist.
-    NSString *template = [@"kagura%3A%2F%2Fcertificate%3Fcert%3D%24%28BASE64_CERT%29"
-        @"%26password%3D%24%28PASSWORD%29%26source%3D" stringByAppendingString:source];
+    NSString *callbackScheme = KGAppURLScheme();
+    NSString *template = [NSString stringWithFormat:
+        @"%@%%3A%%2F%%2Fcertificate%%3Fcert%%3D%%24%%28BASE64_CERT%%29"
+         "%%26password%%3D%%24%%28PASSWORD%%29%%26source%%3D%@", callbackScheme, source];
     NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"%@://certificate?callback_template=%@", scheme, template]];
     __weak typeof(self) weakSelf = self;
     [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:^(BOOL success) {

@@ -408,6 +408,7 @@
 		7C9394624B6563EA0E6A3B4E /* exec.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = exec.h; sourceTree = "<group>"; };
 		7E59E948C6648C9B433DD315 /* KGP12Legacy.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGP12Legacy.m; sourceTree = "<group>"; };
 		7E8BB08EA26D78C3E6D08A02 /* KGObjCHook.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGObjCHook.h; sourceTree = "<group>"; };
+		7E953A8D15E3F150F85BCAF1 /* KGAppScheme.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGAppScheme.h; sourceTree = "<group>"; };
 		7F749554BCDF415D3B6CAB8B /* KGSwiftFileIO.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KGSwiftFileIO.swift; sourceTree = "<group>"; };
 		7F9FD87F20645B3C60A50A1B /* KGElfPackager.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGElfPackager.m; sourceTree = "<group>"; };
 		7FBE6625B468D4F746C41B9D /* KGSupportLibrary.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGSupportLibrary.m; sourceTree = "<group>"; };
@@ -699,6 +700,7 @@
 				FBC5DCCCA8B63A37E7E42681 /* KAGURAThemeAPI.h */,
 				34C4A8F49EE153B134293F52 /* KAGURAURLAPI.h */,
 				E0A6768809CE338C82DE0A43 /* KGAppleIntermediates.h */,
+				7E953A8D15E3F150F85BCAF1 /* KGAppScheme.h */,
 				36D20D3DEEF471D687E7C133 /* KGBootExtensionStore.h */,
 				B583D2EC77B4E1FC542BE415 /* KGBootExtensionStore.m */,
 				EA9F95A16D74DF2563DEBFD2 /* KGBootExtensionsViewController.h */,
@@ -2108,6 +2110,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				KAGURA_BUNDLE_IDENTIFIER = jp.amania.kagura;
+				KAGURA_URL_SCHEME = kagura;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
@@ -2191,6 +2194,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				KAGURA_BUNDLE_IDENTIFIER = jp.amania.kagura;
+				KAGURA_URL_SCHEME = kagura;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				PRODUCT_NAME = "$(TARGET_NAME)";
