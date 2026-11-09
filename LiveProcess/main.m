@@ -1503,6 +1503,8 @@ static int KGWorkerRunRequest(xpc_object_t request) {
     xpc_object_t targetsValue = xpc_dictionary_get_value(request, "targets");
     const char *cwd = xpc_dictionary_get_string(request, "cwd");
 
+    int applied[16];
+    int nApplied = 0;
     if (fdsValue && targetsValue &&
         xpc_get_type(fdsValue) == XPC_TYPE_ARRAY && xpc_get_type(targetsValue) == XPC_TYPE_ARRAY) {
         size_t count = MIN(xpc_array_get_count(fdsValue), xpc_array_get_count(targetsValue));
@@ -1516,8 +1518,9 @@ static int KGWorkerRunRequest(xpc_object_t request) {
                 if (dup2(fd, (int)target) < 0)
                     KGAppexPkgLog(@"worker dup2 %d->%lld failed errno=%d", fd, target, errno);
                 close(fd);
-            } else if (target != fd) {
-                close(fd);
+                applied[nApplied++] = (int)target;
+            } else {
+                applied[nApplied++] = fd;
             }
         }
     }
@@ -1547,6 +1550,11 @@ static int KGWorkerRunRequest(xpc_object_t request) {
     }
     if (cwd) chdir(cwd);
     int status = KGExecBridgeRunCaptured(argv[0], argv, envp, 1, 2);
+    // Close the descriptors we borrowed from Sileo: the reader must see EOF
+    // when the command finishes (this is also what ends the queued UI state).
+    for (int i = 0; i < nApplied; i++) {
+        if (applied[i] >= 0) close(applied[i]);
+    }
     KGAppexPkgLog(@"worker run %s status=%d", argv[0], status);
     for (size_t i = 0; i < argc; i++) free(argv[i]);
     free(argv);
