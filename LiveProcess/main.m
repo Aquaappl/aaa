@@ -1289,11 +1289,22 @@ static void KGScheduleGuestDiagnostics(void) {
 // Phase-2 package boundary. The host launches this extension with a command
 // instead of a guest app. The command and its children run here, so apt/dpkg
 // globals, stdio and crashes never touch the KAGURA host process.
+static void KGWritePackageStatus(NSString *path, NSString *value) {
+    if (![path isKindOfClass:NSString.class] || !path.length) return;
+    NSError *error = nil;
+    if (![value writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&error])
+        KGGuestLogf("pkg: status write failed %s: %s", value.UTF8String,
+                    error.localizedDescription.UTF8String ?: "-");
+}
+
 static int KGRunPackageCommand(NSDictionary *appInfo, NSString *resolvedBindfsRoot) {
+    NSString *statusPath = appInfo[@"packageStatusPath"];
+    KGWritePackageStatus(statusPath, @"RUNNING");
     NSString *bindfsRoot = appInfo[@"bindfsRoot"] ?: resolvedBindfsRoot;
     NSString *hostHome = appInfo[@"lcHomePath"];
     if (!bindfsRoot.length || ![bindfsRoot isKindOfClass:NSString.class]) {
         KGGuestLogf("pkg: no bindfs root");
+        KGWritePackageStatus(statusPath, @"-2");
         return 2;
     }
     setenv("KAGURA_BINDFS_ROOT", bindfsRoot.fileSystemRepresentation, 1);
@@ -1306,10 +1317,13 @@ static int KGRunPackageCommand(NSDictionary *appInfo, NSString *resolvedBindfsRo
         chdir(cwd.fileSystemRepresentation);
     KGAppexBindfsStart(bindfsRoot, @(getenv("HOME") ?: "/tmp"),
                        appInfo[@"packageContainer"] ?: @"SileoData");
+    KGWritePackageStatus(statusPath, @"BINDFS");
     KGAPTPayloadInstall();
+    KGWritePackageStatus(statusPath, @"APT");
     NSArray<NSString *> *command = appInfo[@"packageCommand"];
     if (![command isKindOfClass:NSArray.class] || !command.count) {
         KGGuestLogf("pkg: empty command");
+        KGWritePackageStatus(statusPath, @"-3");
         return 2;
     }
     NSUInteger count = command.count;
@@ -1330,10 +1344,7 @@ static int KGRunPackageCommand(NSDictionary *appInfo, NSString *resolvedBindfsRo
     if (fd >= 0) close(fd);
     for (NSUInteger i = 0; i < count; i++) free(argv[i]);
     free(argv);
-    NSString *statusPath = appInfo[@"packageStatusPath"];
-    if ([statusPath isKindOfClass:NSString.class] && statusPath.length)
-        [[NSString stringWithFormat:@"%d", status] writeToFile:statusPath atomically:YES
-            encoding:NSUTF8StringEncoding error:nil];
+    KGWritePackageStatus(statusPath, [NSString stringWithFormat:@"%d", status]);
     KGGuestLogf("pkg: status=%d", status);
     return 0;
 }

@@ -46,12 +46,18 @@ class PackageProcessContracts(unittest.TestCase):
         self.assertIn("packageStatusPath", PKG)
         self.assertNotIn("dlopen", PKG)
         self.assertNotIn("KGExecBridgeRunCaptured", PKG)
+        self.assertIn("KAGURA_PKG_TIMEOUT", PKG)
+        self.assertIn("Timed out", PKG)
 
     def test_appex_runs_the_package_command(self):
         self.assertIn("KGRunPackageCommand", APPEX)
         self.assertIn("packageCommand", APPEX)
         self.assertIn("KGExecBridgeRunCaptured", APPEX)
         self.assertIn("packageStatusPath", APPEX)
+        self.assertIn("KGWritePackageStatus", APPEX)
+        self.assertIn('KGWritePackageStatus(statusPath, @"RUNNING")', APPEX)
+        self.assertIn('KGWritePackageStatus(statusPath, @"BINDFS")', APPEX)
+        self.assertIn('KGWritePackageStatus(statusPath, @"APT")', APPEX)
 
 
 class MaintainerScriptContracts(unittest.TestCase):

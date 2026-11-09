@@ -1,6 +1,7 @@
 #import "KGPackageProcess.h"
 #import <signal.h>
 #import <unistd.h>
+#import <stdlib.h>
 
 // Private PlugInKit surface shared with KGGuestHost. Declared locally so this
 // helper does not depend on the guest host object graph.
@@ -51,11 +52,11 @@
         @"packageCwd": [bindfs stringByAppendingPathComponent:@"var/jb"],
         @"packageOutputPath": outputPath,
         @"packageStatusPath": statusPath,
-        @"packageContainer": @"SileoData",
         @"bindfsRoot": bindfs,
         @"lcHomePath": home,
         @"bookmarks": bookmarks,
     } mutableCopy];
+    userInfo[@"packageContainer"] = @"SileoData";
 
     NSString *extensionIdentifier = [NSBundle.mainBundle.bundleIdentifier stringByAppendingString:@".LiveProcess"];
     NSExtension *extension = [NSExtension extensionWithIdentifier:extensionIdentifier error:&error];
@@ -67,31 +68,76 @@
     }
     NSExtensionItem *item = [NSExtensionItem new];
     item.userInfo = userInfo;
+
+    NSLock *lock = [NSLock new];
+    __block BOOL finished = NO;
+    __block int requestedPid = -1;
+    __block NSString *lastState = @"not started";
+    void (^finish)(int, NSString *) = ^(int status, NSString *message) {
+        [lock lock];
+        if (finished) { [lock unlock]; return; }
+        finished = YES;
+        [lock unlock];
+        NSString *output = [NSString stringWithContentsOfFile:outputPath
+            encoding:NSUTF8StringEncoding error:nil] ?: @"";
+        if (!output.length) output = message ?: @"";
+        if (requestedPid > 0) [extension _kill:SIGKILL];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(status, output);
+        });
+    };
+
+    NSTimeInterval timeout = 20.0;
+    const char *timeoutEnv = getenv("KAGURA_PKG_TIMEOUT");
+    if (timeoutEnv && timeoutEnv[0]) {
+        double requested = atof(timeoutEnv);
+        if (requested >= 5.0 && requested <= 300.0) timeout = requested;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        finish(-1, [NSString stringWithFormat:
+            @"Timed out after %.0fs waiting for the package process (%@). Check Logs.",
+            timeout, lastState]);
+    });
+
     [extension beginExtensionRequestWithInputItems:@[item] completion:^(NSUUID *identifier) {
         if (!identifier) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                completion(-1, @"The LiveProcess extension did not accept the request.");
-            });
+            finish(-1, @"The LiveProcess extension did not accept the request. Is a guest already running?");
             return;
         }
-        int pid = [extension pidForRequestIdentifier:identifier];
+        [lock lock];
+        BOOL alreadyFinished = finished;
+        [lock unlock];
+        if (alreadyFinished) {
+            if (requestedPid > 0) [extension _kill:SIGKILL];
+            return;
+        }
+        requestedPid = [extension pidForRequestIdentifier:identifier];
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            // The appex writes the status file when the command exits. Poll a
-            // small file rather than relying on a Darwin notification that the
-            // sandbox can drop during termination.
             int status = -1;
-            for (int i = 0; i < 600; i++) {
+            NSString *state = @"appex started";
+            NSUInteger steps = (NSUInteger)(timeout * 10.0);
+            for (NSUInteger i = 0; i < steps; i++) {
                 NSString *raw = [NSString stringWithContentsOfFile:statusPath
                     encoding:NSUTF8StringEncoding error:nil];
-                if (raw.length) { status = raw.intValue; break; }
-                usleep(200 * 1000);
+                if (raw.length) {
+                    NSString *trim = [raw stringByTrimmingCharactersInSet:
+                        NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                    if (trim.length && ![trim isEqualToString:@"RUNNING"] &&
+                        ![trim isEqualToString:@"BINDFS"] && ![trim isEqualToString:@"APT"]) {
+                        status = trim.intValue;
+                        break;
+                    }
+                    if (trim.length) state = trim;
+                }
+                usleep(100 * 1000);
             }
-            NSString *output = [NSString stringWithContentsOfFile:outputPath
-                encoding:NSUTF8StringEncoding error:nil] ?: @"";
-            if (pid > 0) [extension _kill:SIGKILL];
-            dispatch_async(dispatch_get_main_queue(), ^{
-                completion(status, output);
-            });
+            if (status < 0) {
+                finish(-1, [NSString stringWithFormat:
+                    @"The package process did not finish (state=%@). Check Logs.", state]);
+                return;
+            }
+            finish(status, @"");
         });
     }];
 }
