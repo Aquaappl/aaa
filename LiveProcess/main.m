@@ -1286,6 +1286,58 @@ static void KGScheduleGuestDiagnostics(void) {
     }
 }
 
+// Phase-2 package boundary. The host launches this extension with a command
+// instead of a guest app. The command and its children run here, so apt/dpkg
+// globals, stdio and crashes never touch the KAGURA host process.
+static int KGRunPackageCommand(NSDictionary *appInfo, NSString *resolvedBindfsRoot) {
+    NSString *bindfsRoot = appInfo[@"bindfsRoot"] ?: resolvedBindfsRoot;
+    NSString *hostHome = appInfo[@"lcHomePath"];
+    if (!bindfsRoot.length || ![bindfsRoot isKindOfClass:NSString.class]) {
+        KGGuestLogf("pkg: no bindfs root");
+        return 2;
+    }
+    setenv("KAGURA_BINDFS_ROOT", bindfsRoot.fileSystemRepresentation, 1);
+    if ([hostHome isKindOfClass:NSString.class] && hostHome.length) {
+        setenv("LC_HOME_PATH", hostHome.fileSystemRepresentation, 1);
+        KGAppexBindfsSetHostHome(hostHome);
+    }
+    NSString *cwd = appInfo[@"packageCwd"];
+    if ([cwd isKindOfClass:NSString.class] && cwd.length)
+        chdir(cwd.fileSystemRepresentation);
+    KGAppexBindfsStart(bindfsRoot, @(getenv("HOME") ?: "/tmp"),
+                       appInfo[@"packageContainer"] ?: @"SileoData");
+    KGAPTPayloadInstall();
+    NSArray<NSString *> *command = appInfo[@"packageCommand"];
+    if (![command isKindOfClass:NSArray.class] || !command.count) {
+        KGGuestLogf("pkg: empty command");
+        return 2;
+    }
+    NSUInteger count = command.count;
+    char **argv = calloc(count + 1, sizeof(char *));
+    if (!argv) return 2;
+    for (NSUInteger i = 0; i < count; i++)
+        argv[i] = strdup([command[i] isKindOfClass:NSString.class] ? command[i].UTF8String : "");
+    char *envp[] = {
+        (char *)"PATH=/var/jb/usr/bin:/var/jb/usr/sbin:/var/jb/bin:/usr/bin:/bin",
+        (char *)"HOME=/var/jb/var/mobile",
+        NULL
+    };
+    NSString *outputPath = appInfo[@"packageOutputPath"];
+    int fd = outputPath.length ? open(outputPath.fileSystemRepresentation,
+        O_CREAT | O_TRUNC | O_WRONLY, 0644) : -1;
+    KGGuestLogf("pkg: run %s", command.firstObject.UTF8String ?: "-");
+    int status = KGExecBridgeRunCaptured(argv[0], argv, envp, fd, fd);
+    if (fd >= 0) close(fd);
+    for (NSUInteger i = 0; i < count; i++) free(argv[i]);
+    free(argv);
+    NSString *statusPath = appInfo[@"packageStatusPath"];
+    if ([statusPath isKindOfClass:NSString.class] && statusPath.length)
+        [[NSString stringWithFormat:@"%d", status] writeToFile:statusPath atomically:YES
+            encoding:NSUTF8StringEncoding error:nil];
+    KGGuestLogf("pkg: status=%d", status);
+    return 0;
+}
+
 int LiveProcessMain(int argc, char *argv[]) {
     static int entries;
     int entry = ++entries;
@@ -1358,6 +1410,10 @@ int LiveProcessMain(int argc, char *argv[]) {
                     url.path.UTF8String, url.lastPathComponent.UTF8String, accessed, stale);
         if ([url.lastPathComponent isEqualToString:@"bindfs"]) resolvedBindfsRoot = url.path;
         if (accessed) [accessedURLs addObject:url];
+    }
+    if ([appInfo[@"packageCommand"] isKindOfClass:NSArray.class] &&
+        [appInfo[@"packageCommand"] count]) {
+        return KGRunPackageCommand(appInfo, resolvedBindfsRoot);
     }
     [KGGuestSigning configureLaunchReport:appInfo];
     [KGGuestSigning reportLaunchStage:@"requestReceived" code:0];

@@ -3,6 +3,7 @@
 #import "KGRuntime.h"
 #import "KGEnvironmentStore.h"
 #import "KGFirmwareDownload.h"
+#import "KGPackageProcess.h"
 #import "KGIPAInstaller.h"
 #import "KGExtension.h"
 #import "KGLanguage.h"
@@ -480,6 +481,9 @@ static UIFont *KGBootFont(CGFloat size, BOOL light, UIFontTextStyle style) {
     [self menuRow:@"SSH"
          subtitle:KGLocalized(@"Remote shell", @"リモートシェル")
              icon:@"terminal" in:stack handler:^{ [weakSelf showSSH]; }];
+    [self menuRow:@"Package Process Probe"
+         subtitle:KGLocalized(@"Run dpkg in a separate process", @"dpkgを別プロセスで実行")
+             icon:@"shippingbox" in:stack handler:^{ [weakSelf runPackageProcessProbe]; }];
 
     [self section:KGLocalized(@"RECOVERY", @"リカバリ") in:stack];
     [self menuRow:KGLocalized(@"Recovery", @"リカバリ")
@@ -504,6 +508,20 @@ static UIFont *KGBootFont(CGFloat size, BOOL light, UIFontTextStyle style) {
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:logs];
     nav.modalPresentationStyle = UIModalPresentationFullScreen;
     [self presentViewController:nav animated:YES completion:nil];
+}
+- (void)runPackageProcessProbe {
+    if (self.importing) return;
+    [self busy:@"Package Process Probe"];
+    __weak typeof(self) weakSelf = self;
+    [KGPackageProcess runCommand:@[@"/var/jb/usr/bin/dpkg", @"--version"]
+        completion:^(int status, NSString *output) {
+        typeof(self) self = weakSelf;
+        if (!self) return;
+        self.importing = NO;
+        NSString *text = output.length ? output : @"(no output)";
+        if (text.length > 800) text = [[text substringToIndex:800] stringByAppendingString:@"…"];
+        [self showNotice:[NSString stringWithFormat:@"Package Process (%d)", status] message:text];
+    }];
 }
 - (void)showSSH {
     UIStackView *stack = [self page:@"SSH" back:YES];

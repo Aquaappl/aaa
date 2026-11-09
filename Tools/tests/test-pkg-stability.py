@@ -12,6 +12,8 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 BINDFS = (ROOT / "Sources/BindFS/KGBindFS.m").read_text()
 EXEC = (ROOT / "Sources/Guest/KGExecBridge.m").read_text()
+PKG = (ROOT / "Sources/Package/KGPackageProcess.m").read_text()
+APPEX = (ROOT / "LiveProcess/main.m").read_text()
 
 
 class BindFSContracts(unittest.TestCase):
@@ -35,6 +37,21 @@ class BindFSContracts(unittest.TestCase):
         ):
             self.assertIn(f'o_{symbol.replace("at", "at")} = sbh_real_fn("{symbol}")',
                           BINDFS, symbol)
+
+
+class PackageProcessContracts(unittest.TestCase):
+    def test_host_launches_the_extension_instead_of_dlopen(self):
+        self.assertIn("NSExtension", PKG)
+        self.assertIn("packageCommand", PKG)
+        self.assertIn("packageStatusPath", PKG)
+        self.assertNotIn("dlopen", PKG)
+        self.assertNotIn("KGExecBridgeRunCaptured", PKG)
+
+    def test_appex_runs_the_package_command(self):
+        self.assertIn("KGRunPackageCommand", APPEX)
+        self.assertIn("packageCommand", APPEX)
+        self.assertIn("KGExecBridgeRunCaptured", APPEX)
+        self.assertIn("packageStatusPath", APPEX)
 
 
 class MaintainerScriptContracts(unittest.TestCase):
