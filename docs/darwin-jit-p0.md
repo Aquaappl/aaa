@@ -698,7 +698,18 @@ Result: a test package with a `postinst` installs with
 mapping already handles `/var/jb`), the script runs under bash, and the status
 becomes `install ok installed`.
 
-Next: run `dpkg -i` through the device helper, then apt.
+Device run (`kg-install-test.deb` present): the helper copies every dylib from
+`usr/lib` (bash needs readline, history and ncursesw) and runs
+
+```
+dpkg --admindir=<root>/var/lib/dpkg --instdir=<root> --force-script-chrootless -i <deb>
+```
+
+dpkg unpacks, execs the postinst through `#!` → `bin/sh` (bash), the script runs
+and writes `var/tmp/postinst-ran.txt`, dpkg exits 0 and the appex reports
+`result=ok`.
+
+Next: apt (`apt-get install`).
 
 ## Next milestones
 
