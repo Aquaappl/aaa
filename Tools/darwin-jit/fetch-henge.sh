@@ -12,7 +12,8 @@ if [ ! -d "$DEST/.git" ]; then
 fi
 git -C "$DEST" fetch origin "$PIN"
 git -C "$DEST" checkout --detach "$PIN"
-if ! grep -q hv_user_svc_hook "$DEST/core/exception.c" 2>/dev/null; then
+if ! grep -q hv_user_svc_redirect "$DEST/core/exception.c" 2>/dev/null; then
+    git -C "$DEST" checkout -- core/exception.c 2>/dev/null || true
     git -C "$DEST" apply "$ROOT/patches/henge-user-svc.patch"
 fi
 if grep -q '^#define HV_MAX_RAM 8$' "$DEST/core/machine.h" 2>/dev/null; then

@@ -40,7 +40,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "hv_machine_init failed\n");
         return 1;
     }
-    machine.trace = getenv("KG_TRACE") != NULL;
+    machine.trace = 0;
     // Install after Henge: it replaces SIGSEGV for its own use.
     struct sigaction action;
     action.sa_flags = SA_SIGINFO;

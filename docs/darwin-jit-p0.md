@@ -453,12 +453,14 @@ Not yet: `dpkg` itself execs `dpkg-query`, so `dpkg -l` needs `exec` support;
   `uid=0 gid=0 euid=0` after `chown(path, 0, 0)`.
 
 `dpkg --unpack` now passes the superuser check and forks `dpkg-split`,
-`dpkg-deb` and `tar` as guest binaries. Completing it still needs:
+`dpkg-deb` and `tar` as guest binaries. Guest **`setjmp`/`longjmp`** are
+implemented in the runtime: the saved state lives in host memory keyed by the
+guest `jmp_buf` address (the host implementations would save our C frame), and
+`longjmp` restores x19-x30/SP/v8-v15 and resumes at the saved return address
+with the new value in x0. A test printed `longjmp value=7`.
 
-- the real guest `tar`/`bash` from the device (the test root only had stubs),
-- **guest `setjmp`/`longjmp`**: dpkg's error handling saves a host stack frame
-  today, so any error path corrupts (`ehandle.c: unknown error handler type`),
-- pipe/exit-status validation for forked children.
+Completing `--unpack` still needs the real guest `tar`/`bash` (the test root
+had stubs) and validation of the pipe/exit-status path for forked children.
 
 ## Next milestones
 

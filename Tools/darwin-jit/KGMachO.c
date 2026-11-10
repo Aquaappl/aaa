@@ -602,6 +602,8 @@ typedef enum {
     KGHostChownKind,
     KGHostForkKind,
     KGHostExecListKind,
+    KGHostSetjmpKind,
+    KGHostLongjmpKind,
 } KGHostKind;
 
 typedef struct {
@@ -912,6 +914,12 @@ static void *kg_host_stub(const char *name) {
         {"_ie_system", (void *)kg_stub_zero},
         {"_ie_popen", (void *)kg_stub_zero},
         {"_ie_pclose", (void *)kg_stub_zero},
+        {"_setjmp", (void *)kg_stub_zero},
+        {"__setjmp", (void *)kg_stub_zero},
+        {"_sigsetjmp", (void *)kg_stub_zero},
+        {"_longjmp", (void *)kg_stub_zero},
+        {"__longjmp", (void *)kg_stub_zero},
+        {"_siglongjmp", (void *)kg_stub_zero},
         {"___chkstk_darwin", (void *)kg_stub_zero},
         {"_atexit", (void *)kg_stub_zero},
         {"___cxa_atexit", (void *)kg_stub_zero},
@@ -969,6 +977,12 @@ static KGHostKind kg_host_kind(const char *name) {
     // guest binary is executed by this runtime instead.
     if (!strcmp(name, "_ie_execvp") || !strcmp(name, "_ie_execv"))
         return KGHostExecKind;
+    if (!strcmp(name, "_setjmp") || !strcmp(name, "__setjmp") ||
+        !strcmp(name, "_sigsetjmp"))
+        return KGHostSetjmpKind;
+    if (!strcmp(name, "_longjmp") || !strcmp(name, "__longjmp") ||
+        !strcmp(name, "_siglongjmp"))
+        return KGHostLongjmpKind;
     if (!strcmp(name, "_ie_execlp") || !strcmp(name, "_ie_execl"))
         return KGHostExecListKind;
     if (!strcmp(name, "_fork") || !strcmp(name, "_vfork")) return KGHostForkKind;
@@ -1339,6 +1353,74 @@ static uint64_t kg_resolve_symbol(KGImage *image, const char *name, int dylibOrd
     uint64_t address = kg_find_export(name, -1);
     if (address) return address;
     return kg_import_target(name, error, errorSize);
+}
+
+// ---------------------------------------------------------------------------
+// Guest setjmp/longjmp. The host implementations would save our C stack frame,
+// so both sides are implemented here and the saved state lives in host memory
+// keyed by the guest jmp_buf address.
+// ---------------------------------------------------------------------------
+
+#define KG_MAX_JUMP_SLOTS 64
+
+typedef struct {
+    uint64_t buffer;
+    uint64_t x19[10];
+    uint64_t x29;
+    uint64_t x30;
+    uint64_t sp;
+    __uint128_t v8[8];
+    int used;
+} KGJumpSlot;
+
+static KGJumpSlot g_jump_slots[KG_MAX_JUMP_SLOTS];
+
+int hv_user_svc_redirect; // read by the Henge EL0 SVC patch
+
+static KGJumpSlot *kg_jump_slot(uint64_t buffer) {
+    KGJumpSlot *freeSlot = NULL;
+    for (int index = 0; index < KG_MAX_JUMP_SLOTS; index++) {
+        if (g_jump_slots[index].used && g_jump_slots[index].buffer == buffer)
+            return &g_jump_slots[index];
+        if (!g_jump_slots[index].used && !freeSlot) freeSlot = &g_jump_slots[index];
+    }
+    if (freeSlot) {
+        memset(freeSlot, 0, sizeof(*freeSlot));
+        freeSlot->used = 1;
+        freeSlot->buffer = buffer;
+    }
+    return freeSlot;
+}
+
+static void kg_setjmp(HvCpu *cpu) {
+    KGJumpSlot *slot = kg_jump_slot(cpu->x[0]);
+    if (!slot) return;
+    for (int index = 0; index < 10; index++) slot->x19[index] = cpu->x[19 + index];
+    slot->x29 = cpu->x[29];
+    slot->x30 = cpu->x[30];
+    slot->sp = cpu->sp;
+    for (int index = 0; index < 8; index++) slot->v8[index] = cpu->v[8 + index];
+    cpu->x[0] = 0;
+}
+
+static void kg_longjmp(HvCpu *cpu) {
+    uint64_t buffer = cpu->x[0];
+    uint64_t value = cpu->x[1];
+    KGJumpSlot *slot = kg_jump_slot(buffer);
+    if (!slot) {
+        cpu->halted = 1;
+        return;
+    }
+    for (int index = 0; index < 10; index++) cpu->x[19 + index] = slot->x19[index];
+    cpu->x[29] = slot->x29;
+    cpu->x[30] = slot->x30;
+    cpu->sp = slot->sp;
+    cpu->sp_el0 = slot->sp;
+    for (int index = 0; index < 8; index++) cpu->v[8 + index] = slot->v8[index];
+    cpu->x[0] = value ? value : 1;
+    cpu->pc = slot->x30;
+    cpu->halted = 0;
+    hv_user_svc_redirect = 1;
 }
 
 // ---------------------------------------------------------------------------
@@ -2029,6 +2111,15 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
                 cpu->x[0] = value ? (uint64_t)(uintptr_t)kg_guest_strdup(value) : 0;
                 break;
             }
+            case KGHostSetjmpKind:
+                kg_setjmp(cpu);
+                break;
+            case KGHostLongjmpKind:
+                if (trace) fprintf(stderr, "longjmp buf=%llx value=%llu\n",
+                                   (unsigned long long)cpu->x[0],
+                                   (unsigned long long)cpu->x[1]);
+                kg_longjmp(cpu);
+                break;
             case KGHostExecListKind: {
                 // execl*(file, arg0, arg1, ..., NULL): variadic arguments live
                 // on the guest stack (Apple ABI).
@@ -2104,7 +2195,8 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
                 if (entry->kind == KGHostGetoptKind) kg_getopt_sync(1);
                 // Rewrite /var/jb paths into the container tree. The buffers
                 // only need to live until the host call returns.
-                char pathBuffers[KG_MAX_PATH_ARG][KG_PATH_MAX];
+                static char pathBuffers[KG_MAX_PATH_ARG][KG_PATH_MAX];
+                static char *guestPathBuffers[KG_MAX_PATH_ARG];
                 const KGPathArgs *pathArgs = kg_path_args_for(entry->name);
                 if (pathArgs) {
                     for (int slot = 0; slot < KG_MAX_PATH_ARG; slot++) {
@@ -2114,13 +2206,16 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
                         if (getenv("KG_TRACE") && guestPath)
                             fprintf(stderr, "arg %s[%d]=%.200s\n", entry->name, argument,
                                     guestPath);
+                        if (!guestPathBuffers[slot])
+                            guestPathBuffers[slot] = kg_guest_heap_alloc(KG_PATH_MAX);
+                        char *translated = guestPathBuffers[slot] ? guestPathBuffers[slot]
+                                                                  : pathBuffers[slot];
                         if (guestPath &&
-                            kg_translate_guest_path(guestPath, pathBuffers[slot],
-                                                    sizeof(pathBuffers[slot]))) {
+                            kg_translate_guest_path(guestPath, translated,
+                                                    KG_PATH_MAX)) {
                             if (getenv("KG_TRACE"))
-                                fprintf(stderr, "path %s -> %s\n", guestPath,
-                                        pathBuffers[slot]);
-                            cpu->x[argument] = (uint64_t)(uintptr_t)pathBuffers[slot];
+                                fprintf(stderr, "path %s -> %s\n", guestPath, translated);
+                            cpu->x[argument] = (uint64_t)(uintptr_t)translated;
                         }
                     }
                 }
@@ -2134,8 +2229,17 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
                                                        cpu->x[6], cpu->x[7]);
                 if (entry->kind == KGHostFileKind ||
                     entry->kind == KGHostFileResultKind) {
-                    if (entry->kind == KGHostFileResultKind && result)
-                        result = kg_file_proxy_add((void *)(uintptr_t)result, 1);
+                    if (entry->kind == KGHostFileResultKind && !result && trace)
+                        { char line[256]; int n = snprintf(line, sizeof(line),
+                              "kg: %s failed errno=%d path=%.120s\n", entry->name, errno,
+                              (const char *)(uintptr_t)cpu->x[0]); if (n > 0) write(2, line, (size_t)n); }
+                    if (entry->kind == KGHostFileResultKind && result) {
+                        void *hostResult = (void *)(uintptr_t)result;
+                        result = kg_file_proxy_add(hostResult, 1);
+                        if (trace)
+                            fprintf(stderr, "  file result host=%p proxy=%llx\n", hostResult,
+                                    (unsigned long long)result);
+                    }
                     kg_file_sync_from_host();
                 }
                 if (entry->kind == KGHostStatKind && ownershipPath && result == 0 &&

@@ -27,7 +27,8 @@ fail_stub() {
 if [ ! -f "$DEST/core/cpu.h" ]; then
     "$ROOT/fetch-henge.sh" >/dev/null 2>&1 || { fail_stub "Henge fetch failed"; exit $?; }
 fi
-if ! grep -q hv_user_svc_hook "$DEST/core/exception.c" 2>/dev/null; then
+if ! grep -q hv_user_svc_redirect "$DEST/core/exception.c" 2>/dev/null; then
+    git -C "$DEST" checkout -- core/exception.c 2>/dev/null || true
     git -C "$DEST" apply "$ROOT/patches/henge-user-svc.patch" 2>/dev/null || {
         fail_stub "Henge patch failed"; exit $?;
     }
