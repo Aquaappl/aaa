@@ -77,6 +77,12 @@ typedef struct {
     int nrpaths;
 } KGImage;
 
+static int kg_trace_on(void) {
+    static int cached = -1;
+    if (cached < 0) cached = getenv("KG_TRACE") != NULL;
+    return cached;
+}
+
 static int kg_fail(char *error, size_t errorSize, const char *format, ...) {
     if (error && errorSize) {
         va_list ap;
@@ -1586,6 +1592,7 @@ static HvCpu *kg_push_cpu(HvCpu *cpu) {
 }
 
 static void kg_pop_cpu(HvCpu *cpu, HvCpu *saved) {
+    if (kg_trace_on()) fprintf(stderr, "cpu pop begin %p <- %p\n", (void *)cpu, (void *)saved);
     *cpu = *saved;
     g_cpu_save_depth--;
     if (getenv("KG_TRACE")) fprintf(stderr, "cpu pop depth=%d\n", g_cpu_save_depth);
@@ -1604,6 +1611,7 @@ static pid_t g_sequential_pid[KG_MAX_SEQUENTIAL_CHILDREN];
 static int g_sequential_status[KG_MAX_SEQUENTIAL_CHILDREN];
 static int g_sequential_count;
 static pid_t g_sequential_next = 100000;
+static int g_in_sequential_child;
 
 static void kg_record_child(pid_t pid, int status) {
     if (g_sequential_count < KG_MAX_SEQUENTIAL_CHILDREN) {
@@ -1665,7 +1673,7 @@ static void kg_restore_fds(KGFdCopy *table, int count) {
     for (int index = 0; index < count; index++) close(table[index].original);
     for (int index = 0; index < count; index++) {
         int restored = dup2(table[index].copy, table[index].original);
-        if (getenv("KG_TRACE"))
+        if (kg_trace_on())
             fprintf(stderr, "  fd restore %d <- %d => %d\n", table[index].original,
                     table[index].copy, restored);
     }
@@ -1684,6 +1692,7 @@ static int kg_sequential_fork(HvCpu *cpu, char *error, size_t errorSize) {
         if (g_protected_count < (int)(sizeof(g_protected_fds) / sizeof(int)))
             g_protected_fds[g_protected_count++] = fdTable[index].copy;
     int status = 0;
+    g_in_sequential_child = 1;
     uint64_t resumePc = cpu->pc + 4; // trampoline's ret, back to the fork caller
     cpu->x[0] = 0;
     cpu->pc = resumePc;
@@ -1702,24 +1711,29 @@ static int kg_sequential_fork(HvCpu *cpu, char *error, size_t errorSize) {
         }
         break;
     }
+    g_in_sequential_child = 0;
     if (getenv("KG_TRACE"))
         fprintf(stderr, "sequential child done halted=%d exec=%d status=%d\n",
                 (int)cpu->halted, (int)KGExecRequested(), KGGuestExitStatus());
     if (!cpu->halted && !KGExecRequested()) status = 127;
     else status = KGGuestExitStatus();
+    if (getenv("KG_TRACE")) fprintf(stderr, "seq: status computed\n");
     // Flush the child's stdio while its descriptors (pipes) are still in place.
     // Avoid fflush(NULL): a FILE the child closed is still linked on the host.
     fflush(stdout);
     fflush(stderr);
     for (int index = 0; index < g_file_proxy_count; index++)
         fflush((FILE *)(uintptr_t)g_file_proxies[index].host);
+    if (getenv("KG_TRACE")) fprintf(stderr, "seq: flushed\n");
     g_protected_count = savedProtected;
     kg_restore_fds(fdTable, fdCount);
+    if (kg_trace_on()) fprintf(stderr, "seq: fds restored\n");
     kg_pop_cpu(cpu, saved);
     cpu->halted = 0;
     hv_user_svc_redirect = 0;
     pid_t pid = g_sequential_next++;
     kg_record_child(pid, status);
+    if (getenv("KG_TRACE")) fprintf(stderr, "seq: returning %d\n", (int)pid);
     return (int)pid;
 }
 
@@ -2340,7 +2354,7 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
             return 1;
         }
         KGHostImport *entry = &g_host_imports[index];
-        int trace = getenv("KG_TRACE") != NULL;
+        int trace = kg_trace_on();
         if (trace)
             fprintf(stderr, "host %s(%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx) pc=%llx"
                     " sp=%llx lr=%llx pid=%d [%llx %llx]\n",
@@ -2629,6 +2643,16 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
                         cpu->x[entry->fileArg] =
                             (uint64_t)(uintptr_t)kg_file_host(cpu->x[entry->fileArg]);
                     kg_file_sync_to_host();
+                }
+                if (g_in_sequential_child && !strcmp(entry->name, "_fclose") &&
+                    entry->fileArg >= 0) {
+                    FILE *hostFile = (FILE *)(uintptr_t)cpu->x[entry->fileArg];
+                    if (hostFile == stdout || hostFile == stderr || hostFile == stdin) {
+                        // The child exits with these; closing them would break
+                        // the parent, which shares libc's stream list.
+                        cpu->x[0] = 0;
+                        break;
+                    }
                 }
                 if (entry->kind == KGHostGetoptKind) kg_getopt_sync(1);
                 // Rewrite /var/jb paths into the container tree. The buffers

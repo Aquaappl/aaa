@@ -524,10 +524,11 @@ parent. It snapshots the descriptor table (`dup` copies above the child's
 range, protected from the child's `close`, restored afterwards) and flushes the
 child's stdio before restoring, which fixes the pipe SIGPIPE and the inherited
 stdout for simple cases (`hello_pipe` passes). `dpkg-split` and `dpkg-deb`
-start correctly, but the child still shares libc's `FILE` list: a FILE the
-child closes stays linked for the parent, and `dpkg-deb --control` produces no
-files. A per-process fd **and** stdio table (or virtual pipes), or running the
-guest in a dedicated helper process, is the next step.
+start correctly, and a guard keeps the child from closing the host
+stdin/stdout/stderr streams, but the child still shares libc's `FILE` list and
+the stream objects can be left closed for the parent: `dpkg-deb --control`
+produces no files. A per-process fd **and** stdio table (or virtual pipes), or
+running the guest in a dedicated helper process, is the next step.
 
 Saved HvCpu states also moved from the stack to the heap: HvCpu is ~5 MB, and a
 local copy overflowed the thread stack deep in the call chain.
