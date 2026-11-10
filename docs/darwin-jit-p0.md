@@ -520,10 +520,14 @@ with `result=ok`.
 `dpkg --unpack` with `KAGURA_GUEST_FORK=1` (host fork) still hangs because the
 fork copies the KAGURA app including its UI threads. A `sequential` mode runs
 the child on the same CPU and completes its exec before returning to the
-parent; the first child (`dpkg-split`) works, but `dpkg-deb`'s decompressor
-closes the pipe's read end, which in a shared fd table also removes the
-parent's reader and raises SIGPIPE. A per-process fd table (or virtual pipes)
-is required for the remaining children.
+parent. It snapshots the descriptor table (`dup` copies above the child's
+range, protected from the child's `close`, restored afterwards) and flushes the
+child's stdio before restoring, which fixes the pipe SIGPIPE and the inherited
+stdout for simple cases (`hello_pipe` passes). `dpkg-split` and `dpkg-deb`
+start correctly, but the child still shares libc's `FILE` list: a FILE the
+child closes stays linked for the parent, and `dpkg-deb --control` produces no
+files. A per-process fd **and** stdio table (or virtual pipes), or running the
+guest in a dedicated helper process, is the next step.
 
 Saved HvCpu states also moved from the stack to the heap: HvCpu is ~5 MB, and a
 local copy overflowed the thread stack deep in the call chain.

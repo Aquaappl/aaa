@@ -606,6 +606,7 @@ typedef enum {
     KGHostGetcwdKind,
     KGHostAsprintfKind,
     KGHostWaitKind,
+    KGHostCloseKind,
     KGHostForkKind,
     KGHostExecListKind,
     KGHostSetjmpKind,
@@ -1001,6 +1002,7 @@ static KGHostKind kg_host_kind(const char *name) {
     if (!strcmp(name, "_fork") || !strcmp(name, "_vfork")) return KGHostForkKind;
     if (!strcmp(name, "_waitpid") || !strcmp(name, "_wait") || !strcmp(name, "_wait4"))
         return KGHostWaitKind;
+    if (!strcmp(name, "_close")) return KGHostCloseKind;
     if (!strcmp(name, "_posix_spawn") || !strcmp(name, "_posix_spawnp") ||
         !strcmp(name, "_ie_system") || !strcmp(name, "_system") ||
         !strcmp(name, "_popen") || !strcmp(name, "_ie_popen"))
@@ -1624,10 +1626,63 @@ static int kg_take_child_status(pid_t pid, int *status) {
     return -1;
 }
 
+#define KG_MAX_FDS 256
+
+typedef struct {
+    int original;
+    int copy;
+} KGFdCopy;
+
+// A real fork gives the child its own fd table. Sequential mode shares one, so
+// snapshot the parent's descriptors first: the child's close() then cannot take
+// away the reader of a pipe the parent has not read yet.
+static int g_protected_fds[KG_MAX_FDS * 32];
+static int g_protected_count;
+
+static int kg_fd_is_protected(int fd) {
+    for (int index = 0; index < g_protected_count; index++)
+        if (g_protected_fds[index] == fd) return 1;
+    return 0;
+}
+
+static int kg_snapshot_fds(KGFdCopy *table, int max) {
+    int count = 0;
+    for (int fd = 0; fd < 128 && count < KG_MAX_FDS; fd++) {
+        // Keep the copies away from the descriptors a child dup2()s onto or
+        // closes. F_DUPFD prefers 512+; fall back if the limit is lower.
+        int copy = fcntl(fd, F_DUPFD, 512);
+        if (copy < 0) copy = fcntl(fd, F_DUPFD, 128);
+        if (copy < 0) copy = dup(fd);
+        if (copy < 0) continue;
+        table[count].original = fd;
+        table[count].copy = copy;
+        count++;
+    }
+    return count;
+}
+
+static void kg_restore_fds(KGFdCopy *table, int count) {
+    for (int index = 0; index < count; index++) close(table[index].original);
+    for (int index = 0; index < count; index++) {
+        int restored = dup2(table[index].copy, table[index].original);
+        if (getenv("KG_TRACE"))
+            fprintf(stderr, "  fd restore %d <- %d => %d\n", table[index].original,
+                    table[index].copy, restored);
+    }
+    for (int index = 0; index < count; index++) close(table[index].copy);
+}
+
 static int kg_sequential_fork(HvCpu *cpu, char *error, size_t errorSize) {
     fflush(NULL);
     HvCpu *saved = kg_push_cpu(cpu);
     if (!saved) return -1;
+    static KGFdCopy fdTable[KG_MAX_FDS];
+    int fdCount = kg_snapshot_fds(fdTable, KG_MAX_FDS);
+    if (getenv("KG_TRACE")) fprintf(stderr, "sequential: fds=%d\n", fdCount);
+    int savedProtected = g_protected_count;
+    for (int index = 0; index < fdCount; index++)
+        if (g_protected_count < (int)(sizeof(g_protected_fds) / sizeof(int)))
+            g_protected_fds[g_protected_count++] = fdTable[index].copy;
     int status = 0;
     uint64_t resumePc = cpu->pc + 4; // trampoline's ret, back to the fork caller
     cpu->x[0] = 0;
@@ -1647,8 +1702,19 @@ static int kg_sequential_fork(HvCpu *cpu, char *error, size_t errorSize) {
         }
         break;
     }
+    if (getenv("KG_TRACE"))
+        fprintf(stderr, "sequential child done halted=%d exec=%d status=%d\n",
+                (int)cpu->halted, (int)KGExecRequested(), KGGuestExitStatus());
     if (!cpu->halted && !KGExecRequested()) status = 127;
     else status = KGGuestExitStatus();
+    // Flush the child's stdio while its descriptors (pipes) are still in place.
+    // Avoid fflush(NULL): a FILE the child closed is still linked on the host.
+    fflush(stdout);
+    fflush(stderr);
+    for (int index = 0; index < g_file_proxy_count; index++)
+        fflush((FILE *)(uintptr_t)g_file_proxies[index].host);
+    g_protected_count = savedProtected;
+    kg_restore_fds(fdTable, fdCount);
     kg_pop_cpu(cpu, saved);
     cpu->halted = 0;
     hv_user_svc_redirect = 0;
@@ -1748,6 +1814,9 @@ static void kg_request_exec(const char *path, char *const argv[]) {
         g_exec_argument_count = 1;
     }
     g_exec_arguments[g_exec_argument_count] = NULL;
+    if (getenv("KG_TRACE"))
+        for (int index = 0; index < g_exec_argument_count; index++)
+            fprintf(stderr, "  exec arg[%d]=%s\n", index, g_exec_arguments[index]);
     g_exec_requested = 1;
 }
 
@@ -2369,6 +2438,20 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
                 kg_set_virtual_cwd((const char *)(uintptr_t)cpu->x[0]);
                 cpu->x[0] = 0;
                 break;
+            case KGHostCloseKind: {
+                int fd = (int)cpu->x[0];
+                // Keep the parent's saved descriptors alive while the child runs.
+                if (kg_fd_is_protected(fd)) {
+                    cpu->x[0] = 0;
+                    break;
+                }
+                errno = 0;
+                int closed = close(fd);
+                int closeErrno = errno;
+                if (closed != 0 && closeErrno) kg_set_guest_errno(closeErrno);
+                cpu->x[0] = (uint64_t)(int64_t)closed;
+                break;
+            }
             case KGHostWaitKind: {
                 pid_t wanted = (pid_t)(int64_t)cpu->x[0];
                 int childStatus = 0;
