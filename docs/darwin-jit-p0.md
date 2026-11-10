@@ -533,6 +533,42 @@ running the guest in a dedicated helper process, is the next step.
 Saved HvCpu states also moved from the stack to the heap: HvCpu is ~5 MB, and a
 local copy overflowed the thread stack deep in the call chain.
 
+## Real Procursus packages (P8)
+
+Two fixes made real `.deb` files work on the host:
+
+- **zlib-ng aliasing**: dpkg-deb imports the namespaced `zng_gz*` API. The
+  runtime now resolves `zng_gzread`/`zng_gzdopen`/`zng_gzclose`/... to the host
+  zlib's `gz*` symbols (opening `/usr/lib/libz.1.dylib` on demand), so gzip
+  control archives decompress. Data archives still use the guest liblzma.
+- **stdio isolation groundwork**: standard-stream proxies never merge guest
+  state back into the host FILE (`noSync`), and a sequential child gets its own
+  FILEs on the same descriptors (swapped in and out with the guest proxies).
+
+Host verification with the device's cached Procursus tweak package:
+
+```text
+dpkg --unpack neatmenu.deb
+  Selecting previously unselected package eg.anubistweaks.neatmenu.
+  Unpacking eg.anubistweaks.neatmenu (1.0.0) over (1.0.0) ...
+  exit 0, Status: install ok unpacked
+dpkg -L eg.anubistweaks.neatmenu
+  /var/jb/Library/MobileSubstrate/DynamicLibraries/Neatmenu.dylib
+  /var/jb/Library/PreferenceBundles/NeatmenuPrefs.bundle/...
+dpkg --verify eg.anubistweaks.neatmenu
+  (no output, exit 0)
+```
+
+The files exist in the test tree and verify cleanly. This is the first
+unmodified, gzip-control/lzma-data Procursus package to unpack under the
+runtime.
+
+Device `--unpack` still needs a fork model that does not copy the KAGURA app's
+threads. Sequential mode does not yet complete dpkg-deb's two-child
+(decompressor + tar) pipeline, so the next step is either a complete
+per-process fd/stdio model or moving the guest runtime into the LiveProcess
+helper process where a host fork is small.
+
 ## Next milestones
 
 1. **iOS JIT region**: request a large region through the existing

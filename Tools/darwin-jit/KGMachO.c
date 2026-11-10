@@ -714,6 +714,7 @@ static char *kg_guest_strdup(const char *source) {
 typedef struct {
     uint64_t guest;
     uint64_t host;
+    int noSync; // stdio streams: never copy guest state back to the host FILE
     uint8_t last[KG_FILE_PROXY_SIZE]; // host snapshot after the previous call
 } KGFileProxy;
 
@@ -747,6 +748,7 @@ static uint64_t kg_file_proxy_add(void *hostFile, int useGuestBuffer) {
     KGFileProxy *proxy = &g_file_proxies[g_file_proxy_count];
     proxy->guest = (uint64_t)(uintptr_t)guest;
     proxy->host = (uint64_t)(uintptr_t)hostFile;
+    proxy->noSync = !useGuestBuffer;
     memcpy(proxy->last, hostFile, KG_FILE_PROXY_SIZE);
     g_file_proxy_count++;
     return (uint64_t)(uintptr_t)guest;
@@ -766,6 +768,7 @@ static void *kg_file_host(uint64_t guestFile) {
 static void kg_file_sync_to_host(void) {
     for (int index = 0; index < g_file_proxy_count; index++) {
         KGFileProxy *proxy = &g_file_proxies[index];
+        if (proxy->noSync) continue;
         uint64_t *guest = (uint64_t *)(uintptr_t)proxy->guest;
         uint64_t *host = (uint64_t *)(uintptr_t)proxy->host;
         uint64_t *last = (uint64_t *)(uintptr_t)proxy->last;
@@ -1177,7 +1180,34 @@ static int kg_host_import(const char *name) {
     // Stubs take precedence: atexit would register a guest pointer with host
     // libc, and abort would kill KAGURA instead of the guest.
     void *address = kg_host_stub(key);
-    if (!address) address = dlsym(RTLD_DEFAULT, kg_host_query_name(key));
+    const char *query = kg_host_query_name(key);
+    if (!address) address = dlsym(RTLD_DEFAULT, query);
+    if (!address) {
+        // zlib-ng namespaces its API (zng_gzread); the host zlib has the
+        // unnamespaced equivalents with a compatible ABI.
+        if (!strncmp(query, "zng_", 4)) {
+            address = dlsym(RTLD_DEFAULT, query + 4);
+            if (!address) {
+                dlopen("/usr/lib/libz.1.dylib", RTLD_LAZY | RTLD_GLOBAL);
+                address = dlsym(RTLD_DEFAULT, query + 4);
+            }
+        }
+    }
+    if (!address) {
+        // A few system libraries are not linked by KAGURA but are in the shared
+        // cache; open them on demand so their symbols resolve.
+        static const char *libraries[] = {
+            "/usr/lib/libz.1.dylib", "/usr/lib/libbz2.1.0.dylib",
+            "/usr/lib/libiconv.2.dylib", "/usr/lib/libcharset.1.dylib", NULL
+        };
+        for (int index = 0; libraries[index]; index++) {
+            dlopen(libraries[index], RTLD_LAZY | RTLD_GLOBAL);
+            address = dlsym(RTLD_DEFAULT, query);
+            if (!address && !strncmp(query, "zng_", 4))
+                address = dlsym(RTLD_DEFAULT, query + 4);
+            if (address) break;
+        }
+    }
     if (!address) return -1;
     KGHostImport *entry = &g_host_imports[g_host_import_count];
     snprintf(entry->name, sizeof(entry->name), "%s", key);
@@ -1465,6 +1495,8 @@ static void kg_open_host_library(const char *name) {
 // lookup is flat across guest images and then the host.
 // Symbols the runtime must own even when a guest image exports them.
 static int kg_shim_override(const char *name) {
+    if (!strncmp(name, "_zng_gz", 7))
+        return 1;
     if (!strncmp(name, "_inflate", 8) || !strncmp(name, "_deflate", 8) ||
         !strncmp(name, "_compress", 9) || !strncmp(name, "_uncompress", 11) ||
         !strncmp(name, "_gzip", 5) || !strncmp(name, "_gz", 3) ||
@@ -1680,6 +1712,79 @@ static void kg_restore_fds(KGFdCopy *table, int count) {
     for (int index = 0; index < count; index++) close(table[index].copy);
 }
 
+// stdio objects are shared by a sequential child, so give the child its own
+// FILEs on the same descriptors and swap them (plus the guest proxies) for the
+// duration of its run. Without this, a child that flushes or closes stdio
+// leaves the parent's streams unusable.
+#define KG_MAX_STDIO_SWAPS 8
+
+typedef struct {
+    FILE *original[3];
+    FILE *child[3];
+    int active;
+} KGStdioSwap;
+
+static KGStdioSwap g_stdio_swaps[KG_MAX_STDIO_SWAPS];
+static int g_stdio_swap_depth;
+
+static void kg_stdio_enter(void) {
+    if (g_stdio_swap_depth >= KG_MAX_STDIO_SWAPS) return;
+    KGStdioSwap *swap = &g_stdio_swaps[g_stdio_swap_depth];
+    memset(swap, 0, sizeof(*swap));
+    fflush(NULL);
+    swap->child[0] = fdopen(0, "r");
+    swap->child[1] = fdopen(1, "w");
+    swap->child[2] = fdopen(2, "w");
+    if (swap->child[0]) setvbuf(swap->child[0], NULL, _IONBF, 0);
+    if (swap->child[2]) setvbuf(swap->child[2], NULL, _IONBF, 0);
+    swap->original[0] = stdin;
+    swap->original[1] = stdout;
+    swap->original[2] = stderr;
+    if (swap->child[0]) stdin = swap->child[0];
+    if (swap->child[1]) stdout = swap->child[1];
+    if (swap->child[2]) stderr = swap->child[2];
+    for (int index = 0; index < g_file_proxy_count; index++) {
+        KGFileProxy *proxy = &g_file_proxies[index];
+        for (int slot = 0; slot < 3; slot++) {
+            if (!swap->child[slot] || proxy->host != (uint64_t)(uintptr_t)swap->original[slot])
+                continue;
+            proxy->host = (uint64_t)(uintptr_t)swap->child[slot];
+            memcpy((void *)(uintptr_t)proxy->guest, swap->child[slot], KG_FILE_PROXY_SIZE);
+            memcpy(proxy->last, swap->child[slot], KG_FILE_PROXY_SIZE);
+        }
+    }
+    swap->active = 1;
+    g_stdio_swap_depth++;
+}
+
+static void kg_stdio_leave(void) {
+    if (g_stdio_swap_depth <= 0) return;
+    g_stdio_swap_depth--;
+    KGStdioSwap *swap = &g_stdio_swaps[g_stdio_swap_depth];
+    if (!swap->active) return;
+    fflush(stdout);
+    fflush(stderr);
+    for (int slot = 0; slot < 3; slot++)
+        if (swap->child[slot]) fclose(swap->child[slot]);
+    stdin = swap->original[0];
+    stdout = swap->original[1];
+    stderr = swap->original[2];
+    for (int index = 0; index < g_file_proxy_count; index++) {
+        KGFileProxy *proxy = &g_file_proxies[index];
+        for (int slot = 0; slot < 3; slot++) {
+            if (!swap->child[slot] || proxy->host != (uint64_t)(uintptr_t)swap->child[slot])
+                continue;
+            proxy->host = (uint64_t)(uintptr_t)swap->original[slot];
+            if (swap->original[slot]) {
+                memcpy((void *)(uintptr_t)proxy->guest, swap->original[slot],
+                       KG_FILE_PROXY_SIZE);
+                memcpy(proxy->last, swap->original[slot], KG_FILE_PROXY_SIZE);
+            }
+        }
+    }
+    swap->active = 0;
+}
+
 static int kg_sequential_fork(HvCpu *cpu, char *error, size_t errorSize) {
     fflush(NULL);
     HvCpu *saved = kg_push_cpu(cpu);
@@ -1692,6 +1797,7 @@ static int kg_sequential_fork(HvCpu *cpu, char *error, size_t errorSize) {
         if (g_protected_count < (int)(sizeof(g_protected_fds) / sizeof(int)))
             g_protected_fds[g_protected_count++] = fdTable[index].copy;
     int status = 0;
+    kg_stdio_enter();
     g_in_sequential_child = 1;
     uint64_t resumePc = cpu->pc + 4; // trampoline's ret, back to the fork caller
     cpu->x[0] = 0;
