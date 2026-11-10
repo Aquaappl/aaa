@@ -1921,6 +1921,10 @@ static int KGRuntimeHelperMain(NSDictionary *appInfo) {
                 [statusText substringWithRange:block]];
         }
     }
+    NSString *postinst = [root stringByAppendingPathComponent:@"var/tmp/postinst-ran.txt"];
+    NSString *postinstText = [NSString stringWithContentsOfFile:postinst
+        encoding:NSUTF8StringEncoding error:nil];
+    if (postinstText.length) [produced appendFormat:@"--- postinst ---\n%@\n", postinstText];
     if (!produced.length) [produced appendString:@"(no files)\n"];
     [produced writeToFile:[KGRuntimeTmpDirectory() stringByAppendingPathComponent:@"runtime.files"]
         atomically:YES encoding:NSUTF8StringEncoding error:nil];

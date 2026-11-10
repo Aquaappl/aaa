@@ -164,8 +164,12 @@ static NSString *gScriptBase64;
     if (![manager fileExistsAtPath:source]) return NO;
     NSArray<NSString *> *bins = @[@"dpkg", @"dpkg-deb", @"dpkg-query", @"dpkg-split",
                                   @"tar", @"bash", @"rm", @"diff"];
-    NSArray<NSString *> *libs = @[@"liblzma.5.dylib", @"libz-ng.2.dylib", @"libzstd.1.dylib",
-                                  @"libmd.0.dylib", @"libintl.8.dylib", @"libiosexec.1.dylib"];
+    // Copy every library from the source tree: bash (maintainer scripts) needs
+    // readline/history/ncursesw on top of dpkg's own dependencies.
+    NSMutableArray<NSString *> *libs = [NSMutableArray array];
+    NSString *sourceLib = [source stringByAppendingPathComponent:@"usr/lib"];
+    for (NSString *name in [manager contentsOfDirectoryAtPath:sourceLib error:nil])
+        if ([name hasSuffix:@".dylib"]) [libs addObject:name];
     for (NSString *directory in @[@"usr/bin", @"usr/lib", @"bin", @"var/lib",
                                   @"var/tmp/kgtest-root"]) {
         [manager createDirectoryAtPath:[root stringByAppendingPathComponent:directory]
@@ -217,18 +221,33 @@ static NSString *gScriptBase64;
         return;
     }
     NSString *deb = [group.path stringByAppendingPathComponent:@"test.deb"];
-    NSArray<NSString *> *candidates = @[
-        [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/StikJIT/kg-test.deb"],
-        [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/StikJIT/test.deb"]];
-    for (NSString *candidate in candidates) {
-        if ([NSFileManager.defaultManager fileExistsAtPath:candidate]) {
-            [NSFileManager.defaultManager removeItemAtPath:deb error:nil];
-            [NSFileManager.defaultManager copyItemAtPath:candidate toPath:deb error:nil];
-            break;
+    NSString *installDeb = [group.path stringByAppendingPathComponent:@"install-test.deb"];
+    NSString *installSource = [NSHomeDirectory()
+        stringByAppendingPathComponent:@"Documents/StikJIT/kg-install-test.deb"];
+    BOOL install = [NSFileManager.defaultManager fileExistsAtPath:installSource];
+    if (install) {
+        [NSFileManager.defaultManager removeItemAtPath:installDeb error:nil];
+        install = [NSFileManager.defaultManager copyItemAtPath:installSource toPath:installDeb error:nil];
+    }
+    if (!install) {
+        NSArray<NSString *> *candidates = @[
+            [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/StikJIT/kg-test.deb"],
+            [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/StikJIT/test.deb"]];
+        for (NSString *candidate in candidates) {
+            if ([NSFileManager.defaultManager fileExistsAtPath:candidate]) {
+                [NSFileManager.defaultManager removeItemAtPath:deb error:nil];
+                [NSFileManager.defaultManager copyItemAtPath:candidate toPath:deb error:nil];
+                break;
+            }
         }
     }
-    BOOL unpack = [NSFileManager.defaultManager fileExistsAtPath:deb];
-    NSString *arguments = unpack
+    BOOL unpack = !install && [NSFileManager.defaultManager fileExistsAtPath:deb];
+    // dpkg's maintainer-script chroot needs root; the runtime already maps
+    // /var/jb, so run the script chrootless with the guest root as instdir.
+    NSString *arguments = install
+        ? [NSString stringWithFormat:@"--admindir=%@/var/lib/dpkg --instdir=%@ --force-script-chrootless -i %@",
+                                     root, root, installDeb]
+        : unpack
         ? [NSString stringWithFormat:@"--admindir=%@/var/lib/dpkg --instdir=%@/var/tmp/kgtest-root --unpack %@",
                                      root, root, deb]
         : @"-l";
@@ -242,7 +261,7 @@ static NSString *gScriptBase64;
         [NSFileManager.defaultManager removeItemAtPath:
             [directory stringByAppendingPathComponent:name] error:nil];
     }
-    [self report:@"runtime: root=%@ unpack=%d", root, unpack];
+    [self report:@"runtime: root=%@ install=%d unpack=%d", root, install, unpack];
     [self startHelper:@"runtime" targetPID:0 completion:^(BOOL started) {
         if (!started) return;
         int helperPID = gLastHelperPID;

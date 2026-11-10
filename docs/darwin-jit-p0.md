@@ -677,12 +677,28 @@ The device run needed two more fixes: the instdir has to exist before the run
 sort on the host (the guest-side sort blob spun inside Henge's translated code
 on device, while a nested run works there).
 
-Next: `dpkg -i` with maintainer scripts. `dpkg -i` itself works up to the
-script: the data is extracted and dpkg runs the postinst, but the script fails
-because **bash does not run under the runtime yet** (`bash --version` faults at
-`pc=0x200`, `sp=0`, in both host-fork and in-process modes; it is not caused by
-the process model). Importing a shell, or another way to execute maintainer
-scripts, is the next blocker for `dpkg -i`/apt.
+`dpkg -i` with maintainer scripts now works on macOS. Four things were needed:
+
+- `environ` pointed at the host array, which the guest cannot read. Hand the
+  guest a copy of the array and its strings.
+- `getpwuid`/`getgrgid` return host structs; copy the struct and its strings
+  into guest memory (bash reads them during startup).
+- Guest stdio is the host FILE object, so `dup2(…, 1)` in a script did not
+  redirect `echo > file`. Each process remembers the host fd behind its
+  stdin/stdout/stderr and the dup2 handler moves the host descriptor too.
+- A maintainer script is exec'd directly, so the runtime must honour
+  `#!/bin/sh`: it now resolves the interpreter, passes the optional shebang
+  argument and the script path, and execs the interpreter.
+
+`getcwd(NULL, 0)` is also supported now (bash uses it; without it bash reports
+a bogus `getcwd: Inappropriate ioctl for device`).
+
+Result: a test package with a `postinst` installs with
+`--force-script-chrootless` (dpkg's chroot needs root, and the runtime's path
+mapping already handles `/var/jb`), the script runs under bash, and the status
+becomes `install ok installed`.
+
+Next: run `dpkg -i` through the device helper, then apt.
 
 ## Next milestones
 
