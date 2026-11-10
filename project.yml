@@ -374,7 +374,13 @@ targets:
         SKIP_INSTALL: YES
         ENABLE_DEBUG_DYLIB: NO
         LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks"
-        OTHER_LDFLAGS: "$(inherited) -Wl,-export_dynamic"
+        OTHER_LDFLAGS: "$(inherited) -Wl,-export_dynamic -L$(BUILT_PRODUCTS_DIR) -lKGDarwinJIT"
+    preBuildScripts:
+      - name: Build KGDarwinJIT static library
+        basedOnDependencyAnalysis: false
+        script: |
+          set -eu
+          /bin/zsh "${SRCROOT}/Tools/darwin-jit/build-ios-lib.sh"
     postBuildScripts:
       - name: Sign bundled busybox
         basedOnDependencyAnalysis: false

@@ -528,7 +528,6 @@
 		E79793B6BFF0CAFED4DF6335 /* builtins.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = builtins.c; sourceTree = "<group>"; };
 		EA9F95A16D74DF2563DEBFD2 /* KGBootExtensionsViewController.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGBootExtensionsViewController.h; sourceTree = "<group>"; };
 		EC017A268C614423EBC4FE9C /* KGTendiesImporter.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGTendiesImporter.h; sourceTree = "<group>"; };
-		EC2AB172CDBF2D633E5BF22C /* KGBetaConfig.local.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGBetaConfig.local.h; sourceTree = "<group>"; };
 		ECE2CD9A5A58560A0D347A07 /* KGFirmwareArchive.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGFirmwareArchive.h; sourceTree = "<group>"; };
 		ECFDF5C94A0C61C5F0078797 /* KGLanguage.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGLanguage.h; sourceTree = "<group>"; };
 		EF30F4FAAC87404713344F0D /* litehook.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = litehook.c; sourceTree = "<group>"; };
@@ -585,7 +584,6 @@
 			isa = PBXGroup;
 			children = (
 				C7EB6356C42ECFBA906E3958 /* KGBetaConfig.h */,
-				EC2AB172CDBF2D633E5BF22C /* KGBetaConfig.local.h */,
 				F37C9F79E722A31A3E325064 /* KGBetaExpiredController.h */,
 				72E4AC850443451C5934FE31 /* KGBetaExpiredController.m */,
 				5D47FE9CC3BE9C77FDF1C2BA /* KGBetaPolicy.h */,
@@ -1179,6 +1177,7 @@
 			isa = PBXNativeTarget;
 			buildConfigurationList = 163310D280E878A042B54EE5 /* Build configuration list for PBXNativeTarget "LiveProcess" */;
 			buildPhases = (
+				F2DEC5E900801B794F838B77 /* Build KGDarwinJIT static library */,
 				5A7D4E3D15801B0027FB75F9 /* Sources */,
 				B9BC1A3D037893D95282292C /* Resources */,
 				CE7A49BF7F8D34958578CA8D /* Frameworks */,
@@ -1783,6 +1782,25 @@
 			shellPath = /bin/sh;
 			shellScript = "set -eu\n/bin/zsh \"${SRCROOT}/Tools/extensions/build-url.sh\" \\\n  \"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/Extensions/kagura-url\"\nif [ \"${CODE_SIGNING_ALLOWED:-NO}\" = YES ] && [ -n \"${EXPANDED_CODE_SIGN_IDENTITY:-}\" ]; then\n  /usr/bin/codesign --force --sign \"$EXPANDED_CODE_SIGN_IDENTITY\" \\\n    \"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/Extensions/kagura-url/KAGURAURL.dylib\"\nfi\n";
 		};
+		F2DEC5E900801B794F838B77 /* Build KGDarwinJIT static library */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Build KGDarwinJIT static library";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -eu\n/bin/zsh \"${SRCROOT}/Tools/darwin-jit/build-ios-lib.sh\"\n";
+		};
 /* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
@@ -2107,7 +2125,7 @@
 				INFOPLIST_FILE = LiveProcess/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
-				OTHER_LDFLAGS = "$(inherited) -Wl,-export_dynamic";
+				OTHER_LDFLAGS = "$(inherited) -Wl,-export_dynamic -L$(BUILT_PRODUCTS_DIR) -lKGDarwinJIT";
 				PRODUCT_BUNDLE_IDENTIFIER = "$(KAGURA_BUNDLE_IDENTIFIER).LiveProcess";
 				SDKROOT = iphoneos;
 				SKIP_INSTALL = YES;
@@ -2128,7 +2146,7 @@
 				INFOPLIST_FILE = LiveProcess/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
-				OTHER_LDFLAGS = "$(inherited) -Wl,-export_dynamic";
+				OTHER_LDFLAGS = "$(inherited) -Wl,-export_dynamic -L$(BUILT_PRODUCTS_DIR) -lKGDarwinJIT";
 				PRODUCT_BUNDLE_IDENTIFIER = "$(KAGURA_BUNDLE_IDENTIFIER).LiveProcess";
 				SDKROOT = iphoneos;
 				SKIP_INSTALL = YES;

@@ -44,6 +44,14 @@ if ! grep -q hv_run_nested "$DEST/core/dispatch.c" 2>/dev/null; then
     }
 fi
 
+# The appex and the app both run this phase; skip when nothing changed.
+if [ -f "$OUT" ] && [ "$OUT" -nt "$ROOT/KGMachO.c" ] && \
+   [ "$OUT" -nt "$ROOT/KGDarwinJITProbe.c" ] && [ "$OUT" -nt "$ROOT/KGThunk.S" ] && \
+   [ "$OUT" -nt "$DEST/core/dispatch.c" ]; then
+    echo "KGDarwinJIT: up to date $OUT"
+    exit 0
+fi
+
 CC=(xcrun --sdk "${PLATFORM_NAME:-iphoneos}" clang)
 ARCH="${ARCHS%% *}"; [ -n "$ARCH" ] || ARCH=arm64
 SDK="${SDKROOT:-$(xcrun --sdk "${PLATFORM_NAME:-iphoneos}" --show-sdk-path)}"

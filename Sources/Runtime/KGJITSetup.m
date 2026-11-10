@@ -17,6 +17,9 @@ extern void kg_brk_detach(void);
 
 static NSExtension *gJITExtension;
 static NSUUID *gJITRequest;
+static NSUUID *gRuntimeRequest;
+static int gLastHelperPID;
+static NSUUID *gEnableRequest;
 static NSString *gPairingPath;
 static NSString *gScriptBase64;
 
@@ -51,6 +54,11 @@ static NSString *gScriptBase64;
 }
 
 + (BOOL)startHelper:(NSString *)operation completion:(void (^)(BOOL))completion {
+    return [self startHelper:operation targetPID:getpid() completion:completion];
+}
+
++ (BOOL)startHelper:(NSString *)operation targetPID:(int)targetPID
+         completion:(void (^)(BOOL))completion {
     NSError *error = nil;
     NSString *identifier = [NSBundle.mainBundle.bundleIdentifier stringByAppendingString:@".LiveProcess"];
     NSExtension *extension = [NSExtension extensionWithIdentifier:identifier error:&error];
@@ -69,7 +77,7 @@ static NSString *gScriptBase64;
         @"jitHelper": @YES,
         @"jitOperation": operation,
         @"pairingData": pairing,
-        @"jitTargetPID": @(getpid()),
+        @"jitTargetPID": @(targetPID),
         @"rsdPort": @0,
     } mutableCopy];
     if (gScriptBase64.length) info[@"jitScript"] = gScriptBase64;
@@ -87,7 +95,10 @@ static NSString *gScriptBase64;
             return;
         }
         gJITExtension = extension;
-        gJITRequest = request;
+        gLastHelperPID = [extension pidForRequestIdentifier:request];
+        if ([operation isEqualToString:@"runtime"]) gRuntimeRequest = request;
+        else if ([operation isEqualToString:@"enable"]) gEnableRequest = request;
+        else gJITRequest = request;
         [self report:@"helper %@ started pid=%d", operation,
             [extension pidForRequestIdentifier:request]];
         if (completion) completion(YES);
@@ -140,6 +151,140 @@ static NSString *gScriptBase64;
     });
 }
 
++ (NSString *)runtimeRoot:(NSURL *)group {
+    return [[group.path stringByAppendingPathComponent:@"var/jb"] copy];
+}
+
++ (BOOL)prepareRuntimeRoot:(NSString *)root {
+    NSFileManager *manager = NSFileManager.defaultManager;
+    NSString *source = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/bindfs/var/jb"];
+    if (![manager fileExistsAtPath:source]) return NO;
+    NSArray<NSString *> *bins = @[@"dpkg", @"dpkg-deb", @"dpkg-query", @"dpkg-split",
+                                  @"tar", @"bash", @"rm", @"diff"];
+    NSArray<NSString *> *libs = @[@"liblzma.5.dylib", @"libz-ng.2.dylib", @"libzstd.1.dylib",
+                                  @"libmd.0.dylib", @"libintl.8.dylib", @"libiosexec.1.dylib"];
+    for (NSString *directory in @[@"usr/bin", @"usr/lib", @"bin", @"var/lib"]) {
+        [manager createDirectoryAtPath:[root stringByAppendingPathComponent:directory]
+            withIntermediateDirectories:YES attributes:nil error:nil];
+    }
+    for (NSString *name in bins) {
+        NSString *from = [source stringByAppendingPathComponent:[@"usr/bin" stringByAppendingPathComponent:name]];
+        NSString *to = [root stringByAppendingPathComponent:[@"usr/bin" stringByAppendingPathComponent:name]];
+        if (![manager fileExistsAtPath:from]) continue;
+        [manager removeItemAtPath:to error:nil];
+        if (![manager copyItemAtPath:from toPath:to error:nil]) return NO;
+    }
+    for (NSString *name in libs) {
+        NSString *from = [source stringByAppendingPathComponent:[@"usr/lib" stringByAppendingPathComponent:name]];
+        NSString *to = [root stringByAppendingPathComponent:[@"usr/lib" stringByAppendingPathComponent:name]];
+        if (![manager fileExistsAtPath:from]) continue;
+        [manager removeItemAtPath:to error:nil];
+        if (![manager copyItemAtPath:from toPath:to error:nil]) return NO;
+    }
+    NSString *shell = [root stringByAppendingPathComponent:@"bin/sh"];
+    if (![manager fileExistsAtPath:shell]) {
+        [manager createSymbolicLinkAtPath:shell withDestinationPath:@"../usr/bin/bash" error:nil];
+    }
+    NSString *adminSource = [source stringByAppendingPathComponent:@"var/lib/dpkg"];
+    NSString *admin = [root stringByAppendingPathComponent:@"var/lib/dpkg"];
+    if ([manager fileExistsAtPath:adminSource]) {
+        [manager removeItemAtPath:admin error:nil];
+        if (![manager copyItemAtPath:adminSource toPath:admin error:nil]) return NO;
+    }
+    return YES;
+}
+
++ (void)runRuntimeProbe {
+    NSURL *group = KGPackageGroupURL();
+    if (!group) {
+        [self report:@"runtime: no app group"];
+        return;
+    }
+    NSString *directory = [group.path stringByAppendingPathComponent:@"JITStatus"];
+    [NSFileManager.defaultManager createDirectoryAtPath:directory
+        withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *root = [self runtimeRoot:group];
+    if (![self prepareRuntimeRoot:root]) {
+        [self report:@"runtime: cannot prepare %@", root];
+        return;
+    }
+    NSString *deb = [group.path stringByAppendingPathComponent:@"test.deb"];
+    NSArray<NSString *> *candidates = @[
+        [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/StikJIT/kg-test.deb"],
+        [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/StikJIT/test.deb"]];
+    for (NSString *candidate in candidates) {
+        if ([NSFileManager.defaultManager fileExistsAtPath:candidate]) {
+            [NSFileManager.defaultManager removeItemAtPath:deb error:nil];
+            [NSFileManager.defaultManager copyItemAtPath:candidate toPath:deb error:nil];
+            break;
+        }
+    }
+    BOOL unpack = [NSFileManager.defaultManager fileExistsAtPath:deb];
+    NSString *arguments = unpack
+        ? [NSString stringWithFormat:@"--admindir=%@/var/lib/dpkg --instdir=%@/var/tmp/kgtest-root --unpack %@",
+                                     root, root, deb]
+        : @"-l";
+    [arguments writeToFile:[directory stringByAppendingPathComponent:@"runtime.args"]
+        atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [[root stringByAppendingPathComponent:@"usr/bin/dpkg"] writeToFile:
+        [directory stringByAppendingPathComponent:@"runtime.macho"]
+        atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    for (NSString *name in @[@"runtime.go", @"runtime.pid", @"runtime.status",
+                             @"kagura-darwin-jit.txt"]) {
+        [NSFileManager.defaultManager removeItemAtPath:
+            [directory stringByAppendingPathComponent:name] error:nil];
+    }
+    [self report:@"runtime: root=%@ unpack=%d", root, unpack];
+    [self startHelper:@"runtime" targetPID:0 completion:^(BOOL started) {
+        if (!started) return;
+        int helperPID = gLastHelperPID;
+        [self report:@"runtime: helper pid=%d", helperPID];
+        if (helperPID <= 0) return;
+        [self startHelper:@"enable" targetPID:helperPID completion:^(BOOL enabling) {
+            if (!enabling) return;
+            [[NSString stringWithFormat:@"go"] writeToFile:
+                [directory stringByAppendingPathComponent:@"runtime.go"]
+                atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            [self waitForRuntimeStatus:1800 completion:^(BOOL finished) {
+                (void)finished;
+            }];
+        }];
+    }];
+}
+
++ (void)waitForRuntimeStatus:(NSInteger)attempts completion:(void (^)(BOOL))completion {
+    NSURL *group = KGPackageGroupURL();
+    NSString *directory = [group.path stringByAppendingPathComponent:@"JITStatus"];
+    NSString *status = [NSString stringWithContentsOfFile:
+        [directory stringByAppendingPathComponent:@"runtime.status"]
+        encoding:NSUTF8StringEncoding error:nil];
+    status = [status stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (status.length) {
+        [self report:@"runtime: %@", status];
+        NSString *report = [NSString stringWithContentsOfFile:
+            [directory stringByAppendingPathComponent:@"kagura-darwin-jit.txt"]
+            encoding:NSUTF8StringEncoding error:nil];
+        if (report.length) [self report:@"runtime report:\n%@", report];
+        if (completion) completion(YES);
+        return;
+    }
+    if (attempts <= 0) {
+        NSArray<NSString *> *files = [NSFileManager.defaultManager
+            contentsOfDirectoryAtPath:directory error:nil];
+        [self report:@"runtime: timed out files=%@", files ?: @[]];
+        NSString *helperStatus = [NSString stringWithContentsOfFile:
+            [directory stringByAppendingPathComponent:@"status.txt"]
+            encoding:NSUTF8StringEncoding error:nil];
+        if (helperStatus.length) [self report:@"runtime: enable helper=%@", helperStatus];
+        if (completion) completion(NO);
+        return;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [self waitForRuntimeStatus:attempts - 1 completion:completion];
+    });
+}
+
 + (void)enable {
     [self report:@"start pid=%d cs=%08x", getpid(), [self csStatus]];
     NSString *home = NSHomeDirectory();
@@ -156,6 +301,11 @@ static NSString *gScriptBase64;
     if (script.length) gScriptBase64 = [script base64EncodedStringWithOptions:0];
     else [self report:@"script missing at %@", scriptPath];
 
+    if (getenv("KAGURA_JIT_HELPER")) {
+        [self report:@"helper runtime requested"];
+        [self runRuntimeProbe];
+        return;
+    }
     [self startHelper:@"prepare" completion:^(BOOL started) {
         if (!started) return;
         [self waitForPrepare:600 completion:^(BOOL ready) {

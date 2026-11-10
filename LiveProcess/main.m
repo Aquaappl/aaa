@@ -59,6 +59,8 @@ extern int KGPipeRoutineReply(xpc_object_t reply)
 #import "../Sources/Home/KGImagePaths.h"
 #import "../Sources/Environment/KGAPTPayload.h"
 #import "../Sources/Guest/KGExecBridge.h"
+#import "../Sources/Runtime/KGDarwinJIT.h"
+#import "../Sources/Package/KGPackageGroup.h"
 
 // Logging helpers. The launch request carries signing credentials (signingP12 /
 // signingPass) and URLs can carry callback tokens, so NEVER log those containers whole:
@@ -1748,6 +1750,99 @@ static int KGRunPackageCommand(NSDictionary *appInfo, NSString *resolvedBindfsRo
     return 0;
 }
 
+// Run the Darwin user-mode runtime inside this helper process. The host
+// enables JIT for this PID (a process cannot debug itself), so fork/exec here
+// copies a process with only a few threads instead of KAGURA's UI threads.
+static NSString *KGRuntimeStatusDirectory(void) {
+    NSURL *group = KGPackageGroupURL();
+    if (!group) return nil;
+    NSString *directory = [group.path stringByAppendingPathComponent:@"JITStatus"];
+    [NSFileManager.defaultManager createDirectoryAtPath:directory
+        withIntermediateDirectories:YES attributes:nil error:nil];
+    return directory;
+}
+
+static void KGRuntimeWriteStatus(NSString *directory, NSString *text) {
+    if (!directory) return;
+    [text writeToFile:[directory stringByAppendingPathComponent:@"runtime.status"]
+           atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
+
+static uint32_t KGRuntimeCSStatus(void) {
+    uint32_t status = 0;
+    syscall(169 /* csops */, getpid(), 0 /* CS_OPS_STATUS */, &status, sizeof(status));
+    return status;
+}
+
+static int KGRuntimeHelperMain(NSDictionary *appInfo) {
+    (void)appInfo;
+    NSString *directory = KGRuntimeStatusDirectory();
+    if (!directory) return 1;
+    [NSFileManager.defaultManager removeItemAtPath:
+        [directory stringByAppendingPathComponent:@"runtime.status"] error:nil];
+    [NSFileManager.defaultManager removeItemAtPath:
+        [directory stringByAppendingPathComponent:@"kagura-darwin-jit.txt"] error:nil];
+    [[NSString stringWithFormat:@"%d", getpid()] writeToFile:
+        [directory stringByAppendingPathComponent:@"runtime.pid"]
+        atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [@"waiting" writeToFile:[directory stringByAppendingPathComponent:@"runtime.waiting"]
+        atomically:YES encoding:NSUTF8StringEncoding error:nil];
+
+    NSString *goPath = [directory stringByAppendingPathComponent:@"runtime.go"];
+    BOOL go = NO;
+    for (int attempt = 0; attempt < 3000; attempt++) {
+        if ([NSFileManager.defaultManager fileExistsAtPath:goPath]) { go = YES; break; }
+        usleep(200000);
+    }
+    if (!go) {
+        KGRuntimeWriteStatus(directory, @"timeout: host never wrote runtime.go");
+        return 1;
+    }
+    [@"seen" writeToFile:[directory stringByAppendingPathComponent:@"runtime.go-seen"]
+        atomically:YES encoding:NSUTF8StringEncoding error:nil];
+
+    uint32_t status = 0;
+    BOOL debugged = NO;
+    for (int attempt = 0; attempt < 1200; attempt++) {
+        status = KGRuntimeCSStatus();
+        if ((status >> 28) & 1) { debugged = YES; break; }
+        usleep(200000);
+    }
+    if (!debugged) {
+        KGRuntimeWriteStatus(directory,
+            [NSString stringWithFormat:@"timeout: not CS_DEBUGGED cs=%08x", status]);
+        return 1;
+    }
+    [@"debugged" writeToFile:[directory stringByAppendingPathComponent:@"runtime.debugged"]
+        atomically:YES encoding:NSUTF8StringEncoding error:nil];
+
+    NSURL *group = KGPackageGroupURL();
+    NSString *root = [group.path stringByAppendingPathComponent:@"var/jb"];
+    NSString *report = [directory stringByAppendingPathComponent:@"kagura-darwin-jit.txt"];
+    setenv("KAGURA_GUEST_ROOT", root.fileSystemRepresentation, 1);
+    setenv("KAGURA_JIT_REPORT", report.fileSystemRepresentation, 1);
+    setenv("KAGURA_GUEST_FORK", "1", 1);
+    NSString *arguments = [NSString stringWithContentsOfFile:
+        [directory stringByAppendingPathComponent:@"runtime.args"]
+        encoding:NSUTF8StringEncoding error:nil];
+    arguments = [arguments stringByTrimmingCharactersInSet:
+        NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (arguments.length) setenv("KAGURA_JIT_ARGS", arguments.UTF8String, 1);
+    NSString *macho = [NSString stringWithContentsOfFile:
+        [directory stringByAppendingPathComponent:@"runtime.macho"]
+        encoding:NSUTF8StringEncoding error:nil];
+    macho = [macho stringByTrimmingCharactersInSet:
+        NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (macho.length) setenv("KAGURA_JIT_MACHO", macho.UTF8String, 1);
+
+    KGAppexPkgLog(@"jit-runtime: starting root=%@ cs=%08x", root, status);
+    int result = KGDarwinJITProbeRun();
+    KGRuntimeWriteStatus(directory,
+        [NSString stringWithFormat:@"result=%d cs=%08x", result, status]);
+    KGAppexPkgLog(@"jit-runtime: result=%d", result);
+    return 0;
+}
+
 static int KGJITHelperMain(NSDictionary *appInfo) {
     NSString *operation = appInfo[@"jitOperation"];
     NSData *pairing = appInfo[@"pairingData"];
@@ -1756,6 +1851,7 @@ static int KGJITHelperMain(NSDictionary *appInfo) {
     NSNumber *rsdPort = appInfo[@"rsdPort"];
     KGAppexPkgLog(@"jit-helper op=%@ pid=%@ pairing=%lu script=%lu", operation, targetPID,
                   (unsigned long)pairing.length, (unsigned long)script.length);
+    if ([operation isEqualToString:@"runtime"]) return KGRuntimeHelperMain(appInfo);
     __block NSString *status = nil;
     dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{

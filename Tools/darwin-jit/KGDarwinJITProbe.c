@@ -69,9 +69,14 @@ static int g_trap_installed;
 
 static void kg_report(const char *format, ...) {
     if (!g_report_path[0]) {
-        const char *tmp = getenv("TMPDIR");
-        if (!tmp || !tmp[0]) tmp = "/tmp";
-        snprintf(g_report_path, sizeof(g_report_path), "%s/kagura-darwin-jit.txt", tmp);
+        const char *requested = getenv("KAGURA_JIT_REPORT");
+        if (requested && requested[0]) {
+            snprintf(g_report_path, sizeof(g_report_path), "%s", requested);
+        } else {
+            const char *tmp = getenv("TMPDIR");
+            if (!tmp || !tmp[0]) tmp = "/tmp";
+            snprintf(g_report_path, sizeof(g_report_path), "%s/kagura-darwin-jit.txt", tmp);
+        }
     }
     int fd = open(g_report_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (fd < 0) return;

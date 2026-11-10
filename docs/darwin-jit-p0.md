@@ -569,6 +569,30 @@ threads. Sequential mode does not yet complete dpkg-deb's two-child
 per-process fd/stdio model or moving the guest runtime into the LiveProcess
 helper process where a host fork is small.
 
+## Helper-process runtime (P9)
+
+The host can now run the guest runtime inside the LiveProcess appex instead of
+the KAGURA app, so a guest `fork` copies a process with few threads:
+
+- `LiveProcess/main.m` gained a `runtime` operation: it writes its PID to
+  `<AppGroup>/JITStatus/runtime.pid`, waits for `runtime.go`, waits until its
+  own `csops` reports CS_DEBUGGED, then runs `KGDarwinJITProbeRun` with
+  `KAGURA_GUEST_ROOT=<AppGroup>/var/jb`, `KAGURA_JIT_REPORT=<AppGroup>/JITStatus/kagura-darwin-jit.txt`
+  and `KAGURA_GUEST_FORK=1`.
+- `KGJITSetup` prepares that root (dpkg/dpkg-deb/dpkg-query/dpkg-split, tar,
+  bash, rm, diff and the six Procursus libraries plus the dpkg database),
+  starts the runtime helper, starts a second helper in `enable` mode targeting
+  the runtime helper's PID, then writes `runtime.go` and polls
+  `runtime.status`. Enable it with `KAGURA_JIT_HELPER=1` together with
+  `KAGURA_JIT_ENABLE=1`.
+- The LiveProcess target links `libKGDarwinJIT.a` (both targets run the build
+  script; it now skips when the library is newer than its sources).
+
+Status: both helpers start on device (`helper runtime started pid=...`,
+`helper enable started pid=...`). The run needs the device unlocked and
+foreground: a locked device reports `Locked` from devicectl and suspends the
+app/appex, so the debugger attach and the probe never complete.
+
 ## Next milestones
 
 1. **iOS JIT region**: request a large region through the existing
