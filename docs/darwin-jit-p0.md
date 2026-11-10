@@ -130,6 +130,49 @@ This is the part that needs StikJIT attached. On a normal (non-debugged) launch
 the probe is skipped; with `KAGURA_DARWIN_JIT_PROBE=1` but no debugger, the
 trap guard makes the `brk` return 0 and the report says `result=no-jit`.
 
+## Verified on device (2026-11-10)
+
+Environment: iOS 27.0.1, iPhone 16e, free Apple Developer team, StikJIT
+embedded in KAGURA, on-device pairing, LocalDevVPN connected.
+
+Setup log (`tmp/kagura-jit-setup.txt`):
+
+```text
+launching helper prepare pairing=501 script=13120
+helper prepare started pid=7503
+prepare ready
+launching helper enable pairing=501 script=13120
+helper enable started pid=7505
+CS_DEBUGGED after 477 polls cs=32003005
+probe result=0
+```
+
+JIT probe (`tmp/kagura-darwin-jit.txt`):
+
+```text
+start pid=7484 cs=32003005 debugged=1
+prepare request=4194304 rx=0x1102bc000
+dual mapping rx=0x1102bc000 rw=0x110708000 size=4194304 diff=-4505600
+selftest result=42 (expect 42)
+run step=0 reason=7 pc=104c58be0 x16=4 x0=1
+write fd=1 len=6 -> 6
+run step=1 reason=7 pc=104c58bf0 x16=1 x0=0
+exit status=0
+result=ok
+```
+
+This confirms, on the target device:
+
+- on-device pairing through Settings > Developer Mode > Pair with KAGURA,
+- StikJIT prepare (LocalDevVPN + Developer Disk Image) and attach,
+- a 4 MiB debugger-granted RX region with a `vm_remap` RW alias,
+- Henge translating and executing the arm64 guest,
+- the host SVC boundary servicing `write` (6 bytes) and `exit`,
+- detach after the probe.
+
+It does not yet prove Mach-O loading, fd tables, fork/exec or any Sileo/APT
+integration.
+
 ## Next milestones
 
 1. **iOS JIT region**: request a large region through the existing
