@@ -4,6 +4,7 @@
 #import "KGRuntime.h"
 #import "../Runtime/KGDarwinJIT.h"
 #import "../Runtime/KGJITSetup.h"
+extern void KGPairingStart(void);
 #import "KGSharedPreferencesPath.h"
 #import "KGSharedPreferenceDomains.h"
 #import "KGInstalledTweaks.h"
@@ -6262,8 +6263,15 @@ static BOOL KGHandleIPAURL(NSURL *url) {
     NSString *routePath = components.path ?: @"";
     CLOG("[ipa] route host=%s path=%s", routeHost.UTF8String ?: "-", routePath.UTF8String ?: "-");
     if ([routeHost isEqualToString:@"jit"] || [routePath hasPrefix:@"/jit"]) {
-        CLOG("[ipa] JIT setup requested from URL");
-        [KGJITSetup enable];
+        NSString *pairing = [NSHomeDirectory() stringByAppendingPathComponent:
+            @"Documents/StikJIT/pairingFile.plist"];
+        if ([routePath hasSuffix:@"/pair"] || ![NSFileManager.defaultManager fileExistsAtPath:pairing]) {
+            CLOG("[ipa] on-device JIT pairing requested from URL");
+            KGPairingStart();
+        } else {
+            CLOG("[ipa] JIT setup requested from URL");
+            [KGJITSetup enable];
+        }
         return YES;
     }
     if ([routeHost isEqualToString:@"settings"] || [routePath hasPrefix:@"/settings"]) {

@@ -101,6 +101,7 @@
 		7E104E633A099410CAB3EF05 /* utils.m in Sources */ = {isa = PBXBuildFile; fileRef = 03091EB27DE47268F8BB2F8B /* utils.m */; };
 		7FCDF02EA8E9E872133AB2A4 /* TweakSettingsGuestPayload in Resources */ = {isa = PBXBuildFile; fileRef = C017641DEA58699E14676F8A /* TweakSettingsGuestPayload */; };
 		8084230D51D02139A293D623 /* token.h in Headers */ = {isa = PBXBuildFile; fileRef = 6B33E020D163CD2CF94E5991 /* token.h */; settings = {ATTRIBUTES = (Public, ); }; };
+		81479B745612D2B204410154 /* KGPairingController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7706EC46CB2B3D242B165FD2 /* KGPairingController.swift */; };
 		84A31E2FB8C4FDC526A09C7F /* KGPosterRenderer.m in Sources */ = {isa = PBXBuildFile; fileRef = 02CD5EF10C91707D6877F3CE /* KGPosterRenderer.m */; };
 		84DB731A526FF974F6CBA629 /* eval.h in Headers */ = {isa = PBXBuildFile; fileRef = BCCA89C1C88066A9F6B386A3 /* eval.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		8565B66496BEB2FEFC7396F9 /* NIOSSH in Frameworks */ = {isa = PBXBuildFile; productRef = 93C6BC50DE83C5A93D45DEDA /* NIOSSH */; };
@@ -407,6 +408,7 @@
 		72E4AC850443451C5934FE31 /* KGBetaExpiredController.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGBetaExpiredController.m; sourceTree = "<group>"; };
 		74E22E3460018BDDBBDC8DEB /* main.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = main.m; sourceTree = "<group>"; };
 		75FB8709CBD2624A56058F72 /* Fonts */ = {isa = PBXFileReference; lastKnownFileType = folder; name = Fonts; path = Resources/Fonts; sourceTree = SOURCE_ROOT; };
+		7706EC46CB2B3D242B165FD2 /* KGPairingController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KGPairingController.swift; sourceTree = "<group>"; };
 		77232A39F0194699143A9869 /* nodes.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = nodes.c; sourceTree = "<group>"; };
 		77933000A0486A349459E821 /* mail.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = mail.h; sourceTree = "<group>"; };
 		786CD720C6228F839993F2F2 /* KGVirtualCommand.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGVirtualCommand.h; sourceTree = "<group>"; };
@@ -490,6 +492,7 @@
 		C017641DEA58699E14676F8A /* TweakSettingsGuestPayload */ = {isa = PBXFileReference; lastKnownFileType = folder; name = TweakSettingsGuestPayload; path = Resources/TweakSettingsGuestPayload; sourceTree = SOURCE_ROOT; };
 		C02BDA4C05E2492980AF3537 /* printf.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = printf.c; sourceTree = "<group>"; };
 		C062BEB403AAD98AC06401F1 /* BashPayload */ = {isa = PBXFileReference; lastKnownFileType = folder; name = BashPayload; path = Resources/BashPayload; sourceTree = SOURCE_ROOT; };
+		C27BF98258B1906B6F07AFFF /* HuskRPPairing.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = HuskRPPairing.h; sourceTree = "<group>"; };
 		C666FDA68C919541FF3D44A8 /* times.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = times.c; sourceTree = "<group>"; };
 		C68BB330DEE58E08E12340E8 /* KGCSigner.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGCSigner.h; sourceTree = "<group>"; };
 		C746B086A257DD78E0F188B1 /* mystring.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = mystring.h; sourceTree = "<group>"; };
@@ -997,6 +1000,15 @@
 			path = Tweaks;
 			sourceTree = "<group>";
 		};
+		BD1C935FF1F741DB75537257 /* JIT */ = {
+			isa = PBXGroup;
+			children = (
+				C27BF98258B1906B6F07AFFF /* HuskRPPairing.h */,
+				7706EC46CB2B3D242B165FD2 /* KGPairingController.swift */,
+			);
+			path = JIT;
+			sourceTree = "<group>";
+		};
 		BFE011314C9F74F7302821B3 /* BindFS */ = {
 			isa = PBXGroup;
 			children = (
@@ -1021,6 +1033,7 @@
 				8A28096F32C6169B25A5713C /* Environment */,
 				27764A04A5BE8271BA0EA5B0 /* Guest */,
 				DEAE84A72D383BB484B3E331 /* Home */,
+				BD1C935FF1F741DB75537257 /* JIT */,
 				5959520CA3D231FC28094066 /* LC */,
 				671DCB4D1226229F63BCCB80 /* litehook */,
 				0F27FD6EBA4BE3FD45EF6854 /* Package */,
@@ -1191,6 +1204,7 @@
 			buildConfigurationList = A27CCB8D4F362C248978BD61 /* Build configuration list for PBXNativeTarget "KAGURA" */;
 			buildPhases = (
 				8EDC967738C81D91A57B7416 /* Build KGDarwinJIT static library */,
+				1A1C92E1642FF0A62A54B534 /* Build on-device pairing library */,
 				9736506FF345709926513CBE /* Sources */,
 				5DFA33990E01F18C4AF01E5C /* Resources */,
 				603D9E2EF1E54E745159DC72 /* Frameworks */,
@@ -1408,6 +1422,25 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXShellScriptBuildPhase section */
+		1A1C92E1642FF0A62A54B534 /* Build on-device pairing library */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Build on-device pairing library";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -eu\n/bin/zsh \"${SRCROOT}/Tools/jit/build-rppairing.sh\"\n";
+		};
 		262DD890D0662319F3A9486B /* Place isolated guest tool epochs */ = {
 			isa = PBXShellScriptBuildPhase;
 			alwaysOutOfDate = 1;
@@ -1889,6 +1922,7 @@
 				50EDCD99B53314B440FE804F /* KGOnboardingController.m in Sources */,
 				DB8AFFE618734D53874438B9 /* KGP12Legacy.m in Sources */,
 				C645D2E8F8C142AA8B2ACC0E /* KGPackageProcess.m in Sources */,
+				81479B745612D2B204410154 /* KGPairingController.swift in Sources */,
 				84A31E2FB8C4FDC526A09C7F /* KGPosterRenderer.m in Sources */,
 				AE3950901C3B58F55C3DD2AF /* KGSSHInputWriter.swift in Sources */,
 				D773E3008BC7511A5D834347 /* KGSSHServer.swift in Sources */,
@@ -2005,11 +2039,12 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				OTHER_LDFLAGS = "-lz -Wl,-export_dynamic -Wl,-u,_MSHookFunction -Wl,-u,_MSHookMessageEx -Wl,-u,_MSFindSymbol -Wl,-u,_MSGetImageByName -L$(BUILT_PRODUCTS_DIR) -lKGDarwinJIT";
+				OTHER_LDFLAGS = "-lz -Wl,-export_dynamic -Wl,-u,_MSHookFunction -Wl,-u,_MSHookMessageEx -Wl,-u,_MSFindSymbol -Wl,-u,_MSGetImageByName -L$(BUILT_PRODUCTS_DIR) -lKGDarwinJIT -lhusk_rppairing -framework BackgroundTasks -framework UserNotifications";
 				PRODUCT_BUNDLE_IDENTIFIER = "$(KAGURA_BUNDLE_IDENTIFIER)";
 				PRODUCT_NAME = KAGURA;
 				SDKROOT = iphoneos;
 				SWIFT_OBJC_BRIDGING_HEADER = "Sources/App/KAGURA-Bridging-Header.h";
+				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = 1;
 			};
 			name = Debug;
@@ -2119,11 +2154,12 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				OTHER_LDFLAGS = "-lz -Wl,-export_dynamic -Wl,-u,_MSHookFunction -Wl,-u,_MSHookMessageEx -Wl,-u,_MSFindSymbol -Wl,-u,_MSGetImageByName -L$(BUILT_PRODUCTS_DIR) -lKGDarwinJIT";
+				OTHER_LDFLAGS = "-lz -Wl,-export_dynamic -Wl,-u,_MSHookFunction -Wl,-u,_MSHookMessageEx -Wl,-u,_MSFindSymbol -Wl,-u,_MSGetImageByName -L$(BUILT_PRODUCTS_DIR) -lKGDarwinJIT -lhusk_rppairing -framework BackgroundTasks -framework UserNotifications";
 				PRODUCT_BUNDLE_IDENTIFIER = "$(KAGURA_BUNDLE_IDENTIFIER)";
 				PRODUCT_NAME = KAGURA;
 				SDKROOT = iphoneos;
 				SWIFT_OBJC_BRIDGING_HEADER = "Sources/App/KAGURA-Bridging-Header.h";
+				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = 1;
 			};
 			name = Release;

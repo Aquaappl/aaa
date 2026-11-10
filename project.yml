@@ -119,6 +119,11 @@ targets:
         script: |
           set -eu
           /bin/zsh "${SRCROOT}/Tools/darwin-jit/build-ios-lib.sh"
+      - name: Build on-device pairing library
+        basedOnDependencyAnalysis: false
+        script: |
+          set -eu
+          /bin/zsh "${SRCROOT}/Tools/jit/build-rppairing.sh"
     postBuildScripts:
       - name: Bundle Settings guest
         basedOnDependencyAnalysis: false
@@ -243,7 +248,8 @@ targets:
         PRODUCT_NAME: KAGURA
         INFOPLIST_FILE: AppInfo.plist
         SWIFT_OBJC_BRIDGING_HEADER: Sources/App/KAGURA-Bridging-Header.h
-        OTHER_LDFLAGS: "-lz -Wl,-export_dynamic -Wl,-u,_MSHookFunction -Wl,-u,_MSHookMessageEx -Wl,-u,_MSFindSymbol -Wl,-u,_MSGetImageByName -L$(BUILT_PRODUCTS_DIR) -lKGDarwinJIT"
+        OTHER_LDFLAGS: "-lz -Wl,-export_dynamic -Wl,-u,_MSHookFunction -Wl,-u,_MSHookMessageEx -Wl,-u,_MSFindSymbol -Wl,-u,_MSGetImageByName -L$(BUILT_PRODUCTS_DIR) -lKGDarwinJIT -lhusk_rppairing -framework BackgroundTasks -framework UserNotifications"
+        SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1"
         CODE_SIGN_ENTITLEMENTS: entitlements_device.plist
         ENABLE_DEBUG_DYLIB: NO
