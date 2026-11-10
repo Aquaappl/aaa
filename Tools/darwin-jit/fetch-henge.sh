@@ -12,4 +12,7 @@ if [ ! -d "$DEST/.git" ]; then
 fi
 git -C "$DEST" fetch origin "$PIN"
 git -C "$DEST" checkout --detach "$PIN"
-echo "Henge at $(git -C "$DEST" rev-parse HEAD)"
+if ! grep -q hv_user_svc_hook "$DEST/core/exception.c" 2>/dev/null; then
+    git -C "$DEST" apply "$ROOT/patches/henge-user-svc.patch"
+fi
+echo "Henge at $(git -C "$DEST" rev-parse HEAD) (EL0 SVC hook applied)"

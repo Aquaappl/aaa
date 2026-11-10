@@ -1,0 +1,16 @@
+diff --git a/core/exception.c b/core/exception.c
+index abf075c..35c60d5 100644
+--- a/core/exception.c
++++ b/core/exception.c
+@@ -230,6 +230,11 @@ int hv_exception_insn(HvCpu *cpu, uint32_t insn, uint64_t pc) {
+         hv_debug_args(cpu);
+     }
+     if (opc == 0 && ll == 1) { /* SVC: ELR is the next instruction */
++        extern int hv_user_svc_hook(HvCpu *, uint32_t) __attribute__((weak));
++        if (cpu->el == 0 && hv_user_svc_hook && hv_user_svc_hook(cpu, imm16)) {
++            cpu->pc = pc + 4;
++            return 1;
++        }
+         hv_take_exception(cpu, HV_EXC_SYNC, HV_EC_SVC64 << 26 | 1u << 25 | imm16, 0, 0, pc + 4);
+         return 1;
+     }

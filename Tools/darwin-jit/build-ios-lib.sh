@@ -27,6 +27,11 @@ fail_stub() {
 if [ ! -f "$DEST/core/cpu.h" ]; then
     "$ROOT/fetch-henge.sh" >/dev/null 2>&1 || { fail_stub "Henge fetch failed"; exit $?; }
 fi
+if ! grep -q hv_user_svc_hook "$DEST/core/exception.c" 2>/dev/null; then
+    git -C "$DEST" apply "$ROOT/patches/henge-user-svc.patch" 2>/dev/null || {
+        fail_stub "Henge patch failed"; exit $?;
+    }
+fi
 
 CC=(xcrun --sdk "${PLATFORM_NAME:-iphoneos}" clang)
 ARCH="${ARCHS%% *}"; [ -n "$ARCH" ] || ARCH=arm64
@@ -59,6 +64,9 @@ for source in "$DEST/host/enter.S" "$ROOT/guest.S" "$ROOT/brk_ios.S"; do
     }
 done
 if [ $build_status -eq 0 ]; then
+    "${CC[@]}" "${FLAGS[@]}" -c "$ROOT/KGMachO.c" -o "$OBJ/KGMachO.o" 2>"$OBJ/KGMachO.err" || {
+        cat "$OBJ/KGMachO.err" >&2; build_status=1;
+    }
     "${CC[@]}" "${FLAGS[@]}" -c "$ROOT/KGDarwinJITProbe.c" -o "$OBJ/probe.o" 2>"$OBJ/probe.err" || {
         cat "$OBJ/probe.err" >&2; build_status=1;
     }

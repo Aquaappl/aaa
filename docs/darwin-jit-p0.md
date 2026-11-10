@@ -173,6 +173,51 @@ This confirms, on the target device:
 It does not yet prove Mach-O loading, fd tables, fork/exec or any Sileo/APT
 integration.
 
+## Mach-O loader (P2)
+
+`Tools/darwin-jit/KGMachO.c` maps a Darwin arm64 executable into Henge guest
+RAM (identity PA=VA), copies its segments, applies internal rebases, and starts
+at EL0.
+
+Supported:
+
+- `MH_EXECUTE`, arm64, 64-bit
+- `LC_SEGMENT_64`, `LC_MAIN`, `LC_UNIXTHREAD` (ARM_THREAD_STATE64)
+- `LC_SYMTAB` fallback (`_main` / `_start`)
+- `LC_DYLD_INFO_ONLY` rebase opcodes
+- `LC_DYLD_CHAINED_FIXUPS` rebases (`PTR_64`, `PTR_64_OFFSET`)
+
+Not yet: imports/binds, weak/lazy binds, arm64e authenticated pointers, dyld
+shared cache, constructors, TLS, ObjC.
+
+Henge gets a small patch (`patches/henge-user-svc.patch`): an SVC from EL0 is
+offered to `hv_user_svc_hook` before the EL1 exception path. Without it a
+user-mode guest faults at the first syscall.
+
+Host verification:
+
+```sh
+cd Tools/darwin-jit
+./fetch-henge.sh
+make macho
+# hello
+# run reason=7 halted=1 pc=... x0=0
+```
+
+Device verification on 2026-11-10 (same StikJIT session as above), with a
+freestanding arm64 Mach-O at `Documents/StikJIT/probe.macho`:
+
+```text
+macho=/private/var/mobile/Containers/Data/Application/.../Documents/StikJIT/probe.macho
+macho: run reason=7 halted=1 pc=10815c020 x0=0 path=...
+result=ok
+```
+
+The guest printed `hello` through the `write` syscall and exited 0. This
+verifies the loader, EL0 entry, rebase-free entry, and the syscall boundary on
+the device. It does not yet verify chained-fixup rebases, imports or a real
+Procursus binary.
+
 ## Next milestones
 
 1. **iOS JIT region**: request a large region through the existing

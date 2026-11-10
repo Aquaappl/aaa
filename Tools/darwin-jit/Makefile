@@ -18,9 +18,27 @@ CORE := $(BUILD)/classify.o $(BUILD)/operands.o $(BUILD)/translate.o \
         $(BUILD)/exception.o $(BUILD)/sysreg.o $(BUILD)/machine.o \
         $(BUILD)/jit_region.o $(BUILD)/enter.o $(BUILD)/disk.o
 
-.PHONY: all clean fetch test
+.PHONY: all clean fetch test macho patch-henge
 
 all: $(BUILD)/harness
+
+macho: $(BUILD)/macho_harness $(BUILD)/hello.macho
+	./$(BUILD)/macho_harness ./$(BUILD)/hello.macho
+
+patch-henge:
+	@if ! grep -q hv_user_svc_hook "$(HENGE)/core/exception.c" 2>/dev/null; then \
+		git -C "$(HENGE)" apply "$(CURDIR)/patches/henge-user-svc.patch"; \
+	fi
+
+$(BUILD)/hello.macho: hello_macho.S | $(BUILD)
+	SDK=$$(xcrun --sdk iphoneos --show-sdk-path); \
+	clang -target arm64-apple-ios17.0 -isysroot "$$SDK" -nostdlib \
+		-Wl,-e,_start -Wl,-no_fixup_chains hello_macho.S -lSystem -o $@
+
+$(BUILD)/macho_harness: macho_harness.c KGMachO.c $(CORE) | $(BUILD)
+	$(CC) $(CFLAGS) -I$(CURDIR) macho_harness.c KGMachO.c $(CORE) -o $@
+
+$(BUILD)/exception.o: patch-henge
 
 fetch:
 	./fetch-henge.sh

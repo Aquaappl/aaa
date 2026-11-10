@@ -33,11 +33,17 @@
 
 #include "dispatch.h"
 #include "machine.h"
+#include "KGMachO.h"
 
 extern const char kg_entry[], kg_svc_write[], kg_svc_exit[], kg_message[];
 
 extern void *kg_brk_prepare(void *addr, size_t len);
 extern void kg_brk_detach(void);
+
+// Henge calls this (weak hook in core/exception.c) for `svc` from EL0.
+int hv_user_svc_hook(HvCpu *cpu, uint32_t immediate) {
+    return KGSyscall(cpu, immediate);
+}
 
 enum { DARWIN_SYS_EXIT = 1, DARWIN_SYS_WRITE = 4 };
 
@@ -219,6 +225,25 @@ static int kg_run_guest(void *rx, void *rw, size_t size) {
     return -1;
 }
 
+static int kg_run_macho(const char *path, void *rx, void *rw, size_t size) {
+    static HvMachine machine;
+    if (hv_machine_init_jit(&machine, rx, rw, size) != 0) {
+        kg_report("macho: hv_machine_init_jit failed\n");
+        return -1;
+    }
+    static HvCpu cpu;
+    char error[512] = {0};
+    if (KGMachOLoad(path, &machine, &cpu, error, sizeof(error)) != 0) {
+        kg_report("macho: load failed: %s\n", error);
+        return -1;
+    }
+    int reason = hv_run(&cpu);
+    kg_report("macho: run reason=%d halted=%d pc=%llx x0=%llu path=%s\n", reason,
+              cpu.halted, (unsigned long long)cpu.pc,
+              (unsigned long long)cpu.x[0], path);
+    return cpu.halted ? 0 : -1;
+}
+
 int KGDarwinJITProbeRun(void) {
     unlink(g_report_path[0] ? g_report_path : "");
     kg_report("start pid=%d cs=%08x debugged=%d\n", getpid(), kg_cs_status(),
@@ -233,7 +258,23 @@ int KGDarwinJITProbeRun(void) {
         kg_report("result=selftest-failed\n");
         return -1;
     }
-    int guest = kg_run_guest(mapping.rx, mapping.rw, mapping.size);
+    char machoPath[PATH_MAX] = {0};
+    const char *requested = getenv("KAGURA_JIT_MACHO");
+    if (requested && requested[0]) {
+        snprintf(machoPath, sizeof(machoPath), "%s", requested);
+    } else {
+        const char *home = getenv("HOME");
+        if (home && home[0])
+            snprintf(machoPath, sizeof(machoPath), "%s/Documents/StikJIT/probe.macho", home);
+    }
+    int guest = -1;
+    if (machoPath[0] && access(machoPath, R_OK) == 0) {
+        kg_report("macho=%s\n", machoPath);
+        guest = kg_run_macho(machoPath, mapping.rx, mapping.rw, mapping.size);
+    } else {
+        kg_report("macho=none, using raw guest\n");
+        guest = kg_run_guest(mapping.rx, mapping.rw, mapping.size);
+    }
     kg_report("result=%s\n", guest == 0 ? "ok" : "guest-failed");
     return guest;
 }
