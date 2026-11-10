@@ -38,12 +38,21 @@
 #include <unistd.h>
 
 #define KG_MAX_SEGMENTS 32
+#define KG_MAX_DYLIBS 32
+#define KG_MAX_RPATHS 8
+#define KG_PATH_MAX 512
 
 typedef struct {
     uint64_t vmaddr, vmsize, fileoff, filesize;
     uint64_t host;
     const char *name;
 } KGSegment;
+
+typedef struct {
+    char name[KG_PATH_MAX]; // LC_LOAD_DYLIB install name
+    int imageIndex;         // mapped guest image, -1 when the host provides it
+    int isHost;
+} KGDylibRef;
 
 typedef struct {
     const uint8_t *data;
@@ -58,6 +67,11 @@ typedef struct {
     uint32_t chainedOff, chainedSize;
     KGSegment segments[KG_MAX_SEGMENTS];
     int nsegments;
+    KGDylibRef dylibs[KG_MAX_DYLIBS];
+    int ndylibs;
+    char installName[KG_PATH_MAX];
+    char rpaths[KG_MAX_RPATHS][KG_PATH_MAX];
+    int nrpaths;
 } KGImage;
 
 static int kg_fail(char *error, size_t errorSize, const char *format, ...) {
@@ -128,7 +142,8 @@ static int kg_parse(KGImage *image, char *error, size_t errorSize) {
     const struct mach_header_64 *header = (const struct mach_header_64 *)image->data;
     if (header->magic != MH_MAGIC_64) return kg_fail(error, errorSize, "not a 64-bit Mach-O");
     if (header->cputype != CPU_TYPE_ARM64) return kg_fail(error, errorSize, "not arm64");
-    if (header->filetype != MH_EXECUTE) return kg_fail(error, errorSize, "not MH_EXECUTE");
+    if (header->filetype != MH_EXECUTE && header->filetype != MH_DYLIB)
+        return kg_fail(error, errorSize, "unsupported Mach-O type %u", header->filetype);
 
     image->minVM = UINT64_MAX;
     image->maxVM = 0;
@@ -187,6 +202,35 @@ static int kg_parse(KGImage *image, char *error, size_t errorSize) {
             case LC_SYMTAB:
                 image->symtab = (const struct symtab_command *)command;
                 break;
+            case LC_LOAD_DYLIB:
+            case LC_LOAD_WEAK_DYLIB:
+            case LC_REEXPORT_DYLIB:
+            case LC_LAZY_LOAD_DYLIB: {
+                const struct dylib_command *dylib = (const void *)command;
+                if (image->ndylibs >= KG_MAX_DYLIBS) break;
+                if (dylib->dylib.name.offset >= command->cmdsize) break;
+                KGDylibRef *ref = &image->dylibs[image->ndylibs++];
+                snprintf(ref->name, sizeof(ref->name), "%s",
+                         (const char *)command + dylib->dylib.name.offset);
+                ref->imageIndex = -1;
+                ref->isHost = 0;
+                break;
+            }
+            case LC_ID_DYLIB: {
+                const struct dylib_command *dylib = (const void *)command;
+                if (dylib->dylib.name.offset < command->cmdsize)
+                    snprintf(image->installName, sizeof(image->installName), "%s",
+                             (const char *)command + dylib->dylib.name.offset);
+                break;
+            }
+            case LC_RPATH: {
+                const struct rpath_command *rpath = (const void *)command;
+                if (image->nrpaths >= KG_MAX_RPATHS) break;
+                if (rpath->path.offset >= command->cmdsize) break;
+                snprintf(image->rpaths[image->nrpaths++], KG_PATH_MAX, "%s",
+                         (const char *)command + rpath->path.offset);
+                break;
+            }
             default:
                 break;
         }
@@ -267,6 +311,245 @@ static int kg_apply_classic_rebases(KGImage *image, uint64_t base, int64_t slide
         }
     }
     return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Guest image registry: the main executable plus dependent dylibs. Each image
+// is mapped at its own host address (identity guest PA=VA), rebased, and its
+// exported symbols recorded so other images can bind to them directly.
+// ---------------------------------------------------------------------------
+
+#define KG_MAX_IMAGES 24
+#define KG_MAX_EXPORTS 40000
+
+typedef struct {
+    KGImage image;
+    char path[KG_PATH_MAX];
+    uint64_t base;
+    int64_t slide;
+    uint64_t mapSize;
+    int isMain;
+} KGLoadedImage;
+
+typedef struct {
+    const char *name;
+    uint64_t address;
+    int image;
+} KGExport;
+
+static KGLoadedImage g_images[KG_MAX_IMAGES];
+static int g_imageCount;
+static char g_guest_root[KG_PATH_MAX];
+static char g_executable_dir[KG_PATH_MAX];
+
+static KGExport *g_exports;
+static int g_exportCount;
+static int g_exportCapacity;
+
+static void kg_set_guest_root(void) {
+    const char *env = getenv("KAGURA_GUEST_ROOT");
+    if (env && env[0]) {
+        snprintf(g_guest_root, sizeof(g_guest_root), "%s", env);
+    } else {
+        const char *home = getenv("HOME");
+        if (home && home[0])
+            snprintf(g_guest_root, sizeof(g_guest_root), "%s/Documents/bindfs/var/jb", home);
+    }
+    size_t length = strlen(g_guest_root);
+    while (length > 1 && g_guest_root[length - 1] == '/') g_guest_root[--length] = 0;
+}
+
+static void kg_set_executable_dir(const char *path) {
+    const char *slash = strrchr(path, '/');
+    if (!slash) { snprintf(g_executable_dir, sizeof(g_executable_dir), "."); return; }
+    size_t length = (size_t)(slash - path);
+    if (length >= sizeof(g_executable_dir)) length = sizeof(g_executable_dir) - 1;
+    memcpy(g_executable_dir, path, length);
+    g_executable_dir[length] = 0;
+}
+
+// Libraries shipped inside the guest root are mapped as guest images. Absolute
+// /usr/lib and /System paths are the device's own libraries (dyld shared cache)
+// and are resolved through dlsym instead.
+static int kg_is_host_library(const char *name) {
+    return !strncmp(name, "/usr/lib/", 9) || !strncmp(name, "/System/", 8) ||
+           !strncmp(name, "/Library/", 9);
+}
+
+static void kg_expand_guest_path(const char *name, char *out, size_t outSize) {
+    if (!strncmp(name, "/var/jb/", 8)) {
+        snprintf(out, outSize, "%s/%s", g_guest_root, name + 8);
+    } else if (name[0] == '/') {
+        snprintf(out, outSize, "%s%s", g_guest_root, name);
+    } else {
+        snprintf(out, outSize, "%s/%s", g_guest_root, name);
+    }
+}
+
+static void kg_expand_rpath(const KGImage *image, const char *rpath, char *out, size_t outSize) {
+    (void)image;
+    if (!strncmp(rpath, "@loader_path/", 13)) {
+        snprintf(out, outSize, "%s/%s", g_executable_dir, rpath + 13);
+    } else if (!strncmp(rpath, "@executable_path/", 17)) {
+        snprintf(out, outSize, "%s/%s", g_executable_dir, rpath + 17);
+    } else {
+        kg_expand_guest_path(rpath, out, outSize);
+    }
+}
+
+static int kg_resolve_dep_path(const KGImage *image, const char *name, char *out, size_t outSize,
+                               char *error, size_t errorSize) {
+    if (!strncmp(name, "@rpath/", 7)) {
+        const char *rest = name + 7;
+        for (int index = 0; index < image->nrpaths; index++) {
+            char directory[KG_PATH_MAX];
+            kg_expand_rpath(image, image->rpaths[index], directory, sizeof(directory));
+            snprintf(out, outSize, "%s/%s", directory, rest);
+            if (access(out, R_OK) == 0) return 0;
+        }
+        const char *defaults[] = { "usr/lib", "usr/local/lib", "lib", NULL };
+        for (int index = 0; defaults[index]; index++) {
+            snprintf(out, outSize, "%s/%s/%s", g_guest_root, defaults[index], rest);
+            if (access(out, R_OK) == 0) return 0;
+        }
+        return kg_fail(error, errorSize, "cannot resolve %s", name);
+    }
+    if (!strncmp(name, "@loader_path/", 13)) {
+        snprintf(out, outSize, "%s/%s", g_executable_dir, name + 13);
+        if (access(out, R_OK) == 0) return 0;
+        return kg_fail(error, errorSize, "cannot resolve %s", name);
+    }
+    if (!strncmp(name, "@executable_path/", 17)) {
+        snprintf(out, outSize, "%s/%s", g_executable_dir, name + 17);
+        if (access(out, R_OK) == 0) return 0;
+        return kg_fail(error, errorSize, "cannot resolve %s", name);
+    }
+    kg_expand_guest_path(name, out, outSize);
+    if (access(out, R_OK) == 0) return 0;
+    return kg_fail(error, errorSize, "cannot resolve %s", name);
+}
+
+static int kg_add_export(const char *name, uint64_t address, int image) {
+    if (g_exportCount >= KG_MAX_EXPORTS) return -1;
+    if (g_exportCount == g_exportCapacity) {
+        int capacity = g_exportCapacity ? g_exportCapacity * 2 : 4096;
+        if (capacity > KG_MAX_EXPORTS) capacity = KG_MAX_EXPORTS;
+        KGExport *grown = realloc(g_exports, (size_t)capacity * sizeof(KGExport));
+        if (!grown) return -1;
+        g_exports = grown;
+        g_exportCapacity = capacity;
+    }
+    g_exports[g_exportCount].name = name;
+    g_exports[g_exportCount].address = address;
+    g_exports[g_exportCount].image = image;
+    g_exportCount++;
+    return 0;
+}
+
+static void kg_collect_exports(KGLoadedImage *loaded, int imageIndex) {
+    KGImage *image = &loaded->image;
+    if (!image->symtab) return;
+    const struct symtab_command *symtab = image->symtab;
+    if ((uint64_t)symtab->symoff + (uint64_t)symtab->nsyms * sizeof(struct nlist_64) > image->size)
+        return;
+    if (symtab->stroff >= image->size) return;
+    const struct nlist_64 *symbols = (const void *)(image->data + symtab->symoff);
+    const char *strings = (const char *)(image->data + symtab->stroff);
+    for (uint32_t index = 0; index < symtab->nsyms; index++) {
+        const struct nlist_64 *symbol = &symbols[index];
+        if ((symbol->n_type & N_TYPE) != N_SECT || !(symbol->n_type & N_EXT)) continue;
+        if (!symbol->n_value) continue;
+        const char *name = strings + symbol->n_un.n_strx;
+        if (!name[0]) continue;
+        if (kg_add_export(name, symbol->n_value + (uint64_t)loaded->slide, imageIndex) != 0)
+            return;
+    }
+}
+
+static uint64_t kg_find_export(const char *name, int imageIndex) {
+    for (int index = g_exportCount - 1; index >= 0; index--) {
+        if (imageIndex >= 0 && g_exports[index].image != imageIndex) continue;
+        if (!strcmp(g_exports[index].name, name)) return g_exports[index].address;
+    }
+    return 0;
+}
+
+static int kg_load_guest_image(const char *path, const char *installName, int isMain, int depth,
+                               char *error, size_t errorSize) {
+    if (g_imageCount >= KG_MAX_IMAGES)
+        return kg_fail(error, errorSize, "too many images (max %d)", KG_MAX_IMAGES);
+    for (int index = 0; index < g_imageCount; index++)
+        if (!strcmp(g_images[index].path, path)) return index;
+
+    uint8_t *data = NULL;
+    size_t size = 0;
+    if (kg_read_file(path, &data, &size, error, errorSize) != 0) return -1;
+
+    int imageIndex = g_imageCount;
+    KGLoadedImage *loaded = &g_images[imageIndex];
+    memset(loaded, 0, sizeof(*loaded));
+    loaded->image.data = data;
+    loaded->image.size = size;
+    if (kg_parse(&loaded->image, error, errorSize) != 0) { free(data); return -1; }
+
+    KGImage *image = &loaded->image;
+    uint64_t imageSize = image->maxVM - image->minVM;
+    uint64_t mapSize = (imageSize + 0x3FFF) & ~0x3FFFull;
+    void *base = mmap(NULL, (size_t)mapSize, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (base == MAP_FAILED) {
+        free(data);
+        return kg_fail(error, errorSize, "mmap %s: %s", path, strerror(errno));
+    }
+    memset(base, 0, (size_t)mapSize);
+    loaded->base = (uint64_t)(uintptr_t)base;
+    loaded->slide = (int64_t)(loaded->base - image->minVM);
+    loaded->mapSize = mapSize;
+    loaded->isMain = isMain;
+    snprintf(loaded->path, sizeof(loaded->path), "%s", path);
+    if (!image->installName[0] && installName)
+        snprintf(image->installName, sizeof(image->installName), "%s", installName);
+
+    for (int index = 0; index < image->nsegments; index++) {
+        KGSegment *segment = &image->segments[index];
+        segment->host = loaded->base + (segment->vmaddr - image->minVM);
+        if (!segment->filesize || !strcmp(segment->name, "__PAGEZERO")) continue;
+        if (segment->fileoff + segment->filesize > size) {
+            munmap(base, (size_t)mapSize);
+            free(data);
+            return kg_fail(error, errorSize, "segment %s file range overflow", segment->name);
+        }
+        memcpy((void *)segment->host, data + segment->fileoff, (size_t)segment->filesize);
+    }
+    if (kg_apply_classic_rebases(image, loaded->base, loaded->slide, error, errorSize) != 0) {
+        munmap(base, (size_t)mapSize);
+        free(data);
+        return -1;
+    }
+
+    g_imageCount++;
+    kg_collect_exports(loaded, imageIndex);
+    if (getenv("KG_TRACE"))
+        fprintf(stderr, "image[%d] %s base=%llx slide=%lld deps=%d exports=%d\n", imageIndex, path,
+                (unsigned long long)loaded->base, (long long)loaded->slide, image->ndylibs,
+                g_exportCount);
+
+    if (depth >= 8)
+        return kg_fail(error, errorSize, "dylib nesting too deep at %s", path);
+    for (int index = 0; index < image->ndylibs; index++) {
+        KGDylibRef *ref = &image->dylibs[index];
+        ref->isHost = kg_is_host_library(ref->name);
+        ref->imageIndex = -1;
+        if (ref->isHost) continue;
+        char dependency[KG_PATH_MAX];
+        if (kg_resolve_dep_path(image, ref->name, dependency, sizeof(dependency),
+                                error, errorSize) != 0)
+            return -1;
+        int child = kg_load_guest_image(dependency, ref->name, 0, depth + 1, error, errorSize);
+        if (child < 0) return -1;
+        ref->imageIndex = child;
+    }
+    return imageIndex;
 }
 
 static int kg_import_syscall(const char *name) {
@@ -405,7 +688,7 @@ typedef struct {
 static KGFileProxy g_file_proxies[KG_MAX_FILE_PROXIES];
 static int g_file_proxy_count;
 
-static uint64_t kg_file_proxy_add(void *hostFile) {
+static uint64_t kg_file_proxy_add(void *hostFile, int useGuestBuffer) {
     if (!hostFile) return 0;
     for (int index = 0; index < g_file_proxy_count; index++)
         if (g_file_proxies[index].host == (uint64_t)(uintptr_t)hostFile)
@@ -414,10 +697,18 @@ static uint64_t kg_file_proxy_add(void *hostFile) {
     void *guest = kg_guest_heap_alloc(KG_FILE_PROXY_SIZE);
     if (!guest) return 0;
     // Guest code writes through FILE fields directly (gnulib's putc uses _p),
-    // so the stdio buffer must be guest memory too.
-    void *buffer = kg_guest_heap_alloc(KG_FILE_BUFFER_SIZE);
-    int buffered = buffer ? setvbuf((FILE *)hostFile, (char *)buffer, _IOFBF,
-                                    KG_FILE_BUFFER_SIZE) : -1;
+    // so files we open get a guest-memory stdio buffer. The process's own
+    // stdin/stdout/stderr keep the host buffer: replacing it can flush pending
+    // host output through a stale pointer.
+    void *buffer = useGuestBuffer ? kg_guest_heap_alloc(KG_FILE_BUFFER_SIZE) : NULL;
+    int buffered = -1;
+    if (buffer) {
+        if (getenv("KG_TRACE"))
+            fprintf(stderr, "  setvbuf begin %p buffer=%p\n", hostFile, buffer);
+        buffered = setvbuf((FILE *)hostFile, (char *)buffer, _IOFBF, KG_FILE_BUFFER_SIZE);
+        if (getenv("KG_TRACE"))
+            fprintf(stderr, "  setvbuf end %d\n", buffered);
+    }
     if (getenv("KG_TRACE"))
         fprintf(stderr, "file %p setvbuf=%d buffer=%p\n", hostFile, buffered, buffer);
     memcpy(guest, hostFile, KG_FILE_PROXY_SIZE);
@@ -576,6 +867,15 @@ static void *kg_host_stub(const char *name) {
         {"_libintl_textdomain", (void *)kg_stub_zero},
         {"_libintl_bind_textdomain_codeset", (void *)kg_stub_zero},
         {"_libintl_setlocale", (void *)setlocale},
+        // CoreFoundation asks cfprefsd for preferences during locale setup,
+        // which blocks in a JIT-debugged process. Returning "no value" is the
+        // documented fallback and keeps locale initialisation local.
+        {"_CFPreferencesCopyAppValue", (void *)kg_stub_zero},
+        {"_CFPreferencesCopyValue", (void *)kg_stub_zero},
+        {"_CFPreferencesGetAppBooleanValue", (void *)kg_stub_zero},
+        {"_CFPreferencesGetAppIntegerValue", (void *)kg_stub_zero},
+        {"_CFPreferencesSetAppValue", (void *)kg_stub_zero},
+        {"_CFPreferencesAppSynchronize", (void *)kg_stub_return_first},
         {"___chkstk_darwin", (void *)kg_stub_zero},
         {"_atexit", (void *)kg_stub_zero},
         {"___cxa_atexit", (void *)kg_stub_zero},
@@ -702,6 +1002,8 @@ static uint64_t kg_data_proxy(int index, char *error, size_t errorSize) {
     size_t extent = sizeof(uint64_t);
     kg_host_symbol_info(entry->address, &executable, &extent);
     size_t size = extent < KG_DATA_PROXY_SIZE ? extent : KG_DATA_PROXY_SIZE;
+    if (getenv("KG_TRACE"))
+        fprintf(stderr, "data? %s host=%p extent=%zu\n", entry->name, entry->address, size);
     uint64_t slot = (uint64_t)(uintptr_t)kg_guest_heap_alloc(size);
     if (!slot) {
         kg_fail(error, errorSize, "guest heap full for data %s", entry->name);
@@ -712,7 +1014,7 @@ static uint64_t kg_data_proxy(int index, char *error, size_t errorSize) {
         !strcmp(entry->name, "___stdinp")) {
         uint64_t hostFile = 0;
         memcpy(&hostFile, entry->address, sizeof(hostFile));
-        uint64_t proxy = kg_file_proxy_add((void *)(uintptr_t)hostFile);
+        uint64_t proxy = kg_file_proxy_add((void *)(uintptr_t)hostFile, 0);
         if (getenv("KG_TRACE"))
             fprintf(stderr, "stdio %s hostfile=%llx proxy=%llx\n", entry->name,
                     (unsigned long long)hostFile, (unsigned long long)proxy);
@@ -748,9 +1050,46 @@ static uint64_t kg_import_target(const char *name, char *error, size_t errorSize
     return kg_make_trampoline((uint32_t)index, KG_SVC_HOST_CALL, error, errorSize);
 }
 
+// System libraries live in the dyld shared cache. dlsym only sees them once the
+// image is loaded, so open the ordinal's library on demand.
+static void kg_open_host_library(const char *name) {
+    static char opened[16][KG_PATH_MAX];
+    static int openedCount;
+    for (int index = 0; index < openedCount; index++)
+        if (!strcmp(opened[index], name)) return;
+    if (openedCount < 16) {
+        snprintf(opened[openedCount], KG_PATH_MAX, "%s", name);
+        openedCount++;
+    }
+    void *handle = dlopen(name, RTLD_LAZY | RTLD_GLOBAL);
+    if (!handle && getenv("KG_TRACE"))
+        fprintf(stderr, "dlopen %s failed: %s\n", name, dlerror());
+}
+
+// Resolve a bind to either a guest image address (branch/copy directly) or a
+// host import trampoline. Two-level ordinals are honoured first; otherwise the
+// lookup is flat across guest images and then the host.
+static uint64_t kg_resolve_symbol(KGImage *image, const char *name, int dylibOrdinal,
+                                  char *error, size_t errorSize) {
+    if (dylibOrdinal > 0 && dylibOrdinal <= image->ndylibs) {
+        KGDylibRef *ref = &image->dylibs[dylibOrdinal - 1];
+        if (ref->isHost) {
+            kg_open_host_library(ref->name);
+            uint64_t target = kg_import_target(name, error, errorSize);
+            if (target) return target;
+        } else if (ref->imageIndex >= 0) {
+            uint64_t address = kg_find_export(name, ref->imageIndex);
+            if (address) return address;
+        }
+    }
+    uint64_t address = kg_find_export(name, -1);
+    if (address) return address;
+    return kg_import_target(name, error, errorSize);
+}
+
 // Bind one lazy/classic import slot to a guest trampoline.
-static int kg_bind_slot(KGSegment *segment, uint64_t offset, const char *name, int64_t addend,
-                        char *error, size_t errorSize) {
+static int kg_bind_slot(KGImage *image, KGSegment *segment, uint64_t offset, const char *name,
+                        int64_t addend, int dylibOrdinal, char *error, size_t errorSize) {
     if (!segment) return kg_fail(error, errorSize, "bind without segment");
     if (!name || !name[0]) return kg_fail(error, errorSize, "bind without symbol");
     // Classic lazy streams name the stub binder first. Binds are resolved
@@ -760,7 +1099,7 @@ static int kg_bind_slot(KGSegment *segment, uint64_t offset, const char *name, i
                                (long long)addend);
     if (offset + sizeof(uint64_t) > segment->vmsize)
         return kg_fail(error, errorSize, "bind outside %s", segment->name);
-    uint64_t target = kg_import_target(name, error, errorSize);
+    uint64_t target = kg_resolve_symbol(image, name, dylibOrdinal, error, errorSize);
     if (!target) return -1;
     memcpy((void *)(uintptr_t)(segment->host + offset), &target, sizeof(target));
     return 0;
@@ -781,6 +1120,7 @@ static int kg_apply_bind_stream(KGImage *image, uint32_t streamOff, uint32_t str
     uint64_t offset = 0;
     const char *name = NULL;
     int64_t addend = 0;
+    int dylibOrdinal = 0;
     while (cursor < end) {
         uint8_t byte = *cursor++;
         uint8_t opcode = byte & 0xF0, immediate = byte & 0x0F;
@@ -791,13 +1131,16 @@ static int kg_apply_bind_stream(KGImage *image, uint32_t streamOff, uint32_t str
                 offset = 0;
                 name = NULL;
                 addend = 0;
+                dylibOrdinal = 0;
                 break;
             case 0x10: // SET_DYLIB_ORDINAL_IMM
+                dylibOrdinal = immediate;
                 break;
             case 0x20: // SET_DYLIB_ORDINAL_ULEB
-                (void)kg_uleb(&cursor, end);
+                dylibOrdinal = (int)kg_uleb(&cursor, end);
                 break;
-            case 0x30: // SET_DYLIB_SPECIAL_IMM
+            case 0x30: // SET_DYLIB_SPECIAL_IMM (flat lookup)
+                dylibOrdinal = 0;
                 break;
             case 0x40: { // SET_SYMBOL_TRAILING_FLAGS_IMM
                 name = (const char *)cursor;
@@ -820,17 +1163,20 @@ static int kg_apply_bind_stream(KGImage *image, uint32_t streamOff, uint32_t str
                 offset += kg_uleb(&cursor, end);
                 break;
             case 0x90: // DO_BIND
-                if (kg_bind_slot(segment, offset, name, addend, error, errorSize) != 0)
+                if (kg_bind_slot(image, segment, offset, name, addend, dylibOrdinal,
+                                 error, errorSize) != 0)
                     return -1;
                 offset += sizeof(uint64_t);
                 break;
             case 0xA0: // DO_BIND_ADD_ADDR_ULEB
-                if (kg_bind_slot(segment, offset, name, addend, error, errorSize) != 0)
+                if (kg_bind_slot(image, segment, offset, name, addend, dylibOrdinal,
+                                 error, errorSize) != 0)
                     return -1;
                 offset += kg_uleb(&cursor, end) + sizeof(uint64_t);
                 break;
             case 0xB0: // DO_BIND_ADD_ADDR_IMM_SCALED
-                if (kg_bind_slot(segment, offset, name, addend, error, errorSize) != 0)
+                if (kg_bind_slot(image, segment, offset, name, addend, dylibOrdinal,
+                                 error, errorSize) != 0)
                     return -1;
                 offset += (uint64_t)immediate * sizeof(uint64_t) + sizeof(uint64_t);
                 break;
@@ -838,7 +1184,8 @@ static int kg_apply_bind_stream(KGImage *image, uint32_t streamOff, uint32_t str
                 uint64_t count = kg_uleb(&cursor, end);
                 uint64_t skip = kg_uleb(&cursor, end);
                 for (uint64_t index = 0; index < count; index++) {
-                    if (kg_bind_slot(segment, offset, name, addend, error, errorSize) != 0)
+                    if (kg_bind_slot(image, segment, offset, name, addend, dylibOrdinal,
+                                 error, errorSize) != 0)
                         return -1;
                     offset += skip + sizeof(uint64_t);
                 }
@@ -851,7 +1198,8 @@ static int kg_apply_bind_stream(KGImage *image, uint32_t streamOff, uint32_t str
     return 0;
 }
 
-static int kg_apply_classic_binds(KGImage *image, char *error, size_t errorSize) {
+static int kg_apply_classic_binds(KGLoadedImage *loaded, char *error, size_t errorSize) {
+    KGImage *image = &loaded->image;
     if (!image->dyldInfo) return 0;
     if (kg_apply_bind_stream(image, image->dyldInfo->bind_off, image->dyldInfo->bind_size, 0,
                              error, errorSize) != 0)
@@ -862,33 +1210,39 @@ static int kg_apply_classic_binds(KGImage *image, char *error, size_t errorSize)
     return 0;
 }
 
-static const char *kg_chained_import_name(const struct dyld_chained_fixups_header *header,
-                                          uint32_t ordinal) {
+static const char *kg_chained_import(const struct dyld_chained_fixups_header *header,
+                                     uint32_t ordinal, int *dylibOrdinal) {
     const uint8_t *imports = (const uint8_t *)header + header->imports_offset;
     const char *symbols = (const char *)header + header->symbols_offset;
+    *dylibOrdinal = 0;
     if (header->symbols_format != 0) return NULL;
     if (header->imports_format == DYLD_CHAINED_IMPORT) {
         struct dyld_chained_import value;
         memcpy(&value, imports + (size_t)ordinal * sizeof(value), sizeof(value));
+        *dylibOrdinal = (int8_t)value.lib_ordinal;
         return symbols + value.name_offset;
     }
     if (header->imports_format == DYLD_CHAINED_IMPORT_ADDEND) {
         struct dyld_chained_import_addend value;
         memcpy(&value, imports + (size_t)ordinal * sizeof(value), sizeof(value));
         if (value.addend) return NULL;
+        *dylibOrdinal = (int8_t)value.lib_ordinal;
         return symbols + value.name_offset;
     }
     if (header->imports_format == DYLD_CHAINED_IMPORT_ADDEND64) {
         struct dyld_chained_import_addend64 value;
         memcpy(&value, imports + (size_t)ordinal * sizeof(value), sizeof(value));
         if (value.addend) return NULL;
+        *dylibOrdinal = (int16_t)value.lib_ordinal;
         return symbols + value.name_offset;
     }
     return NULL;
 }
 
-static int kg_apply_chained(KGImage *image, uint64_t base, int64_t slide,
-                            char *error, size_t errorSize) {
+static int kg_apply_chained(KGLoadedImage *loaded, char *error, size_t errorSize) {
+    KGImage *image = &loaded->image;
+    uint64_t base = loaded->base;
+    int64_t slide = loaded->slide;
     if (!image->chainedOff || !image->chainedSize) return 0;
     if ((uint64_t)image->chainedOff + image->chainedSize > image->size)
         return kg_fail(error, errorSize, "bad chained-fixups range");
@@ -920,10 +1274,12 @@ static int kg_apply_chained(KGImage *image, uint64_t base, int64_t slide,
                     uint32_t addend = (uint32_t)((value >> 24) & 0xFF);
                     if (addend)
                         return kg_fail(error, errorSize, "bind addends are not supported");
-                    const char *name = kg_chained_import_name(header, ordinal);
+                    int dylibOrdinal = 0;
+                    const char *name = kg_chained_import(header, ordinal, &dylibOrdinal);
                     if (!name)
                         return kg_fail(error, errorSize, "unreadable import %u", ordinal);
-                    uint64_t target = kg_import_target(name, error, errorSize);
+                    uint64_t target = kg_resolve_symbol(image, name, dylibOrdinal,
+                                                        error, errorSize);
                     if (!target) return -1;
                     *(uint64_t *)slot = target;
                 } else {
@@ -961,27 +1317,28 @@ static uint64_t kg_symbol_entry(const KGImage *image) {
     return 0;
 }
 
+static void kg_unmap_loaded(void) {
+    for (int index = 0; index < g_imageCount; index++)
+        munmap((void *)(uintptr_t)g_images[index].base, (size_t)g_images[index].mapSize);
+    g_imageCount = 0;
+}
+
+static int kg_apply_all_binds(char *error, size_t errorSize) {
+    for (int index = 0; index < g_imageCount; index++) {
+        if (kg_apply_classic_binds(&g_images[index], error, errorSize) != 0) return -1;
+        if (kg_apply_chained(&g_images[index], error, errorSize) != 0) return -1;
+    }
+    return 0;
+}
+
 int KGMachOLoad(const char *path, int argc, char *const argv[],
                 HvMachine *machine, HvCpu *cpu,
                 char *error, size_t errorSize) {
     if (error && errorSize) error[0] = 0;
-    uint8_t *data = NULL;
-    size_t size = 0;
-    if (kg_read_file(path, &data, &size, error, errorSize) != 0) return -1;
-    KGImage image = {0};
-    image.data = data;
-    image.size = size;
-    if (kg_parse(&image, error, errorSize) != 0) { free(data); return -1; }
-
-    uint64_t imageSize = image.maxVM - image.minVM;
-    uint64_t mapSize = (imageSize + 0x3FFF) & ~0x3FFFull;
-    void *base = mmap(NULL, (size_t)mapSize, PROT_READ | PROT_WRITE,
-                      MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (base == MAP_FAILED) {
-        free(data);
-        return kg_fail(error, errorSize, "mmap image: %s", strerror(errno));
-    }
-    memset(base, 0, (size_t)mapSize);
+    kg_set_guest_root();
+    kg_set_executable_dir(path);
+    g_imageCount = 0;
+    g_exportCount = 0;
 
     // Guest import trampolines (first 16 KB) and data proxies (second 16 KB).
     // Each import becomes `movz x16,#sel; svc #0x80|0x81; ret`, so the guest
@@ -990,11 +1347,8 @@ int KGMachOLoad(const char *path, int argc, char *const argv[],
     const uint64_t importSize = KG_IMPORT_PAGE * 2;
     void *importPages = mmap(NULL, (size_t)importSize, PROT_READ | PROT_WRITE,
                              MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (importPages == MAP_FAILED) {
-        munmap(base, (size_t)mapSize);
-        free(data);
+    if (importPages == MAP_FAILED)
         return kg_fail(error, errorSize, "mmap import pages: %s", strerror(errno));
-    }
     memset(importPages, 0, (size_t)importSize);
     g_trampoline_page = (uint64_t)(uintptr_t)importPages;
     g_trampoline_count = 0;
@@ -1007,8 +1361,6 @@ int KGMachOLoad(const char *path, int argc, char *const argv[],
                       MAP_PRIVATE | MAP_ANON, -1, 0);
     if (heap == MAP_FAILED) {
         munmap(importPages, (size_t)importSize);
-        munmap(base, (size_t)mapSize);
-        free(data);
         return kg_fail(error, errorSize, "mmap guest heap: %s", strerror(errno));
     }
     memset(heap, 0, KG_GUEST_HEAP_SIZE);
@@ -1017,35 +1369,26 @@ int KGMachOLoad(const char *path, int argc, char *const argv[],
     const char *progname = strrchr(path, '/');
     g_guest_progname = kg_guest_strdup(progname ? progname + 1 : path);
 
-    int64_t slide = (int64_t)((uint64_t)base - image.minVM);
-    for (int index = 0; index < image.nsegments; index++) {
-        KGSegment *segment = &image.segments[index];
-        segment->host = (uint64_t)base + (segment->vmaddr - image.minVM);
-        if (!segment->filesize || !strcmp(segment->name, "__PAGEZERO")) continue;
-        if (segment->fileoff + segment->filesize > size) {
-            munmap(heap, KG_GUEST_HEAP_SIZE);
-            munmap(importPages, (size_t)importSize);
-            munmap(base, (size_t)mapSize);
-            free(data);
-            return kg_fail(error, errorSize, "segment %s file range overflow", segment->name);
-        }
-        memcpy((void *)segment->host, data + segment->fileoff, (size_t)segment->filesize);
-    }
-    if (kg_apply_classic_rebases(&image, (uint64_t)base, slide, error, errorSize) != 0 ||
-        kg_apply_classic_binds(&image, error, errorSize) != 0 ||
-        kg_apply_chained(&image, (uint64_t)base, slide, error, errorSize) != 0) {
+    int mainIndex = kg_load_guest_image(path, NULL, 1, 0, error, errorSize);
+    if (mainIndex < 0) {
         munmap(heap, KG_GUEST_HEAP_SIZE);
         munmap(importPages, (size_t)importSize);
-        munmap(base, (size_t)mapSize);
-        free(data);
+        return -1;
+    }
+    if (kg_apply_all_binds(error, errorSize) != 0) {
+        kg_unmap_loaded();
+        munmap(heap, KG_GUEST_HEAP_SIZE);
+        munmap(importPages, (size_t)importSize);
         return -1;
     }
 
-    if (hv_machine_add_ram(machine, (uint64_t)base, mapSize, base, 0) != 0) {
-        munmap(heap, KG_GUEST_HEAP_SIZE);
-        munmap(importPages, (size_t)importSize);
-        munmap(base, (size_t)mapSize);
-        return kg_fail(error, errorSize, "hv_machine_add_ram image failed");
+    for (int index = 0; index < g_imageCount; index++) {
+        if (hv_machine_add_ram(machine, g_images[index].base, g_images[index].mapSize,
+                               (void *)(uintptr_t)g_images[index].base, 0) != 0) {
+            munmap(heap, KG_GUEST_HEAP_SIZE);
+            munmap(importPages, (size_t)importSize);
+            return kg_fail(error, errorSize, "hv_machine_add_ram image %d failed", index);
+        }
     }
     if (hv_machine_add_ram(machine, (uint64_t)(uintptr_t)importPages, importSize,
                            importPages, 0) != 0) {
@@ -1113,20 +1456,21 @@ int KGMachOLoad(const char *path, int argc, char *const argv[],
     cpu->sp_el0 = top;
     cpu->x[30] = exitStub;
 
+    KGLoadedImage *loaded = &g_images[mainIndex];
+    KGImage *image = &loaded->image;
     uint64_t entry = 0;
-    if (image.hasEntry) {
-        entry = image.textVM + (image.entryoff - image.textFileoff);
-    } else if (image.hasThread) {
-        entry = image.threadPC;
+    if (image->hasEntry) {
+        entry = image->textVM + (image->entryoff - image->textFileoff);
+    } else if (image->hasThread) {
+        entry = image->threadPC;
     } else {
-        entry = kg_symbol_entry(&image);
+        entry = kg_symbol_entry(image);
     }
-    free((void *)image.data);
     if (!entry) return kg_fail(error, errorSize, "no entry point");
-    cpu->pc = entry + (uint64_t)slide;
+    cpu->pc = entry + (uint64_t)loaded->slide;
     if (getenv("KG_TRACE"))
         fprintf(stderr, "image base=%llx slide=%lld entry=%llx tramp=%llx heap=%llx stack=%llx\n",
-                (unsigned long long)(uintptr_t)base, (long long)slide,
+                (unsigned long long)loaded->base, (long long)loaded->slide,
                 (unsigned long long)cpu->pc, (unsigned long long)g_trampoline_page,
                 (unsigned long long)(uintptr_t)heap, (unsigned long long)(uintptr_t)stack);
     return 0;
@@ -1229,7 +1573,7 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
                 if (entry->kind == KGHostFileKind ||
                     entry->kind == KGHostFileResultKind) {
                     if (entry->kind == KGHostFileResultKind && result)
-                        result = kg_file_proxy_add((void *)(uintptr_t)result);
+                        result = kg_file_proxy_add((void *)(uintptr_t)result, 1);
                     kg_file_sync_from_host();
                 }
                 if (entry->kind == KGHostGetoptKind) kg_getopt_sync(0);

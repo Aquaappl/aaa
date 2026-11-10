@@ -1,1 +1,2 @@
 ThirdParty/StikJIT/** -whitespace
+Tools/darwin-jit/patches/*.patch -whitespace

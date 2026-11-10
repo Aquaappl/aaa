@@ -1,0 +1,13 @@
+diff --git a/core/machine.h b/core/machine.h
+index 851c807..eafdf3b 100644
+--- a/core/machine.h
++++ b/core/machine.h
+@@ -54,7 +54,7 @@ typedef struct HvBlock {
+ #define HV_BLOCK_SPX   4u        /* EL1 with SPSel = 1 (SP_EL1 in use, SP_EL0 banked) */
+ #define HV_BLOCK_PAN   8u        /* EL1 with PSTATE.PAN set (selects TLB table 2) */
+ 
+-#define HV_MAX_RAM 8
++#define HV_MAX_RAM 32
+ #define HV_MAX_MMIO 48
+ #define HV_BLOCK_HASH (1 << 21) /* one bucket per block: chains are walked on every front-cache miss */
+ #define HV_JC_BITS 16

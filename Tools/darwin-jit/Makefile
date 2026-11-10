@@ -72,6 +72,10 @@ $(BUILD)/macho_harness: macho_harness.c KGMachO.c KGThunk.S $(CORE) | $(BUILD)
 
 $(BUILD)/exception.o: patch-henge
 
+# HvMachine embeds ram[HV_MAX_RAM]; a header change alters the struct layout,
+# so every object that includes it must be rebuilt.
+$(CORE) $(BUILD)/macho_harness $(BUILD)/harness: $(HENGE)/core/machine.h
+
 fetch:
 	./fetch-henge.sh
 

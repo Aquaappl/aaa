@@ -350,6 +350,57 @@ result=ok
 exited 0. That is an unmodified Procursus binary with real libc imports doing
 real filesystem work under the runtime on device.
 
+## Dependent dylibs (P4)
+
+The loader now keeps a registry of guest images and recursively loads
+`LC_LOAD_DYLIB`, `LC_LOAD_WEAK_DYLIB`, `LC_REEXPORT_DYLIB` and
+`LC_LAZY_LOAD_DYLIB`:
+
+- `@rpath/...` is searched against the loading image's `LC_RPATH` entries and
+  `<root>/usr/lib`, `<root>/usr/local/lib`, `<root>/lib`. An rpath of
+  `/var/jb/usr/lib` maps to `<root>/usr/lib` where `<root>` is
+  `$KAGURA_GUEST_ROOT` or `$HOME/Documents/bindfs/var/jb`.
+- Absolute `/usr/lib/...`, `/System/...` and `/Library/...` are device
+  libraries: they are not mapped, and are `dlopen`ed on demand so `dlsym`
+  sees their symbols.
+- Each guest image records its exported `LC_SYMTAB` symbols. Binds honour the
+  two-level namespace ordinal first (guest image -> direct address, host
+  library -> host import trampoline), then fall back to a flat guest lookup
+  and finally the host.
+- Classic bind streams track `SET_DYLIB_ORDINAL_*`; chained imports read
+  `lib_ordinal` from the import entry.
+- Henge's `HV_MAX_RAM` is raised from 8 to 32 (`patches/henge-max-ram.patch`)
+  because every image, the import pages, the heap and the stack take a region.
+
+Results (host harness, Procursus tree copied to a test root with
+`KAGURA_GUEST_ROOT`):
+
+```text
+sort: loads sort + libiosexec + libintl + libcrypto (4 images)
+dpkg --version             -> Debian 'dpkg' ... 1.22.6 (iphoneos-arm64), exit 0
+dpkg --print-architecture  -> iphoneos-arm64, exit 0
+dpkg --compare-versions 1:2.0-1 lt 1:2.1-1 -> exit 0
+```
+
+Device verification (2026-11-10): the real `/usr/bin/dpkg` copied to
+`Documents/StikJIT/probe.macho` ran with `KAGURA_JIT_ARGS=--version`, resolved
+its `@rpath` libraries from the container tree, and exited 0:
+
+```text
+arg[1]=--version
+host _CFPreferencesCopyAppValue ...
+macho: run reason=7 halted=1 pc=10a2d0f98 x0=0 path=...
+result=ok
+```
+
+`CFPreferencesCopyAppValue` is stubbed to "no value": without it CoreFoundation
+waits on cfprefsd during locale setup and the JIT-debugged process hangs.
+
+Still missing for real package work: absolute guest paths such as
+`/var/jb/Library/dpkg` are passed to host libc unchanged, so they do not resolve
+into the container. A path-translation layer at the libc boundary is the next
+step, followed by `fork`/`exec` for maintainer scripts.
+
 ## Next milestones
 
 1. **iOS JIT region**: request a large region through the existing

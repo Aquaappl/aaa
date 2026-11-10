@@ -19,9 +19,13 @@ int hv_user_svc_hook(HvCpu *cpu, uint32_t immediate) {
 static void kg_on_signal(int signal, siginfo_t *info, void *context) {
     ucontext_t *uc = (ucontext_t *)context;
     char line[160];
-    int length = snprintf(line, sizeof(line), "signal=%d addr=%p pc=%p lr=%p\n",
+    int length = snprintf(line, sizeof(line),
+                          "signal=%d addr=%p pc=%p lr=%p x0=%p x1=%p x2=%llx\n",
                           signal, info->si_addr, (void *)uc->uc_mcontext->__ss.__pc,
-                          (void *)uc->uc_mcontext->__ss.__lr);
+                          (void *)uc->uc_mcontext->__ss.__lr,
+                          (void *)uc->uc_mcontext->__ss.__x[0],
+                          (void *)uc->uc_mcontext->__ss.__x[1],
+                          (unsigned long long)uc->uc_mcontext->__ss.__x[2]);
     if (length > 0) write(2, line, (size_t)length);
     _exit(128 + signal);
 }

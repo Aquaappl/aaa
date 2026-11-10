@@ -32,6 +32,11 @@ if ! grep -q hv_user_svc_hook "$DEST/core/exception.c" 2>/dev/null; then
         fail_stub "Henge patch failed"; exit $?;
     }
 fi
+if grep -q '^#define HV_MAX_RAM 8$' "$DEST/core/machine.h" 2>/dev/null; then
+    git -C "$DEST" apply "$ROOT/patches/henge-max-ram.patch" 2>/dev/null || {
+        fail_stub "Henge RAM patch failed"; exit $?;
+    }
+fi
 
 CC=(xcrun --sdk "${PLATFORM_NAME:-iphoneos}" clang)
 ARCH="${ARCHS%% *}"; [ -n "$ARCH" ] || ARCH=arm64
