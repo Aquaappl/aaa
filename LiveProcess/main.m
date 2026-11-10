@@ -1864,7 +1864,8 @@ static int KGRuntimeHelperMain(NSDictionary *appInfo) {
         stringByAppendingPathComponent:@"kagura-darwin-jit.txt"];
     [NSFileManager.defaultManager removeItemAtPath:reportMirror error:nil];
     setenv("KAGURA_JIT_REPORT2", reportMirror.fileSystemRepresentation, 1);
-    setenv("KAGURA_GUEST_FORK", "1", 1);
+    // iOS denies fork(); the runtime emulates it inside this process.
+    setenv("KAGURA_GUEST_FORK", "inprocess", 1);
     NSString *arguments = [NSString stringWithContentsOfFile:
         [directory stringByAppendingPathComponent:@"runtime.args"]
         encoding:NSUTF8StringEncoding error:nil];
