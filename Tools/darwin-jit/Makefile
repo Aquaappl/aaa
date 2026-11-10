@@ -22,8 +22,11 @@ CORE := $(BUILD)/classify.o $(BUILD)/operands.o $(BUILD)/translate.o \
 
 all: $(BUILD)/harness
 
-macho: $(BUILD)/macho_harness $(BUILD)/hello.macho
+macho: $(BUILD)/macho_harness $(BUILD)/hello.macho $(BUILD)/hello_dyn.macho \
+       $(BUILD)/hello_classic.macho
 	./$(BUILD)/macho_harness ./$(BUILD)/hello.macho
+	./$(BUILD)/macho_harness ./$(BUILD)/hello_dyn.macho
+	./$(BUILD)/macho_harness ./$(BUILD)/hello_classic.macho
 
 patch-henge:
 	@if ! grep -q hv_user_svc_hook "$(HENGE)/core/exception.c" 2>/dev/null; then \
@@ -34,6 +37,20 @@ $(BUILD)/hello.macho: hello_macho.S | $(BUILD)
 	SDK=$$(xcrun --sdk iphoneos --show-sdk-path); \
 	clang -target arm64-apple-ios17.0 -isysroot "$$SDK" -nostdlib \
 		-Wl,-e,_start -Wl,-no_fixup_chains hello_macho.S -lSystem -o $@
+
+# Dynamic variant: libSystem-linked, so every libc call is a chained bind that
+# the loader must turn into a guest trampoline.
+$(BUILD)/hello_dyn.macho: hello_imports.c | $(BUILD)
+	SDK=$$(xcrun --sdk iphoneos --show-sdk-path); \
+	clang -target arm64-apple-ios17.0 -isysroot "$$SDK" -nostdlib \
+		-fno-stack-protector -Wl,-e,_main hello_imports.c -lSystem -o $@
+
+# Same program with classic LC_DYLD_INFO_ONLY bind/lazy-bind streams instead of
+# chained fixups (older ld64 emits this).
+$(BUILD)/hello_classic.macho: hello_imports.c | $(BUILD)
+	SDK=$$(xcrun --sdk iphoneos --show-sdk-path); \
+	clang -target arm64-apple-ios17.0 -isysroot "$$SDK" -nostdlib \
+		-fno-stack-protector -Wl,-e,_main -Wl,-no_fixup_chains hello_imports.c -lSystem -o $@
 
 $(BUILD)/macho_harness: macho_harness.c KGMachO.c $(CORE) | $(BUILD)
 	$(CC) $(CFLAGS) -I$(CURDIR) macho_harness.c KGMachO.c $(CORE) -o $@

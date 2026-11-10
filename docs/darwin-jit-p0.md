@@ -185,10 +185,17 @@ Supported:
 - `LC_SEGMENT_64`, `LC_MAIN`, `LC_UNIXTHREAD` (ARM_THREAD_STATE64)
 - `LC_SYMTAB` fallback (`_main` / `_start`)
 - `LC_DYLD_INFO_ONLY` rebase opcodes
-- `LC_DYLD_CHAINED_FIXUPS` rebases (`PTR_64`, `PTR_64_OFFSET`)
+- `LC_DYLD_CHAINED_FIXUPS` rebases and binds (`PTR_64`, `PTR_64_OFFSET`)
+- `LC_DYLD_INFO_ONLY` bind and lazy-bind streams (lazy resolves eagerly)
+- imports `write`, `read`, `open`, `close`, `exit`, `_exit`, `getpid`
 
-Not yet: imports/binds, weak/lazy binds, arm64e authenticated pointers, dyld
-shared cache, constructors, TLS, ObjC.
+Imports become guest trampolines (`movz x16,#nr; svc #0x80; ret`) in a dedicated
+guest page. A chained or classic bind slot points at the trampoline instead of a
+host libc address, because a branch into host text would be translated as guest
+code by Henge. `dyld_stub_binder` is left unbound: binds are already resolved.
+
+Not yet: other imports, bind addends, weak binds, arm64e authenticated pointers,
+dyld shared cache, constructors, TLS, ObjC.
 
 Henge gets a small patch (`patches/henge-user-svc.patch`): an SVC from EL0 is
 offered to `hv_user_svc_hook` before the EL1 exception path. Without it a
@@ -215,8 +222,29 @@ result=ok
 
 The guest printed `hello` through the `write` syscall and exited 0. This
 verifies the loader, EL0 entry, rebase-free entry, and the syscall boundary on
-the device. It does not yet verify chained-fixup rebases, imports or a real
-Procursus binary.
+the device.
+
+`make macho` also runs two libSystem-linked programs, so chained binds and
+classic bind/lazy-bind streams are covered on the host:
+
+```text
+./build/hello_dyn.macho      -> hello dyn / halted=1 x0=0
+./build/hello_classic.macho  -> hello dyn / halted=1 x0=0
+```
+
+Device verification of the import path (2026-11-10, same session) with an
+iOS arm64 libSystem-linked binary at `Documents/StikJIT/probe.macho`:
+
+```text
+svc #128 nr=4 x0=1 x1=10959804c x2=10
+svc #128 nr=1 x0=0 x1=10959804c x2=10
+macho: run reason=7 halted=1 pc=1095a4008 x0=0 path=...
+result=ok
+```
+
+`_write` and `__exit` arrived as chained binds, ran through guest trampolines,
+and the process exited 0. A real Procursus binary still needs a much wider
+import set (malloc/printf/string functions), TLS, and constructors.
 
 ## Next milestones
 

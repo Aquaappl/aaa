@@ -40,8 +40,18 @@ extern const char kg_entry[], kg_svc_write[], kg_svc_exit[], kg_message[];
 extern void *kg_brk_prepare(void *addr, size_t len);
 extern void kg_brk_detach(void);
 
+static void kg_report(const char *format, ...);
+
 // Henge calls this (weak hook in core/exception.c) for `svc` from EL0.
 int hv_user_svc_hook(HvCpu *cpu, uint32_t immediate) {
+    // Trace the first few calls so a device log shows which imports resolved.
+    static int traced;
+    if (traced < 32) {
+        traced++;
+        kg_report("svc #%u nr=%llu x0=%llu x1=%llx x2=%llu\n", immediate,
+                  (unsigned long long)cpu->x[16], (unsigned long long)cpu->x[0],
+                  (unsigned long long)cpu->x[1], (unsigned long long)cpu->x[2]);
+    }
     return KGSyscall(cpu, immediate);
 }
 

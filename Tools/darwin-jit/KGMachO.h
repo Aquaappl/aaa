@@ -9,8 +9,9 @@
 
 // Load a Darwin arm64 Mach-O executable into Henge's guest RAM and point the
 // CPU at its entry. The image is mapped at a host address (identity guest
-// PA=VA) and internal rebases are slid to it. Imports are not resolved yet, so
-// a binary that actually binds libSystem symbols fails with an error.
+// PA=VA) and internal rebases are slid to it. Imports are resolved to guest
+// trampolines for a small set of libc calls (write/read/open/close/exit/_exit/
+// getpid); any other import fails the load.
 int KGMachOLoad(const char *path, HvMachine *machine, HvCpu *cpu,
                 char *error, size_t errorSize);
 

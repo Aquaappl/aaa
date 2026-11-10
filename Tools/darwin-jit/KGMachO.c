@@ -1,19 +1,20 @@
 // Minimal Darwin arm64 Mach-O loader for the Henge user-mode runtime.
 //
 // This maps an executable into host memory (identity guest PA=VA), copies its
-// segments, applies internal rebase fixups, and points the guest CPU at the
-// entry. It deliberately does not resolve imports: a binary that binds
-// libSystem symbols fails with an error until the syscall/dyld shim exists.
+// segments, applies internal rebase fixups, resolves imports to guest
+// trampolines, and points the guest CPU at the entry.
 //
 // Supported today:
 //   - MH_EXECUTE / MH_DYLIB, arm64, 64-bit
 //   - LC_SEGMENT_64, LC_MAIN, LC_UNIXTHREAD (ARM_THREAD_STATE64)
 //   - LC_SYMTAB fallback (_main / _start)
 //   - LC_DYLD_INFO_ONLY internal rebases
-//   - LC_DYLD_CHAINED_FIXUPS rebases (PTR_64 / PTR_64_OFFSET)
+//   - LC_DYLD_CHAINED_FIXUPS rebases and binds (PTR_64 / PTR_64_OFFSET)
+//   - Import binds for  write/read/open/close/exit/_exit/getpid  (guest
+//     trampolines onto the EL0 syscall hook)
 //
-// Not supported: binds/imports, weak/lazy binds, arm64e authenticated pointers,
-// dyld shared cache, constructors, TLS, ObjC metadata.
+// Not supported: other imports, weak/lazy binds, addends, arm64e authenticated
+// pointers, dyld shared cache, constructors, TLS, ObjC metadata.
 
 #include "KGMachO.h"
 
@@ -23,6 +24,7 @@
 #include <mach-o/loader.h>
 #include <mach-o/nlist.h>
 #include <mach/arm/thread_status.h>
+#include <libkern/OSCacheControl.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -73,6 +75,20 @@ static uint64_t kg_uleb(const uint8_t **cursor, const uint8_t *end) {
         if (!(byte & 0x80)) break;
         shift += 7;
     }
+    return result;
+}
+
+static int64_t kg_sleb(const uint8_t **cursor, const uint8_t *end) {
+    int64_t result = 0;
+    int shift = 0;
+    uint8_t byte = 0;
+    while (*cursor < end && shift < 64) {
+        byte = *(*cursor)++;
+        result |= (int64_t)((uint64_t)(byte & 0x7f) << shift);
+        shift += 7;
+        if (!(byte & 0x80)) break;
+    }
+    if (shift < 64 && (byte & 0x40)) result |= -((int64_t)1 << shift);
     return result;
 }
 
@@ -181,9 +197,6 @@ static int kg_apply_classic_rebases(KGImage *image, uint64_t base, int64_t slide
                                     char *error, size_t errorSize) {
     (void)base;
     if (!image->dyldInfo) return 0;
-    if (image->dyldInfo->bind_size || image->dyldInfo->weak_bind_size ||
-        image->dyldInfo->lazy_bind_size)
-        return kg_fail(error, errorSize, "imports are not supported yet");
     const uint8_t *cursor = image->data + image->dyldInfo->rebase_off;
     const uint8_t *end = cursor + image->dyldInfo->rebase_size;
     if (end > image->data + image->size) return kg_fail(error, errorSize, "bad rebase range");
@@ -252,7 +265,194 @@ static int kg_apply_classic_rebases(KGImage *image, uint64_t base, int64_t slide
     return 0;
 }
 
+static int kg_import_syscall(const char *name) {
+    // libc entry points whose Darwin ABI is exactly the syscall argument order.
+    static const struct { const char *name; int number; } map[] = {
+        {"_write", 4}, {"_read", 3}, {"_open", 5}, {"_close", 6},
+        {"_exit", 1}, {"__exit", 1}, {"_getpid", 20},
+        {NULL, 0}
+    };
+    for (int i = 0; map[i].name; i++)
+        if (!strcmp(name, map[i].name)) return map[i].number;
+    return -1;
+}
+
+// Guest-side import trampolines. A direct branch to a host libc address would
+// be translated as guest code, so each import gets a tiny `mov x16,#nr; svc;
+// ret` in guest RAM; the host syscall hook services it.
+static uint64_t kg_trampoline(uint64_t page, int *count, const char *name,
+                              char *error, size_t errorSize) {
+    int number = kg_import_syscall(name);
+    if (number < 0) {
+        kg_fail(error, errorSize, "unresolved import %s", name);
+        return 0;
+    }
+    if (*count >= (int)(0x4000 / 12)) {
+        kg_fail(error, errorSize, "trampoline page full");
+        return 0;
+    }
+    uint64_t slot = page + (uint64_t)(*count)++ * 12;
+    uint32_t code[3] = {
+        0xD2800000u | ((uint32_t)number << 5) | 16, // movz x16, #number
+        0xD4001001u,                                // svc #0x80
+        0xD65F03C0u,                                // ret
+    };
+    memcpy((void *)(uintptr_t)slot, code, sizeof(code));
+    sys_icache_invalidate((void *)(uintptr_t)slot, sizeof(code));
+    return slot;
+}
+
+// Bind one lazy/classic import slot to a guest trampoline.
+static int kg_bind_slot(KGSegment *segment, uint64_t offset, const char *name, int64_t addend,
+                        uint64_t trampolinePage, int *trampolineCount,
+                        char *error, size_t errorSize) {
+    if (!segment) return kg_fail(error, errorSize, "bind without segment");
+    if (!name || !name[0]) return kg_fail(error, errorSize, "bind without symbol");
+    // Classic lazy streams name the stub binder first. Binds are resolved
+    // eagerly here, so that slot is never called and stays zero.
+    if (!strcmp(name, "dyld_stub_binder")) return 0;
+    if (addend) return kg_fail(error, errorSize, "bind addend %lld unsupported",
+                               (long long)addend);
+    if (offset + sizeof(uint64_t) > segment->vmsize)
+        return kg_fail(error, errorSize, "bind outside %s", segment->name);
+    uint64_t trampoline = kg_trampoline(trampolinePage, trampolineCount, name,
+                                        error, errorSize);
+    if (!trampoline) return -1;
+    memcpy((void *)(uintptr_t)(segment->host + offset), &trampoline, sizeof(trampoline));
+    return 0;
+}
+
+// Walk a classic LC_DYLD_INFO bind or lazy-bind opcode stream. Lazy streams are
+// resolved eagerly: every slot gets its trampoline now and DONE just resets the
+// state for the next entry.
+static int kg_apply_bind_stream(KGImage *image, uint64_t trampolinePage, int *trampolineCount,
+                                uint32_t streamOff, uint32_t streamSize, int lazy,
+                                char *error, size_t errorSize) {
+    if (!streamSize) return 0;
+    if (!image->symtab) return kg_fail(error, errorSize, "binds without a symbol table");
+    if ((uint64_t)streamOff + streamSize > image->size)
+        return kg_fail(error, errorSize, "bad bind range");
+    const uint8_t *cursor = image->data + streamOff;
+    const uint8_t *end = cursor + streamSize;
+    KGSegment *segment = NULL;
+    uint64_t offset = 0;
+    const char *name = NULL;
+    int64_t addend = 0;
+    while (cursor < end) {
+        uint8_t byte = *cursor++;
+        uint8_t opcode = byte & 0xF0, immediate = byte & 0x0F;
+        switch (opcode) {
+            case 0x00: // DONE
+                if (!lazy) return 0;
+                segment = NULL;
+                offset = 0;
+                name = NULL;
+                addend = 0;
+                break;
+            case 0x10: // SET_DYLIB_ORDINAL_IMM
+                break;
+            case 0x20: // SET_DYLIB_ORDINAL_ULEB
+                (void)kg_uleb(&cursor, end);
+                break;
+            case 0x30: // SET_DYLIB_SPECIAL_IMM
+                break;
+            case 0x40: { // SET_SYMBOL_TRAILING_FLAGS_IMM
+                name = (const char *)cursor;
+                while (cursor < end && *cursor) cursor++;
+                if (cursor < end) cursor++;
+                break;
+            }
+            case 0x50: // SET_TYPE_IMM
+                break;
+            case 0x60: // SET_ADDEND_SLEB
+                addend = kg_sleb(&cursor, end);
+                break;
+            case 0x70: // SET_SEGMENT_AND_OFFSET_ULEB
+                if (immediate >= image->nsegments)
+                    return kg_fail(error, errorSize, "bad bind segment %u", immediate);
+                segment = &image->segments[immediate];
+                offset = kg_uleb(&cursor, end);
+                break;
+            case 0x80: // ADD_ADDR_ULEB
+                offset += kg_uleb(&cursor, end);
+                break;
+            case 0x90: // DO_BIND
+                if (kg_bind_slot(segment, offset, name, addend, trampolinePage,
+                                 trampolineCount, error, errorSize) != 0)
+                    return -1;
+                offset += sizeof(uint64_t);
+                break;
+            case 0xA0: // DO_BIND_ADD_ADDR_ULEB
+                if (kg_bind_slot(segment, offset, name, addend, trampolinePage,
+                                 trampolineCount, error, errorSize) != 0)
+                    return -1;
+                offset += kg_uleb(&cursor, end) + sizeof(uint64_t);
+                break;
+            case 0xB0: // DO_BIND_ADD_ADDR_IMM_SCALED
+                if (kg_bind_slot(segment, offset, name, addend, trampolinePage,
+                                 trampolineCount, error, errorSize) != 0)
+                    return -1;
+                offset += (uint64_t)immediate * sizeof(uint64_t) + sizeof(uint64_t);
+                break;
+            case 0xC0: { // DO_BIND_ULEB_TIMES_SKIPPING_ULEB
+                uint64_t count = kg_uleb(&cursor, end);
+                uint64_t skip = kg_uleb(&cursor, end);
+                for (uint64_t index = 0; index < count; index++) {
+                    if (kg_bind_slot(segment, offset, name, addend, trampolinePage,
+                                     trampolineCount, error, errorSize) != 0)
+                        return -1;
+                    offset += skip + sizeof(uint64_t);
+                }
+                break;
+            }
+            default:
+                return kg_fail(error, errorSize, "unsupported bind opcode %#x", opcode);
+        }
+    }
+    return 0;
+}
+
+static int kg_apply_classic_binds(KGImage *image, uint64_t trampolinePage, int *trampolineCount,
+                                  char *error, size_t errorSize) {
+    if (!image->dyldInfo) return 0;
+    if (kg_apply_bind_stream(image, trampolinePage, trampolineCount,
+                             image->dyldInfo->bind_off, image->dyldInfo->bind_size, 0,
+                             error, errorSize) != 0)
+        return -1;
+    if (kg_apply_bind_stream(image, trampolinePage, trampolineCount,
+                             image->dyldInfo->lazy_bind_off, image->dyldInfo->lazy_bind_size, 1,
+                             error, errorSize) != 0)
+        return -1;
+    return 0;
+}
+
+static const char *kg_chained_import_name(const struct dyld_chained_fixups_header *header,
+                                          uint32_t ordinal) {
+    const uint8_t *imports = (const uint8_t *)header + header->imports_offset;
+    const char *symbols = (const char *)header + header->symbols_offset;
+    if (header->symbols_format != 0) return NULL;
+    if (header->imports_format == DYLD_CHAINED_IMPORT) {
+        struct dyld_chained_import value;
+        memcpy(&value, imports + (size_t)ordinal * sizeof(value), sizeof(value));
+        return symbols + value.name_offset;
+    }
+    if (header->imports_format == DYLD_CHAINED_IMPORT_ADDEND) {
+        struct dyld_chained_import_addend value;
+        memcpy(&value, imports + (size_t)ordinal * sizeof(value), sizeof(value));
+        if (value.addend) return NULL;
+        return symbols + value.name_offset;
+    }
+    if (header->imports_format == DYLD_CHAINED_IMPORT_ADDEND64) {
+        struct dyld_chained_import_addend64 value;
+        memcpy(&value, imports + (size_t)ordinal * sizeof(value), sizeof(value));
+        if (value.addend) return NULL;
+        return symbols + value.name_offset;
+    }
+    return NULL;
+}
+
 static int kg_apply_chained(KGImage *image, uint64_t base, int64_t slide,
+                            uint64_t trampolinePage, int *trampolineCount,
                             char *error, size_t errorSize) {
     if (!image->chainedOff || !image->chainedSize) return 0;
     if ((uint64_t)image->chainedOff + image->chainedSize > image->size)
@@ -276,17 +476,34 @@ static int kg_apply_chained(KGImage *image, uint64_t base, int64_t slide,
                 uint64_t value = *(uint64_t *)slot;
                 uint16_t next = (uint16_t)((value >> 51) & 0xFFF);
                 int bind = (int)((value >> 63) & 1);
-                if (bind) return kg_fail(error, errorSize, "imports are not supported yet");
-                uint64_t target = value & 0xFFFFFFFFFULL;
-                uint64_t high8 = (value >> 36) & 0xFF;
-                if (segmentInfo->pointer_format == DYLD_CHAINED_PTR_64) {
-                    target |= high8 << 56;
-                    *(uint64_t *)slot = target + (uint64_t)slide;
-                } else if (segmentInfo->pointer_format == DYLD_CHAINED_PTR_64_OFFSET) {
-                    *(uint64_t *)slot = base + target;
+                if (bind) {
+                    if (segmentInfo->pointer_format != DYLD_CHAINED_PTR_64 &&
+                        segmentInfo->pointer_format != DYLD_CHAINED_PTR_64_OFFSET)
+                        return kg_fail(error, errorSize, "unsupported bind pointer format %u",
+                                       segmentInfo->pointer_format);
+                    uint32_t ordinal = (uint32_t)(value & 0xFFFFFF);
+                    uint32_t addend = (uint32_t)((value >> 24) & 0xFF);
+                    if (addend)
+                        return kg_fail(error, errorSize, "bind addends are not supported");
+                    const char *name = kg_chained_import_name(header, ordinal);
+                    if (!name)
+                        return kg_fail(error, errorSize, "unreadable import %u", ordinal);
+                    uint64_t trampoline = kg_trampoline(trampolinePage, trampolineCount,
+                                                        name, error, errorSize);
+                    if (!trampoline) return -1;
+                    *(uint64_t *)slot = trampoline;
                 } else {
-                    return kg_fail(error, errorSize, "unsupported chained pointer format %u",
-                                   segmentInfo->pointer_format);
+                    uint64_t target = value & 0xFFFFFFFFFULL;
+                    uint64_t high8 = (value >> 36) & 0xFF;
+                    if (segmentInfo->pointer_format == DYLD_CHAINED_PTR_64) {
+                        target |= high8 << 56;
+                        *(uint64_t *)slot = target + (uint64_t)slide;
+                    } else if (segmentInfo->pointer_format == DYLD_CHAINED_PTR_64_OFFSET) {
+                        *(uint64_t *)slot = base + target;
+                    } else {
+                        return kg_fail(error, errorSize, "unsupported chained pointer format %u",
+                                       segmentInfo->pointer_format);
+                    }
                 }
                 if (!next) break;
                 slot += (uint64_t)next * 4;
@@ -330,12 +547,27 @@ int KGMachOLoad(const char *path, HvMachine *machine, HvCpu *cpu,
         return kg_fail(error, errorSize, "mmap image: %s", strerror(errno));
     }
     memset(base, 0, (size_t)mapSize);
+
+    // One page of guest import trampolines. Each import becomes `movz x16,#nr;
+    // svc #0x80; ret`, so the guest never branches into host libc text (which
+    // Henge would try to translate as guest code).
+    const uint64_t trampolineSize = 0x4000;
+    void *trampolinePage = mmap(NULL, (size_t)trampolineSize, PROT_READ | PROT_WRITE,
+                                MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (trampolinePage == MAP_FAILED) {
+        munmap(base, (size_t)mapSize);
+        free(data);
+        return kg_fail(error, errorSize, "mmap trampolines: %s", strerror(errno));
+    }
+    memset(trampolinePage, 0, (size_t)trampolineSize);
+    int trampolineCount = 0;
     int64_t slide = (int64_t)((uint64_t)base - image.minVM);
     for (int index = 0; index < image.nsegments; index++) {
         KGSegment *segment = &image.segments[index];
         segment->host = (uint64_t)base + (segment->vmaddr - image.minVM);
         if (!segment->filesize || !strcmp(segment->name, "__PAGEZERO")) continue;
         if (segment->fileoff + segment->filesize > size) {
+            munmap(trampolinePage, (size_t)trampolineSize);
             munmap(base, (size_t)mapSize);
             free(data);
             return kg_fail(error, errorSize, "segment %s file range overflow", segment->name);
@@ -343,15 +575,26 @@ int KGMachOLoad(const char *path, HvMachine *machine, HvCpu *cpu,
         memcpy((void *)segment->host, data + segment->fileoff, (size_t)segment->filesize);
     }
     if (kg_apply_classic_rebases(&image, (uint64_t)base, slide, error, errorSize) != 0 ||
-        kg_apply_chained(&image, (uint64_t)base, slide, error, errorSize) != 0) {
+        kg_apply_classic_binds(&image, (uint64_t)(uintptr_t)trampolinePage, &trampolineCount,
+                               error, errorSize) != 0 ||
+        kg_apply_chained(&image, (uint64_t)base, slide, (uint64_t)(uintptr_t)trampolinePage,
+                         &trampolineCount, error, errorSize) != 0) {
+        munmap(trampolinePage, (size_t)trampolineSize);
         munmap(base, (size_t)mapSize);
         free(data);
         return -1;
     }
 
     if (hv_machine_add_ram(machine, (uint64_t)base, mapSize, base, 0) != 0) {
+        munmap(trampolinePage, (size_t)trampolineSize);
         munmap(base, (size_t)mapSize);
         return kg_fail(error, errorSize, "hv_machine_add_ram image failed");
+    }
+    if (trampolineCount > 0 &&
+        hv_machine_add_ram(machine, (uint64_t)(uintptr_t)trampolinePage, trampolineSize,
+                           trampolinePage, 0) != 0) {
+        munmap(trampolinePage, (size_t)trampolineSize);
+        return kg_fail(error, errorSize, "hv_machine_add_ram trampolines failed");
     }
     const size_t stackSize = 1u << 20;
     uint8_t *stack = mmap(NULL, stackSize, PROT_READ | PROT_WRITE,
@@ -430,8 +673,12 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
         cpu->x[0] = (uint64_t)close((int)cpu->x[0]);
         return 1;
     }
-    // Unknown syscall: report through the guest's exit status for now.
-    cpu->x[0] = (uint64_t)-1;
-    cpu->halted = 1;
+    if (number == 20) { // getpid
+        cpu->x[0] = (uint64_t)getpid();
+        return 1;
+    }
+    // Unknown syscall: fail with ENOSYS instead of halting, so one missing
+    // entry point does not end the whole process.
+    cpu->x[0] = (uint64_t)(int64_t)-ENOSYS;
     return 1;
 }
