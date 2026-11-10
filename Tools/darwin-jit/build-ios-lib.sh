@@ -55,7 +55,7 @@ for source in \
         cat "$OBJ/$name.err" >&2; build_status=1; break;
     }
 done
-for source in "$DEST/host/enter.S" "$ROOT/guest.S" "$ROOT/brk_ios.S"; do
+for source in "$DEST/host/enter.S" "$ROOT/guest.S" "$ROOT/brk_ios.S" "$ROOT/KGThunk.S"; do
     [ $build_status -eq 0 ] || break
     name=$(basename "$source" | sed 's/\.[^.]*$//')
     "${CC[@]}" -arch "$ARCH" -mios-version-min="$DEPLOY" -isysroot "$SDK" \

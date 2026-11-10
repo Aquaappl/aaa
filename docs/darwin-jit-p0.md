@@ -194,8 +194,24 @@ guest page. A chained or classic bind slot points at the trampoline instead of a
 host libc address, because a branch into host text would be translated as guest
 code by Henge. `dyld_stub_binder` is left unbound: binds are already resolved.
 
-Not yet: other imports, bind addends, weak binds, arm64e authenticated pointers,
-dyld shared cache, constructors, TLS, ObjC.
+Imports that are not in the syscall table are dispatched to host libSystem:
+
+- `dlsym(RTLD_DEFAULT, name)` after dropping the Mach-O underscore.
+- Code vs data is decided by the host image's segments; data symbols get a
+  guest proxy slot holding the host value (`__stdoutp`, `_environ`, ...).
+- `malloc`/`calloc`/`realloc`/`free`/`strdup` are served from a 32 MB guest
+  heap, because a host heap pointer is not guest memory.
+- Host-call trampolines use `svc #0x81` and a table index in x16.
+- `KGThunk.S` copies 512 bytes above the guest SP to the host stack, so Apple's
+  stack-based variadic arguments (and calls with more than eight arguments)
+  reach libSystem.
+- `__error` returns a guest errno slot; `getenv`/`strerror`/`strsignal`/
+  `setlocale`/`basename`/`dirname` results are copied into the guest heap.
+- `abort` halts the guest instead of killing the KAGURA process.
+
+Not yet: callbacks into guest code (qsort comparators, atexit), host pointers
+that the guest dereferences from other functions, bind addends, weak binds,
+arm64e authenticated pointers, dyld shared cache, constructors, TLS, ObjC.
 
 Henge gets a small patch (`patches/henge-user-svc.patch`): an SVC from EL0 is
 offered to `hv_user_svc_hook` before the EL1 exception path. Without it a
@@ -230,6 +246,7 @@ classic bind/lazy-bind streams are covered on the host:
 ```text
 ./build/hello_dyn.macho      -> hello dyn / halted=1 x0=0
 ./build/hello_classic.macho  -> hello dyn / halted=1 x0=0
+./build/hello_libc.macho     -> libc 42 works / first / second / argc=1 ...
 ```
 
 Device verification of the import path (2026-11-10, same session) with an
@@ -243,8 +260,30 @@ result=ok
 ```
 
 `_write` and `__exit` arrived as chained binds, ran through guest trampolines,
-and the process exited 0. A real Procursus binary still needs a much wider
-import set (malloc/printf/string functions), TLS, and constructors.
+and the process exited 0.
+
+Device verification of the libc shim (2026-11-10, same session) with an
+iOS arm64 binary that mallocs, formats with `snprintf`, writes a file, reads it
+back and prints argv (`Tools/darwin-jit/hello_device.c`):
+
+```text
+host _getenv x0=4423058128 ...
+host ___snprintf_chk x0=4562808192 x1=200 x2=0
+host _fopen ...
+host _malloc x0=64 ...
+host _fputs ...
+host _free ...
+host _fclose ...
+svc #128 nr=1 x0=0
+macho: run reason=7 halted=1 pc=107a34074 x0=0 path=...
+result=ok
+```
+
+The guest wrote `libc 42 works` and `second line` to
+`Documents/kagura-guest-libc.txt`, copied back and byte-identical. This is the
+first dynamically linked Darwin binary with real libc imports to run under the
+runtime on device. A Procursus binary still needs callbacks, constructors and
+TLS, and a much wider data-symbol story.
 
 ## Next milestones
 

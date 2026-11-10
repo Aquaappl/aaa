@@ -1,13 +1,29 @@
+#define _XOPEN_SOURCE 700
 // Host-side test for KGMachOLoad: map a Darwin arm64 Mach-O into Henge, start
 // at EL0 and service its SVCs. The iOS probe uses the same loader.
 #include "KGMachO.h"
 #include "dispatch.h"
 
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <ucontext.h>
+#include <unistd.h>
 
 int hv_user_svc_hook(HvCpu *cpu, uint32_t immediate) {
     return KGSyscall(cpu, immediate);
+}
+
+// Host code is called for every import, so report where a host-side crash hit
+// instead of just dying with SIGSEGV.
+static void kg_on_signal(int signal, siginfo_t *info, void *context) {
+    ucontext_t *uc = (ucontext_t *)context;
+    char line[160];
+    int length = snprintf(line, sizeof(line), "signal=%d addr=%p pc=%p lr=%p\n",
+                          signal, info->si_addr, (void *)uc->uc_mcontext->__ss.__pc,
+                          (void *)uc->uc_mcontext->__ss.__lr);
+    if (length > 0) write(2, line, (size_t)length);
+    _exit(128 + signal);
 }
 
 int main(int argc, char **argv) {
@@ -20,6 +36,14 @@ int main(int argc, char **argv) {
         fprintf(stderr, "hv_machine_init failed\n");
         return 1;
     }
+    // Install after Henge: it replaces SIGSEGV for its own use.
+    struct sigaction action;
+    action.sa_flags = SA_SIGINFO;
+    action.sa_sigaction = kg_on_signal;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGSEGV, &action, NULL);
+    sigaction(SIGBUS, &action, NULL);
+    sigaction(SIGILL, &action, NULL);
     static HvCpu cpu;
     char error[512] = {0};
     if (KGMachOLoad(argv[1], &machine, &cpu, error, sizeof(error)) != 0) {

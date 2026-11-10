@@ -18,15 +18,16 @@ CORE := $(BUILD)/classify.o $(BUILD)/operands.o $(BUILD)/translate.o \
         $(BUILD)/exception.o $(BUILD)/sysreg.o $(BUILD)/machine.o \
         $(BUILD)/jit_region.o $(BUILD)/enter.o $(BUILD)/disk.o
 
-.PHONY: all clean fetch test macho patch-henge
+.PHONY: all clean fetch test macho device patch-henge
 
 all: $(BUILD)/harness
 
 macho: $(BUILD)/macho_harness $(BUILD)/hello.macho $(BUILD)/hello_dyn.macho \
-       $(BUILD)/hello_classic.macho
+       $(BUILD)/hello_classic.macho $(BUILD)/hello_libc.macho
 	./$(BUILD)/macho_harness ./$(BUILD)/hello.macho
 	./$(BUILD)/macho_harness ./$(BUILD)/hello_dyn.macho
 	./$(BUILD)/macho_harness ./$(BUILD)/hello_classic.macho
+	./$(BUILD)/macho_harness ./$(BUILD)/hello_libc.macho
 
 patch-henge:
 	@if ! grep -q hv_user_svc_hook "$(HENGE)/core/exception.c" 2>/dev/null; then \
@@ -52,8 +53,22 @@ $(BUILD)/hello_classic.macho: hello_imports.c | $(BUILD)
 	clang -target arm64-apple-ios17.0 -isysroot "$$SDK" -nostdlib \
 		-fno-stack-protector -Wl,-e,_main -Wl,-no_fixup_chains hello_imports.c -lSystem -o $@
 
-$(BUILD)/macho_harness: macho_harness.c KGMachO.c $(CORE) | $(BUILD)
-	$(CC) $(CFLAGS) -I$(CURDIR) macho_harness.c KGMachO.c $(CORE) -o $@
+# Device smoke test: writes its output to Documents so the host can copy it back.
+device: $(BUILD)/hello_device.macho
+
+$(BUILD)/hello_device.macho: hello_device.c | $(BUILD)
+	SDK=$$(xcrun --sdk iphoneos --show-sdk-path); \
+	clang -target arm64-apple-ios17.0 -isysroot "$$SDK" -nostdlib \
+		-fno-stack-protector -Wl,-e,_main hello_device.c -lSystem -o $@
+
+# Wider libc surface: guest heap, stdio, errno, argv and stack varargs.
+$(BUILD)/hello_libc.macho: hello_libc.c | $(BUILD)
+	SDK=$$(xcrun --sdk iphoneos --show-sdk-path); \
+	clang -target arm64-apple-ios17.0 -isysroot "$$SDK" -nostdlib \
+		-fno-stack-protector -Wl,-e,_main hello_libc.c -lSystem -o $@
+
+$(BUILD)/macho_harness: macho_harness.c KGMachO.c KGThunk.S $(CORE) | $(BUILD)
+	$(CC) $(CFLAGS) -I$(CURDIR) macho_harness.c KGMachO.c KGThunk.S $(CORE) -o $@
 
 $(BUILD)/exception.o: patch-henge
 

@@ -48,9 +48,14 @@ int hv_user_svc_hook(HvCpu *cpu, uint32_t immediate) {
     static int traced;
     if (traced < 32) {
         traced++;
-        kg_report("svc #%u nr=%llu x0=%llu x1=%llx x2=%llu\n", immediate,
-                  (unsigned long long)cpu->x[16], (unsigned long long)cpu->x[0],
-                  (unsigned long long)cpu->x[1], (unsigned long long)cpu->x[2]);
+        if (immediate == 0x81)
+            kg_report("host %s x0=%llu x1=%llx x2=%llu\n", KGHostImportName(cpu->x[16]),
+                      (unsigned long long)cpu->x[0], (unsigned long long)cpu->x[1],
+                      (unsigned long long)cpu->x[2]);
+        else
+            kg_report("svc #%u nr=%llu x0=%llu x1=%llx x2=%llu\n", immediate,
+                      (unsigned long long)cpu->x[16], (unsigned long long)cpu->x[0],
+                      (unsigned long long)cpu->x[1], (unsigned long long)cpu->x[2]);
     }
     return KGSyscall(cpu, immediate);
 }
