@@ -1,12 +1,13 @@
 diff --git a/core/exception.c b/core/exception.c
-index abf075c..1f13524 100644
+index abf075c..5dc37dd 100644
 --- a/core/exception.c
 +++ b/core/exception.c
-@@ -230,6 +230,13 @@ int hv_exception_insn(HvCpu *cpu, uint32_t insn, uint64_t pc) {
+@@ -230,6 +230,14 @@ int hv_exception_insn(HvCpu *cpu, uint32_t insn, uint64_t pc) {
          hv_debug_args(cpu);
      }
      if (opc == 0 && ll == 1) { /* SVC: ELR is the next instruction */
 +        extern int hv_user_svc_hook(HvCpu *, uint32_t) __attribute__((weak));
++        cpu->pc = pc; /* the hook may re-enter the guest; give it the exact pc */
 +        if (cpu->el == 0 && hv_user_svc_hook && hv_user_svc_hook(cpu, imm16)) {
 +            extern int hv_user_svc_redirect;
 +            if (hv_user_svc_redirect) hv_user_svc_redirect = 0;

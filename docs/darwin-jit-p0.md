@@ -512,15 +512,21 @@ macho: run reason=7 halted=1 pc=105b48e84 x0=0
 result=ok
 ```
 
-Two device-only gaps remain:
+`dpkg -l` is fixed: `qsort` now redirects `pc` into a small **guest-side
+insertion sort** copied into guest memory (KGThunk.S), so the comparator runs as
+ordinary guest code and no host re-entry happens. The device listing completes
+with `result=ok`.
 
-- `dpkg -l` does not finish: it sorts the package array through guest `qsort`,
-  i.e. a nested `hv_run` from a host call, which has not been validated with
-  the device JIT region.
-- `dpkg --unpack` with `KAGURA_GUEST_FORK=1` hangs: the host fork copies the
-  KAGURA app including its UI threads. A guest process model that does not
-  fork the app (a helper process, or a sequential fork that runs the child's
-  exec to completion before the parent continues) is required.
+`dpkg --unpack` with `KAGURA_GUEST_FORK=1` (host fork) still hangs because the
+fork copies the KAGURA app including its UI threads. A `sequential` mode runs
+the child on the same CPU and completes its exec before returning to the
+parent; the first child (`dpkg-split`) works, but `dpkg-deb`'s decompressor
+closes the pipe's read end, which in a shared fd table also removes the
+parent's reader and raises SIGPIPE. A per-process fd table (or virtual pipes)
+is required for the remaining children.
+
+Saved HvCpu states also moved from the stack to the heap: HvCpu is ~5 MB, and a
+local copy overflowed the thread stack deep in the call chain.
 
 ## Next milestones
 

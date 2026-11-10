@@ -605,6 +605,7 @@ typedef enum {
     KGHostChdirKind,
     KGHostGetcwdKind,
     KGHostAsprintfKind,
+    KGHostWaitKind,
     KGHostForkKind,
     KGHostExecListKind,
     KGHostSetjmpKind,
@@ -998,6 +999,8 @@ static KGHostKind kg_host_kind(const char *name) {
     if (!strcmp(name, "_ie_execlp") || !strcmp(name, "_ie_execl"))
         return KGHostExecListKind;
     if (!strcmp(name, "_fork") || !strcmp(name, "_vfork")) return KGHostForkKind;
+    if (!strcmp(name, "_waitpid") || !strcmp(name, "_wait") || !strcmp(name, "_wait4"))
+        return KGHostWaitKind;
     if (!strcmp(name, "_posix_spawn") || !strcmp(name, "_posix_spawnp") ||
         !strcmp(name, "_ie_system") || !strcmp(name, "_system") ||
         !strcmp(name, "_popen") || !strcmp(name, "_ie_popen"))
@@ -1554,6 +1557,106 @@ static void kg_longjmp(HvCpu *cpu) {
     hv_user_svc_redirect = 1;
 }
 
+extern int hv_run_nested(HvCpu *cpu);
+
+// HvCpu is ~5 MB (ASID/TLB tables), so saved states live on the heap, not the
+// stack: a local copy overflows an 8 MB thread stack in deep call chains.
+static HvCpu *g_cpu_saves[16];
+static int g_cpu_save_depth;
+
+static void kg_set_guest_errno(int value) {
+    errno = value;
+    if (g_errno_slot) *(int *)(uintptr_t)g_errno_slot = value;
+}
+
+static HvCpu *kg_push_cpu(HvCpu *cpu) {
+    if (g_cpu_save_depth >= 16) {
+        if (getenv("KG_TRACE")) fprintf(stderr, "cpu save depth full\n");
+        return NULL;
+    }
+    HvCpu **slot = &g_cpu_saves[g_cpu_save_depth];
+    if (!*slot) *slot = malloc(sizeof(HvCpu));
+    if (!*slot) return NULL;
+    **slot = *cpu;
+    g_cpu_save_depth++;
+    if (getenv("KG_TRACE")) fprintf(stderr, "cpu save depth=%d\n", g_cpu_save_depth);
+    return *slot;
+}
+
+static void kg_pop_cpu(HvCpu *cpu, HvCpu *saved) {
+    *cpu = *saved;
+    g_cpu_save_depth--;
+    if (getenv("KG_TRACE")) fprintf(stderr, "cpu pop depth=%d\n", g_cpu_save_depth);
+}
+
+// ---------------------------------------------------------------------------
+// Sequential fork: run the child immediately on the same CPU, then resume the
+// parent. This avoids forking the KAGURA app (which would copy its UI threads)
+// and is enough for the fork+exec pattern dpkg uses. A child that fills a pipe
+// before the parent reads can still block; the small packages work.
+// ---------------------------------------------------------------------------
+
+#define KG_MAX_SEQUENTIAL_CHILDREN 64
+
+static pid_t g_sequential_pid[KG_MAX_SEQUENTIAL_CHILDREN];
+static int g_sequential_status[KG_MAX_SEQUENTIAL_CHILDREN];
+static int g_sequential_count;
+static pid_t g_sequential_next = 100000;
+
+static void kg_record_child(pid_t pid, int status) {
+    if (g_sequential_count < KG_MAX_SEQUENTIAL_CHILDREN) {
+        g_sequential_pid[g_sequential_count] = pid;
+        g_sequential_status[g_sequential_count] = status;
+        g_sequential_count++;
+    }
+}
+
+static int kg_take_child_status(pid_t pid, int *status) {
+    for (int index = 0; index < g_sequential_count; index++) {
+        if (pid != -1 && g_sequential_pid[index] != pid) continue;
+        *status = g_sequential_status[index];
+        pid_t found = g_sequential_pid[index];
+        g_sequential_pid[index] = g_sequential_pid[g_sequential_count - 1];
+        g_sequential_status[index] = g_sequential_status[g_sequential_count - 1];
+        g_sequential_count--;
+        return (int)found;
+    }
+    return -1;
+}
+
+static int kg_sequential_fork(HvCpu *cpu, char *error, size_t errorSize) {
+    fflush(NULL);
+    HvCpu *saved = kg_push_cpu(cpu);
+    if (!saved) return -1;
+    int status = 0;
+    uint64_t resumePc = cpu->pc + 4; // trampoline's ret, back to the fork caller
+    cpu->x[0] = 0;
+    cpu->pc = resumePc;
+    cpu->halted = 0;
+    for (;;) {
+        hv_run_nested(cpu);
+        if (KGExecRequested()) {
+            const char *next = KGExecPath();
+            if (KGMachOLoad(next, KGExecArgc(), KGExecArgv(), cpu->m, cpu, error,
+                            errorSize) != 0) {
+                status = 127;
+                break;
+            }
+            KGExecClear();
+            continue;
+        }
+        break;
+    }
+    if (!cpu->halted && !KGExecRequested()) status = 127;
+    else status = KGGuestExitStatus();
+    kg_pop_cpu(cpu, saved);
+    cpu->halted = 0;
+    hv_user_svc_redirect = 0;
+    pid_t pid = g_sequential_next++;
+    kg_record_child(pid, status);
+    return (int)pid;
+}
+
 // ---------------------------------------------------------------------------
 // exec: record the request and stop the current run. The top-level runner
 // reloads the new image and continues, so the guest sees a replaced program
@@ -1657,6 +1760,21 @@ static void kg_request_exec(const char *path, char *const argv[]) {
 enum { KG_SVC_GUEST_RETURN = 0x82 };
 
 extern int hv_run_nested(HvCpu *cpu);
+extern const uint8_t kg_guest_qsort[], kg_guest_qsort_end[];
+
+static uint64_t g_guest_qsort_page;
+
+static uint64_t kg_guest_sort_page(void) {
+    if (g_guest_qsort_page) return g_guest_qsort_page;
+    uint64_t page = (uint64_t)(uintptr_t)kg_guest_heap_alloc(0x1000);
+    if (!page) return 0;
+    size_t length = (size_t)(kg_guest_qsort_end - kg_guest_qsort);
+    if (length > 0x1000) return 0;
+    memcpy((void *)(uintptr_t)page, kg_guest_qsort, length);
+    sys_icache_invalidate((void *)(uintptr_t)page, length);
+    g_guest_qsort_page = page;
+    return page;
+}
 
 static uint64_t g_guest_return_stub;
 static int g_guest_returned;
@@ -1668,7 +1786,8 @@ static uint64_t kg_call_guest(HvCpu *cpu, uint64_t function, uint64_t a0, uint64
         g_guest_return_stub = kg_make_trampoline(0, KG_SVC_GUEST_RETURN, error, errorSize);
         if (!g_guest_return_stub) return 0;
     }
-    HvCpu saved = *cpu;
+    HvCpu *saved = kg_push_cpu(cpu);
+    if (!saved) return 0;
     int savedReturned = g_guest_returned;
     cpu->x[0] = a0;
     cpu->x[1] = a1;
@@ -1682,7 +1801,7 @@ static uint64_t kg_call_guest(HvCpu *cpu, uint64_t function, uint64_t a0, uint64
     uint64_t result = cpu->x[0];
     int returned = g_guest_returned;
     g_guest_returned = savedReturned;
-    *cpu = saved;
+    kg_pop_cpu(cpu, saved);
     if (!returned) cpu->halted = 1; // the callback exited or faulted
     return result;
 }
@@ -2216,7 +2335,7 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
                 // UI threads, which is unsafe. The child finishes its guest
                 // program and exits with the guest status.
                 if (!getenv("KAGURA_GUEST_FORK")) {
-                    errno = ENOSYS;
+                    kg_set_guest_errno(ENOSYS);
                     cpu->x[0] = (uint64_t)(int64_t)-1;
                     break;
                 }
@@ -2224,6 +2343,20 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
                 // duplicate copy of pending output, and its own flush at exit
                 // only writes its data.
                 fflush(NULL);
+                const char *mode = getenv("KAGURA_GUEST_FORK");
+                if (trace) fprintf(stderr, "fork mode=%s\n", mode ? mode : "(null)");
+                if (mode && !strcmp(mode, "sequential")) {
+                    char forkError[256] = {0};
+                    int pid = kg_sequential_fork(cpu, forkError, sizeof(forkError));
+                    if (trace) fprintf(stderr, "sequential fork -> %d (%s)\n", pid, forkError);
+                    if (pid < 0) {
+                        kg_set_guest_errno(ENOMEM);
+                        cpu->x[0] = (uint64_t)(int64_t)-1;
+                    } else {
+                        cpu->x[0] = (uint64_t)(int64_t)pid;
+                    }
+                    break;
+                }
                 pid_t pid = fork();
                 if (pid == 0) g_fork_child = 1;
                 cpu->x[0] = (uint64_t)(int64_t)pid;
@@ -2236,6 +2369,31 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
                 kg_set_virtual_cwd((const char *)(uintptr_t)cpu->x[0]);
                 cpu->x[0] = 0;
                 break;
+            case KGHostWaitKind: {
+                pid_t wanted = (pid_t)(int64_t)cpu->x[0];
+                int childStatus = 0;
+                int reaped = kg_take_child_status(wanted, &childStatus);
+                if (reaped >= 0) {
+                    int *statusOut = (int *)(uintptr_t)cpu->x[1];
+                    if (statusOut) *statusOut = childStatus;
+                    cpu->x[0] = (uint64_t)reaped;
+                    break;
+                }
+                // Not one of ours: a real host child from KAGURA_GUEST_FORK=1.
+                int hostStatus = 0;
+                errno = 0;
+                pid_t reapedHost = waitpid(wanted, &hostStatus, (int)cpu->x[2]);
+                int waitErrno = errno;
+                if (reapedHost > 0) {
+                    int *statusOutHost = (int *)(uintptr_t)cpu->x[1];
+                    if (statusOutHost) *statusOutHost = hostStatus;
+                    cpu->x[0] = (uint64_t)reapedHost;
+                } else {
+                    if (waitErrno) kg_set_guest_errno(waitErrno);
+                    cpu->x[0] = (uint64_t)(int64_t)-1;
+                }
+                break;
+            }
             case KGHostAsprintfKind: {
                 g_kg_call_fn = entry->address;
                 g_kg_call_x8 = cpu->x[8];
@@ -2340,21 +2498,25 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
                 cpu->halted = 1;
                 break;
             case KGHostFailKind:
-                errno = ENOSYS;
+                kg_set_guest_errno(ENOSYS);
                 cpu->x[0] = (uint64_t)(int64_t)-1;
                 break;
-            case KGHostQsortKind:
-                if (trace) fprintf(stderr, "  qsort count=%llu size=%llu cmp=%llx\n",
-                                   (unsigned long long)cpu->x[1],
-                                   (unsigned long long)cpu->x[2],
-                                   (unsigned long long)cpu->x[3]);
-                {
-                    char qsortError[128] = {0};
-                    kg_qsort(cpu, cpu->x[0], (size_t)cpu->x[1], (size_t)cpu->x[2],
-                             cpu->x[3], qsortError, sizeof(qsortError));
+            case KGHostQsortKind: {
+                // Redirect into a guest-side sort routine. The guest call's
+                // return address (x30) is preserved, so its `ret` returns to
+                // the qsort caller directly; no host re-entry is involved.
+                uint64_t sortPage = kg_guest_sort_page();
+                if (trace)
+                    fprintf(stderr, "  qsort count=%llu size=%llu cmp=%llx page=%llx\n",
+                            (unsigned long long)cpu->x[1], (unsigned long long)cpu->x[2],
+                            (unsigned long long)cpu->x[3], (unsigned long long)sortPage);
+                if (sortPage) {
+                    cpu->pc = sortPage;
+                    cpu->halted = 0;
+                    hv_user_svc_redirect = 1;
                 }
-                cpu->x[0] = 0;
                 break;
+            }
             case KGHostStrdupKind: {
                 const char *source = (const char *)(uintptr_t)cpu->x[0];
                 void *fresh = NULL;
