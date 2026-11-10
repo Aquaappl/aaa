@@ -677,8 +677,12 @@ The device run needed two more fixes: the instdir has to exist before the run
 sort on the host (the guest-side sort blob spun inside Henge's translated code
 on device, while a nested run works there).
 
-Next: `dpkg -i` with maintainer scripts (fork+exec of `/bin/sh` scripts), then a
-real Procursus package instead of the test one.
+Next: `dpkg -i` with maintainer scripts. `dpkg -i` itself works up to the
+script: the data is extracted and dpkg runs the postinst, but the script fails
+because **bash does not run under the runtime yet** (`bash --version` faults at
+`pc=0x200`, `sp=0`, in both host-fork and in-process modes; it is not caused by
+the process model). Importing a shell, or another way to execute maintainer
+scripts, is the next blocker for `dpkg -i`/apt.
 
 ## Next milestones
 

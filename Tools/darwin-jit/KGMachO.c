@@ -3342,6 +3342,22 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
             FILE *streamFile = (FILE *)(uintptr_t)kg_file_host(streamArgument);
             if (streamFile && (streamFile == stderr || streamFile == stdout)) printStderr = 1;
         }
+        if (traceThis && printName) {
+            FILE *traceStream = (FILE *)(uintptr_t)kg_file_host(
+                !strcmp(entry->name, "_fputs") ? cpu->x[1]
+                : !strcmp(entry->name, "_fwrite") ? cpu->x[3] : cpu->x[0]);
+            const uint64_t *traceStack = (const uint64_t *)(uintptr_t)cpu->sp;
+            kg_proc_report("dbg[%s] stream=%p fd=%d fmt=\"%.120s\" sp=%llx [%llx %llx %llx %llx]\n",
+                           entry->name, (void *)traceStream,
+                           traceStream ? fileno(traceStream) : -1,
+                           !strcmp(entry->name, "_fputs") ? ""
+                               : (const char *)(uintptr_t)cpu->x[1],
+                           (unsigned long long)cpu->sp,
+                           traceStack ? (unsigned long long)traceStack[0] : 0,
+                           traceStack ? (unsigned long long)traceStack[1] : 0,
+                           traceStack ? (unsigned long long)traceStack[2] : 0,
+                           traceStack ? (unsigned long long)traceStack[3] : 0);
+        }
         if ((traceThis || printStderr) && printName) {
             char clipped[256];
             clipped[0] = 0;
@@ -3358,8 +3374,10 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
             } else if (!strcmp(entry->name, "_fprintf")) {
                 streamArg = cpu->x[0];
                 const char *format = (const char *)(uintptr_t)cpu->x[1];
+                // fprintf's variadic arguments live on the guest stack (Apple
+                // arm64 ABI), so the va_list points at the call's SP.
                 if (format) vsnprintf(clipped, sizeof(clipped), format,
-                                      *(va_list *)(uintptr_t)&cpu->x[2]);
+                                      (va_list)(uintptr_t)cpu->sp);
             } else {
                 streamArg = cpu->x[3];
             }
@@ -3847,7 +3865,8 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
                     if (stream && format && (stream == stdout || stream == stderr)) {
                         char text[512];
                         va_list copy;
-                        va_copy(copy, *(va_list *)(uintptr_t)&cpu->x[2]);
+                        va_list source = (va_list)(uintptr_t)cpu->x[2];
+                        va_copy(copy, source);
                         int length = vsnprintf(text, sizeof(text), format, copy);
                         va_end(copy);
                         (void)length;
