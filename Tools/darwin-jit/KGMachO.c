@@ -1382,8 +1382,7 @@ static int kg_guest_managed(const char *virtualPath) {
     static const char *prefixes[] = {
         "/usr", "/bin", "/sbin", "/etc", "/Library", "/tmp",
         "/var/jb", "/var/lib", "/var/cache", "/var/log", "/var/db", "/var/tmp",
-        "/private/var/jb", "/private/var/mobile", "/private/var/containers",
-        "/private/var/tmp",
+        "/private/var/jb", "/private/var/tmp",
         NULL
     };
     if (!strcmp(virtualPath, "/")) return 1;

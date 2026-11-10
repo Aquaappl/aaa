@@ -502,6 +502,26 @@ decompressor, so tar receives gzip bytes. Fixing that (libz-ng under the JIT, or
 routing gzip through the host zlib) is the next step before `dpkg -i` on a real
 package.
 
+Device check (2026-11-10): with `/usr/bin/dpkg` as `probe.macho` and
+`KAGURA_JIT_ARGS="--status dpkg"`, the probe ran `dpkg`, exec'd
+`dpkg-query`, read the real database and exited 0:
+
+```text
+macho: exec -> .../bindfs/var/jb/usr/bin/dpkg-query
+macho: run reason=7 halted=1 pc=105b48e84 x0=0
+result=ok
+```
+
+Two device-only gaps remain:
+
+- `dpkg -l` does not finish: it sorts the package array through guest `qsort`,
+  i.e. a nested `hv_run` from a host call, which has not been validated with
+  the device JIT region.
+- `dpkg --unpack` with `KAGURA_GUEST_FORK=1` hangs: the host fork copies the
+  KAGURA app including its UI threads. A guest process model that does not
+  fork the app (a helper process, or a sequential fork that runs the child's
+  exec to completion before the parent continues) is required.
+
 ## Next milestones
 
 1. **iOS JIT region**: request a large region through the existing
