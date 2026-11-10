@@ -17,6 +17,7 @@
 // pointers, dyld shared cache, constructors, TLS, ObjC metadata.
 
 #include "KGMachO.h"
+#include "dispatch.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -619,6 +620,15 @@ typedef enum {
     KGHostWaitKind,
     KGHostCloseKind,
     KGHostForkKind,
+    KGHostPipeKind,
+    KGHostReadKind,
+    KGHostWriteKind,
+    KGHostDupKind,
+    KGHostDup2Kind,
+    KGHostSeekKind,
+    KGHostFstatKind,
+    KGHostIsattyKind,
+    KGHostFcntlKind,
     KGHostExecListKind,
     KGHostSetjmpKind,
     KGHostLongjmpKind,
@@ -1019,6 +1029,15 @@ static KGHostKind kg_host_kind(const char *name) {
     if (!strcmp(name, "_waitpid") || !strcmp(name, "_wait") || !strcmp(name, "_wait4"))
         return KGHostWaitKind;
     if (!strcmp(name, "_close")) return KGHostCloseKind;
+    if (!strcmp(name, "_pipe")) return KGHostPipeKind;
+    if (!strcmp(name, "_read")) return KGHostReadKind;
+    if (!strcmp(name, "_write")) return KGHostWriteKind;
+    if (!strcmp(name, "_dup")) return KGHostDupKind;
+    if (!strcmp(name, "_dup2")) return KGHostDup2Kind;
+    if (!strcmp(name, "_lseek")) return KGHostSeekKind;
+    if (!strcmp(name, "_fstat") || !strcmp(name, "_fstat64")) return KGHostFstatKind;
+    if (!strcmp(name, "_isatty")) return KGHostIsattyKind;
+    if (!strcmp(name, "_fcntl")) return KGHostFcntlKind;
     if (!strcmp(name, "_posix_spawn") || !strcmp(name, "_posix_spawnp") ||
         !strcmp(name, "_ie_system") || !strcmp(name, "_system") ||
         !strcmp(name, "_popen") || !strcmp(name, "_ie_popen"))
@@ -1880,6 +1899,610 @@ void KGExecClear(void) {
     g_exec_path[0] = 0;
 }
 
+// ---------------------------------------------------------------------------
+// In-process processes: fork without the host fork() syscall.
+//
+// iOS denies process-fork to apps and app extensions (EPERM), so a forked
+// child is another HvCpu over the *same* guest memory (host addresses stay
+// valid), with its own loader context, fd table and a saved copy of the stack.
+// Only one process executes at a time: a syscall that would block (a pipe read
+// with no data, waitpid on a live child) yields to the scheduler, which swaps
+// the stack region contents and the loader globals. Pipes are host buffers
+// with an unbounded size, so a writer never blocks.
+//
+// The child shares memory with its parent instead of copying it. That is
+// enough for the fork+exec children dpkg uses: between fork and exec they only
+// touch descriptors, and after exec they load a fresh image.
+// ---------------------------------------------------------------------------
+
+#define KG_MAX_PROCS 16
+#define KG_MAX_PIPE_SLOTS 32
+#define KG_VIRTUAL_PID_BASE 20000
+#define KG_PIPE_BUFFER_MAX (512u << 20)
+#define KG_MAX_TRACKED_FDS 512
+
+enum {
+    KGProcFree = 0,
+    KGProcRunnable,
+    KGProcRunning,
+    KGProcBlockedChild,
+    KGProcBlockedRead,
+    KGProcZombie,
+};
+
+enum {
+    KGErrnoWouldBlock = -2,
+};
+
+// A pipe is an unlinked temporary file with independent reader and writer
+// descriptors. Guests get real descriptors, so host libraries that read them
+// (zlib-ng, lzma, zstd inside dpkg-deb) work unchanged, while the scheduler
+// still sees a pipe: reading at the end of the file yields to the writer
+// instead of returning a premature EOF, and writing never blocks.
+typedef struct {
+    int readFd;
+    int writeFd;
+    int readers;
+    int writers;
+    int used;
+    long long bytesWritten;
+    long long bytesRead;
+} KGPipe;
+
+// Everything the loader keeps in globals, so a context switch can hand the
+// CPU to another process and come back later.
+typedef struct {
+    int imageCount;
+    KGLoadedImage images[KG_MAX_IMAGES];
+    uint64_t trampolinePage, dataPage;
+    int trampolineCount, dataCount;
+    uint8_t *heap;
+    size_t heapUsed;
+    char *progname;
+    uint64_t errnoSlot;
+    char guestPath[KG_PATH_MAX * 2];
+    char executableDir[KG_PATH_MAX];
+    char cwd[KG_PATH_MAX];
+    int exitStatus;
+    KGJumpSlot jumpSlots[KG_MAX_JUMP_SLOTS];
+} KGProcState;
+
+typedef struct {
+    int used;
+    int pid;
+    int state;
+    int exitStatus;      // wait(2) encoded
+    int blockedPipe;
+    int blockedChild;    // pid, or -1 for any child
+    HvCpu *cpu;
+    uint8_t *stackBase;
+    size_t stackSize;
+    uint8_t *stackSave;
+    KGProcState saved;
+    uint8_t fdOpen[KG_MAX_TRACKED_FDS];  // host fds this process owns
+    int fdMap[KG_MAX_TRACKED_FDS];       // guest fd -> private host fd (dup2)
+    int hostErrno;
+    int guestErrno;
+    int parentPID;
+} KGProc;
+
+static KGProc g_procs[KG_MAX_PROCS];
+static int g_procTraceCounts[KG_MAX_PROCS];
+#define KG_LAST_CALLS 200
+static struct { const char *name; uint64_t x0, x1, x2; } g_lastCalls[KG_MAX_PROCS][KG_LAST_CALLS];
+static int g_lastCallCount[KG_MAX_PROCS];
+// A host fd is shared by every process that inherited it (the fd table is not
+// virtual), so close() only really closes it once the last owner is gone.
+static int g_fdRefs[KG_MAX_TRACKED_FDS];
+// fd -> pipe slot + 1, and which end it is.
+static int g_fdPipe[KG_MAX_TRACKED_FDS];
+static int g_fdPipeWrite[KG_MAX_TRACKED_FDS];
+static KGPipe g_pipes[KG_MAX_PIPE_SLOTS];
+static int g_currentProc = -1;
+static int g_virtualPidNext = KG_VIRTUAL_PID_BASE;
+static int g_forkFellBack;
+static int g_procYield;
+static uint8_t *g_processStackBase;
+static size_t g_processStackSize;
+
+// --- pipes ----------------------------------------------------------------
+
+static KGProc *kg_proc_current(void);
+static void kg_fd_mark_open(KGProc *proc, int fd);
+static void kg_proc_report(const char *format, ...) __attribute__((format(printf, 1, 2)));
+
+static void kg_proc_wake_pipe(int pipeIndex) {
+    for (int index = 0; index < KG_MAX_PROCS; index++) {
+        KGProc *proc = &g_procs[index];
+        if (!proc->used || proc->state != KGProcBlockedRead) continue;
+        if (proc->blockedPipe == pipeIndex) {
+            proc->state = KGProcRunnable;
+            proc->blockedPipe = -1;
+        }
+    }
+}
+
+static void kg_pipe_register_fd(int fd, int pipeIndex, int writeEnd) {
+    if (fd < 0 || fd >= KG_MAX_TRACKED_FDS || pipeIndex < 0) return;
+    g_fdPipe[fd] = pipeIndex + 1;
+    g_fdPipeWrite[fd] = writeEnd;
+    if (writeEnd) g_pipes[pipeIndex].writers++;
+    else g_pipes[pipeIndex].readers++;
+}
+
+static void kg_pipe_unregister_fd(int fd) {
+    if (fd < 0 || fd >= KG_MAX_TRACKED_FDS) return;
+    int index = g_fdPipe[fd];
+    if (!index) return;
+    index--;
+    if (g_fdPipeWrite[fd]) g_pipes[index].writers--;
+    else g_pipes[index].readers--;
+    g_fdPipe[fd] = 0;
+    g_fdPipeWrite[fd] = 0;
+    kg_proc_wake_pipe(index);
+    if (g_pipes[index].readers <= 0 && g_pipes[index].writers <= 0) {
+        kg_proc_report("pipe %d done: written=%lld read=%lld\n", index,
+                       g_pipes[index].bytesWritten, g_pipes[index].bytesRead);
+        close(g_pipes[index].readFd);
+        close(g_pipes[index].writeFd);
+        memset(&g_pipes[index], 0, sizeof(g_pipes[index]));
+    }
+}
+
+static int kg_pipe_create(int out[2]) {
+    int index = -1;
+    for (int candidate = 0; candidate < KG_MAX_PIPE_SLOTS; candidate++) {
+        if (!g_pipes[candidate].used) { index = candidate; break; }
+    }
+    if (index < 0) return -1;
+    const char *tmp = getenv("TMPDIR");
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/kg-pipe.XXXXXX", tmp && tmp[0] ? tmp : "/tmp");
+    int writeFd = mkstemp(path);
+    if (writeFd < 0) return -1;
+    int readFd = open(path, O_RDONLY);
+    unlink(path);
+    if (readFd < 0) { close(writeFd); return -1; }
+    g_pipes[index].readFd = readFd;
+    g_pipes[index].writeFd = writeFd;
+    g_pipes[index].readers = 0;
+    g_pipes[index].writers = 0;
+    g_pipes[index].used = 1;
+    KGProc *proc = kg_proc_current();
+    kg_fd_mark_open(proc, readFd);
+    kg_fd_mark_open(proc, writeFd);
+    kg_pipe_register_fd(readFd, index, 0);
+    kg_pipe_register_fd(writeFd, index, 1);
+    out[0] = readFd;
+    out[1] = writeFd;
+    if (getenv("KAGURA_FD_DEBUG"))
+        fprintf(stderr, "pipe[%d] %d/%d\n", proc ? proc->pid : -1, readFd, writeFd);
+    return 0;
+}
+
+// True when a guest read would sit at the end of a pipe whose writer still
+// exists; the scheduler runs the writer instead of returning a premature EOF.
+static int kg_pipe_read_would_block(int fd) {
+    if (fd < 0 || fd >= KG_MAX_TRACKED_FDS) return 0;
+    int index = g_fdPipe[fd];
+    if (!index || g_fdPipeWrite[fd]) return 0;
+    KGPipe *pipe = &g_pipes[index - 1];
+    if (pipe->writers <= 0) return 0;
+    struct stat status;
+    if (fstat(pipe->writeFd, &status) != 0) return 0;
+    off_t offset = lseek(fd, 0, SEEK_CUR);
+    return offset >= 0 && offset >= status.st_size;
+}
+
+// Virtual pipes only make sense with emulated processes: a host-fork child
+// gets a private copy of the buffer and could never share it with its parent.
+static int kg_inprocess_mode(void) {
+    const char *mode = getenv("KAGURA_GUEST_FORK");
+    if (g_forkFellBack) return 1;
+    return mode && !strcmp(mode, "inprocess");
+}
+
+// --- process state ---------------------------------------------------------
+
+static void kg_proc_capture(KGProc *proc) {
+    KGProcState *state = &proc->saved;
+    state->imageCount = g_imageCount;
+    if (g_imageCount > 0)
+        memcpy(state->images, g_images, sizeof(KGLoadedImage) * (size_t)g_imageCount);
+    state->trampolinePage = g_trampoline_page;
+    state->dataPage = g_data_page;
+    state->trampolineCount = g_trampoline_count;
+    state->dataCount = g_data_count;
+    state->heap = g_guest_heap;
+    state->heapUsed = g_guest_heap_used;
+    state->progname = g_guest_progname;
+    state->errnoSlot = g_errno_slot;
+    memcpy(state->guestPath, g_guest_path, sizeof(state->guestPath));
+    memcpy(state->executableDir, g_executable_dir, sizeof(state->executableDir));
+    memcpy(state->cwd, g_virtual_cwd, sizeof(state->cwd));
+    state->exitStatus = g_guest_exit_status;
+    memcpy(state->jumpSlots, g_jump_slots, sizeof(g_jump_slots));
+    proc->hostErrno = errno;
+    proc->guestErrno = g_errno_slot ? *(int *)(uintptr_t)g_errno_slot : 0;
+}
+
+static void kg_proc_apply(KGProc *proc) {
+    KGProcState *state = &proc->saved;
+    g_imageCount = state->imageCount;
+    if (g_imageCount > 0)
+        memcpy(g_images, state->images, sizeof(KGLoadedImage) * (size_t)g_imageCount);
+    g_trampoline_page = state->trampolinePage;
+    g_data_page = state->dataPage;
+    g_trampoline_count = state->trampolineCount;
+    g_data_count = state->dataCount;
+    g_guest_heap = state->heap;
+    g_guest_heap_used = state->heapUsed;
+    g_guest_progname = state->progname;
+    g_errno_slot = state->errnoSlot;
+    memcpy(g_guest_path, state->guestPath, sizeof(state->guestPath));
+    memcpy(g_executable_dir, state->executableDir, sizeof(state->executableDir));
+    memcpy(g_virtual_cwd, state->cwd, sizeof(state->cwd));
+    g_guest_exit_status = state->exitStatus;
+    memcpy(g_jump_slots, state->jumpSlots, sizeof(g_jump_slots));
+    if (g_errno_slot) *(int *)(uintptr_t)g_errno_slot = proc->guestErrno;
+    errno = proc->hostErrno;
+}
+
+static void kg_proc_report(const char *format, ...) {
+    if (!KGDarwinJITReportLine) return;
+    char line[256];
+    va_list ap;
+    va_start(ap, format);
+    vsnprintf(line, sizeof(line), format, ap);
+    va_end(ap);
+    KGDarwinJITReportLine("%s", line);
+}
+
+static void kg_fd_mark_open(KGProc *proc, int fd) {
+    if (!proc || fd < 0 || fd >= KG_MAX_TRACKED_FDS) return;
+    if (proc->fdOpen[fd]) return;
+    proc->fdOpen[fd] = 1;
+    g_fdRefs[fd]++;
+}
+
+// Returns 1 when the host descriptor should really be closed.
+static int kg_fd_mark_closed(KGProc *proc, int fd) {
+    if (!proc || fd < 0 || fd >= KG_MAX_TRACKED_FDS) return 1;
+    if (!proc->fdOpen[fd]) return 1;
+    proc->fdOpen[fd] = 0;
+    if (g_fdRefs[fd] > 0) g_fdRefs[fd]--;
+    return g_fdRefs[fd] == 0;
+}
+
+static void kg_pipe_unregister_fd(int fd);
+
+// dup2 in one process must not move the shared host descriptor, so the target
+// guest fd points at a private dup() instead.
+static int kg_fd_resolve(KGProc *proc, int fd) {
+    if (!proc || fd < 0 || fd >= KG_MAX_TRACKED_FDS) return fd;
+    int mapped = proc->fdMap[fd];
+    return mapped > 0 ? mapped : fd;
+}
+
+// A descriptor another process still holds stays open in the host, but this
+// process closed its copy: further use must fail like a real post-fork close.
+static int kg_fd_closed_for(KGProc *proc, int fd) {
+    if (!proc || fd < 0 || fd >= KG_MAX_TRACKED_FDS) return 0;
+    if (g_fdRefs[fd] <= 0) return 0; // never tracked: a host-library fd
+    return !proc->fdOpen[fd];
+}
+
+static void kg_proc_drop_fds(KGProc *proc) {
+    for (int fd = 0; fd < KG_MAX_TRACKED_FDS; fd++) {
+        if (!proc->fdOpen[fd]) continue;
+        proc->fdOpen[fd] = 0;
+        if (g_fdRefs[fd] > 0) g_fdRefs[fd]--;
+        if (g_fdRefs[fd] != 0) continue;
+        kg_pipe_unregister_fd(fd);
+        if (fd > 2) close(fd);
+    }
+}
+
+// --- processes -------------------------------------------------------------
+
+
+static KGProc *kg_proc_current(void) {
+    return g_currentProc >= 0 ? &g_procs[g_currentProc] : NULL;
+}
+
+static void kg_proc_wake_waiters(KGProc *exited) {
+    for (int index = 0; index < KG_MAX_PROCS; index++) {
+        KGProc *proc = &g_procs[index];
+        if (!proc->used || proc->state != KGProcBlockedChild) continue;
+        if (proc->blockedChild < 0 || proc->blockedChild == exited->pid) {
+            proc->state = KGProcRunnable;
+            proc->blockedChild = 0;
+        }
+    }
+}
+
+static void kg_proc_switch_to(int index) {
+    KGProc *from = kg_proc_current();
+    KGProc *to = &g_procs[index];
+    if (from) {
+        if (from->stackBase && from->stackSize) {
+            if (!from->stackSave) from->stackSave = malloc(from->stackSize);
+            if (from->stackSave)
+                memcpy(from->stackSave, from->stackBase, from->stackSize);
+        }
+        kg_proc_capture(from);
+    }
+    if (to->stackBase && to->stackSize && to->stackSave)
+        memcpy(to->stackBase, to->stackSave, to->stackSize);
+    g_currentProc = index;
+    kg_proc_apply(to);
+}
+
+static int kg_proc_advance(void) {
+    if (g_currentProc < 0) return 0;
+    for (int offset = 1; offset <= KG_MAX_PROCS; offset++) {
+        int index = (g_currentProc + offset) % KG_MAX_PROCS;
+        KGProc *proc = &g_procs[index];
+        if (!proc->used || proc->state != KGProcRunnable) continue;
+        kg_proc_switch_to(index);
+        return 1;
+    }
+    return 0;
+}
+
+static int kg_proc_init(HvCpu *cpu) {
+    memset(g_procs, 0, sizeof(g_procs));
+    memset(g_pipes, 0, sizeof(g_pipes));
+    g_virtualPidNext = KG_VIRTUAL_PID_BASE;
+    g_procYield = 0;
+    KGProc *root = &g_procs[0];
+    root->used = 1;
+    root->pid = (int)getpid();
+    root->state = KGProcRunning;
+    root->cpu = malloc(sizeof(HvCpu));
+    if (!root->cpu) return 0;
+    *root->cpu = *cpu;
+    root->stackBase = g_processStackBase;
+    root->stackSize = g_processStackSize;
+    g_currentProc = 0;
+    memset(g_fdRefs, 0, sizeof(g_fdRefs));
+    memset(g_fdPipe, 0, sizeof(g_fdPipe));
+    memset(g_fdPipeWrite, 0, sizeof(g_fdPipeWrite));
+    for (int fd = 0; fd < KG_MAX_TRACKED_FDS; fd++) root->fdMap[fd] = -1;
+    kg_fd_mark_open(root, 0);
+    kg_fd_mark_open(root, 1);
+    kg_fd_mark_open(root, 2);
+    kg_proc_capture(root);
+    return 1;
+}
+
+static int kg_proc_count_live(void);
+
+static int kg_proc_fork(HvCpu *cpu) {
+    int index = -1;
+    for (int candidate = 1; candidate < KG_MAX_PROCS; candidate++) {
+        if (!g_procs[candidate].used) { index = candidate; break; }
+    }
+    if (index < 0) {
+        kg_proc_report("proc: fork failed, %d live\n", kg_proc_count_live());
+        kg_set_guest_errno(EAGAIN);
+        return -1;
+    }
+    KGProc *parent = kg_proc_current();
+    if (!parent) { kg_set_guest_errno(EAGAIN); return -1; }
+    kg_proc_capture(parent);
+    KGProc *child = &g_procs[index];
+    memset(child, 0, sizeof(*child));
+    child->cpu = malloc(sizeof(HvCpu));
+    if (!child->cpu) { kg_set_guest_errno(ENOMEM); return -1; }
+    *child->cpu = *cpu;
+    g_procTraceCounts[index] = 0;
+    child->used = 1;
+    child->pid = g_virtualPidNext++;
+    child->state = KGProcRunnable;
+    child->parentPID = parent->pid;
+    child->saved = parent->saved;
+    memcpy(child->fdOpen, parent->fdOpen, sizeof(child->fdOpen));
+    for (int fd = 0; fd < KG_MAX_TRACKED_FDS; fd++)
+        if (child->fdOpen[fd]) g_fdRefs[fd]++;
+    for (int fd = 0; fd < KG_MAX_TRACKED_FDS; fd++) child->fdMap[fd] = parent->fdMap[fd];
+    for (int fd = 0; fd < KG_MAX_TRACKED_FDS; fd++) {
+        if (child->fdMap[fd] > 0) g_fdRefs[child->fdMap[fd]]++;
+        if (!child->fdOpen[fd] || !g_fdPipe[fd]) continue;
+        if (g_fdPipeWrite[fd]) g_pipes[g_fdPipe[fd] - 1].writers++;
+        else g_pipes[g_fdPipe[fd] - 1].readers++;
+    }
+    child->stackBase = parent->stackBase;
+    child->stackSize = parent->stackSize;
+    if (child->stackBase && child->stackSize) {
+        child->stackSave = malloc(child->stackSize);
+        if (!child->stackSave) {
+            free(child->cpu);
+            memset(child, 0, sizeof(*child));
+            kg_set_guest_errno(ENOMEM);
+            return -1;
+        }
+        memcpy(child->stackSave, child->stackBase, child->stackSize);
+    }
+    if (getenv("KAGURA_PROC_TRACE"))
+        kg_proc_report("fork: %d refs 0/1/2 = %d/%d/%d\n", child->pid,
+                       g_fdRefs[0], g_fdRefs[1], g_fdRefs[2]);
+    child->hostErrno = parent->hostErrno;
+    child->guestErrno = parent->guestErrno;
+    child->cpu->x[0] = 0; // fork returns 0 in the child
+    // Resume after the SVC (the trampoline's ret); resuming at the SVC itself
+    // would re-enter fork forever.
+    child->cpu->pc = cpu->pc + 4;
+    child->cpu->halted = 0;
+    kg_proc_report("proc: %d forked %d pc=%llx sp=%llx lr=%llx childpc=%llx\n",
+                   parent->pid, child->pid, (unsigned long long)cpu->pc,
+                   (unsigned long long)cpu->sp, (unsigned long long)cpu->x[30],
+                   (unsigned long long)child->cpu->pc);
+    return child->pid;
+}
+
+static int kg_proc_reap(int wanted, int *status) {
+    int found = -1;
+    for (int index = 0; index < KG_MAX_PROCS; index++) {
+        KGProc *proc = &g_procs[index];
+        if (!proc->used || proc->state != KGProcZombie) continue;
+        if (index == 0) continue; // the root is not a child
+        if (wanted >= 0 && proc->pid != wanted) continue;
+        found = index;
+        break;
+    }
+    if (found < 0) return -1;
+    KGProc *proc = &g_procs[found];
+    if (status) *status = proc->exitStatus;
+    int pid = proc->pid;
+    if (getenv("KAGURA_PROC_TRACE"))
+        kg_proc_report("reap: %d refs 0/1/2 = %d/%d/%d\n", proc->pid,
+                       g_fdRefs[0], g_fdRefs[1], g_fdRefs[2]);
+    kg_proc_drop_fds(proc);
+    if (getenv("KAGURA_PROC_TRACE"))
+        kg_proc_report("reap: %d after refs = %d/%d/%d\n", proc->pid,
+                       g_fdRefs[0], g_fdRefs[1], g_fdRefs[2]);
+    free(proc->stackSave);
+    free(proc->cpu);
+    memset(proc, 0, sizeof(*proc));
+    return pid;
+}
+
+static int kg_proc_pid_index(int pid) {
+    if (pid < 0) return -1;
+    for (int index = 1; index < KG_MAX_PROCS; index++)
+        if (g_procs[index].used && g_procs[index].pid == pid) return index;
+    return -1;
+}
+
+static int kg_proc_has_virtual_children(void) {
+    for (int index = 1; index < KG_MAX_PROCS; index++)
+        if (g_procs[index].used) return 1;
+    return 0;
+}
+
+static int kg_proc_has_child(int wanted) {
+    for (int index = 1; index < KG_MAX_PROCS; index++) {
+        KGProc *proc = &g_procs[index];
+        if (!proc->used) continue;
+        if (wanted >= 0 && proc->pid != wanted) continue;
+        return 1;
+    }
+    return 0;
+}
+
+static int kg_proc_count_live(void) {
+    int live = 0;
+    for (int index = 0; index < KG_MAX_PROCS; index++) {
+        KGProc *proc = &g_procs[index];
+        if (!proc->used) continue;
+        if (proc->state == KGProcZombie) continue;
+        live++;
+    }
+    return live;
+}
+
+int KGMachORunMachine(HvMachine *machine, HvCpu *cpu) {
+    if (!kg_proc_init(cpu)) return -1;
+    for (;;) {
+        KGProc *proc = kg_proc_current();
+        proc->state = KGProcRunning;
+        g_procYield = 0;
+        // A yielded syscall left halted set so hv_run would return at once.
+        proc->cpu->halted = 0;
+        if (getenv("KAGURA_LOOP_TRACE"))
+            kg_proc_report("loop: pid=%d pc=%llx sp=%llx\n", proc->pid,
+                           (unsigned long long)proc->cpu->pc,
+                           (unsigned long long)proc->cpu->sp);
+        int runReason = hv_run(proc->cpu);
+        if (getenv("KAGURA_LOOP_TRACE"))
+            kg_proc_report("loop: return reason=%d halted=%d pc=%llx\n", runReason,
+                           proc->cpu->halted, (unsigned long long)proc->cpu->pc);
+        if (g_exec_requested) {
+            char path[KG_PATH_MAX];
+            snprintf(path, sizeof(path), "%s", g_exec_path);
+            static char *arguments[KG_EXEC_MAX_ARGS + 1];
+            int count = g_exec_argument_count;
+            for (int index = 0; index < count; index++) arguments[index] = g_exec_arguments[index];
+            arguments[count] = NULL;
+            char error[512] = {0};
+            kg_proc_report("proc: %d exec %s argc=%d", proc->pid, path, count);
+            for (int index = 1; index < count && index < 8; index++)
+                kg_proc_report(" [%s]", arguments[index]);
+            kg_proc_report("\n");
+            KGExecClear();
+            if (KGMachOLoad(path, count, arguments, machine, proc->cpu, error,
+                            sizeof(error)) != 0) {
+                kg_proc_report("proc: %d exec failed: %s\n", proc->pid, error);
+                proc->exitStatus = (127 & 0xff) << 8;
+                proc->state = KGProcZombie;
+                kg_proc_wake_waiters(proc);
+                if (!kg_proc_advance()) break;
+                continue;
+            }
+            free(proc->stackSave);
+            proc->stackSave = NULL;
+            proc->stackBase = g_processStackBase;
+            proc->stackSize = g_processStackSize;
+            kg_proc_capture(proc);
+            continue;
+        }
+        if (g_procYield) {
+            g_procYield = 0;
+            if (!kg_proc_advance()) {
+                // A reader at the end of a pipe whose writer descriptor was
+                // inherited but will never be closed by a runnable process
+                // would wait forever. Nobody can write any more, so end it.
+                int woke = 0;
+                for (int index = 0; index < KG_MAX_PROCS; index++) {
+                    KGProc *waiting = &g_procs[index];
+                    if (!waiting->used || waiting->state != KGProcBlockedRead) continue;
+                    if (waiting->blockedPipe < 0) continue;
+                    int pipeIndex = waiting->blockedPipe;
+                    kg_proc_report("proc: pipe %d writer never closes, forcing EOF (size=%ld)\n",
+                                   pipeIndex, (long)lseek(waiting->blockedPipe >= 0
+                                       ? g_pipes[pipeIndex].writeFd : -1, 0, SEEK_END));
+                    g_pipes[pipeIndex].writers = 0;
+                    waiting->state = KGProcRunnable;
+                    waiting->blockedPipe = -1;
+                    woke = 1;
+                }
+                if (!woke) {
+                    kg_proc_report("proc: deadlock (%d live)\n", kg_proc_count_live());
+                    break;
+                }
+            }
+            continue;
+        }
+        proc->exitStatus = (KGGuestExitStatus() & 0xff) << 8;
+        proc->state = KGProcZombie;
+        // The guest never runs the host's exit path, so flush its stdio here.
+        fflush(NULL);
+        for (int index = 0; index < g_file_proxy_count; index++)
+            if (g_file_proxies[index].host)
+                fflush((FILE *)(uintptr_t)g_file_proxies[index].host);
+        kg_proc_report("proc: %d exited %d\n", proc->pid, KGGuestExitStatus());
+        if (getenv("KAGURA_PROC_TRACE")) {
+            int ring = g_currentProc;
+            int total = g_lastCallCount[ring];
+            int count = total < KG_LAST_CALLS ? total : KG_LAST_CALLS;
+            kg_proc_report("proc: %d last calls:", proc->pid);
+            for (int step = 0; step < count; step++) {
+                int at = (total - count + step) % KG_LAST_CALLS;
+                kg_proc_report(" %s(%llx,%llx)", g_lastCalls[ring][at].name,
+                               (unsigned long long)g_lastCalls[ring][at].x0,
+                               (unsigned long long)g_lastCalls[ring][at].x1);
+            }
+            kg_proc_report("\n");
+        }
+        kg_proc_wake_waiters(proc);
+        if (!kg_proc_advance()) break;
+    }
+    kg_proc_report("run: end status=%d live=%d\n", g_procs[0].exitStatus, kg_proc_count_live());
+    *cpu = *g_procs[0].cpu;
+    return g_procs[0].exitStatus;
+}
+
 static int kg_file_exists(const char *path) { return path && access(path, F_OK) == 0; }
 
 // Search the guest tree for a bare program name (execvp semantics).
@@ -2432,6 +3055,9 @@ int KGMachOLoad(const char *path, int argc, char *const argv[],
     if (stack == MAP_FAILED) return kg_fail(error, errorSize, "mmap stack failed");
     if (hv_machine_add_ram(machine, (uint64_t)(uintptr_t)stack, stackSize, stack, 0) != 0)
         return kg_fail(error, errorSize, "hv_machine_add_ram stack failed");
+    // The emulated fork scheduler swaps this region's contents per process.
+    g_processStackBase = stack;
+    g_processStackSize = stackSize;
 
     // Returning from a bare `_main` entry has no caller: point LR at an exit
     // trampoline so `ret` becomes exit(x0) instead of jumping to garbage.
@@ -2527,6 +3153,27 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
         }
         KGHostImport *entry = &g_host_imports[index];
         int trace = kg_trace_on();
+        if (g_currentProc >= 0) {
+            int slotIndex = g_procTraceCounts[g_currentProc] < KG_LAST_CALLS
+                ? g_procTraceCounts[g_currentProc] : 0;
+            (void)slotIndex;
+            int ring = g_currentProc;
+            int at = g_lastCallCount[ring] % KG_LAST_CALLS;
+            g_lastCalls[ring][at].name = entry->name;
+            g_lastCalls[ring][at].x0 = cpu->x[0];
+            g_lastCalls[ring][at].x1 = cpu->x[1];
+            g_lastCalls[ring][at].x2 = cpu->x[2];
+            g_lastCallCount[ring]++;
+        }
+        if (getenv("KAGURA_PROC_TRACE") && g_currentProc >= 0) {
+            if (g_procTraceCounts[g_currentProc] < 60) {
+                g_procTraceCounts[g_currentProc]++;
+                fprintf(stderr, "call[%d] %s x0=%llx x1=%llx x2=%llx pc=%llx\n",
+                        g_procs[g_currentProc].pid, entry->name,
+                        (unsigned long long)cpu->x[0], (unsigned long long)cpu->x[1],
+                        (unsigned long long)cpu->x[2], (unsigned long long)cpu->pc);
+            }
+        }
         if (trace)
             fprintf(stderr, "host %s(%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx) pc=%llx"
                     " sp=%llx lr=%llx pid=%d [%llx %llx]\n",
@@ -2612,6 +3259,12 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
                     }
                     break;
                 }
+                if (mode && !strcmp(mode, "inprocess")) {
+                    int pid = kg_proc_fork(cpu);
+                    cpu->x[0] = (uint64_t)(int64_t)pid;
+                    if (pid < 0 && trace) fprintf(stderr, "in-process fork failed\n");
+                    break;
+                }
                 if (KGDarwinJITReportLine) KGDarwinJITReportLine("fork: calling fork\n");
                 errno = 0;
                 pid_t pid = fork();
@@ -2619,6 +3272,15 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
                 if (KGDarwinJITReportLine)
                     KGDarwinJITReportLine("fork: parent got pid=%d errno=%d (%s)\n",
                                           (int)pid, forkErrno, strerror(forkErrno));
+                if (pid < 0 && forkErrno == EPERM) {
+                    // iOS denies process-fork; emulate it inside this process.
+                    g_forkFellBack = 1;
+                    int emulated = kg_proc_fork(cpu);
+                    if (KGDarwinJITReportLine)
+                        KGDarwinJITReportLine("fork: EPERM, in-process pid=%d\n", emulated);
+                    cpu->x[0] = (uint64_t)(int64_t)emulated;
+                    break;
+                }
                 if (pid == 0) g_fork_child = 1;
                 cpu->x[0] = (uint64_t)(int64_t)pid;
                 break;
@@ -2631,12 +3293,53 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
                 cpu->x[0] = 0;
                 break;
             case KGHostCloseKind: {
-                int fd = (int)cpu->x[0];
+                int guestFd = (int)cpu->x[0];
+                KGProc *closer = kg_proc_current();
+                int fd = kg_fd_resolve(closer, guestFd);
+                if (getenv("KAGURA_FD_DEBUG"))
+                    fprintf(stderr, "close[%d] %d (pipe=%d)\n",
+                            kg_proc_current() ? kg_proc_current()->pid : -1, fd,
+                            (fd >= 0 && fd < KG_MAX_TRACKED_FDS) ? g_fdPipe[fd] : 0);
+                if (kg_inprocess_mode() && kg_fd_closed_for(kg_proc_current(), fd)) {
+                    kg_set_guest_errno(EBADF);
+                    cpu->x[0] = (uint64_t)(int64_t)-1;
+                    break;
+                }
+                if (kg_inprocess_mode() && closer && guestFd >= 0 &&
+                    guestFd < KG_MAX_TRACKED_FDS && closer->fdMap[guestFd] > 0) {
+                    if (!kg_fd_mark_closed(closer, fd)) {
+                        closer->fdMap[guestFd] = -1;
+                        cpu->x[0] = 0;
+                        break;
+                    }
+                    kg_pipe_unregister_fd(fd);
+                    closer->fdMap[guestFd] = -1;
+                    if (fd > 2) close(fd);
+                    cpu->x[0] = 0;
+                    break;
+                }
+                if (kg_inprocess_mode() && fd >= 0 && fd < KG_MAX_TRACKED_FDS) {
+                    if (!kg_fd_mark_closed(closer, fd)) {
+                        cpu->x[0] = 0;
+                        break;
+                    }
+                    kg_pipe_unregister_fd(fd);
+                    // The host app owns stdin/stdout/stderr; a guest close
+                    // detaches the guest copy without taking them away.
+                    if (fd <= 2) {
+                        cpu->x[0] = 0;
+                        break;
+                    }
+                }
                 // Keep the parent's saved descriptors alive while the child runs.
                 if (kg_fd_is_protected(fd)) {
                     cpu->x[0] = 0;
                     break;
                 }
+                if (getenv("KAGURA_PROC_TRACE") && fd >= 0 && fd <= 2)
+                    kg_proc_report("close-stdio: pid=%d guest=%d host=%d refs=%d\n",
+                                   closer ? closer->pid : -1, guestFd, fd,
+                                   (fd >= 0 && fd < KG_MAX_TRACKED_FDS) ? g_fdRefs[fd] : -1);
                 errno = 0;
                 int closed = close(fd);
                 int closeErrno = errno;
@@ -2644,8 +3347,192 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
                 cpu->x[0] = (uint64_t)(int64_t)closed;
                 break;
             }
+            case KGHostPipeKind: {
+                int *out = (int *)(uintptr_t)cpu->x[0];
+                if (!kg_inprocess_mode()) {
+                    errno = 0;
+                    int created = pipe(out);
+                    int pipeErrno = errno;
+                    if (created != 0 && pipeErrno) kg_set_guest_errno(pipeErrno);
+                    cpu->x[0] = (uint64_t)(int64_t)created;
+                    break;
+                }
+                int created = kg_pipe_create(out);
+                cpu->x[0] = (uint64_t)(int64_t)created;
+                if (created != 0) kg_set_guest_errno(EMFILE);
+                break;
+            }
+            case KGHostReadKind: {
+                int fd = kg_fd_resolve(kg_proc_current(), (int)cpu->x[0]);
+                if (kg_inprocess_mode() && kg_fd_closed_for(kg_proc_current(), (int)cpu->x[0])) {
+                    kg_set_guest_errno(EBADF);
+                    cpu->x[0] = (uint64_t)(int64_t)-1;
+                    break;
+                }
+                if (kg_pipe_read_would_block(fd)) {
+                    KGProc *proc = kg_proc_current();
+                    proc->blockedPipe = g_fdPipe[fd] - 1;
+                    proc->state = KGProcBlockedRead;
+                    g_procYield = 1;
+                    hv_user_svc_redirect = 1;
+                    cpu->halted = 1;
+                    break;
+                }
+                errno = 0;
+                ssize_t got = read(fd, (void *)(uintptr_t)cpu->x[1], (size_t)cpu->x[2]);
+                int readErrno = errno;
+                if (got < 0 && readErrno) kg_set_guest_errno(readErrno);
+                if (got > 0 && fd >= 0 && fd < KG_MAX_TRACKED_FDS && g_fdPipe[fd])
+                    g_pipes[g_fdPipe[fd] - 1].bytesRead += got;
+                cpu->x[0] = (uint64_t)got;
+                break;
+            }
+            case KGHostWriteKind: {
+                int fd = kg_fd_resolve(kg_proc_current(), (int)cpu->x[0]);
+                if (kg_inprocess_mode() && kg_fd_closed_for(kg_proc_current(), (int)cpu->x[0])) {
+                    kg_set_guest_errno(EBADF);
+                    cpu->x[0] = (uint64_t)(int64_t)-1;
+                    break;
+                }
+                errno = 0;
+                ssize_t put = write(fd, (const void *)(uintptr_t)cpu->x[1], (size_t)cpu->x[2]);
+                int writeErrno = errno;
+                if (put < 0 && writeErrno) kg_set_guest_errno(writeErrno);
+                if (fd >= 0 && fd < KG_MAX_TRACKED_FDS && g_fdPipe[fd] && g_fdPipeWrite[fd]) {
+                    if (put > 0) g_pipes[g_fdPipe[fd] - 1].bytesWritten += put;
+                    kg_proc_wake_pipe(g_fdPipe[fd] - 1);
+                }
+                cpu->x[0] = (uint64_t)put;
+                break;
+            }
+            case KGHostDupKind: {
+                int fd = kg_fd_resolve(kg_proc_current(), (int)cpu->x[0]);
+                errno = 0;
+                int duplicated = dup(fd);
+                int dupErrno = errno;
+                if (duplicated < 0 && dupErrno) kg_set_guest_errno(dupErrno);
+                if (duplicated >= 0 && kg_inprocess_mode()) {
+                    kg_fd_mark_open(kg_proc_current(), duplicated);
+                    if (fd >= 0 && fd < KG_MAX_TRACKED_FDS && g_fdPipe[fd])
+                        kg_pipe_register_fd(duplicated, g_fdPipe[fd] - 1, g_fdPipeWrite[fd]);
+                }
+                cpu->x[0] = (uint64_t)(int64_t)duplicated;
+                break;
+            }
+            case KGHostDup2Kind: {
+                int oldFd = (int)cpu->x[0];
+                int newFd = (int)cpu->x[1];
+                if (oldFd == newFd) {
+                    cpu->x[0] = (uint64_t)(int64_t)newFd;
+                    break;
+                }
+                KGProc *proc = kg_proc_current();
+                int hostOld = kg_fd_resolve(proc, oldFd);
+                errno = 0;
+                int duplicated = dup(hostOld);
+                int dupErrno = errno;
+                if (duplicated < 0) {
+                    if (dupErrno) kg_set_guest_errno(dupErrno);
+                    cpu->x[0] = (uint64_t)(int64_t)-1;
+                    break;
+                }
+                if (kg_inprocess_mode() && proc && newFd >= 0 && newFd < KG_MAX_TRACKED_FDS) {
+                    int previous = proc->fdMap[newFd];
+                    if (previous > 0) {
+                        if (kg_fd_mark_closed(proc, previous)) {
+                            if (g_fdPipe[previous]) kg_pipe_unregister_fd(previous);
+                            close(previous);
+                        }
+                    }
+                    proc->fdMap[newFd] = duplicated;
+                    kg_fd_mark_open(proc, duplicated);
+                    if (hostOld >= 0 && hostOld < KG_MAX_TRACKED_FDS && g_fdPipe[hostOld])
+                        kg_pipe_register_fd(duplicated, g_fdPipe[hostOld] - 1,
+                                            g_fdPipeWrite[hostOld]);
+                    cpu->x[0] = (uint64_t)(int64_t)newFd;
+                } else {
+                    close(duplicated);
+                    errno = 0;
+                    duplicated = dup2(oldFd, newFd);
+                    if (duplicated < 0) kg_set_guest_errno(errno);
+                    cpu->x[0] = (uint64_t)(int64_t)duplicated;
+                }
+                break;
+            }
+            case KGHostSeekKind: {
+                int fd = kg_fd_resolve(kg_proc_current(), (int)cpu->x[0]);
+                errno = 0;
+                off_t moved = lseek(fd, (off_t)cpu->x[1], (int)cpu->x[2]);
+                int seekErrno = errno;
+                if (moved < 0 && seekErrno) kg_set_guest_errno(seekErrno);
+                cpu->x[0] = (uint64_t)moved;
+                break;
+            }
+            case KGHostFstatKind: {
+                int fd = kg_fd_resolve(kg_proc_current(), (int)cpu->x[0]);
+                errno = 0;
+                int result = fstat(fd, (struct stat *)(uintptr_t)cpu->x[1]);
+                int statErrno = errno;
+                if (result != 0 && statErrno) kg_set_guest_errno(statErrno);
+                cpu->x[0] = (uint64_t)(int64_t)result;
+                break;
+            }
+            case KGHostIsattyKind:
+                cpu->x[0] = (uint64_t)isatty(kg_fd_resolve(kg_proc_current(), (int)cpu->x[0]));
+                break;
+            case KGHostFcntlKind: {
+                int fd = kg_fd_resolve(kg_proc_current(), (int)cpu->x[0]);
+                int command = (int)cpu->x[1];
+                // fcntl is variadic, so Apple's arm64 ABI passes its third
+                // argument on the stack, not in x2.
+                uint64_t variadic = cpu->sp ? *(const uint64_t *)(uintptr_t)cpu->sp : 0;
+                errno = 0;
+                int result = fcntl(fd, command, (void *)(uintptr_t)variadic);
+                int fcntlErrno = errno;
+                if (result < 0 && fcntlErrno) kg_set_guest_errno(fcntlErrno);
+                if (result >= 0 && kg_inprocess_mode() &&
+                    (command == F_DUPFD || command == F_DUPFD_CLOEXEC)) {
+                    kg_fd_mark_open(kg_proc_current(), result);
+                    if (fd >= 0 && fd < KG_MAX_TRACKED_FDS && g_fdPipe[fd])
+                        kg_pipe_register_fd(result, g_fdPipe[fd] - 1, g_fdPipeWrite[fd]);
+                }
+                if (trace)
+                    fprintf(stderr, "  fcntl fd=%d cmd=%d arg=%llx -> %d errno=%d\n", fd, command,
+                            (unsigned long long)variadic, result, fcntlErrno);
+                cpu->x[0] = (uint64_t)(int64_t)result;
+                break;
+            }
             case KGHostWaitKind: {
                 pid_t wanted = (pid_t)(int64_t)cpu->x[0];
+                if (g_currentProc >= 0) {
+                    int virtualStatus = 0;
+                    int virtualPid = kg_proc_reap(wanted, &virtualStatus);
+                    if (virtualPid >= 0) {
+                        int *statusOut = (int *)(uintptr_t)cpu->x[1];
+                        if (statusOut) *statusOut = virtualStatus;
+                        if (getenv("KAGURA_PROC_TRACE"))
+                            kg_proc_report("wait: %d reaped %d status=%d\n",
+                                           kg_proc_current()->pid, virtualPid, virtualStatus);
+                        cpu->x[0] = (uint64_t)virtualPid;
+                        break;
+                    }
+                    int isVirtual = wanted >= 0 ? kg_proc_pid_index(wanted) >= 0
+                                                : kg_proc_has_virtual_children();
+                    if (isVirtual) {
+                        int options = (int)cpu->x[2];
+                        if (options & 1 /* WNOHANG */) {
+                            cpu->x[0] = 0;
+                            break;
+                        }
+                        KGProc *proc = kg_proc_current();
+                        proc->blockedChild = wanted;
+                        proc->state = KGProcBlockedChild;
+                        g_procYield = 1;
+                        hv_user_svc_redirect = 1;
+                        cpu->halted = 1;
+                        break;
+                    }
+                }
                 int childStatus = 0;
                 int reaped = kg_take_child_status(wanted, &childStatus);
                 if (reaped >= 0) {
@@ -2933,6 +3820,13 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
                             (long)result > 0 ? bytes[2] : 0, (long)result > 0 ? bytes[3] : 0);
                 }
                 if (entry->kind == KGHostGetoptKind) kg_getopt_sync(0);
+                if (kg_inprocess_mode() && (int64_t)result >= 0 &&
+                    (!strcmp(entry->name, "_open") || !strcmp(entry->name, "_openat") ||
+                     !strcmp(entry->name, "_creat") || !strcmp(entry->name, "_mkstemp") ||
+                     !strcmp(entry->name, "_mkstemps") || !strcmp(entry->name, "_mkostemp") ||
+                     !strcmp(entry->name, "_mkostemps") || !strcmp(entry->name, "_socket") ||
+                     !strcmp(entry->name, "_accept")))
+                    kg_fd_mark_open(kg_proc_current(), (int)result);
 
                 if (entry->kind == KGHostTextResultKind && result) {
                     const char *text = kg_guest_strdup((const char *)(uintptr_t)result);
@@ -2956,6 +3850,10 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
         return 1;
     }
     if (number == 1) { // exit
+        if (getenv("KAGURA_PROC_TRACE"))
+            kg_proc_report("exit-syscall: pid=%d code=%d\n",
+                           g_currentProc >= 0 ? g_procs[g_currentProc].pid : -1,
+                           (int)cpu->x[0]);
         g_guest_exit_status = (int)cpu->x[0];
         cpu->halted = 1;
         return 1;

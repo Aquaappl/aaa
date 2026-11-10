@@ -12,6 +12,9 @@
 // PA=VA) and internal rebases are slid to it. Imports are resolved to guest
 // trampolines for a small set of libc calls (write/read/open/close/exit/_exit/
 // getpid); any other import fails the load.
+// Run the guest until every process exits; handles exec and emulated fork.
+int KGMachORunMachine(HvMachine *machine, HvCpu *cpu);
+
 int KGMachOLoad(const char *path, int argc, char *const argv[],
                 HvMachine *machine, HvCpu *cpu, char *error, size_t errorSize);
 

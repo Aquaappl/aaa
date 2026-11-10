@@ -4,8 +4,10 @@
 #include "KGMachO.h"
 #include "dispatch.h"
 
+#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdarg.h>
 #include <stdlib.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -32,7 +34,22 @@ static void kg_on_signal(int signal, siginfo_t *info, void *context) {
 
 // The iOS probe owns the runtime report file; the Mac harness has none.
 void KGDarwinJITReportLine(const char *format, ...) {
-    (void)format;
+    char line[512];
+    va_list ap;
+    va_start(ap, format);
+    int length = vsnprintf(line, sizeof(line), format, ap);
+    va_end(ap);
+    if (length <= 0) return;
+    if ((size_t)length > sizeof(line) - 1) length = (int)sizeof(line) - 1;
+    // The guest can redirect its own fds; keep the harness report independent.
+    int fd = open("/tmp/kg-harness-report.txt", O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd >= 0) {
+        ssize_t ignored = write(fd, line, (size_t)length);
+        (void)ignored;
+        close(fd);
+    }
+    ssize_t ignored = write(2, line, (size_t)length);
+    (void)ignored;
 }
 
 int main(int argc, char **argv) {
@@ -61,19 +78,10 @@ int main(int argc, char **argv) {
         fprintf(stderr, "load: %s\n", error);
         return 1;
     }
-    int reason = 0;
-    for (;;) {
-        reason = hv_run(&cpu);
-        if (!KGExecRequested()) break;
-        const char *next = KGExecPath();
-        fprintf(stderr, "exec -> %s\n", next);
-        char execError[512] = {0};
-        if (KGMachOLoad(next, KGExecArgc(), KGExecArgv(), &machine, &cpu,
-                        execError, sizeof(execError)) != 0) {
-            fprintf(stderr, "exec load: %s\n", execError);
-            return 1;
-        }
-        KGExecClear();
+    int runStatus = KGMachORunMachine(&machine, &cpu);
+    if (runStatus < 0) {
+        fprintf(stderr, "run failed\n");
+        return 1;
     }
     if (KGForkedChild()) {
         if (getenv("KG_TRACE")) {
@@ -85,7 +93,7 @@ int main(int argc, char **argv) {
         _exit(KGGuestExitStatus() & 0xff);
     }
     // Keep guest stdout clean for redirected runs.
-    fprintf(stderr, "run reason=%d halted=%d pc=%llx x0=%llu\n", reason, cpu.halted,
+    fprintf(stderr, "run status=%d halted=%d pc=%llx x0=%llu\n", runStatus, cpu.halted,
             (unsigned long long)cpu.pc, (unsigned long long)cpu.x[0]);
     if (!cpu.halted) {
         printf("fault elr=%llx far=%llx esr=%llx\n", (unsigned long long)cpu.elr_el1,

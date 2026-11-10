@@ -7,7 +7,7 @@ index 851c807..eafdf3b 100644
  #define HV_BLOCK_PAN   8u        /* EL1 with PSTATE.PAN set (selects TLB table 2) */
  
 -#define HV_MAX_RAM 8
-+#define HV_MAX_RAM 32
++#define HV_MAX_RAM 256
  #define HV_MAX_MMIO 48
  #define HV_BLOCK_HASH (1 << 21) /* one bucket per block: chains are walked on every front-cache miss */
  #define HV_JC_BITS 16

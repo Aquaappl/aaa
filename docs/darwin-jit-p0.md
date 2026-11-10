@@ -620,6 +620,38 @@ Diagnostics added for device runs (all off unless requested):
 - A helper heartbeat records whether the guest is inside a host call
   (`inhost`, `call`, guest `pc`), which is how the `scandir` hang was found.
 
+## In-process fork (P11)
+
+iOS denies `fork()` with EPERM in both the app and the appex, so the runtime now
+emulates processes inside one host process (`KAGURA_GUEST_FORK=inprocess`, or
+automatically after an EPERM).
+
+- A process is an `HvCpu` plus a saved loader context (images, guest heap
+  pointer, import pages, progname, PATH, cwd, errno slot, jump slots). Guest
+  memory stays shared: host addresses remain valid, which is what makes the
+  loader work without an address-space translation layer.
+- Only one process runs at a time. A forked child shares its parent's stack
+  region, so a context switch saves the outgoing stack bytes and restores the
+  incoming ones. A child that execs gets a fresh stack from the loader and no
+  longer needs the swap.
+- `pipe()` creates an unlinked temporary file with independent reader and
+  writer descriptors. Guests get real descriptors, so host libraries that read
+  them (zlib-ng, lzma, zstd inside `dpkg-deb`) work unchanged. Guest reads at
+  the end of a pipe yield to the writer instead of returning a premature EOF,
+  and writers never block because the file simply grows.
+- A host descriptor is shared by every process that inherited it, so `close()`
+  is reference counted: the descriptor is really closed when the last owner
+  goes away. `dup2` gives the target guest fd a private `dup()` (per-process
+  `fdMap`) so one process redirecting stdout cannot move the host's descriptor.
+- `waitpid` reaps emulated children and yields while a child is alive; a parent
+  blocked with no runnable process forces EOF on the pipe it waits on.
+
+Current state on macOS (`KAGURA_GUEST_FORK=inprocess`): `dpkg --unpack` runs
+`dpkg-split`, `rm`, `dpkg-deb --control` and `tar`, and the control files are
+extracted correctly. The parent then exits before the data phase, so the
+payload is not unpacked yet; host-fork mode still completes the whole unpack.
+The next step is finding why the parent stops after the control phase.
+
 ## Next milestones
 
 1. **iOS JIT region**: request a large region through the existing
