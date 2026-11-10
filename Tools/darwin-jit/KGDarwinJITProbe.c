@@ -286,7 +286,21 @@ static int kg_run_macho(const char *path, void *rx, void *rw, size_t size) {
         kg_report("macho: load failed: %s\n", error);
         return -1;
     }
-    int reason = hv_run(&cpu);
+    int reason = 0;
+    for (;;) {
+        reason = hv_run(&cpu);
+        if (!KGExecRequested()) break;
+        const char *next = KGExecPath();
+        kg_report("macho: exec -> %s\n", next);
+        char execError[512] = {0};
+        if (KGMachOLoad(next, KGExecArgc(), KGExecArgv(), &machine, &cpu,
+                        execError, sizeof(execError)) != 0) {
+            kg_report("macho: exec load failed: %s\n", execError);
+            return -1;
+        }
+        KGExecClear();
+    }
+    if (KGForkedChild()) _exit(KGGuestExitStatus() & 0xff);
     kg_report("macho: run reason=%d halted=%d pc=%llx x0=%llu path=%s\n", reason,
               cpu.halted, (unsigned long long)cpu.pc,
               (unsigned long long)cpu.x[0], path);

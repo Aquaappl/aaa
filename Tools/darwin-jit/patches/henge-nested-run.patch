@@ -1,0 +1,32 @@
+diff --git a/core/dispatch.c b/core/dispatch.c
+index e18360f..1a44e81 100644
+--- a/core/dispatch.c
++++ b/core/dispatch.c
+@@ -883,6 +883,15 @@ int hv_run_one(HvCpu *cpu) {
+     return r;
+ }
+ 
++/* Re-entrant run used by a host callback that needs to execute guest code
++   (qsort comparators and the like) while an outer guest run is in progress.
++   The caller saves and restores the HvCpu state around it. */
++int hv_run_nested(HvCpu *cpu) {
++    hv_self = cpu;
++    unpark(cpu);
++    return run_loop(cpu, 0);
++}
++
+ /* Bring-up aid (log >= 4): report the first block entered with a host address
+    in a guest register, which means the translator leaked one. */
+ static int host_pointer_check(HvCpu *cpu, uint64_t prev_pc) {
+diff --git a/core/dispatch.h b/core/dispatch.h
+index c341d16..7aa38c7 100644
+--- a/core/dispatch.h
++++ b/core/dispatch.h
+@@ -9,6 +9,7 @@
+ int hv_run(HvCpu *cpu);
+ /* Runs a single block (after interrupt checks). */
+ int hv_run_one(HvCpu *cpu);
++int hv_run_nested(HvCpu *cpu);
+ 
+ /* Drops every translated block (the JIT region is reused from the start). */
+ void hv_flush_blocks(HvMachine *m);

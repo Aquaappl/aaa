@@ -18,4 +18,7 @@ fi
 if grep -q '^#define HV_MAX_RAM 8$' "$DEST/core/machine.h" 2>/dev/null; then
     git -C "$DEST" apply "$ROOT/patches/henge-max-ram.patch"
 fi
+if ! grep -q hv_run_nested "$DEST/core/dispatch.c" 2>/dev/null; then
+    git -C "$DEST" apply "$ROOT/patches/henge-nested-run.patch"
+fi
 echo "Henge at $(git -C "$DEST" rev-parse HEAD) (EL0 SVC hook applied)"

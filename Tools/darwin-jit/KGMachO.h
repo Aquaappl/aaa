@@ -18,6 +18,15 @@ int KGMachOLoad(const char *path, int argc, char *const argv[],
 // Name of a host import slot, for diagnostics.
 const char *KGHostImportName(uint64_t index);
 
+// exec handoff: the top-level runner reloads this image when requested.
+int KGForkedChild(void);
+int KGGuestExitStatus(void);
+int KGExecRequested(void);
+const char *KGExecPath(void);
+int KGExecArgc(void);
+char *const *KGExecArgv(void);
+void KGExecClear(void);
+
 // EL0 Darwin syscall boundary. Henge calls this for `svc` from EL0 through the
 // weak hv_user_svc_hook in core/exception.c. Returns 1 when handled.
 int KGSyscall(HvCpu *cpu, uint32_t immediate);

@@ -56,7 +56,21 @@ int main(int argc, char **argv) {
         fprintf(stderr, "load: %s\n", error);
         return 1;
     }
-    int reason = hv_run(&cpu);
+    int reason = 0;
+    for (;;) {
+        reason = hv_run(&cpu);
+        if (!KGExecRequested()) break;
+        const char *next = KGExecPath();
+        fprintf(stderr, "exec -> %s\n", next);
+        char execError[512] = {0};
+        if (KGMachOLoad(next, KGExecArgc(), KGExecArgv(), &machine, &cpu,
+                        execError, sizeof(execError)) != 0) {
+            fprintf(stderr, "exec load: %s\n", execError);
+            return 1;
+        }
+        KGExecClear();
+    }
+    if (KGForkedChild()) _exit(KGGuestExitStatus() & 0xff);
     printf("run reason=%d halted=%d pc=%llx x0=%llu\n", reason, cpu.halted,
            (unsigned long long)cpu.pc, (unsigned long long)cpu.x[0]);
     if (!cpu.halted) {

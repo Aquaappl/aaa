@@ -401,6 +401,65 @@ Still missing for real package work: absolute guest paths such as
 into the container. A path-translation layer at the libc boundary is the next
 step, followed by `fork`/`exec` for maintainer scripts.
 
+## Guest paths, callbacks and the dpkg database (P5)
+
+Path mapping and two runtime capabilities landed together:
+
+- **Guest paths**: `/var/jb/...` is rewritten to `<root>/...` for the path-taking
+  imports (`open`, `openat`, `fopen`, `stat`, `lstat`, `fstatat`, `access`,
+  `unlink`, `mkdir`, `rename`, `chmod`, `chown`, `readlink`, `symlink`,
+  `opendir`, `realpath`, `utimensat`, ...). `getcwd` reports the guest view
+  again. `<root>` is `$KAGURA_GUEST_ROOT` or `$HOME/Documents/bindfs/var/jb`.
+- **`open`/`read`/`write`/`close` now go through host libc** instead of the raw
+  syscall vector, so they get the same path translation and FILE rules. Only
+  `exit` remains a raw syscall.
+- **FILE sync is a word-wise merge**: copying the whole guest structure back to
+  the host rewound `_p`/`_w` after buffered output and silently discarded it.
+- **Guest callbacks**: `hv_run_nested` (Henge patch) re-enters the interpreter
+  from a host call. `qsort` is implemented with a bottom-up merge sort in guest
+  memory and calls the guest comparator through it, so sorted output works.
+  The HvCpu state is saved and restored around each callback.
+
+Results (host harness against a copy of the device database):
+
+```text
+dpkg-query --status dpkg  -> Package: dpkg ... Status: install ok installed
+dpkg-query --show dpkg    -> dpkg	1.22.6
+dpkg-query --list         -> 74 installed packages (matches Status: install ok installed)
+dpkg-query --listfiles bash -> /var/jb/... tree
+dpkg-query --search /var/jb/usr/bin/bash -> bash: /var/jb/usr/bin/bash
+```
+
+Not yet: `dpkg` itself execs `dpkg-query`, so `dpkg -l` needs `exec` support;
+`--unpack` and `--configure` need `fork`/`exec` for maintainer scripts.
+
+## exec, fork and fakeroot (P6)
+
+- **exec**: `execv`/`execvp`/`execve` and libiosexec's `_ie_exec*` wrappers are
+  resolved by the runtime, not by libiosexec. The request is recorded and the
+  current run stops; the top-level runner reloads the new image with
+  `KGMachOLoad` and continues. `dpkg -l`/`-s`/`-L` work because `dpkg` execs
+  `dpkg-query` this way.
+- **PATH**: `getenv("PATH")` returns a guest PATH
+  (`<root>/usr/bin:<root>/bin:...`) so libiosexec resolves programs inside the
+  container instead of the host.
+- **fork** (opt-in, `KAGURA_GUEST_FORK=1`): the child is a host fork, finishes
+  its guest program, and exits with the guest status. Off by default because
+  forking the KAGURA app copies its UI threads.
+- **fakeroot**: `getuid`/`geteuid`/`getgid`/`getegid` report 0, `set*id` are
+  no-ops. `chown`/`lchown`/`fchownat` record the requested ids in
+  `<root>/Library/KAGURA/ownership.tsv` and return success; `stat`/`lstat`/
+  `fstatat` overlay `st_uid`/`st_gid` from that store. A test binary printed
+  `uid=0 gid=0 euid=0` after `chown(path, 0, 0)`.
+
+`dpkg --unpack` now passes the superuser check and forks `dpkg-split`,
+`dpkg-deb` and `tar` as guest binaries. Completing it still needs:
+
+- the real guest `tar`/`bash` from the device (the test root only had stubs),
+- **guest `setjmp`/`longjmp`**: dpkg's error handling saves a host stack frame
+  today, so any error path corrupts (`ehandle.c: unknown error handler type`),
+- pipe/exit-status validation for forked children.
+
 ## Next milestones
 
 1. **iOS JIT region**: request a large region through the existing
