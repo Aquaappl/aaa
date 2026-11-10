@@ -647,10 +647,22 @@ automatically after an EPERM).
   blocked with no runnable process forces EOF on the pipe it waits on.
 
 Current state on macOS (`KAGURA_GUEST_FORK=inprocess`): `dpkg --unpack` runs
-`dpkg-split`, `rm`, `dpkg-deb --control` and `tar`, and the control files are
-extracted correctly. The parent then exits before the data phase, so the
-payload is not unpacked yet; host-fork mode still completes the whole unpack.
-The next step is finding why the parent stops after the control phase.
+the whole pipeline — `dpkg-split`, `rm`, `dpkg-deb --control`, the control
+`tar`, `dpkg-deb --fsys-tarfile` and the data extraction — and records
+`install ok unpacked` in the status database. `dpkg -s` reads it back.
+
+Three things were needed to get there, all consequences of sharing memory:
+
+- The guest heap is swapped per process at a context switch (a child write must
+  not be visible to its parent).
+- Writable image segments (`__DATA`, `__BSS`) are swapped the same way: dpkg's
+  child strips the trailing slash of the control directory there.
+- A host descriptor number is reused after it is closed, so each process
+  records the generation of the fd it claimed; a child's stale claim can no
+  longer close a descriptor a parent opened later.
+
+Next: device verification through the LiveProcess helper, which already asks
+for `KAGURA_GUEST_FORK=inprocess`.
 
 ## Next milestones
 

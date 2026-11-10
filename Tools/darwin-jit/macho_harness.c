@@ -1,9 +1,12 @@
 #define _XOPEN_SOURCE 700
+#define _DARWIN_C_SOURCE 1
 // Host-side test for KGMachOLoad: map a Darwin arm64 Mach-O into Henge, start
 // at EL0 and service its SVCs. The iOS probe uses the same loader.
 #include "KGMachO.h"
 #include "dispatch.h"
+extern const char *KGCurrentHostCall(void);
 
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
@@ -22,13 +25,24 @@ static void kg_on_signal(int signal, siginfo_t *info, void *context) {
     ucontext_t *uc = (ucontext_t *)context;
     char line[160];
     int length = snprintf(line, sizeof(line),
-                          "signal=%d addr=%p pc=%p lr=%p x0=%p x1=%p x2=%llx\n",
+                          "signal=%d addr=%p pc=%p lr=%p x0=%p x1=%p x2=%llx call=%s\n",
                           signal, info->si_addr, (void *)uc->uc_mcontext->__ss.__pc,
                           (void *)uc->uc_mcontext->__ss.__lr,
                           (void *)uc->uc_mcontext->__ss.__x[0],
                           (void *)uc->uc_mcontext->__ss.__x[1],
-                          (unsigned long long)uc->uc_mcontext->__ss.__x[2]);
+                          (unsigned long long)uc->uc_mcontext->__ss.__x[2],
+                          KGCurrentHostCall());
     if (length > 0) write(2, line, (size_t)length);
+    Dl_info symbol;
+    if (dladdr((void *)uc->uc_mcontext->__ss.__pc, &symbol) && symbol.dli_sname) {
+        char symbolLine[256];
+        int symbolLength = snprintf(symbolLine, sizeof(symbolLine), "crash-symbol: %s+%ld (%s)\n",
+                                    symbol.dli_sname,
+                                    (long)((uintptr_t)uc->uc_mcontext->__ss.__pc -
+                                           (uintptr_t)symbol.dli_saddr),
+                                    symbol.dli_fname ? symbol.dli_fname : "?");
+        if (symbolLength > 0) write(2, symbolLine, (size_t)symbolLength);
+    }
     _exit(128 + signal);
 }
 
