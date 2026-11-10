@@ -416,7 +416,10 @@ static uint64_t kg_file_proxy_add(void *hostFile) {
     // Guest code writes through FILE fields directly (gnulib's putc uses _p),
     // so the stdio buffer must be guest memory too.
     void *buffer = kg_guest_heap_alloc(KG_FILE_BUFFER_SIZE);
-    if (buffer) setvbuf((FILE *)hostFile, (char *)buffer, _IOFBF, KG_FILE_BUFFER_SIZE);
+    int buffered = buffer ? setvbuf((FILE *)hostFile, (char *)buffer, _IOFBF,
+                                    KG_FILE_BUFFER_SIZE) : -1;
+    if (getenv("KG_TRACE"))
+        fprintf(stderr, "file %p setvbuf=%d buffer=%p\n", hostFile, buffered, buffer);
     memcpy(guest, hostFile, KG_FILE_PROXY_SIZE);
     g_file_proxies[g_file_proxy_count].guest = (uint64_t)(uintptr_t)guest;
     g_file_proxies[g_file_proxy_count].host = (uint64_t)(uintptr_t)hostFile;

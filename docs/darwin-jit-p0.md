@@ -326,6 +326,11 @@ loaded), `sed`, `uniq`, `cut`, `date` (guest faults after partial output), and
 `whoami`/`id` (`getpwuid` returns a host `struct passwd` the guest reads).
 Callbacks, constructors, TLS and dependent dylibs remain unimplemented.
 
+A deeper limit shows up in `cut`: gnulib's `rpl_fseeko` calls the `_seek`
+callback stored in the FILE, which is a host libSystem pointer, and branching
+there aborts. FILE-internal callbacks need guest trampolines inside the proxy
+structure before such tools can run.
+
 Device verification (2026-11-10) with the real `/usr/bin/touch` from the
 container's Procursus tree copied to `Documents/StikJIT/probe.macho`, run with
 `KAGURA_JIT_ENABLE=1` and `KAGURA_JIT_ARGS="$HOME/Documents/StikJIT/touched.txt"`
