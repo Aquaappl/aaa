@@ -1299,6 +1299,54 @@ static void KGRunDarwinJITProbeIfRequested(void) {
     });
 }
 
+// Probe whether this process may fork at all (the LiveProcess appex is denied
+// with EPERM). Diagnostic only; the child writes a line and exits.
+static void KGRunForkTestIfRequested(void) {
+    if (!KGRGetenv("KAGURA_FORK_TEST")) return;
+    char markerPath[PATH_MAX];
+    {
+        const char *tmp = getenv("TMPDIR");
+        snprintf(markerPath, sizeof(markerPath), "%s/kagura-fork-test.txt",
+                 tmp && tmp[0] ? tmp : "/tmp");
+        int marker = open(markerPath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (marker >= 0) {
+            const char *text = "scheduled\n";
+            ssize_t ignored = write(marker, text, strlen(text));
+            (void)ignored;
+            close(marker);
+        }
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        char path[PATH_MAX];
+        const char *tmp = getenv("TMPDIR");
+        snprintf(path, sizeof(path), "%s/kagura-fork-test.txt", tmp && tmp[0] ? tmp : "/tmp");
+        errno = 0;
+        pid_t child = fork();
+        int forkErrno = errno;
+        if (child == 0) {
+            char line[128];
+            int n = snprintf(line, sizeof(line), "child alive pid=%d ppid=%d\n",
+                             getpid(), getppid());
+            int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+            if (fd >= 0) { ssize_t w = write(fd, line, (size_t)n); (void)w; close(fd); }
+            _exit(0);
+        }
+        char line[256];
+        int n = snprintf(line, sizeof(line), "parent pid=%d child=%d errno=%d (%s)\n",
+                         getpid(), (int)child, forkErrno, strerror(forkErrno));
+        int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (fd >= 0) { ssize_t w = write(fd, line, (size_t)n); (void)w; close(fd); }
+        if (child > 0) {
+            int status = 0;
+            pid_t waited = waitpid(child, &status, 0);
+            n = snprintf(line, sizeof(line), "waited=%d status=%d\n", (int)waited, status);
+            fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+            if (fd >= 0) { ssize_t w = write(fd, line, (size_t)n); (void)w; close(fd); }
+        }
+    });
+}
+
 static void KGRunJITSetupIfRequested(void) {
     if (!KGRGetenv("KAGURA_JIT_ENABLE")) return;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
@@ -1327,6 +1375,7 @@ static void sbh_pin_ssh_password_from_env(void) {
     KGRunWorkerIfRequested();
     KGRunDarwinJITProbeIfRequested();
     KGRunJITSetupIfRequested();
+    KGRunForkTestIfRequested();
     CLOG("[min] didFinishLaunching; scenes=%lu windows=%lu", (unsigned long)app.connectedScenes.count, (unsigned long)app.windows.count);
     return YES;
 }
@@ -10809,6 +10858,7 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
     KGRunWorkerIfRequested();
     KGRunDarwinJITProbeIfRequested();
     KGRunJITSetupIfRequested();
+    KGRunForkTestIfRequested();
     self.win = [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 402, 874)];
     UIViewController* root = [[KGStatusBarHostVC alloc] init];
     self.win.rootViewController = root;

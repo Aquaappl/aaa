@@ -30,6 +30,11 @@ static void kg_on_signal(int signal, siginfo_t *info, void *context) {
     _exit(128 + signal);
 }
 
+// The iOS probe owns the runtime report file; the Mac harness has none.
+void KGDarwinJITReportLine(const char *format, ...) {
+    (void)format;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: %s <macho>\n", argv[0]);

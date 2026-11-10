@@ -42,27 +42,55 @@ extern void kg_brk_detach(void);
 
 static void kg_report(const char *format, ...);
 
+// No progress marker for this many seconds means the guest is stuck inside a
+// host call or spinning in translated code; the trace tail shows which.
+volatile uint64_t KGDarwinJITSvcCount;
+// Set around every host dispatch so a watchdog can tell "blocked inside a host
+// call" from "spinning in translated guest code".
+volatile uint64_t KGDarwinJITInHostCall;
+volatile uint64_t KGDarwinJITHostCallPc;
+char KGDarwinJITHostCallName[96];
+
+static int kg_trace_cap(void) {
+    static int cap = -1;
+    if (cap < 0) {
+        const char *requested = getenv("KAGURA_JIT_TRACE_IMPORTS");
+        cap = requested && requested[0] ? atoi(requested) : 32;
+        if (cap < 0) cap = 0;
+    }
+    return cap;
+}
+
 // Henge calls this (weak hook in core/exception.c) for `svc` from EL0.
 int hv_user_svc_hook(HvCpu *cpu, uint32_t immediate) {
     // Trace the first few calls so a device log shows which imports resolved.
     static int traced;
-    if (traced < 32) {
+    KGDarwinJITSvcCount++;
+    const char *name = immediate == 0x81 ? KGHostImportName(cpu->x[16]) : "syscall";
+    snprintf(KGDarwinJITHostCallName, sizeof(KGDarwinJITHostCallName), "%s", name);
+    KGDarwinJITHostCallPc = cpu->pc;
+    KGDarwinJITInHostCall = 1;
+    if (traced < kg_trace_cap()) {
         traced++;
         if (immediate == 0x81)
-            kg_report("host %s x0=%llu x1=%llx x2=%llu\n", KGHostImportName(cpu->x[16]),
+            kg_report("host %s x0=%llu x1=%llx x2=%llu pc=%llx pid=%d\n",
+                      KGHostImportName(cpu->x[16]),
                       (unsigned long long)cpu->x[0], (unsigned long long)cpu->x[1],
-                      (unsigned long long)cpu->x[2]);
+                      (unsigned long long)cpu->x[2], (unsigned long long)cpu->pc, getpid());
         else
-            kg_report("svc #%u nr=%llu x0=%llu x1=%llx x2=%llu\n", immediate,
+            kg_report("svc #%u nr=%llu x0=%llu x1=%llx x2=%llu pid=%d\n", immediate,
                       (unsigned long long)cpu->x[16], (unsigned long long)cpu->x[0],
-                      (unsigned long long)cpu->x[1], (unsigned long long)cpu->x[2]);
+                      (unsigned long long)cpu->x[1], (unsigned long long)cpu->x[2], getpid());
     }
-    return KGSyscall(cpu, immediate);
+    int result = KGSyscall(cpu, immediate);
+    KGDarwinJITInHostCall = 0;
+    return result;
 }
 
 enum { DARWIN_SYS_EXIT = 1, DARWIN_SYS_WRITE = 4 };
 
 static char g_report_path[PATH_MAX];
+static char g_report_path2[PATH_MAX];
 static _Thread_local int g_expecting_trap;
 static struct sigaction g_prev_trap, g_prev_bus;
 static int g_trap_installed;
@@ -77,20 +105,38 @@ static void kg_report(const char *format, ...) {
             if (!tmp || !tmp[0]) tmp = "/tmp";
             snprintf(g_report_path, sizeof(g_report_path), "%s/kagura-darwin-jit.txt", tmp);
         }
+        const char *mirror = getenv("KAGURA_JIT_REPORT2");
+        if (mirror && mirror[0]) {
+            snprintf(g_report_path2, sizeof(g_report_path2), "%s", mirror);
+        }
     }
-    int fd = open(g_report_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
-    if (fd < 0) return;
     char line[512];
     va_list ap;
     va_start(ap, format);
     int n = vsnprintf(line, sizeof(line), format, ap);
     va_end(ap);
-    if (n > 0) {
-        size_t length = (size_t)n < sizeof(line) - 1 ? (size_t)n : sizeof(line) - 1;
+    if (n <= 0) return;
+    size_t length = (size_t)n < sizeof(line) - 1 ? (size_t)n : sizeof(line) - 1;
+    const char *paths[2] = {g_report_path, g_report_path2};
+    for (int i = 0; i < 2; i++) {
+        if (!paths[i][0]) continue;
+        int fd = open(paths[i], O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (fd < 0) continue;
         ssize_t ignored = write(fd, line, length);
         (void)ignored;
+        close(fd);
     }
-    close(fd);
+}
+
+// Used by KGMachO.c to record host-side milestones (fork, exec) in the same
+// report as the loader, so a hang can be located without KG_TRACE stderr.
+void KGDarwinJITReportLine(const char *format, ...) {
+    char line[512];
+    va_list ap;
+    va_start(ap, format);
+    int n = vsnprintf(line, sizeof(line), format, ap);
+    va_end(ap);
+    if (n > 0) kg_report("%s", line);
 }
 
 static uint32_t kg_cs_status(void) {
@@ -306,6 +352,7 @@ static int kg_run_macho(const char *path, void *rx, void *rw, size_t size) {
         KGExecClear();
     }
     if (KGForkedChild()) {
+        kg_report("fork: child exiting status=%d\n", KGGuestExitStatus());
         if (getenv("KG_TRACE")) {
             char line[96];
             int n = snprintf(line, sizeof(line), "child exit status=%d\n", KGGuestExitStatus());

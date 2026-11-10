@@ -77,6 +77,10 @@ typedef struct {
     int nrpaths;
 } KGImage;
 
+// Provided by the iOS probe; optional so the macOS harnesses link too.
+extern void KGDarwinJITReportLine(const char *format, ...)
+    __attribute__((format(printf, 1, 2), weak));
+
 static int kg_trace_on(void) {
     static int cached = -1;
     if (cached < 0) cached = getenv("KG_TRACE") != NULL;
@@ -601,6 +605,7 @@ typedef enum {
     KGHostFileResultKind,
     KGHostGetoptKind,
     KGHostQsortKind,
+    KGHostScandirKind,
     KGHostExecKind,
     KGHostFailKind,
     KGHostGetenvKind,
@@ -993,6 +998,8 @@ static KGHostKind kg_host_kind(const char *name) {
         !strcmp(name, "_getopt_long_only"))
         return KGHostGetoptKind;
     if (!strcmp(name, "_qsort")) return KGHostQsortKind;
+    if (!strcmp(name, "_scandir") || !strcmp(name, "_scandir_b"))
+        return KGHostScandirKind;
     if (!strcmp(name, "_execv") || !strcmp(name, "_execvp") ||
         !strcmp(name, "_execve") || !strcmp(name, "_execvP"))
         return KGHostExecKind;
@@ -2043,6 +2050,65 @@ static void kg_qsort(HvCpu *cpu, uint64_t base, size_t count, size_t size, uint6
     }
 }
 
+// scandir has the same callback problem as qsort: the host implementation
+// would call a guest comparator/filter natively. Walk the directory here and
+// hand every callback to the interpreter instead. Directory entries are copied
+// into guest memory because the guest frees them with its own free().
+static int kg_scandir(HvCpu *cpu, const char *path, uint64_t namelistOut,
+                      uint64_t filter, uint64_t comparator,
+                      char *error, size_t errorSize) {
+    if (!path || !namelistOut) {
+        kg_set_guest_errno(EINVAL);
+        return -1;
+    }
+    DIR *directory = opendir(path);
+    if (!directory) {
+        kg_set_guest_errno(errno);
+        return -1;
+    }
+    uint64_t *array = NULL;
+    size_t capacity = 0, count = 0;
+    int failed = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *item = readdir(directory);
+        if (!item) break;
+        if (!strcmp(item->d_name, ".") || !strcmp(item->d_name, "..")) continue;
+        size_t nameSize = offsetof(struct dirent, d_name) + item->d_namlen + 1;
+        size_t recordSize = item->d_reclen > nameSize ? item->d_reclen : nameSize;
+        void *copy = kg_guest_heap_alloc(recordSize);
+        if (!copy) { failed = 1; break; }
+        memcpy(copy, item, recordSize);
+        if (filter &&
+            !(int)kg_call_guest(cpu, filter, (uint64_t)(uintptr_t)copy, 0, error, errorSize)) {
+            continue;
+        }
+        if (count == capacity) {
+            size_t fresh = capacity ? capacity * 2 : 32;
+            uint64_t *grown = kg_guest_realloc(array, fresh * sizeof(uint64_t));
+            if (!grown) { failed = 1; break; }
+            array = grown;
+            capacity = fresh;
+        }
+        array[count++] = (uint64_t)(uintptr_t)copy;
+    }
+    int readErrno = errno;
+    closedir(directory);
+    if (failed) {
+        kg_set_guest_errno(ENOMEM);
+        return -1;
+    }
+    if (readErrno && !count) {
+        kg_set_guest_errno(readErrno);
+        return -1;
+    }
+    if (comparator && count > 1)
+        kg_qsort(cpu, (uint64_t)(uintptr_t)array, count, sizeof(uint64_t),
+                 comparator, error, errorSize);
+    *(uint64_t *)(uintptr_t)namelistOut = (uint64_t)(uintptr_t)array;
+    return (int)count;
+}
+
 // Bind one lazy/classic import slot to a guest trampoline.
 static int kg_bind_slot(KGImage *image, KGSegment *segment, uint64_t offset, const char *name,
                         int64_t addend, int dylibOrdinal, char *error, size_t errorSize) {
@@ -2546,7 +2612,13 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
                     }
                     break;
                 }
+                if (KGDarwinJITReportLine) KGDarwinJITReportLine("fork: calling fork\n");
+                errno = 0;
                 pid_t pid = fork();
+                int forkErrno = errno;
+                if (KGDarwinJITReportLine)
+                    KGDarwinJITReportLine("fork: parent got pid=%d errno=%d (%s)\n",
+                                          (int)pid, forkErrno, strerror(forkErrno));
                 if (pid == 0) g_fork_child = 1;
                 cpu->x[0] = (uint64_t)(int64_t)pid;
                 break;
@@ -2718,6 +2790,16 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
                     cpu->halted = 0;
                     hv_user_svc_redirect = 1;
                 }
+                break;
+            }
+            case KGHostScandirKind: {
+                char scanError[256] = {0};
+                int scanned = kg_scandir(cpu, (const char *)(uintptr_t)cpu->x[0], cpu->x[1],
+                                         cpu->x[2], cpu->x[3], scanError, sizeof(scanError));
+                if (trace)
+                    fprintf(stderr, "  scandir path=%s -> %d %s\n",
+                            (const char *)(uintptr_t)cpu->x[0], scanned, scanError);
+                cpu->x[0] = (uint64_t)(int64_t)scanned;
                 break;
             }
             case KGHostStrdupKind: {

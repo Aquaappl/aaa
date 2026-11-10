@@ -593,6 +593,33 @@ Status: both helpers start on device (`helper runtime started pid=...`,
 foreground: a locked device reports `Locked` from devicectl and suspends the
 app/appex, so the debugger attach and the probe never complete.
 
+## fork on iOS (P10)
+
+The guest now reaches `fork()` on device, and the answer is definitive:
+
+- `LiveProcess` appex: `fork()` returns -1 with `EPERM`.
+- The KAGURA app itself (`KAGURA_FORK_TEST=1`): `fork()` returns -1 with `EPERM` too.
+
+iOS denies `process-fork` to third-party apps and to app extensions, so the
+helper-process port cannot restore host fork. The runtime therefore stops at
+the first fork inside `dpkg --unpack` (dpkg exits 2).
+
+Along the way the device run exposed a real loader bug: `scandir` was
+dispatched to host libc, which called the guest comparator/filter natively and
+hung the appex. `scandir` is now implemented in the shim (`KGHostScandirKind`):
+entries are copied into guest memory and the callbacks run through
+`kg_call_guest`, like `qsort` already did.
+
+Diagnostics added for device runs (all off unless requested):
+
+- `KAGURA_JIT_TRACE_IMPORTS=N` caps the import trace written by the probe
+  (the helper sets 4000).
+- The helper mirrors its report and status into its own container
+  (`tmp/kagura-runtime/`), which `devicectl` can read, because the App Group
+  container is not readable that way.
+- A helper heartbeat records whether the guest is inside a host call
+  (`inhost`, `call`, guest `pc`), which is how the `scandir` hang was found.
+
 ## Next milestones
 
 1. **iOS JIT region**: request a large region through the existing

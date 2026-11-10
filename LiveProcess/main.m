@@ -25,6 +25,7 @@
 #import <mach-o/loader.h>
 #import <os/log.h>
 #import <errno.h>
+#import <pthread.h>
 #import <fcntl.h>
 #import <unistd.h>
 #import <dirent.h>
@@ -1762,9 +1763,20 @@ static NSString *KGRuntimeStatusDirectory(void) {
     return directory;
 }
 
+// The appex container is readable from a Mac with devicectl, while the App
+// Group container is not; mirror diagnostics there for device debugging.
+static NSString *KGRuntimeTmpDirectory(void) {
+    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"kagura-runtime"];
+    [NSFileManager.defaultManager createDirectoryAtPath:path
+        withIntermediateDirectories:YES attributes:nil error:nil];
+    return path;
+}
+
 static void KGRuntimeWriteStatus(NSString *directory, NSString *text) {
     if (!directory) return;
     [text writeToFile:[directory stringByAppendingPathComponent:@"runtime.status"]
+           atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [text writeToFile:[KGRuntimeTmpDirectory() stringByAppendingPathComponent:@"runtime.status"]
            atomically:YES encoding:NSUTF8StringEncoding error:nil];
 }
 
@@ -1772,6 +1784,33 @@ static uint32_t KGRuntimeCSStatus(void) {
     uint32_t status = 0;
     syscall(169 /* csops */, getpid(), 0 /* CS_OPS_STATUS */, &status, sizeof(status));
     return status;
+}
+
+extern volatile uint64_t KGDarwinJITSvcCount;
+extern volatile uint64_t KGDarwinJITInHostCall;
+extern volatile uint64_t KGDarwinJITHostCallPc;
+extern char KGDarwinJITHostCallName[];
+
+static volatile int gRuntimeHeartbeatStop = 1;
+
+static void *KGRuntimeHeartbeat(void *context) {
+    (void)context;
+    NSString *path = [KGRuntimeTmpDirectory()
+        stringByAppendingPathComponent:@"heartbeat.txt"];
+    for (int tick = 0; !gRuntimeHeartbeatStop; tick++) {
+        NSString *line = [NSString stringWithFormat:@"tick=%d svc=%llu inhost=%llu pc=%llx call=%s\n",
+                          tick, (unsigned long long)KGDarwinJITSvcCount,
+                          (unsigned long long)KGDarwinJITInHostCall,
+                          (unsigned long long)KGDarwinJITHostCallPc,
+                          KGDarwinJITHostCallName];
+        FILE *file = fopen(path.fileSystemRepresentation, "a");
+        if (file) {
+            fputs(line.UTF8String, file);
+            fclose(file);
+        }
+        usleep(250000);
+    }
+    return NULL;
 }
 
 static int KGRuntimeHelperMain(NSDictionary *appInfo) {
@@ -1821,6 +1860,10 @@ static int KGRuntimeHelperMain(NSDictionary *appInfo) {
     NSString *report = [directory stringByAppendingPathComponent:@"kagura-darwin-jit.txt"];
     setenv("KAGURA_GUEST_ROOT", root.fileSystemRepresentation, 1);
     setenv("KAGURA_JIT_REPORT", report.fileSystemRepresentation, 1);
+    NSString *reportMirror = [KGRuntimeTmpDirectory()
+        stringByAppendingPathComponent:@"kagura-darwin-jit.txt"];
+    [NSFileManager.defaultManager removeItemAtPath:reportMirror error:nil];
+    setenv("KAGURA_JIT_REPORT2", reportMirror.fileSystemRepresentation, 1);
     setenv("KAGURA_GUEST_FORK", "1", 1);
     NSString *arguments = [NSString stringWithContentsOfFile:
         [directory stringByAppendingPathComponent:@"runtime.args"]
@@ -1836,7 +1879,13 @@ static int KGRuntimeHelperMain(NSDictionary *appInfo) {
     if (macho.length) setenv("KAGURA_JIT_MACHO", macho.UTF8String, 1);
 
     KGAppexPkgLog(@"jit-runtime: starting root=%@ cs=%08x", root, status);
+    setenv("KAGURA_JIT_TRACE_IMPORTS", "4000", 1);
+    gRuntimeHeartbeatStop = 0;
+    pthread_t heartbeat;
+    if (pthread_create(&heartbeat, NULL, KGRuntimeHeartbeat, NULL) == 0)
+        pthread_detach(heartbeat);
     int result = KGDarwinJITProbeRun();
+    gRuntimeHeartbeatStop = 1;
     KGRuntimeWriteStatus(directory,
         [NSString stringWithFormat:@"result=%d cs=%08x", result, status]);
     KGAppexPkgLog(@"jit-runtime: result=%d", result);
