@@ -1881,12 +1881,51 @@ static int KGRuntimeHelperMain(NSDictionary *appInfo) {
 
     KGAppexPkgLog(@"jit-runtime: starting root=%@ cs=%08x", root, status);
     setenv("KAGURA_JIT_TRACE_IMPORTS", "4000", 1);
+    // Optional device diagnostics: KAGURA_JIT_TRACE_PROG=dpkg traces that
+    // program's calls and its stdio into the report.
+    NSString *traceProgram = appInfo[@"jitTraceProgram"];
+    if ([traceProgram isKindOfClass:NSString.class] && traceProgram.length) {
+        setenv("KAGURA_TRACE_PROG", traceProgram.UTF8String, 1);
+        setenv("KAGURA_PROC_TRACE", "1", 1);
+    }
     gRuntimeHeartbeatStop = 0;
     pthread_t heartbeat;
     if (pthread_create(&heartbeat, NULL, KGRuntimeHeartbeat, NULL) == 0)
         pthread_detach(heartbeat);
     int result = KGDarwinJITProbeRun();
     gRuntimeHeartbeatStop = 1;
+    // Record what the unpack produced: the App Group container is not
+    // readable from a Mac, but the appex's own tmp is.
+    NSMutableString *produced = [NSMutableString string];
+    NSString *instdir = [root stringByAppendingPathComponent:@"var/tmp/kgtest-root"];
+    NSDirectoryEnumerator *walker = [NSFileManager.defaultManager
+        enumeratorAtPath:instdir];
+    NSUInteger seen = 0;
+    for (NSString *entry in walker) {
+        if (seen++ >= 40) break;
+        [produced appendFormat:@"%@\n", entry];
+    }
+    NSString *statusText = [NSString stringWithContentsOfFile:
+        [root stringByAppendingPathComponent:@"var/lib/dpkg/status"]
+        encoding:NSUTF8StringEncoding error:nil];
+    NSRange range = [statusText rangeOfString:@"Package: kg-test"];
+    if (range.location == NSNotFound)
+        range = [statusText rangeOfString:@"Package: eg.anubistweaks.neatmenu"];
+    if (range.location != NSNotFound) {
+        NSRange lineEnd = [statusText rangeOfString:@"\n"
+            options:0 range:NSMakeRange(range.location, statusText.length - range.location)];
+        if (lineEnd.location != NSNotFound) {
+            NSRange block = NSMakeRange(range.location,
+                MIN((NSUInteger)200, statusText.length - range.location));
+            [produced appendFormat:@"--- status ---\n%@\n",
+                [statusText substringWithRange:block]];
+        }
+    }
+    if (!produced.length) [produced appendString:@"(no files)\n"];
+    [produced writeToFile:[KGRuntimeTmpDirectory() stringByAppendingPathComponent:@"runtime.files"]
+        atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [produced writeToFile:[directory stringByAppendingPathComponent:@"runtime.files"]
+        atomically:YES encoding:NSUTF8StringEncoding error:nil];
     KGRuntimeWriteStatus(directory,
         [NSString stringWithFormat:@"result=%d cs=%08x", result, status]);
     KGAppexPkgLog(@"jit-runtime: result=%d", result);

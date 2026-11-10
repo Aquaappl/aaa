@@ -3333,9 +3333,16 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
             atoi(getenv("KAGURA_TRACE_PID")) == g_procs[g_currentProc].pid) traceThis = 1;
         const char *traceProg = getenv("KAGURA_TRACE_PROG");
         if (traceProg && g_guest_progname && !strcmp(traceProg, g_guest_progname)) traceThis = 1;
-        if (getenv("KAGURA_TRACE_ROOT") && g_currentProc == 0 &&
-            (!strcmp(entry->name, "_fputs") || !strcmp(entry->name, "_fprintf") ||
-             !strcmp(entry->name, "_fwrite"))) {
+        int printName = (!strcmp(entry->name, "_fputs") || !strcmp(entry->name, "_fprintf") ||
+                         !strcmp(entry->name, "_fwrite"));
+        int printStderr = 0;
+        if (printName) {
+            uint64_t streamArgument = !strcmp(entry->name, "_fputs") ? cpu->x[1]
+                                     : !strcmp(entry->name, "_fwrite") ? cpu->x[3] : cpu->x[0];
+            FILE *streamFile = (FILE *)(uintptr_t)kg_file_host(streamArgument);
+            if (streamFile && (streamFile == stderr || streamFile == stdout)) printStderr = 1;
+        }
+        if ((traceThis || printStderr) && printName) {
             char clipped[256];
             clipped[0] = 0;
             uint64_t streamArg = 0;
@@ -4039,19 +4046,17 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
                 cpu->x[0] = (uint64_t)(int64_t)-1;
                 break;
             case KGHostQsortKind: {
-                // Redirect into a guest-side sort routine. The guest call's
-                // return address (x30) is preserved, so its `ret` returns to
-                // the qsort caller directly; no host re-entry is involved.
-                uint64_t sortPage = kg_guest_sort_page();
+                // Sort here and call the comparator through the interpreter.
+                // The guest-side blob used to spin on device inside Henge's
+                // translated code; a nested run works there (scandir uses it).
+                char sortError[256] = {0};
                 if (trace)
-                    fprintf(stderr, "  qsort count=%llu size=%llu cmp=%llx page=%llx\n",
+                    fprintf(stderr, "  qsort count=%llu size=%llu cmp=%llx\n",
                             (unsigned long long)cpu->x[1], (unsigned long long)cpu->x[2],
-                            (unsigned long long)cpu->x[3], (unsigned long long)sortPage);
-                if (sortPage) {
-                    cpu->pc = sortPage;
-                    cpu->halted = 0;
-                    hv_user_svc_redirect = 1;
-                }
+                            (unsigned long long)cpu->x[3]);
+                kg_qsort(cpu, cpu->x[0], (size_t)cpu->x[1], (size_t)cpu->x[2], cpu->x[3],
+                         sortError, sizeof(sortError));
+                cpu->x[0] = 0;
                 break;
             }
             case KGHostScandirKind: {

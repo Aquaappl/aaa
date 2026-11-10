@@ -81,6 +81,9 @@ static NSString *gScriptBase64;
         @"rsdPort": @0,
     } mutableCopy];
     if (gScriptBase64.length) info[@"jitScript"] = gScriptBase64;
+    const char *traceProgram = getenv("KAGURA_JIT_TRACE_PROG");
+    if (traceProgram && traceProgram[0])
+        info[@"jitTraceProgram"] = @(traceProgram);
     NSExtensionItem *item = [NSExtensionItem new];
     item.userInfo = info;
     // Remove stale status before every operation.
@@ -163,7 +166,8 @@ static NSString *gScriptBase64;
                                   @"tar", @"bash", @"rm", @"diff"];
     NSArray<NSString *> *libs = @[@"liblzma.5.dylib", @"libz-ng.2.dylib", @"libzstd.1.dylib",
                                   @"libmd.0.dylib", @"libintl.8.dylib", @"libiosexec.1.dylib"];
-    for (NSString *directory in @[@"usr/bin", @"usr/lib", @"bin", @"var/lib"]) {
+    for (NSString *directory in @[@"usr/bin", @"usr/lib", @"bin", @"var/lib",
+                                  @"var/tmp/kgtest-root"]) {
         [manager createDirectoryAtPath:[root stringByAppendingPathComponent:directory]
             withIntermediateDirectories:YES attributes:nil error:nil];
     }
@@ -185,6 +189,10 @@ static NSString *gScriptBase64;
     if (![manager fileExistsAtPath:shell]) {
         [manager createSymbolicLinkAtPath:shell withDestinationPath:@"../usr/bin/bash" error:nil];
     }
+    // dpkg unpacks into the instdir; it must exist before the run.
+    NSString *instdir = [root stringByAppendingPathComponent:@"var/tmp/kgtest-root"];
+    [manager removeItemAtPath:instdir error:nil];
+    [manager createDirectoryAtPath:instdir withIntermediateDirectories:YES attributes:nil error:nil];
     NSString *adminSource = [source stringByAppendingPathComponent:@"var/lib/dpkg"];
     NSString *admin = [root stringByAppendingPathComponent:@"var/lib/dpkg"];
     if ([manager fileExistsAtPath:adminSource]) {

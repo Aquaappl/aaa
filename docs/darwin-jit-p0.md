@@ -661,8 +661,24 @@ Three things were needed to get there, all consequences of sharing memory:
   records the generation of the fd it claimed; a child's stale claim can no
   longer close a descriptor a parent opened later.
 
-Next: device verification through the LiveProcess helper, which already asks
-for `KAGURA_GUEST_FORK=inprocess`.
+Device verification (LiveProcess helper, `KAGURA_JIT_HELPER=1`): the helper
+prepares `<AppGroup>/var/jb` with dpkg and its libraries, creates
+`var/tmp/kgtest-root`, then runs `dpkg --unpack` on `test.deb`. The device
+report shows the whole pipeline and the package ends as
+`Status: install ok unpacked`, with its files under the instdir:
+
+```
+usr/share/kagura/hello.txt
+usr/share/kagura/second.txt
+```
+
+The device run needed two more fixes: the instdir has to exist before the run
+(dpkg otherwise fails with `error creating directory '.'`), and `qsort` must
+sort on the host (the guest-side sort blob spun inside Henge's translated code
+on device, while a nested run works there).
+
+Next: `dpkg -i` with maintainer scripts (fork+exec of `/bin/sh` scripts), then a
+real Procursus package instead of the test one.
 
 ## Next milestones
 
