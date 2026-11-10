@@ -300,7 +300,15 @@ static int kg_run_macho(const char *path, void *rx, void *rw, size_t size) {
         }
         KGExecClear();
     }
-    if (KGForkedChild()) _exit(KGGuestExitStatus() & 0xff);
+    if (KGForkedChild()) {
+        if (getenv("KG_TRACE")) {
+            char line[96];
+            int n = snprintf(line, sizeof(line), "child exit status=%d\n", KGGuestExitStatus());
+            if (n > 0) write(2, line, (size_t)n);
+        }
+        fflush(NULL);
+        _exit(KGGuestExitStatus() & 0xff);
+    }
     kg_report("macho: run reason=%d halted=%d pc=%llx x0=%llu path=%s\n", reason,
               cpu.halted, (unsigned long long)cpu.pc,
               (unsigned long long)cpu.x[0], path);

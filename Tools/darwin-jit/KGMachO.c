@@ -28,6 +28,7 @@
 #include <mach-o/dyld.h>
 #include <mach/vm_prot.h>
 #include <libkern/OSCacheControl.h>
+#include <dirent.h>
 #include <limits.h>
 #include <sys/stat.h>
 #include <locale.h>
@@ -575,7 +576,7 @@ static int kg_import_syscall(const char *name) {
 // Function pointers and callbacks into guest code are not supported yet.
 #define KG_MAX_HOST_IMPORTS 512
 #define KG_IMPORT_PAGE 0x4000
-#define KG_GUEST_HEAP_SIZE (64u << 20)
+#define KG_GUEST_HEAP_SIZE (256u << 20)
 #define KG_DATA_PROXY_SIZE 0x1000
 
 typedef enum {
@@ -600,6 +601,10 @@ typedef enum {
     KGHostOsIdentityKind,
     KGHostStatKind,
     KGHostChownKind,
+    KGHostReaddirKind,
+    KGHostChdirKind,
+    KGHostGetcwdKind,
+    KGHostAsprintfKind,
     KGHostForkKind,
     KGHostExecListKind,
     KGHostSetjmpKind,
@@ -619,6 +624,7 @@ typedef struct {
 static KGHostImport g_host_imports[KG_MAX_HOST_IMPORTS];
 static int g_host_import_count;
 
+static uint64_t g_errno_slot;
 static uint64_t g_trampoline_page;
 static int g_trampoline_count;
 static uint64_t g_data_page;
@@ -945,7 +951,8 @@ static KGHostKind kg_host_kind(const char *name) {
         !strcmp(name, "_setlocale") || !strcmp(name, "_nl_langinfo") ||
         !strcmp(name, "_locale_charset") || !strcmp(name, "_getlogin") ||
         !strcmp(name, "_ctermid") || !strcmp(name, "_basename") ||
-        !strcmp(name, "_dirname") || !strcmp(name, "_libintl_setlocale"))
+        !strcmp(name, "_dirname") || !strcmp(name, "_libintl_setlocale") ||
+        !strcmp(name, "_querylocale"))
         return KGHostTextResultKind;
     // Never let guest code kill the host app.
     if (!strcmp(name, "_abort") || !strcmp(name, "___assert_rtn") ||
@@ -959,6 +966,11 @@ static KGHostKind kg_host_kind(const char *name) {
         !strcmp(name, "_setgid") || !strcmp(name, "_setegid") ||
         !strcmp(name, "_setreuid") || !strcmp(name, "_setregid"))
         return KGHostOsIdentityKind;
+    if (!strcmp(name, "_readdir")) return KGHostReaddirKind;
+    if (!strcmp(name, "_chdir")) return KGHostChdirKind;
+    if (!strcmp(name, "_asprintf") || !strcmp(name, "_vasprintf"))
+        return KGHostAsprintfKind;
+    if (!strcmp(name, "_getcwd")) return KGHostGetcwdKind;
     if (!strcmp(name, "_stat") || !strcmp(name, "_stat64") ||
         !strcmp(name, "_lstat") || !strcmp(name, "_lstat64") ||
         !strcmp(name, "_fstatat") || !strcmp(name, "_fstatat64"))
@@ -1017,6 +1029,29 @@ static void kg_getopt_sync(int toHost) {
             break;
         }
     }
+}
+
+// readdir returns a host struct dirent*, which the guest cannot read. Copy it
+// into a per-directory guest buffer and hand that out instead.
+typedef struct {
+    uint64_t directory;
+    uint64_t buffer;
+} KGDirectory;
+
+static KGDirectory g_directories[64];
+static int g_directory_count;
+
+static uint64_t kg_directory_buffer(uint64_t directory) {
+    for (int index = 0; index < g_directory_count; index++)
+        if (g_directories[index].directory == directory)
+            return g_directories[index].buffer;
+    if (g_directory_count >= 64) return 0;
+    void *buffer = kg_guest_heap_alloc(sizeof(struct dirent));
+    if (!buffer) return 0;
+    g_directories[g_directory_count].directory = directory;
+    g_directories[g_directory_count].buffer = (uint64_t)(uintptr_t)buffer;
+    g_directory_count++;
+    return (uint64_t)(uintptr_t)buffer;
 }
 
 // ---------------------------------------------------------------------------
@@ -1237,6 +1272,7 @@ static uint64_t kg_import_target(const char *name, char *error, size_t errorSize
     if (entry->kind == KGHostErrnoKind && !entry->guest) {
         entry->guest = kg_data_slot(error, errorSize);
         if (!entry->guest) return 0;
+        g_errno_slot = entry->guest;
     }
     int executable = 0;
     size_t extent = sizeof(uint64_t);
@@ -1260,7 +1296,7 @@ typedef struct {
 } KGPathArgs;
 
 static const KGPathArgs g_path_args[] = {
-    {"_open", {0, -1}}, {"_openat", {1, -1}},
+    {"_open", {0, -1}}, {"_openat", {1, -1}}, {"_creat", {0, -1}},
     {"_fopen", {0, -1}}, {"_freopen", {0, -1}}, {"_fdopen", {-1, -1}},
     {"_stat", {0, -1}}, {"_stat64", {0, -1}}, {"_stat64x", {0, -1}},
     {"_lstat", {0, -1}}, {"_lstat64", {0, -1}},
@@ -1278,7 +1314,6 @@ static const KGPathArgs g_path_args[] = {
     {"_realpath", {0, -1}}, {"_statfs", {0, -1}}, {"_statfs64", {0, -1}},
     {"_mkfifo", {0, -1}}, {"_mknod", {0, -1}},
     {"_chflags", {0, -1}}, {"_lchflags", {0, -1}},
-    {"_chdir", {0, -1}},
     {NULL, {-1, -1}}
 };
 
@@ -1288,24 +1323,115 @@ static const KGPathArgs *kg_path_args_for(const char *name) {
     return NULL;
 }
 
+static char g_virtual_cwd[KG_PATH_MAX] = "/";
+
+// Collapse //, /./ and /.. segments.
+static void kg_normalize_path(const char *input, char *out, size_t outSize) {
+    char work[KG_PATH_MAX * 2];
+    snprintf(work, sizeof(work), "%s", input);
+    char *parts[64];
+    int count = 0;
+    char *cursor = work;
+    while (*cursor) {
+        while (*cursor == '/') cursor++;
+        if (!*cursor) break;
+        char *start = cursor;
+        while (*cursor && *cursor != '/') cursor++;
+        if (*cursor) *cursor++ = 0;
+        if (!strcmp(start, ".")) continue;
+        if (!strcmp(start, "..")) { if (count) count--; continue; }
+        if (count < 64) parts[count++] = start;
+    }
+    size_t used = 0;
+    out[0] = 0;
+    for (int index = 0; index < count; index++) {
+        int written = snprintf(out + used, outSize - used, "/%s", parts[index]);
+        if (written < 0 || (size_t)written >= outSize - used) break;
+        used += (size_t)written;
+    }
+    if (!out[0]) snprintf(out, outSize, "/");
+}
+
+// Join against the virtual cwd and strip /var/jb, yielding a guest path.
+static void kg_virtual_path(const char *path, char *out, size_t outSize) {
+    char joined[KG_PATH_MAX * 2];
+    size_t rootLength = strlen(g_guest_root);
+    if (rootLength && !strncmp(path, g_guest_root, rootLength) &&
+        (path[rootLength] == '/' || path[rootLength] == 0)) {
+        snprintf(joined, sizeof(joined), "%s", path + rootLength);
+        if (!joined[0]) snprintf(joined, sizeof(joined), "/");
+        kg_normalize_path(joined, out, outSize);
+        return;
+    }
+    if (path[0] == '/') {
+        if (!strncmp(path, "/var/jb", 7) && (path[7] == '/' || path[7] == 0))
+            snprintf(joined, sizeof(joined), "%s", path + 7);
+        else
+            snprintf(joined, sizeof(joined), "%s", path);
+    } else if (!strcmp(g_virtual_cwd, "/")) {
+        snprintf(joined, sizeof(joined), "/%s", path);
+    } else {
+        snprintf(joined, sizeof(joined), "%s/%s", g_virtual_cwd, path);
+    }
+    kg_normalize_path(joined, out, outSize);
+}
+
+static int kg_guest_managed(const char *virtualPath) {
+    // Precise prefixes: /var and /private also hold host paths such as
+    // /var/folders and /private/var/folders, which must stay on the host.
+    static const char *prefixes[] = {
+        "/usr", "/bin", "/sbin", "/etc", "/Library", "/tmp",
+        "/var/jb", "/var/lib", "/var/cache", "/var/log", "/var/db", "/var/tmp",
+        "/private/var/jb", "/private/var/mobile", "/private/var/containers",
+        "/private/var/tmp",
+        NULL
+    };
+    if (!strcmp(virtualPath, "/")) return 1;
+    for (int index = 0; prefixes[index]; index++) {
+        size_t length = strlen(prefixes[index]);
+        if (!strncmp(virtualPath, prefixes[index], length) &&
+            (virtualPath[length] == '/' || virtualPath[length] == 0))
+            return 1;
+    }
+    return 0;
+}
+
 // Returns 1 when the path was rewritten into out.
 static int kg_translate_guest_path(const char *path, char *out, size_t outSize) {
-    if (!path || path[0] != '/' || !g_guest_root[0]) return 0;
-    if (strncmp(path, "/var/jb", 7) != 0) return 0;
-    if (path[7] != '/' && path[7] != 0) return 0;
-    snprintf(out, outSize, "%s%s", g_guest_root, path + 7);
+    if (!path || !g_guest_root[0]) return 0;
+    int relative = path[0] != '/';
+    int explicitGuest = !strncmp(path, "/var/jb", 7) &&
+                        (path[7] == '/' || path[7] == 0);
+    char virtualPath[KG_PATH_MAX];
+    kg_virtual_path(path, virtualPath, sizeof(virtualPath));
+    if (!kg_guest_managed(virtualPath)) return 0;
+
+    char candidate[KG_PATH_MAX * 2];
+    if (!strcmp(virtualPath, "/"))
+        snprintf(candidate, sizeof(candidate), "%s", g_guest_root);
+    else
+        snprintf(candidate, sizeof(candidate), "%s%s", g_guest_root, virtualPath);
+
+    (void)relative;
+    (void)explicitGuest;
+    snprintf(out, outSize, "%s", candidate);
     return 1;
 }
 
-// getcwd() should report the guest view again.
-static void kg_untranslate_cwd(char *buffer, size_t size) {
-    if (!buffer || !g_guest_root[0]) return;
-    size_t rootLength = strlen(g_guest_root);
-    if (strncmp(buffer, g_guest_root, rootLength) != 0) return;
-    char translated[KG_PATH_MAX];
-    snprintf(translated, sizeof(translated), "/var/jb%s", buffer + rootLength);
-    if (strlen(translated) >= size) return;
-    strcpy(buffer, translated);
+static void kg_set_virtual_cwd(const char *path) {
+    if (!path || !path[0]) return;
+    char virtualPath[KG_PATH_MAX];
+    kg_virtual_path(path, virtualPath, sizeof(virtualPath));
+    snprintf(g_virtual_cwd, sizeof(g_virtual_cwd), "%s", virtualPath);
+}
+
+// getcwd() reports the virtual cwd.
+static int kg_copy_cwd(char *buffer, size_t size) {
+    if (!buffer) return -1;
+    size_t length = strlen(g_virtual_cwd) + 1;
+    if (size < length) { errno = ERANGE; return -1; }
+    memcpy(buffer, g_virtual_cwd, length);
+    return 0;
 }
 
 // System libraries live in the dyld shared cache. dlsym only sees them once the
@@ -1329,6 +1455,12 @@ static void kg_open_host_library(const char *name) {
 // lookup is flat across guest images and then the host.
 // Symbols the runtime must own even when a guest image exports them.
 static int kg_shim_override(const char *name) {
+    if (!strncmp(name, "_inflate", 8) || !strncmp(name, "_deflate", 8) ||
+        !strncmp(name, "_compress", 9) || !strncmp(name, "_uncompress", 11) ||
+        !strncmp(name, "_gzip", 5) || !strncmp(name, "_gz", 3) ||
+        !strcmp(name, "_zlibVersion") || !strcmp(name, "_crc32") ||
+        !strcmp(name, "_adler32") || !strcmp(name, "_zError"))
+        return 1;
     return !strcmp(name, "_ie_execvp") || !strcmp(name, "_ie_execv") ||
            !strcmp(name, "_ie_execlp") || !strcmp(name, "_ie_execl") ||
            !strcmp(name, "_ie_system") || !strcmp(name, "_ie_popen") ||
@@ -1881,13 +2013,13 @@ int KGMachOLoad(const char *path, int argc, char *const argv[],
         munmap(importPages, (size_t)importSize);
         return kg_fail(error, errorSize, "mmap guest heap: %s", strerror(errno));
     }
-    memset(heap, 0, KG_GUEST_HEAP_SIZE);
+    // Anonymous memory is already zero; touching 256 MB up front would count
+    // against the app's resident limit.
     g_guest_heap = heap;
     g_guest_heap_used = 0;
     const char *progname = strrchr(path, '/');
     g_guest_progname = kg_guest_strdup(progname ? progname + 1 : path);
-    snprintf(g_guest_path, sizeof(g_guest_path), "%s/usr/bin:%s/bin:%s/usr/sbin:%s/sbin",
-             g_guest_root, g_guest_root, g_guest_root, g_guest_root);
+    snprintf(g_guest_path, sizeof(g_guest_path), "/usr/bin:/bin:/usr/sbin:/sbin");
 
     int mainIndex = kg_load_guest_image(path, NULL, 1, 0, error, errorSize);
     if (mainIndex < 0) {
@@ -2024,13 +2156,13 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
         int trace = getenv("KG_TRACE") != NULL;
         if (trace)
             fprintf(stderr, "host %s(%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx) pc=%llx"
-                    " sp=%llx lr=%llx [%llx %llx]\n",
+                    " sp=%llx lr=%llx pid=%d [%llx %llx]\n",
                     entry->name, (unsigned long long)cpu->x[0],
                     (unsigned long long)cpu->x[1], (unsigned long long)cpu->x[2],
                     (unsigned long long)cpu->x[3], (unsigned long long)cpu->x[4],
                     (unsigned long long)cpu->x[5], (unsigned long long)cpu->x[6],
                     (unsigned long long)cpu->x[7], (unsigned long long)cpu->pc,
-                    (unsigned long long)cpu->sp, (unsigned long long)cpu->x[30],
+                    (unsigned long long)cpu->sp, (unsigned long long)cpu->x[30], (int)getpid(),
                     (unsigned long long)*(uint64_t *)(uintptr_t)cpu->sp,
                     (unsigned long long)*(uint64_t *)(uintptr_t)(cpu->sp + 8));
         if (getenv("KG_TRACE") && !strcmp(entry->name, "_vasprintf")) {
@@ -2044,12 +2176,18 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
         switch (entry->kind) {
             case KGHostMallocKind:
                 cpu->x[0] = (uint64_t)(uintptr_t)kg_guest_heap_alloc((size_t)cpu->x[0]);
+                if (trace && !cpu->x[0])
+                    fprintf(stderr, "  malloc(%llu) failed used=%zu\n",
+                            (unsigned long long)cpu->x[0], g_guest_heap_used);
                 break;
             case KGHostCallocKind: {
                 size_t count = (size_t)cpu->x[0], itemSize = (size_t)cpu->x[1];
                 if (itemSize && count > SIZE_MAX / itemSize) { cpu->x[0] = 0; break; }
                 void *fresh = kg_guest_heap_alloc(count * itemSize);
                 if (fresh) memset(fresh, 0, count * itemSize);
+                if (trace && !fresh)
+                    fprintf(stderr, "  calloc(%zu,%zu) failed used=%zu\n", count, itemSize,
+                            g_guest_heap_used);
                 cpu->x[0] = (uint64_t)(uintptr_t)fresh;
                 break;
             }
@@ -2062,7 +2200,9 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
                 cpu->x[0] = 0;
                 break;
             case KGHostErrnoKind:
-                if (entry->guest) *(int *)(uintptr_t)entry->guest = errno;
+                // errno is only updated after a failing host call; refreshing
+                // it here would resurrect stale values (and break loops that
+                // clear errno before readdir).
                 cpu->x[0] = entry->guest;
                 break;
             case KGHostPrognameKind:
@@ -2081,6 +2221,10 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
                     cpu->x[0] = (uint64_t)(int64_t)-1;
                     break;
                 }
+                // Flush before the split so the child does not inherit a
+                // duplicate copy of pending output, and its own flush at exit
+                // only writes its data.
+                fflush(NULL);
                 pid_t pid = fork();
                 if (pid == 0) g_fork_child = 1;
                 cpu->x[0] = (uint64_t)(int64_t)pid;
@@ -2089,6 +2233,56 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
             case KGHostOsIdentityKind:
                 cpu->x[0] = 0; // fakeroot: uid/gid 0, set* succeed
                 break;
+            case KGHostChdirKind:
+                kg_set_virtual_cwd((const char *)(uintptr_t)cpu->x[0]);
+                cpu->x[0] = 0;
+                break;
+            case KGHostAsprintfKind: {
+                g_kg_call_fn = entry->address;
+                g_kg_call_x8 = cpu->x[8];
+                g_kg_call_sp = cpu->sp;
+                errno = 0;
+                uint64_t result = kg_host_call_stacked(cpu->x[0], cpu->x[1], cpu->x[2],
+                                                       cpu->x[3], cpu->x[4], cpu->x[5],
+                                                       cpu->x[6], cpu->x[7]);
+                int callErrno = errno;
+                char **output = (char **)(uintptr_t)cpu->x[0];
+                if ((int64_t)result >= 0 && output && *output) {
+                    char *hostText = *output;
+                    char *guestText = kg_guest_strdup(hostText);
+                    if (guestText) {
+                        free(hostText);
+                        *output = guestText;
+                    }
+                }
+                if (callErrno && g_errno_slot) *(int *)(uintptr_t)g_errno_slot = callErrno;
+                cpu->x[0] = result;
+                break;
+            }
+            case KGHostGetcwdKind:
+                cpu->x[0] = kg_copy_cwd((char *)(uintptr_t)cpu->x[0], (size_t)cpu->x[1]) == 0
+                                ? cpu->x[0]
+                                : 0;
+                break;
+            case KGHostReaddirKind: {
+                errno = 0;
+                struct dirent *entry = readdir((DIR *)(uintptr_t)cpu->x[0]);
+                int readdirErrno = errno;
+                if (!entry) {
+                    if (readdirErrno && g_errno_slot)
+                        *(int *)(uintptr_t)g_errno_slot = readdirErrno;
+                    cpu->x[0] = 0;
+                    break;
+                }
+                uint64_t buffer = kg_directory_buffer(cpu->x[0]);
+                if (!buffer) {
+                    cpu->x[0] = 0;
+                    break;
+                }
+                memcpy((void *)(uintptr_t)buffer, entry, sizeof(struct dirent));
+                cpu->x[0] = buffer;
+                break;
+            }
             case KGHostChownKind: {
                 if (entry->pathArg >= 0 && entry->pathArg < 8) {
                     const char *guestPath = (const char *)(uintptr_t)cpu->x[entry->pathArg];
@@ -2224,9 +2418,12 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
                 g_kg_call_fn = entry->address;
                 g_kg_call_x8 = cpu->x[8];
                 g_kg_call_sp = cpu->sp;
+                errno = 0;
                 uint64_t result = kg_host_call_stacked(cpu->x[0], cpu->x[1], cpu->x[2],
                                                        cpu->x[3], cpu->x[4], cpu->x[5],
                                                        cpu->x[6], cpu->x[7]);
+                int callErrno = errno;
+                if (callErrno && g_errno_slot) *(int *)(uintptr_t)g_errno_slot = callErrno;
                 if (entry->kind == KGHostFileKind ||
                     entry->kind == KGHostFileResultKind) {
                     if (entry->kind == KGHostFileResultKind && !result && trace)
@@ -2253,9 +2450,34 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
                         }
                     }
                 }
+                if (getenv("KG_DUMP_READ") && !strcmp(entry->name, "_read") &&
+                    (int)cpu->x[0] >= 3 && (long)result > 0) {
+                    static int dumped[16];
+                    char dumpPath[64];
+                    int slot = (int)cpu->x[0] & 15;
+                    snprintf(dumpPath, sizeof(dumpPath), "/tmp/kg-read-%d-%d.bin", (int)getpid(),
+                             (int)cpu->x[0]);
+                    int dumpFd = open(dumpPath, O_WRONLY | O_CREAT | (dumped[slot] ? O_APPEND : O_TRUNC), 0644);
+                    dumped[slot] = 1;
+                    if (dumpFd >= 0) {
+                        ssize_t ignored = write(dumpFd, (const void *)(uintptr_t)cpu->x[1],
+                                                (size_t)result);
+                        (void)ignored;
+                        close(dumpFd);
+                    }
+                }
+                if (trace && !strcmp(entry->name, "_write"))
+                    fprintf(stderr, "  write fd=%d len=%llu n=%lld\n", (int)cpu->x[0],
+                            (unsigned long long)cpu->x[2], (long long)result);
+                if (trace && !strcmp(entry->name, "_read") && (int)cpu->x[0] >= 3) {
+                    const unsigned char *bytes = (const unsigned char *)(uintptr_t)cpu->x[1];
+                    fprintf(stderr, "  read fd=%d len=%llu n=%lld first=%02x%02x%02x%02x\n",
+                            (int)cpu->x[0], (unsigned long long)cpu->x[2], (long long)result,
+                            (long)result > 0 ? bytes[0] : 0, (long)result > 0 ? bytes[1] : 0,
+                            (long)result > 0 ? bytes[2] : 0, (long)result > 0 ? bytes[3] : 0);
+                }
                 if (entry->kind == KGHostGetoptKind) kg_getopt_sync(0);
-                if (!strcmp(entry->name, "_getcwd") && result)
-                    kg_untranslate_cwd((char *)(uintptr_t)result, 4096);
+
                 if (entry->kind == KGHostTextResultKind && result) {
                     const char *text = kg_guest_strdup((const char *)(uintptr_t)result);
                     result = (uint64_t)(uintptr_t)text;

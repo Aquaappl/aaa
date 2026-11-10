@@ -462,6 +462,46 @@ with the new value in x0. A test printed `longjmp value=7`.
 Completing `--unpack` still needs the real guest `tar`/`bash` (the test root
 had stubs) and validation of the pipe/exit-status path for forked children.
 
+## Package unpack (P7)
+
+`dpkg --unpack` and `dpkg --purge` now complete on the host against a copy of
+the device database. What made it work:
+
+- **Virtual cwd**: `chdir` updates a guest cwd (no host `chdir`), `getcwd`
+  reports it, and relative paths (`./usr/...`, which dpkg uses while
+  unpacking) resolve against it into the guest root.
+- **Precise path prefixes**: `/usr`, `/bin`, `/sbin`, `/etc`, `/Library`,
+  `/tmp`, `/var/jb`, `/var/lib`, `/var/cache`, `/var/log`, `/var/db`,
+  `/var/tmp`, `/private/var/{jb,mobile,containers,tmp}` map into the root.
+  `/var/folders` and `/private/var/folders` stay on the host, so archives and
+  temporary files passed on the command line still open.
+- **errno semantics**: `__error()` returns a guest slot without refreshing it;
+  after each host call the slot is updated only when the call set errno. Before
+  this, `readdir` at EOF looked like ENOENT and gnulib's `savedir` failed.
+- **readdir** copies the host `struct dirent` into a per-directory guest
+  buffer; the guest cannot read host memory.
+- **asprintf/vasprintf** copy the formatted text into the guest heap and free
+  the host buffer.
+- The guest heap is 256 MB, mapped lazily (no memset), because liblzma's
+  decoder needs more than the previous 64 MB.
+
+Verified on the host with a test package:
+
+```text
+dpkg --unpack kg-test.deb  -> Unpacking kg-test (1.0) ...
+                              files written, Status: install ok unpacked
+dpkg -l kg-test            -> iU  kg-test  1.0  all
+dpkg -L kg-test            -> the extracted paths
+dpkg --purge kg-test       -> Removing kg-test (1.0) ...
+```
+
+Still failing: real Procursus `.deb` files whose **control archive is gzip**.
+The data archive (lzma) decompresses (`dpkg-deb --fsys-tarfile` yields a valid
+tar), but the control path copies the compressed member without invoking a
+decompressor, so tar receives gzip bytes. Fixing that (libz-ng under the JIT, or
+routing gzip through the host zlib) is the next step before `dpkg -i` on a real
+package.
+
 ## Next milestones
 
 1. **iOS JIT region**: request a large region through the existing

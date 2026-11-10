@@ -40,7 +40,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "hv_machine_init failed\n");
         return 1;
     }
-    machine.trace = 0;
+    machine.trace = getenv("KG_TRACE") != NULL;
     // Install after Henge: it replaces SIGSEGV for its own use.
     struct sigaction action;
     action.sa_flags = SA_SIGINFO;
@@ -70,9 +70,18 @@ int main(int argc, char **argv) {
         }
         KGExecClear();
     }
-    if (KGForkedChild()) _exit(KGGuestExitStatus() & 0xff);
-    printf("run reason=%d halted=%d pc=%llx x0=%llu\n", reason, cpu.halted,
-           (unsigned long long)cpu.pc, (unsigned long long)cpu.x[0]);
+    if (KGForkedChild()) {
+        if (getenv("KG_TRACE")) {
+            char line[96];
+            int n = snprintf(line, sizeof(line), "child exit status=%d\n", KGGuestExitStatus());
+            if (n > 0) write(2, line, (size_t)n);
+        }
+        fflush(NULL);
+        _exit(KGGuestExitStatus() & 0xff);
+    }
+    // Keep guest stdout clean for redirected runs.
+    fprintf(stderr, "run reason=%d halted=%d pc=%llx x0=%llu\n", reason, cpu.halted,
+            (unsigned long long)cpu.pc, (unsigned long long)cpu.x[0]);
     if (!cpu.halted) {
         printf("fault elr=%llx far=%llx esr=%llx\n", (unsigned long long)cpu.elr_el1,
                (unsigned long long)cpu.far_el1, (unsigned long long)cpu.esr_el1);
