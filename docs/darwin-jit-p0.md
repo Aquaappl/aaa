@@ -285,6 +285,66 @@ first dynamically linked Darwin binary with real libc imports to run under the
 runtime on device. A Procursus binary still needs callbacks, constructors and
 TLS, and a much wider data-symbol story.
 
+## Real Procursus binaries (P3)
+
+The loader now takes `argc`/`argv` and passes them to the guest in x0/x1 with
+the vectors above the initial SP.
+
+The libc shim grew enough to run unmodified Procursus tools from
+`Documents/bindfs/var/jb/usr/bin`:
+
+- `dlsym` after dropping `_` and `$DARWIN_EXTSN`.
+- Host-call thunk with a 512-byte guest stack window (Apple passes variadic
+  arguments on the stack).
+- 64 MB guest heap for `malloc`/`calloc`/`realloc`/`free`/`strdup`.
+- Data proxies copied into the guest heap from the host symbol's segment.
+- FILE proxies: guest copies of the host `FILE`, mirrored before and after
+  every stdio call, with `setvbuf` pointing at guest memory so gnulib's
+  direct `_p` writes work.
+- `__error` returns a guest errno slot; getopt's `optarg`/`optind` are mirrored
+  around each call; `getenv`/`strerror`/`setlocale` results are copied.
+- libintl msgid stubs, `atexit`/`__cxa_atexit`/`__chkstk_darwin` no-ops,
+  `abort`/`__stack_chk_fail` halt the guest.
+
+Host results (2026-11-10, macOS harness, against the device's Procursus tree):
+
+```text
+echo --version    -> echo (GNU coreutils) 9.5        exit 0
+cat --version     -> cat (GNU coreutils) 9.5         exit 0
+head --version    -> head (GNU coreutils) 9.5        exit 0
+tr --version      -> tr (GNU coreutils) 9.5          exit 0
+uname --version   -> uname (GNU coreutils) 9.5       exit 0
+... 15 of 17 coreutils tested
+cat fruit.txt     -> correct contents, exit 0
+head -1 fruit.txt -> "banana", exit 0
+tr a-z A-Z        -> correct uppercase, exit 0
+basename /a/b/c   -> "c", exit 0
+```
+
+Still failing on the host: `sort` (links libcrypto, dependent dylibs are not
+loaded), `sed`, `uniq`, `cut`, `date` (guest faults after partial output), and
+`whoami`/`id` (`getpwuid` returns a host `struct passwd` the guest reads).
+Callbacks, constructors, TLS and dependent dylibs remain unimplemented.
+
+Device verification (2026-11-10) with the real `/usr/bin/touch` from the
+container's Procursus tree copied to `Documents/StikJIT/probe.macho`, run with
+`KAGURA_JIT_ENABLE=1` and `KAGURA_JIT_ARGS="$HOME/Documents/StikJIT/touched.txt"`
+(`$HOME` expands to the app container):
+
+```text
+host _libintl_setlocale x0=0 x1=...
+host _atexit ...
+host _getenv x0=... x1=...
+host _dup2 ...
+host _futimens ...
+macho: run reason=7 halted=1 pc=105cc4440 x0=0 path=...
+result=ok
+```
+
+`Documents/StikJIT/touched.txt` was created (0 bytes, 10:38) and the process
+exited 0. That is an unmodified Procursus binary with real libc imports doing
+real filesystem work under the runtime on device.
+
 ## Next milestones
 
 1. **iOS JIT region**: request a large region through the existing

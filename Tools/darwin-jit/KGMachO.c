@@ -28,6 +28,7 @@
 #include <mach-o/dyld.h>
 #include <mach/vm_prot.h>
 #include <libkern/OSCacheControl.h>
+#include <locale.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -287,7 +288,8 @@ static int kg_import_syscall(const char *name) {
 // Function pointers and callbacks into guest code are not supported yet.
 #define KG_MAX_HOST_IMPORTS 512
 #define KG_IMPORT_PAGE 0x4000
-#define KG_GUEST_HEAP_SIZE (32u << 20)
+#define KG_GUEST_HEAP_SIZE (64u << 20)
+#define KG_DATA_PROXY_SIZE 0x1000
 
 typedef enum {
     KGHostCallKind = 0,
@@ -300,12 +302,17 @@ typedef enum {
     KGHostErrnoKind,
     KGHostAbortKind,
     KGHostTextResultKind,
+    KGHostPrognameKind,
+    KGHostFileKind,
+    KGHostFileResultKind,
+    KGHostGetoptKind,
 } KGHostKind;
 
 typedef struct {
     char name[96];
     void *address;
     KGHostKind kind;
+    int fileArg;    // FILE* argument index, -1 when none
     uint64_t guest; // proxy slot for KGHostDataKind
 } KGHostImport;
 
@@ -319,6 +326,7 @@ static int g_data_count;
 
 static uint8_t *g_guest_heap;
 static size_t g_guest_heap_used;
+static char *g_guest_progname;
 
 // Read by KGThunk.S when entering host code.
 void *g_kg_call_fn;
@@ -382,20 +390,116 @@ static char *kg_guest_strdup(const char *source) {
     return copy;
 }
 
+// stdio FILE* translation. Guest code may inspect the FILE structure directly
+// (gnulib's fflush wrapper reads _flags), so each host FILE gets a guest copy
+// that is mirrored before and after host calls.
+#define KG_FILE_PROXY_SIZE 256
+#define KG_FILE_BUFFER_SIZE 4096
+#define KG_MAX_FILE_PROXIES 64
+
+typedef struct {
+    uint64_t guest;
+    uint64_t host;
+} KGFileProxy;
+
+static KGFileProxy g_file_proxies[KG_MAX_FILE_PROXIES];
+static int g_file_proxy_count;
+
+static uint64_t kg_file_proxy_add(void *hostFile) {
+    if (!hostFile) return 0;
+    for (int index = 0; index < g_file_proxy_count; index++)
+        if (g_file_proxies[index].host == (uint64_t)(uintptr_t)hostFile)
+            return g_file_proxies[index].guest;
+    if (g_file_proxy_count >= KG_MAX_FILE_PROXIES) return 0;
+    void *guest = kg_guest_heap_alloc(KG_FILE_PROXY_SIZE);
+    if (!guest) return 0;
+    // Guest code writes through FILE fields directly (gnulib's putc uses _p),
+    // so the stdio buffer must be guest memory too.
+    void *buffer = kg_guest_heap_alloc(KG_FILE_BUFFER_SIZE);
+    if (buffer) setvbuf((FILE *)hostFile, (char *)buffer, _IOFBF, KG_FILE_BUFFER_SIZE);
+    memcpy(guest, hostFile, KG_FILE_PROXY_SIZE);
+    g_file_proxies[g_file_proxy_count].guest = (uint64_t)(uintptr_t)guest;
+    g_file_proxies[g_file_proxy_count].host = (uint64_t)(uintptr_t)hostFile;
+    g_file_proxy_count++;
+    return (uint64_t)(uintptr_t)guest;
+}
+
+static void *kg_file_host(uint64_t guestFile) {
+    if (!guestFile) return NULL;
+    for (int index = 0; index < g_file_proxy_count; index++)
+        if (g_file_proxies[index].guest == guestFile)
+            return (void *)(uintptr_t)g_file_proxies[index].host;
+    return (void *)(uintptr_t)guestFile;
+}
+
+static void kg_file_sync_to_host(void) {
+    for (int index = 0; index < g_file_proxy_count; index++)
+        memcpy((void *)(uintptr_t)g_file_proxies[index].host,
+               (void *)(uintptr_t)g_file_proxies[index].guest, KG_FILE_PROXY_SIZE);
+}
+
+static void kg_file_sync_from_host(void) {
+    for (int index = 0; index < g_file_proxy_count; index++)
+        memcpy((void *)(uintptr_t)g_file_proxies[index].guest,
+               (void *)(uintptr_t)g_file_proxies[index].host, KG_FILE_PROXY_SIZE);
+}
+
+static int kg_file_arg_index(const char *name) {
+    static const struct { const char *name; int fileArg; } table[] = {
+        {"_fprintf", 0}, {"_vfprintf", 0}, {"_fscanf", 0}, {"_vfscanf", 0},
+        {"_fputs", 1}, {"_fputc", 1}, {"_putc", 1}, {"_putc_unlocked", 1},
+        {"_fputwc", 1}, {"_fputws", 1},
+        {"_fgetc", 0}, {"_getc", 0}, {"_getc_unlocked", 0}, {"_fgetwc", 0},
+        {"_fgets", 2}, {"_fread", 3}, {"_fwrite", 3},
+        {"_fclose", 0}, {"_fflush", 0}, {"_fileno", 0}, {"_fseek", 0},
+        {"_fseeko", 0}, {"_ftell", 0}, {"_ftello", 0}, {"_rewind", 0},
+        {"_feof", 0}, {"_ferror", 0}, {"_clearerr", 0}, {"_setvbuf", 0},
+        {"_setbuf", 0}, {"_fpurge", 0}, {"_flockfile", 0}, {"_funlockfile", 0},
+        {"_fgetpos", 0}, {"_fsetpos", 0}, {"_fwprintf", 0}, {"_wprintf", 0},
+        {"___swbuf", 1}, {"___srget", 0}, {"_freopen", 2}, {"_pclose", 0},
+        {"_fwide", 0}, {"_fread_unlocked", 3}, {"_fwrite_unlocked", 3},
+        {NULL, -1}
+    };
+    for (int index = 0; table[index].name; index++)
+        if (!strcmp(name, table[index].name)) return table[index].fileArg;
+    return -1;
+}
+
+static int kg_file_result_function(const char *name) {
+    return !strcmp(name, "_fopen") || !strcmp(name, "_freopen") ||
+           !strcmp(name, "_fdopen") || !strcmp(name, "_popen") ||
+           !strcmp(name, "_tmpfile") || !strcmp(name, "_fmemopen") ||
+           !strcmp(name, "_open_memstream") || !strcmp(name, "_funopen");
+}
+
 static const char *kg_host_query_name(const char *name) {
     // Mach-O imports carry the C symbol's leading underscore ("_write");
-    // dlsym takes the source-level name ("write").
+    // dlsym takes the source-level name ("write"). Some Darwin variants also
+    // carry a "$DARWIN_EXTSN" suffix that is not part of the symbol.
     return name[0] == '_' ? name + 1 : name;
 }
 
+// Copy of the import name without the "$..." suffix, used for kind lookup.
+static const char *kg_normalized_name(const char *name, char *buffer, size_t size) {
+    size_t length = strlen(name);
+    const char *dollar = strchr(name, '$');
+    if (dollar) length = (size_t)(dollar - name);
+    if (length >= size) length = size - 1;
+    memcpy(buffer, name, length);
+    buffer[length] = 0;
+    return buffer;
+}
+
 // dlsym cannot say whether a symbol is code or data. Walk the owning image's
-// segments: an executable segment means "call it", anything else means "use the
-// variable" (e.g. __stdoutp, _environ).
-static int kg_host_symbol_is_executable(void *address) {
+// segments: an executable segment means "call it", anything else means "read
+// the variable" (e.g. __stdoutp, _environ, __DefaultRuneLocale).
+static void kg_host_symbol_info(void *address, int *executable, size_t *extent) {
+    *executable = 0;
+    *extent = sizeof(uint64_t);
     Dl_info info;
-    if (!dladdr(address, &info) || !info.dli_fbase) return 0;
+    if (!dladdr(address, &info) || !info.dli_fbase) return;
     const struct mach_header_64 *header = (const struct mach_header_64 *)info.dli_fbase;
-    if (header->magic != MH_MAGIC_64) return 0;
+    if (header->magic != MH_MAGIC_64) return;
     const struct load_command *command = (const void *)(header + 1);
     uintptr_t slide = 0;
     for (uint32_t index = 0; index < header->ncmds; index++) {
@@ -414,12 +518,69 @@ static int kg_host_symbol_is_executable(void *address) {
             const struct segment_command_64 *segment = (const void *)command;
             uintptr_t start = (uintptr_t)segment->vmaddr + slide;
             uintptr_t end = start + (uintptr_t)segment->vmsize;
-            if ((uintptr_t)address >= start && (uintptr_t)address < end)
-                return (segment->initprot & VM_PROT_EXECUTE) != 0;
+            if ((uintptr_t)address >= start && (uintptr_t)address < end) {
+                *executable = (segment->initprot & VM_PROT_EXECUTE) != 0;
+                *extent = (size_t)(end - (uintptr_t)address);
+                return;
+            }
         }
         command = (const void *)((const uint8_t *)command + command->cmdsize);
     }
+}
+
+// Stubs for imports that have no host implementation but are harmless to
+// neutralise. libintl is part of the Procursus bootstrap; msgid-returning
+// stubs keep English messages working. Constructors/atexit are not run yet.
+static uint64_t kg_stub_return_first(uint64_t first, uint64_t second, uint64_t third,
+                                     uint64_t fourth, uint64_t fifth, uint64_t sixth,
+                                     uint64_t seventh, uint64_t eighth) {
+    (void)second; (void)third; (void)fourth; (void)fifth; (void)sixth;
+    (void)seventh; (void)eighth;
+    return first;
+}
+
+static uint64_t kg_stub_dgettext(uint64_t domain, uint64_t msgid, uint64_t third,
+                                 uint64_t fourth, uint64_t fifth, uint64_t sixth,
+                                 uint64_t seventh, uint64_t eighth) {
+    (void)domain; (void)third; (void)fourth; (void)fifth; (void)sixth;
+    (void)seventh; (void)eighth;
+    return msgid;
+}
+
+static uint64_t kg_stub_dngettext(uint64_t domain, uint64_t singular, uint64_t plural,
+                                  uint64_t count, uint64_t fifth, uint64_t sixth,
+                                  uint64_t seventh, uint64_t eighth) {
+    (void)domain; (void)fifth; (void)sixth; (void)seventh; (void)eighth;
+    return count == 1 ? singular : plural;
+}
+
+static uint64_t kg_stub_zero(uint64_t first, uint64_t second, uint64_t third,
+                             uint64_t fourth, uint64_t fifth, uint64_t sixth,
+                             uint64_t seventh, uint64_t eighth) {
+    (void)first; (void)second; (void)third; (void)fourth; (void)fifth;
+    (void)sixth; (void)seventh; (void)eighth;
     return 0;
+}
+
+static void *kg_host_stub(const char *name) {
+    static const struct { const char *name; void *function; } stubs[] = {
+        {"_libintl_gettext", (void *)kg_stub_return_first},
+        {"_libintl_dgettext", (void *)kg_stub_dgettext},
+        {"_libintl_dcgettext", (void *)kg_stub_dgettext},
+        {"_libintl_ngettext", (void *)kg_stub_dgettext},
+        {"_libintl_dngettext", (void *)kg_stub_dngettext},
+        {"_libintl_bindtextdomain", (void *)kg_stub_zero},
+        {"_libintl_textdomain", (void *)kg_stub_zero},
+        {"_libintl_bind_textdomain_codeset", (void *)kg_stub_zero},
+        {"_libintl_setlocale", (void *)setlocale},
+        {"___chkstk_darwin", (void *)kg_stub_zero},
+        {"_atexit", (void *)kg_stub_zero},
+        {"___cxa_atexit", (void *)kg_stub_zero},
+        {NULL, NULL}
+    };
+    for (int index = 0; stubs[index].name; index++)
+        if (!strcmp(name, stubs[index].name)) return stubs[index].function;
+    return NULL;
 }
 
 static KGHostKind kg_host_kind(const char *name) {
@@ -436,25 +597,65 @@ static KGHostKind kg_host_kind(const char *name) {
         !strcmp(name, "_setlocale") || !strcmp(name, "_nl_langinfo") ||
         !strcmp(name, "_locale_charset") || !strcmp(name, "_getlogin") ||
         !strcmp(name, "_ctermid") || !strcmp(name, "_basename") ||
-        !strcmp(name, "_dirname"))
+        !strcmp(name, "_dirname") || !strcmp(name, "_libintl_setlocale"))
         return KGHostTextResultKind;
     // Never let guest code kill the host app.
     if (!strcmp(name, "_abort") || !strcmp(name, "___assert_rtn") ||
-        !strcmp(name, "___assert_rtn"))
+        !strcmp(name, "___stack_chk_fail"))
         return KGHostAbortKind;
+    if (!strcmp(name, "_getprogname")) return KGHostPrognameKind;
+    if (!strcmp(name, "_getopt") || !strcmp(name, "_getopt_long") ||
+        !strcmp(name, "_getopt_long_only"))
+        return KGHostGetoptKind;
     return KGHostCallKind;
 }
 
+// getopt keeps its state in imported globals. The guest holds copies (data
+// proxies), so mirror them around each getopt call.
+static void kg_getopt_sync(int toHost) {
+    static const struct { const char *name; size_t size; } variables[] = {
+        {"_optarg", sizeof(uint64_t)},
+        {"_optind", sizeof(int)},
+        {"_opterr", sizeof(int)},
+        {"_optopt", sizeof(int)},
+        {NULL, 0}
+    };
+    for (int index = 0; index < g_host_import_count; index++) {
+        KGHostImport *entry = &g_host_imports[index];
+        for (int variable = 0; variables[variable].name; variable++) {
+            if (strcmp(entry->name, variables[variable].name)) continue;
+            if (entry->kind != KGHostDataKind || !entry->guest) break;
+            void *guest = (void *)(uintptr_t)entry->guest;
+            if (toHost) memcpy(entry->address, guest, variables[variable].size);
+            else memcpy(guest, entry->address, variables[variable].size);
+            if (getenv("KG_TRACE") && !strcmp(entry->name, "_optind"))
+                fprintf(stderr, "optind %s host=%d guest=%d\n", toHost ? "to-host" : "to-guest",
+                        *(int *)entry->address, *(int *)guest);
+            break;
+        }
+    }
+}
+
 static int kg_host_import(const char *name) {
+    char normalized[96];
+    const char *key = kg_normalized_name(name, normalized, sizeof(normalized));
     for (int index = 0; index < g_host_import_count; index++)
-        if (!strcmp(g_host_imports[index].name, name)) return index;
+        if (!strcmp(g_host_imports[index].name, key)) return index;
     if (g_host_import_count >= KG_MAX_HOST_IMPORTS) return -1;
-    void *address = dlsym(RTLD_DEFAULT, kg_host_query_name(name));
+    // Stubs take precedence: atexit would register a guest pointer with host
+    // libc, and abort would kill KAGURA instead of the guest.
+    void *address = kg_host_stub(key);
+    if (!address) address = dlsym(RTLD_DEFAULT, kg_host_query_name(key));
     if (!address) return -1;
     KGHostImport *entry = &g_host_imports[g_host_import_count];
-    snprintf(entry->name, sizeof(entry->name), "%s", name);
+    snprintf(entry->name, sizeof(entry->name), "%s", key);
     entry->address = address;
-    entry->kind = kg_host_kind(name);
+    entry->kind = kg_host_kind(key);
+    entry->fileArg = kg_file_arg_index(key);
+    if (entry->kind == KGHostCallKind) {
+        if (entry->fileArg >= 0) entry->kind = KGHostFileKind;
+        else if (kg_file_result_function(key)) entry->kind = KGHostFileResultKind;
+    }
     entry->guest = 0;
     return g_host_import_count++;
 }
@@ -492,13 +693,33 @@ static uint64_t kg_data_slot(char *error, size_t errorSize) {
 static uint64_t kg_data_proxy(int index, char *error, size_t errorSize) {
     KGHostImport *entry = &g_host_imports[index];
     if (entry->guest) return entry->guest;
-    uint64_t slot = kg_data_slot(error, errorSize);
-    if (!slot) return 0;
-    uint64_t value = 0;
-    memcpy(&value, entry->address, sizeof(value));
-    memcpy((void *)(uintptr_t)slot, &value, sizeof(value));
+    // Copy a window rather than one word: some data imports are tables the
+    // guest indexes directly (__DefaultRuneLocale).
+    int executable = 0;
+    size_t extent = sizeof(uint64_t);
+    kg_host_symbol_info(entry->address, &executable, &extent);
+    size_t size = extent < KG_DATA_PROXY_SIZE ? extent : KG_DATA_PROXY_SIZE;
+    uint64_t slot = (uint64_t)(uintptr_t)kg_guest_heap_alloc(size);
+    if (!slot) {
+        kg_fail(error, errorSize, "guest heap full for data %s", entry->name);
+        return 0;
+    }
+    memcpy((void *)(uintptr_t)slot, entry->address, size);
+    if (!strcmp(entry->name, "___stdoutp") || !strcmp(entry->name, "___stderrp") ||
+        !strcmp(entry->name, "___stdinp")) {
+        uint64_t hostFile = 0;
+        memcpy(&hostFile, entry->address, sizeof(hostFile));
+        uint64_t proxy = kg_file_proxy_add((void *)(uintptr_t)hostFile);
+        if (getenv("KG_TRACE"))
+            fprintf(stderr, "stdio %s hostfile=%llx proxy=%llx\n", entry->name,
+                    (unsigned long long)hostFile, (unsigned long long)proxy);
+        if (proxy) memcpy((void *)(uintptr_t)slot, &proxy, sizeof(proxy));
+    }
     entry->kind = KGHostDataKind;
     entry->guest = slot;
+    if (getenv("KG_TRACE"))
+        fprintf(stderr, "data %s -> %llx (host %p, %zu bytes)\n", entry->name,
+                (unsigned long long)slot, entry->address, size);
     return slot;
 }
 
@@ -516,7 +737,10 @@ static uint64_t kg_import_target(const char *name, char *error, size_t errorSize
         entry->guest = kg_data_slot(error, errorSize);
         if (!entry->guest) return 0;
     }
-    if (!kg_host_symbol_is_executable(entry->address))
+    int executable = 0;
+    size_t extent = sizeof(uint64_t);
+    kg_host_symbol_info(entry->address, &executable, &extent);
+    if (!executable)
         return kg_data_proxy(index, error, errorSize);
     return kg_make_trampoline((uint32_t)index, KG_SVC_HOST_CALL, error, errorSize);
 }
@@ -734,7 +958,8 @@ static uint64_t kg_symbol_entry(const KGImage *image) {
     return 0;
 }
 
-int KGMachOLoad(const char *path, HvMachine *machine, HvCpu *cpu,
+int KGMachOLoad(const char *path, int argc, char *const argv[],
+                HvMachine *machine, HvCpu *cpu,
                 char *error, size_t errorSize) {
     if (error && errorSize) error[0] = 0;
     uint8_t *data = NULL;
@@ -786,6 +1011,8 @@ int KGMachOLoad(const char *path, HvMachine *machine, HvCpu *cpu,
     memset(heap, 0, KG_GUEST_HEAP_SIZE);
     g_guest_heap = heap;
     g_guest_heap_used = 0;
+    const char *progname = strrchr(path, '/');
+    g_guest_progname = kg_guest_strdup(progname ? progname + 1 : path);
 
     int64_t slide = (int64_t)((uint64_t)base - image.minVM);
     for (int index = 0; index < image.nsegments; index++) {
@@ -850,17 +1077,34 @@ int KGMachOLoad(const char *path, HvMachine *machine, HvCpu *cpu,
     // arguments from above the guest SP.
     uint64_t top = (uint64_t)(uintptr_t)stack + stackSize - 0x1000;
     // argv/envp live above the initial SP: the guest's frames grow down, so
-    // anything below SP would be clobbered by main's locals.
-    char *argument = (char *)(uintptr_t)(top + 0x600);
-    strcpy(argument, path);
-    uint64_t *argv = (uint64_t *)(uintptr_t)(top + 0x400);
-    argv[0] = (uint64_t)(uintptr_t)argument;
-    argv[1] = 0;
-    uint64_t *envp = argv + 2;
-    envp[0] = 0;
-    cpu->x[0] = 1;
-    cpu->x[1] = (uint64_t)(uintptr_t)argv;
-    cpu->x[2] = (uint64_t)(uintptr_t)envp;
+    // anything below SP would be clobbered by main's locals. Strings are packed
+    // first, then the pointer vectors.
+    uint64_t stackEnd = (uint64_t)(uintptr_t)stack + stackSize;
+    uint64_t stringCursor = top + 0x200;
+    uint64_t stringLimit = stackEnd - 0x40;
+    int guestArgc = argc > 0 ? argc : 1;
+    if (guestArgc > 63) guestArgc = 63;
+    uint64_t arguments[63];
+    for (int index = 0; index < guestArgc; index++) {
+        const char *text = (argv && index < argc && argv[index]) ? argv[index] : path;
+        size_t length = strlen(text) + 1;
+        if (stringCursor + length > stringLimit) {
+            text = "";
+            length = 1;
+        }
+        memcpy((void *)(uintptr_t)stringCursor, text, length);
+        arguments[index] = stringCursor;
+        stringCursor += length;
+    }
+    stringCursor = (stringCursor + 7) & ~(uint64_t)7;
+    uint64_t *guestArgv = (uint64_t *)(uintptr_t)stringCursor;
+    for (int index = 0; index < guestArgc; index++) guestArgv[index] = arguments[index];
+    guestArgv[guestArgc] = 0;
+    uint64_t *guestEnv = guestArgv + guestArgc + 1;
+    guestEnv[0] = 0;
+    cpu->x[0] = (uint64_t)guestArgc;
+    cpu->x[1] = (uint64_t)(uintptr_t)guestArgv;
+    cpu->x[2] = (uint64_t)(uintptr_t)guestEnv;
     cpu->x[3] = 0;
     cpu->sp = top;
     cpu->sp_el0 = top;
@@ -877,6 +1121,11 @@ int KGMachOLoad(const char *path, HvMachine *machine, HvCpu *cpu,
     free((void *)image.data);
     if (!entry) return kg_fail(error, errorSize, "no entry point");
     cpu->pc = entry + (uint64_t)slide;
+    if (getenv("KG_TRACE"))
+        fprintf(stderr, "image base=%llx slide=%lld entry=%llx tramp=%llx heap=%llx stack=%llx\n",
+                (unsigned long long)(uintptr_t)base, (long long)slide,
+                (unsigned long long)cpu->pc, (unsigned long long)g_trampoline_page,
+                (unsigned long long)(uintptr_t)heap, (unsigned long long)(uintptr_t)stack);
     return 0;
 }
 
@@ -886,6 +1135,10 @@ const char *KGHostImportName(uint64_t index) {
 }
 
 int KGSyscall(HvCpu *cpu, uint32_t immediate) {
+    if (getenv("KG_TRACE"))
+        fprintf(stderr, "svc #%u nr=%llu pc=%llx lr=%llx\n", immediate,
+                (unsigned long long)cpu->x[16], (unsigned long long)cpu->pc,
+                (unsigned long long)cpu->x[30]);
     if (immediate == KG_SVC_HOST_CALL) {
         uint64_t index = cpu->x[16];
         if (index >= (uint64_t)g_host_import_count) {
@@ -896,13 +1149,13 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
         int trace = getenv("KG_TRACE") != NULL;
         if (trace)
             fprintf(stderr, "host %s(%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx) pc=%llx"
-                    " sp=%llx [%llx %llx]\n",
+                    " sp=%llx lr=%llx [%llx %llx]\n",
                     entry->name, (unsigned long long)cpu->x[0],
                     (unsigned long long)cpu->x[1], (unsigned long long)cpu->x[2],
                     (unsigned long long)cpu->x[3], (unsigned long long)cpu->x[4],
                     (unsigned long long)cpu->x[5], (unsigned long long)cpu->x[6],
                     (unsigned long long)cpu->x[7], (unsigned long long)cpu->pc,
-                    (unsigned long long)cpu->sp,
+                    (unsigned long long)cpu->sp, (unsigned long long)cpu->x[30],
                     (unsigned long long)*(uint64_t *)(uintptr_t)cpu->sp,
                     (unsigned long long)*(uint64_t *)(uintptr_t)(cpu->sp + 8));
         switch (entry->kind) {
@@ -929,6 +1182,9 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
                 if (entry->guest) *(int *)(uintptr_t)entry->guest = errno;
                 cpu->x[0] = entry->guest;
                 break;
+            case KGHostPrognameKind:
+                cpu->x[0] = (uint64_t)(uintptr_t)g_guest_progname;
+                break;
             case KGHostAbortKind:
                 cpu->x[0] = 134; // SIGABRT status
                 cpu->halted = 1;
@@ -949,6 +1205,16 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
                 break;
             }
             default: {
+                // Translate guest FILE proxies to host FILE pointers, and mirror
+                // the structure around the call so flag checks stay in sync.
+                if (entry->kind == KGHostFileKind ||
+                    entry->kind == KGHostFileResultKind) {
+                    if (entry->fileArg >= 0 && entry->fileArg < 8)
+                        cpu->x[entry->fileArg] =
+                            (uint64_t)(uintptr_t)kg_file_host(cpu->x[entry->fileArg]);
+                    kg_file_sync_to_host();
+                }
+                if (entry->kind == KGHostGetoptKind) kg_getopt_sync(1);
                 // Copy the guest stack's outgoing-argument window onto the host
                 // stack so varargs (and >8-arg calls) reach libSystem.
                 g_kg_call_fn = entry->address;
@@ -957,6 +1223,13 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
                 uint64_t result = kg_host_call_stacked(cpu->x[0], cpu->x[1], cpu->x[2],
                                                        cpu->x[3], cpu->x[4], cpu->x[5],
                                                        cpu->x[6], cpu->x[7]);
+                if (entry->kind == KGHostFileKind ||
+                    entry->kind == KGHostFileResultKind) {
+                    if (entry->kind == KGHostFileResultKind && result)
+                        result = kg_file_proxy_add((void *)(uintptr_t)result);
+                    kg_file_sync_from_host();
+                }
+                if (entry->kind == KGHostGetoptKind) kg_getopt_sync(0);
                 if (entry->kind == KGHostTextResultKind && result) {
                     const char *text = kg_guest_strdup((const char *)(uintptr_t)result);
                     result = (uint64_t)(uintptr_t)text;

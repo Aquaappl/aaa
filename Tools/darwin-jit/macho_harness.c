@@ -36,6 +36,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "hv_machine_init failed\n");
         return 1;
     }
+    machine.trace = getenv("KG_TRACE") != NULL;
     // Install after Henge: it replaces SIGSEGV for its own use.
     struct sigaction action;
     action.sa_flags = SA_SIGINFO;
@@ -46,12 +47,22 @@ int main(int argc, char **argv) {
     sigaction(SIGILL, &action, NULL);
     static HvCpu cpu;
     char error[512] = {0};
-    if (KGMachOLoad(argv[1], &machine, &cpu, error, sizeof(error)) != 0) {
+    if (KGMachOLoad(argv[1], argc - 1, argv + 1, &machine, &cpu, error,
+                    sizeof(error)) != 0) {
         fprintf(stderr, "load: %s\n", error);
         return 1;
     }
     int reason = hv_run(&cpu);
     printf("run reason=%d halted=%d pc=%llx x0=%llu\n", reason, cpu.halted,
            (unsigned long long)cpu.pc, (unsigned long long)cpu.x[0]);
+    if (!cpu.halted) {
+        printf("fault elr=%llx far=%llx esr=%llx\n", (unsigned long long)cpu.elr_el1,
+               (unsigned long long)cpu.far_el1, (unsigned long long)cpu.esr_el1);
+        printf("regs x0=%llx x1=%llx x19=%llx x20=%llx x21=%llx x22=%llx x25=%llx sp=%llx\n",
+               (unsigned long long)cpu.x[0], (unsigned long long)cpu.x[1],
+               (unsigned long long)cpu.x[19], (unsigned long long)cpu.x[20],
+               (unsigned long long)cpu.x[21], (unsigned long long)cpu.x[22],
+               (unsigned long long)cpu.x[25], (unsigned long long)cpu.sp);
+    }
     return cpu.halted ? 0 : 1;
 }

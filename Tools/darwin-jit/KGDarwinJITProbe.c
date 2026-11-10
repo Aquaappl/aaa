@@ -248,7 +248,41 @@ static int kg_run_macho(const char *path, void *rx, void *rw, size_t size) {
     }
     static HvCpu cpu;
     char error[512] = {0};
-    if (KGMachOLoad(path, &machine, &cpu, error, sizeof(error)) != 0) {
+    // Optional extra arguments (space separated). "$HOME" expands to the app
+    // container so a device run can name a writable path.
+    static char argumentStorage[8][PATH_MAX];
+    char *guestArgv[8];
+    int guestArgc = 1;
+    guestArgv[0] = (char *)path;
+    const char *extra = getenv("KAGURA_JIT_ARGS");
+    if (extra && extra[0]) {
+        const char *cursor = extra;
+        while (*cursor && guestArgc < 8) {
+            while (*cursor == ' ') cursor++;
+            if (!*cursor) break;
+            const char *end = cursor;
+            while (*end && *end != ' ') end++;
+            char *out = argumentStorage[guestArgc - 1];
+            size_t used = 0;
+            if (!strncmp(cursor, "$HOME", 5) && (size_t)(end - cursor) >= 5) {
+                const char *home = getenv("HOME");
+                if (home) {
+                    snprintf(out, PATH_MAX, "%s%s", home, cursor + 5);
+                    used = strlen(out);
+                }
+                cursor = end;
+            }
+            while (cursor < end && used + 1 < PATH_MAX) {
+                out[used++] = *cursor++;
+            }
+            out[used] = 0;
+            guestArgv[guestArgc] = out;
+            kg_report("arg[%d]=%s\n", guestArgc, out);
+            guestArgc++;
+            while (*cursor == ' ') cursor++;
+        }
+    }
+    if (KGMachOLoad(path, guestArgc, guestArgv, &machine, &cpu, error, sizeof(error)) != 0) {
         kg_report("macho: load failed: %s\n", error);
         return -1;
     }
