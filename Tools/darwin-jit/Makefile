@@ -68,7 +68,7 @@ $(BUILD)/hello_libc.macho: hello_libc.c | $(BUILD)
 		-fno-stack-protector -Wl,-e,_main hello_libc.c -lSystem -o $@
 
 $(BUILD)/macho_harness: macho_harness.c KGMachO.c KGThunk.S $(CORE) | $(BUILD)
-	$(CC) $(CFLAGS) -I$(CURDIR) macho_harness.c KGMachO.c KGThunk.S $(CORE) -o $@
+	$(CC) $(CFLAGS) -I$(CURDIR) macho_harness.c KGMachO.c KGThunk.S $(CORE) -lobjc -o $@
 
 $(BUILD)/exception.o: patch-henge
 

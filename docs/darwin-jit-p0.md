@@ -709,6 +709,17 @@ dpkg unpacks, execs the postinst through `#!` → `bin/sh` (bash), the script ru
 and writes `var/tmp/postinst-ran.txt`, dpkg exits 0 and the appex reports
 `result=ok`.
 
+## apt (in progress)
+
+`apt-get` now loads (bind addends, long C++ mangled imports, Objective-C class
+imports) but crashes during its C++ startup. The images use `__init_offsets`
+instead of `__mod_init_func`; the runtime walks those and calls the
+constructors through the interpreter, but several of them do not return
+(`kg_call_guest` ends with the CPU halted) and the program then dereferences a
+NULL object. Running guest static initializers from outside a guest run is the
+open problem. Until that is solved, the JIT runtime covers dpkg/bash but not
+apt; KAGURA's existing package layer still drives Sileo installs.
+
 Next: apt (`apt-get install`).
 
 ## Next milestones
