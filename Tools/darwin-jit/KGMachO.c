@@ -692,6 +692,9 @@ typedef enum {
     KGHostVfprintfKind,
     KGHostPasswdKind,
     KGHostGroupKind,
+    KGHostCxxNewKind,
+    KGHostCxxDeleteKind,
+    KGHostTlvKind,
     KGHostExecListKind,
     KGHostSetjmpKind,
     KGHostLongjmpKind,
@@ -1033,6 +1036,11 @@ static void *kg_host_stub(const char *name) {
 }
 
 static KGHostKind kg_host_kind(const char *name) {
+    // C++ allocation operators must come from the guest heap: the guest cannot
+    // read or write host memory (Henge only maps the RAM regions).
+    if (!strncmp(name, "__Znw", 5) || !strncmp(name, "__Zna", 5)) return KGHostCxxNewKind;
+    if (!strncmp(name, "__Zdl", 5) || !strncmp(name, "__Zda", 5)) return KGHostCxxDeleteKind;
+    if (!strcmp(name, "__tlv_bootstrap")) return KGHostTlvKind;
     if (!strcmp(name, "_malloc") || !strcmp(name, "_valloc")) return KGHostMallocKind;
     if (!strcmp(name, "_calloc")) return KGHostCallocKind;
     if (!strcmp(name, "_realloc") || !strcmp(name, "_reallocf")) return KGHostReallocKind;
@@ -4190,6 +4198,31 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
                                                  cpu->x[6], cpu->x[7]);
                 break;
             }
+            case KGHostTlvKind: {
+                // A __thread access whose descriptor has no key calls this.
+                // Assign the descriptor a slot in the guest thread block and
+                // return it; the caller caches the offset afterwards.
+                uint64_t descriptor = cpu->x[0];
+                uint64_t *fields = (uint64_t *)(uintptr_t)descriptor;
+                if (fields && fields[1] == 0) {
+                    uint64_t block = kg_tls_allocate();
+                    if (block) {
+                        fields[1] = 1;
+                        fields[2] = g_tlsUsed;
+                        if (g_tlsUsed + KG_TLS_SLOT_SIZE < KG_TLS_BLOCK_SIZE)
+                            g_tlsUsed += KG_TLS_SLOT_SIZE;
+                    }
+                }
+                cpu->x[0] = fields ? kg_tls_allocate() + fields[2] : 0;
+                break;
+            }
+            case KGHostCxxNewKind:
+                cpu->x[0] = (uint64_t)(uintptr_t)kg_guest_heap_alloc((size_t)cpu->x[0]);
+                break;
+            case KGHostCxxDeleteKind:
+                kg_guest_free((void *)(uintptr_t)cpu->x[0]);
+                cpu->x[0] = 0;
+                break;
             case KGHostPasswdKind: {
                 struct passwd *host = NULL;
                 if (!strcmp(entry->name, "_getpwuid")) host = getpwuid((uid_t)cpu->x[0]);

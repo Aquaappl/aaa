@@ -724,11 +724,19 @@ Guest TLS is now in place: each process gets a 64 KB thread block at
 `tpidr_el0` and the loader pre-assigns every `__thread_vars` descriptor (key 1,
 a 256-byte slot offset), so the TLV fast path never calls `__tls_get_addr`.
 
-apt still fails: the first fault is now a read of a *host* address
-(`far 0x1e7...`) from guest code, i.e. some import hands back a host pointer
-that the program dereferences (locale/std::locale internals are the likely
-candidate), followed by the NULL-object fault. The remaining work is to copy
-those structures into guest memory, one import at a time.
+apt still fails, but further along:
+
+- `operator new`/`delete` now allocate from the guest heap (the host operators
+  returned host pointers that the guest cannot touch).
+- `__tlv_bootstrap` is implemented in the runtime: a `__thread` descriptor
+  without a key gets a slot in the guest thread block and the address is
+  returned, so unpatched descriptors work too.
+
+apt now builds its string objects and starts initialising; the run then dies
+with a host SIGBUS while executing translated guest code (pc inside Henge's
+code cache), after the guest process reports a clean exit. The next step is to
+find which translated store faults — likely another guest/heap-size assumption
+rather than a missing import.
 
 Next: apt (`apt-get install`).
 
