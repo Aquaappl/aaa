@@ -493,6 +493,24 @@ static uint64_t kg_find_export(const char *name, int imageIndex) {
     return 0;
 }
 
+static void *kg_guest_heap_alloc(size_t size);
+
+// Guest thread-local storage. Henge starts with tpidr_el0 = 0, so any __thread
+// access would read address 0; give every process a block and pre-assign the
+// TLV descriptors (key + offset) so the fast path never calls __tls_get_addr.
+static uint64_t g_tlsBlock;
+static size_t g_tlsUsed;
+#define KG_TLS_BLOCK_SIZE (64u * 1024)
+#define KG_TLS_SLOT_SIZE 256
+
+static uint64_t kg_tls_allocate(void) {
+    if (!g_tlsBlock) {
+        g_tlsBlock = (uint64_t)(uintptr_t)kg_guest_heap_alloc(KG_TLS_BLOCK_SIZE);
+        g_tlsUsed = 0x100;
+    }
+    return g_tlsBlock;
+}
+
 static int kg_load_guest_image(const char *path, const char *installName, int isMain, int depth,
                                char *error, size_t errorSize) {
     if (g_imageCount >= KG_MAX_IMAGES)
@@ -546,6 +564,43 @@ static int kg_load_guest_image(const char *path, const char *installName, int is
         return -1;
     }
 
+    // Pre-assign the TLV descriptors: {thunk, key, offset}. With key != 0 the
+    // access sequence reads the cached offset instead of calling tls_get_addr.
+    for (int index = 0; index < image->nsegments; index++) {
+        KGSegment *segment = &image->segments[index];
+        if (!strcmp(segment->name, "__PAGEZERO")) continue;
+        /* sections live after the segment command; the parser only keeps
+           segments, so walk the load commands again here */
+        (void)segment;
+    }
+    {
+        const struct mach_header_64 *header = (const struct mach_header_64 *)image->data;
+        if (header && header->magic == MH_MAGIC_64) {
+            const struct load_command *command = (const void *)(header + 1);
+            for (uint32_t index = 0; index < header->ncmds; index++) {
+                if (command->cmd == LC_SEGMENT_64) {
+                    const struct segment_command_64 *segment = (const void *)command;
+                    const struct section_64 *section = (const void *)(segment + 1);
+                    for (uint32_t sectionIndex = 0; sectionIndex < segment->nsects;
+                         sectionIndex++, section++) {
+                        if (strcmp(section->sectname, "__thread_vars")) continue;
+                        uint64_t block = kg_tls_allocate();
+                        if (!block) continue;
+                        uint64_t count = section->size / (3 * sizeof(uint64_t));
+                        uint64_t *descriptors = (uint64_t *)(uintptr_t)
+                            (loaded->base + (section->addr - image->minVM));
+                        for (uint64_t slot = 0; slot < count; slot++) {
+                            descriptors[slot * 3 + 1] = 1;          // key
+                            descriptors[slot * 3 + 2] = g_tlsUsed;  // offset
+                            if (g_tlsUsed + KG_TLS_SLOT_SIZE < KG_TLS_BLOCK_SIZE)
+                                g_tlsUsed += KG_TLS_SLOT_SIZE;
+                        }
+                    }
+                }
+                command = (const void *)((const uint8_t *)command + command->cmdsize);
+            }
+        }
+    }
     g_imageCount++;
     kg_collect_exports(loaded, imageIndex);
     if (getenv("KG_TRACE"))
@@ -663,6 +718,7 @@ static int g_data_count;
 
 static uint8_t *g_guest_heap;
 static size_t g_guest_heap_used;
+
 static char *g_guest_progname;
 
 // Read by KGThunk.S when entering host code.
@@ -3481,6 +3537,8 @@ int KGMachOLoad(const char *path, int argc, char *const argv[],
     if (!exitStub) return -1;
 
     hv_cpu_reset(cpu, machine);
+    uint64_t tlsBlock = kg_tls_allocate();
+    if (tlsBlock) cpu->tpidr_el0 = tlsBlock;
     cpu->cpacr_el1 = 3u << 20;
     // User mode: Henge normally starts at EL1; a Darwin process runs at EL0 so
     // `svc #0x80` goes to the host syscall hook instead of an EL1 vector.
