@@ -2411,6 +2411,7 @@ static void kg_proc_apply_stdio(KGProc *proc) {
 
 static uint64_t kg_call_guest(HvCpu *cpu, uint64_t function, uint64_t a0, uint64_t a1,
                               char *error, size_t errorSize);
+extern int g_guestRunDepth;
 
 // Run an image's static initializers (__mod_init_func): C++ globals in apt
 // depend on them, and the loader never goes through dyld.
@@ -2694,6 +2695,7 @@ int KGMachORunMachine(HvMachine *machine, HvCpu *cpu) {
         g_procYield = 0;
         // A yielded syscall left halted set so hv_run would return at once.
         proc->cpu->halted = 0;
+        g_guestRunDepth++;
         if (getenv("KAGURA_LOOP_TRACE"))
             kg_proc_report("loop: pid=%d pc=%llx sp=%llx\n", proc->pid,
                            (unsigned long long)proc->cpu->pc,
@@ -2963,6 +2965,10 @@ static uint64_t kg_guest_sort_page(void) {
 static uint64_t g_guest_return_stub;
 static int g_guest_returned;
 
+// True while the top-level run loop is inside hv_run: only then is a nested
+// run safe. Initializers run before that and need a plain hv_run.
+int g_guestRunDepth;
+
 static uint64_t kg_call_guest(HvCpu *cpu, uint64_t function, uint64_t a0, uint64_t a1,
                               char *error, size_t errorSize) {
     if (!function) return 0;
@@ -2981,7 +2987,8 @@ static uint64_t kg_call_guest(HvCpu *cpu, uint64_t function, uint64_t a0, uint64
     cpu->pc = function;
     cpu->halted = 0;
     g_guest_returned = 0;
-    hv_run_nested(cpu);
+    if (g_guestRunDepth > 0) hv_run_nested(cpu);
+    else hv_run(cpu);
     uint64_t result = cpu->x[0];
     int returned = g_guest_returned;
     g_guest_returned = savedReturned;

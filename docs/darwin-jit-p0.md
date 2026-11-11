@@ -720,6 +720,13 @@ NULL object. Running guest static initializers from outside a guest run is the
 open problem. Until that is solved, the JIT runtime covers dpkg/bash but not
 apt; KAGURA's existing package layer still drives Sileo installs.
 
+The most likely reason the constructors (and apt's later NULL dereference) fail
+is thread-local storage: libapt-pkg has `__thread_vars`/`__thread_bss`, but the
+runtime never sets `tpidr_el0` or fills the TLV descriptors, so a `__thread`
+access reads through address 0 (the observed `far 0` data abort). Guest TLS —
+a thread-pointer block, pre-assigned TLV keys/offsets, or an intercepted
+`__tls_get_addr` — is the next piece for apt.
+
 Next: apt (`apt-get install`).
 
 ## Next milestones
