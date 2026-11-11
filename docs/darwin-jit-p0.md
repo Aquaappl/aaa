@@ -743,10 +743,18 @@ C++ runtime is the *host* libc++. Function imports work through trampolines, but
 entries the guest cannot call**. `std::ofstream`'s VTT is the first one hit
 (`ldur x8,[x8,#-0x18]` on a host address).
 
-Supporting apt therefore needs a C++ ABI bridge: build guest copies of the host
-vtables whose function pointers are import trampolines, and give typeinfo
-comparisons something the guest can read. That is a large, separate piece; the
-dpkg/bash path does not need it (they are C).
+A first C++ ABI bridge is in place: `__ZTV...` imports are rebuilt as guest
+vtables whose slots are import trampolines, and `__ZTT...` (VTT) entries point
+at the matching guest address points (the host entries point at address points,
+so the proxy keeps the -16/-8 typeinfo/offset fields). The ofstream VTT now has
+its four entries and apt gets past object construction.
+
+It still faults on a garbage pointer while the host libc++ code runs against
+proxied objects. Mixing host C++ code with guest objects is fragile (vtable
+pointer comparisons, typeinfo identity, exceptions). A robust fix is a *guest*
+libc++/libc++abi (built for arm64-apple-ios) so the C++ runtime is guest code;
+that is a separate build project. The dpkg/bash path does not need any of this
+(they are C).
 
 Next: apt (`apt-get install`).
 
