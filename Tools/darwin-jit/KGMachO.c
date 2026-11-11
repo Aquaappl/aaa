@@ -1448,25 +1448,25 @@ static uint64_t kg_trampoline_for_address(void *address, char *error, size_t err
 }
 
 // A vtable pointer stored in an object (and in a VTT) points at the *address
-// point*: [-16] typeinfo, [-8] offset-to-top, [0...] function slots. The
-// __ZTV symbol points 16 bytes earlier, at the offset-to-top field.
-static int kg_looks_like_vtable_start(uint64_t start) {
-    if (!start) return 0;
-    Dl_info info;
-    if (!dladdr((void *)(uintptr_t)start, &info) || !info.dli_saddr) return 0;
-    int64_t offsetToTop = *(const int64_t *)(uintptr_t)start;
-    if (offsetToTop <= -0x4000 || offsetToTop >= 0x4000) return 0;
-    uint64_t typeinfo = *(const uint64_t *)(uintptr_t)(start + 8);
-    if (!typeinfo) return 1;
-    Dl_info typeInfo;
-    return dladdr((void *)(uintptr_t)typeinfo, &typeInfo) && typeInfo.dli_saddr;
-}
-
+// point*: the words before it are the vbase/offset-to-top/typeinfo prefix, and
+// the words after are virtual function slots. Classes with virtual bases have
+// a longer prefix, so copy the prefix verbatim and replace only the executable
+// slots with import trampolines. Keeping the exact layout matters because the
+// guest also computes sub-vtable address points with fixed positive offsets.
 static uint64_t kg_host_vtable_proxy(uint64_t hostStart, char *error, size_t errorSize) {
     if (!hostStart) return 0;
     const uint64_t *host = (const uint64_t *)(uintptr_t)hostStart;
-    size_t count = 2;
-    while (count < 2 + 256) {
+    size_t prefix = 0;
+    while (prefix < 8) {
+        int executable = 0;
+        size_t extent = 0;
+        if (!host[prefix]) break;
+        kg_host_symbol_info((void *)(uintptr_t)host[prefix], &executable, &extent);
+        if (executable) break;
+        prefix++;
+    }
+    size_t count = prefix;
+    while (count < prefix + 256) {
         int executable = 0;
         size_t extent = 0;
         if (!host[count]) break;
@@ -1476,14 +1476,27 @@ static uint64_t kg_host_vtable_proxy(uint64_t hostStart, char *error, size_t err
     }
     uint64_t *guest = kg_guest_heap_alloc(count * sizeof(uint64_t));
     if (!guest) return 0;
-    guest[0] = host[0];
-    guest[1] = host[1];
-    for (size_t index = 2; index < count; index++)
+    for (size_t index = 0; index < prefix; index++) guest[index] = host[index];
+    for (size_t index = prefix; index < count; index++)
         guest[index] = kg_trampoline_for_address((void *)(uintptr_t)host[index], error, errorSize);
     if (getenv("KG_TRACE"))
-        fprintf(stderr, "vtable %llx -> %llx slots=%zu\n",
-                (unsigned long long)hostStart, (unsigned long long)(uintptr_t)guest, count - 2);
+        fprintf(stderr, "vtable %llx -> %llx prefix=%zu slots=%zu\n",
+                (unsigned long long)hostStart, (unsigned long long)(uintptr_t)guest,
+                prefix, count - prefix);
     return (uint64_t)(uintptr_t)guest;
+}
+
+// Proxy a vtable given one of its address points (what a VTT stores).
+static uint64_t kg_host_vtable_point_proxy(uint64_t hostPoint, char *error, size_t errorSize) {
+    Dl_info info;
+    uint64_t hostStart = hostPoint;
+    if (dladdr((void *)(uintptr_t)hostPoint, &info) && info.dli_saddr &&
+        (uint64_t)(uintptr_t)info.dli_saddr <= hostPoint &&
+        hostPoint - (uint64_t)(uintptr_t)info.dli_saddr < 0x80)
+        hostStart = (uint64_t)(uintptr_t)info.dli_saddr;
+    uint64_t proxyStart = kg_host_vtable_proxy(hostStart, error, errorSize);
+    if (!proxyStart) return 0;
+    return proxyStart + (hostPoint - hostStart);
 }
 
 static uint64_t kg_host_vtt_proxy(uint64_t hostVtt, char *error, size_t errorSize) {
@@ -1492,17 +1505,15 @@ static uint64_t kg_host_vtt_proxy(uint64_t hostVtt, char *error, size_t errorSiz
     size_t count = 0;
     while (count < 64) {
         uint64_t point = host[count];
-        if (!point || !kg_looks_like_vtable_start(point - 16)) break;
+        Dl_info info;
+        if (!point || !dladdr((void *)(uintptr_t)point, &info) || !info.dli_saddr) break;
         count++;
     }
     if (count == 0) count = 1;
     uint64_t *guest = kg_guest_heap_alloc(count * sizeof(uint64_t));
     if (!guest) return 0;
-    for (size_t index = 0; index < count; index++) {
-        uint64_t start = host[index] - 16;
-        uint64_t proxy = kg_host_vtable_proxy(start, error, errorSize);
-        guest[index] = proxy ? proxy + 16 : 0;
-    }
+    for (size_t index = 0; index < count; index++)
+        guest[index] = kg_host_vtable_point_proxy(host[index], error, errorSize);
     if (getenv("KG_TRACE"))
         fprintf(stderr, "vtt %llx -> %llx entries=%zu\n",
                 (unsigned long long)hostVtt, (unsigned long long)(uintptr_t)guest, count);

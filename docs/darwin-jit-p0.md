@@ -749,12 +749,16 @@ at the matching guest address points (the host entries point at address points,
 so the proxy keeps the -16/-8 typeinfo/offset fields). The ofstream VTT now has
 its four entries and apt gets past object construction.
 
-It still faults on a garbage pointer while the host libc++ code runs against
-proxied objects. Mixing host C++ code with guest objects is fragile (vtable
-pointer comparisons, typeinfo identity, exceptions). A robust fix is a *guest*
-libc++/libc++abi (built for arm64-apple-ios) so the C++ runtime is guest code;
-that is a separate build project. The dpkg/bash path does not need any of this
-(they are C).
+The proxy now copies the vtable prefix verbatim (vbase offsets, offset-to-top,
+typeinfo) and replaces only the executable slots, so byte offsets used for
+sub-vtables stay valid. apt still faults: the tables reached through `dladdr`
+at this point are construction vtables (`__ZTC...`) whose layout differs from a
+normal vtable, and host libc++ also assumes vtable/typeinfo identity.
+
+Conclusion: driving host libc++ against guest objects is not a small fix. The
+robust route is a **guest** libc++/libc++abi built for arm64-apple-ios, so all
+C++ code and data are guest code. That is a separate build project; the
+dpkg/bash path does not need it (they are C).
 
 Next: apt (`apt-get install`).
 
