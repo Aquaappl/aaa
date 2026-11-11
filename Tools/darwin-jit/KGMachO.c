@@ -1028,6 +1028,11 @@ static void *kg_host_stub(const char *name) {
         {"___chkstk_darwin", (void *)kg_stub_zero},
         {"_atexit", (void *)kg_stub_zero},
         {"___cxa_atexit", (void *)kg_stub_zero},
+        // Thread-local destructors would be guest pointers registered with
+        // dyld, which calls them natively at exit (sp=0) and crashes.
+        {"__tlv_atexit", (void *)kg_stub_zero},
+        {"___cxa_thread_atexit", (void *)kg_stub_zero},
+        {"___cxa_thread_atexit_impl", (void *)kg_stub_zero},
         {NULL, NULL}
     };
     for (int index = 0; stubs[index].name; index++)

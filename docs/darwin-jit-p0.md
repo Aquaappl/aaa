@@ -732,11 +732,21 @@ apt still fails, but further along:
   without a key gets a slot in the guest thread block and the address is
   returned, so unpatched descriptors work too.
 
-apt now builds its string objects and starts initialising; the run then dies
-with a host SIGBUS while executing translated guest code (pc inside Henge's
-code cache), after the guest process reports a clean exit. The next step is to
-find which translated store faults — likely another guest/heap-size assumption
-rather than a missing import.
+apt now builds its string objects and reaches its update/install code. The
+SIGBUS was dyld's thread-local finalizer calling a guest destructor natively
+(`_tlv_atexit` had registered `pkgAcquireStatus::~pkgAcquireStatus` with dyld);
+stubbing `_tlv_atexit` (and `__cxa_thread_atexit`) removes that.
+
+The remaining fault is architectural: Procursus has no guest `libc++`, so apt's
+C++ runtime is the *host* libc++. Function imports work through trampolines, but
+**data imports from libc++ — vtables, VTT and typeinfo — are host pointers whose
+entries the guest cannot call**. `std::ofstream`'s VTT is the first one hit
+(`ldur x8,[x8,#-0x18]` on a host address).
+
+Supporting apt therefore needs a C++ ABI bridge: build guest copies of the host
+vtables whose function pointers are import trampolines, and give typeinfo
+comparisons something the guest can read. That is a large, separate piece; the
+dpkg/bash path does not need it (they are C).
 
 Next: apt (`apt-get install`).
 

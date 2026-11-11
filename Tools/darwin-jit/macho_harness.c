@@ -43,6 +43,15 @@ static void kg_on_signal(int signal, siginfo_t *info, void *context) {
                                     symbol.dli_fname ? symbol.dli_fname : "?");
         if (symbolLength > 0) write(2, symbolLine, (size_t)symbolLength);
     }
+    if (dladdr((void *)uc->uc_mcontext->__ss.__lr, &symbol) && symbol.dli_sname) {
+        char lrLine[256];
+        int lrLength = snprintf(lrLine, sizeof(lrLine), "crash-lr: %s+%ld (%s)\n",
+                                symbol.dli_sname,
+                                (long)((uintptr_t)uc->uc_mcontext->__ss.__lr -
+                                       (uintptr_t)symbol.dli_saddr),
+                                symbol.dli_fname ? symbol.dli_fname : "?");
+        if (lrLength > 0) write(2, lrLine, (size_t)lrLength);
+    }
     _exit(128 + signal);
 }
 
