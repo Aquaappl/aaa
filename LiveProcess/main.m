@@ -1888,6 +1888,16 @@ static int KGRuntimeHelperMain(NSDictionary *appInfo) {
         setenv("KAGURA_TRACE_PROG", traceProgram.UTF8String, 1);
         setenv("KAGURA_PROC_TRACE", "1", 1);
     }
+    // Capture the guest's stdio for device runs: the probe's own report uses a
+    // separate descriptor, so redirecting stdout/stderr is safe.
+    NSString *guestLog = [KGRuntimeTmpDirectory()
+        stringByAppendingPathComponent:@"runtime.stdout"];
+    [NSFileManager.defaultManager removeItemAtPath:guestLog error:nil];
+    freopen(guestLog.fileSystemRepresentation, "a+", stdout);
+    freopen(guestLog.fileSystemRepresentation, "a+", stderr);
+    // apt and its methods look programs up through PATH; the loader has its own
+    // built-in path for exec(), this one covers the host-side lookups.
+    setenv("PATH", "/usr/bin:/bin:/usr/sbin:/sbin", 1);
     gRuntimeHeartbeatStop = 0;
     pthread_t heartbeat;
     if (pthread_create(&heartbeat, NULL, KGRuntimeHeartbeat, NULL) == 0)

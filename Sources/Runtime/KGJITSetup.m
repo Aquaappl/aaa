@@ -161,17 +161,23 @@ static NSString *gScriptBase64;
 + (BOOL)prepareRuntimeRoot:(NSString *)root {
     NSFileManager *manager = NSFileManager.defaultManager;
     NSString *source = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/bindfs/var/jb"];
-    if (![manager fileExistsAtPath:source]) return NO;
+    if (![manager fileExistsAtPath:source]) {
+        [self report:@"prep: source missing %@", source];
+        return NO;
+    }
     NSArray<NSString *> *bins = @[@"dpkg", @"dpkg-deb", @"dpkg-query", @"dpkg-split",
-                                  @"tar", @"bash", @"rm", @"diff"];
+                                  @"dpkg-divert", @"tar", @"bash", @"rm", @"diff",
+                                  @"apt-get", @"apt", @"apt-config", @"apt-cache",
+                                  @"gpgv", @"gpg"];
     // Copy every library from the source tree: bash (maintainer scripts) needs
     // readline/history/ncursesw on top of dpkg's own dependencies.
     NSMutableArray<NSString *> *libs = [NSMutableArray array];
     NSString *sourceLib = [source stringByAppendingPathComponent:@"usr/lib"];
     for (NSString *name in [manager contentsOfDirectoryAtPath:sourceLib error:nil])
         if ([name hasSuffix:@".dylib"]) [libs addObject:name];
-    for (NSString *directory in @[@"usr/bin", @"usr/lib", @"bin", @"var/lib",
-                                  @"var/tmp/kgtest-root"]) {
+    for (NSString *directory in @[@"usr/bin", @"usr/lib", @"usr/libexec", @"usr/share",
+                                  @"bin", @"var/lib", @"var/tmp/kgtest-root",
+                                  @"etc", @"var/log"]) {
         [manager createDirectoryAtPath:[root stringByAppendingPathComponent:directory]
             withIntermediateDirectories:YES attributes:nil error:nil];
     }
@@ -180,15 +186,76 @@ static NSString *gScriptBase64;
         NSString *to = [root stringByAppendingPathComponent:[@"usr/bin" stringByAppendingPathComponent:name]];
         if (![manager fileExistsAtPath:from]) continue;
         [manager removeItemAtPath:to error:nil];
-        if (![manager copyItemAtPath:from toPath:to error:nil]) return NO;
+        if (![manager copyItemAtPath:from toPath:to error:nil]) {
+            [self report:@"prep: bin %@ failed", name];
+            return NO;
+        }
     }
     for (NSString *name in libs) {
         NSString *from = [source stringByAppendingPathComponent:[@"usr/lib" stringByAppendingPathComponent:name]];
         NSString *to = [root stringByAppendingPathComponent:[@"usr/lib" stringByAppendingPathComponent:name]];
         if (![manager fileExistsAtPath:from]) continue;
         [manager removeItemAtPath:to error:nil];
-        if (![manager copyItemAtPath:from toPath:to error:nil]) return NO;
+        if (![manager copyItemAtPath:from toPath:to error:nil]) {
+            [self report:@"prep: lib %@ failed", name];
+            return NO;
+        }
     }
+    // apt needs its methods, the dpkg tables and its configuration (including
+    // the Procursus keyring) inside the runtime root. etc/ssl carries the CA
+    // bundle gnutls reads for the https method.
+    for (NSString *relative in @[@"usr/libexec/apt", @"usr/share/dpkg", @"etc/apt",
+                                 @"etc/ssl"]) {
+        NSString *from = [source stringByAppendingPathComponent:relative];
+        NSString *to = [root stringByAppendingPathComponent:relative];
+        if (![manager fileExistsAtPath:from]) continue;
+        [manager removeItemAtPath:to error:nil];
+        NSError *copyError = nil;
+        if (![manager copyItemAtPath:from toPath:to error:&copyError]) {
+            [self report:@"prep: %@ failed: %@", relative, copyError.localizedDescription];
+            return NO;
+        }
+    }
+    for (NSString *relative in @[@"var/lib/apt/lists/partial",
+                                  @"var/cache/apt/archives/partial",
+                                  @"var/log/apt"]) {
+        [manager createDirectoryAtPath:[root stringByAppendingPathComponent:relative]
+            withIntermediateDirectories:YES attributes:nil error:nil];
+    }
+    // A previous run may have left apt's advisory lock file behind; removing it
+    // gives this run a fresh inode instead of waiting on a dead helper.
+    for (NSString *relative in @[@"var/lib/apt/lists/lock",
+                                  @"var/cache/apt/archives/lock",
+                                  @"var/lib/apt/lists/partial",
+                                  @"var/cache/apt/archives/partial"]) {
+        [manager removeItemAtPath:[root stringByAppendingPathComponent:relative] error:nil];
+    }
+    for (NSString *relative in @[@"var/lib/apt/lists/partial",
+                                  @"var/cache/apt/archives/partial"]) {
+        [manager createDirectoryAtPath:[root stringByAppendingPathComponent:relative]
+            withIntermediateDirectories:YES attributes:nil error:nil];
+    }
+    NSString *statusPath = [root stringByAppendingPathComponent:@"var/lib/dpkg/status"];
+    if (![manager fileExistsAtPath:statusPath]) {
+        [manager createDirectoryAtPath:[statusPath stringByDeletingLastPathComponent]
+            withIntermediateDirectories:YES attributes:nil error:nil];
+        [@"\n" writeToFile:statusPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    }
+    // The device tree's 00-sbhost.conf names absolute container paths from the
+    // app's Documents tree; inside the runtime root use the virtual /var/jb
+    // paths so the libc++ streams go through this tree.
+    NSString *runtimeConf = [root stringByAppendingPathComponent:@"etc/apt/apt.conf.d/zz-runtime.conf"];
+    [manager createDirectoryAtPath:[runtimeConf stringByDeletingLastPathComponent]
+        withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *conf = [NSString stringWithFormat:
+        @"// Generated by KAGURA for the JIT runtime root.\n"
+         "Dir::State::status \"/var/jb/var/lib/dpkg/status\";\n"
+         "Dir::State::extended_states \"/var/jb/var/lib/dpkg/extended_states\";\n"
+         "Dir::dpkg::cputable \"/var/jb/usr/share/dpkg/cputable\";\n"
+         "Dir::dpkg::tupletable \"/var/jb/usr/share/dpkg/tupletable\";\n"
+         "Dir::dpkg::triplettable \"/var/jb/usr/share/dpkg/triplettable\";\n"
+         "APT::Sandbox::User \"root\";\n"];
+    [conf writeToFile:runtimeConf atomically:YES encoding:NSUTF8StringEncoding error:nil];
     NSString *shell = [root stringByAppendingPathComponent:@"bin/sh"];
     if (![manager fileExistsAtPath:shell]) {
         [manager createSymbolicLinkAtPath:shell withDestinationPath:@"../usr/bin/bash" error:nil];
@@ -201,7 +268,10 @@ static NSString *gScriptBase64;
     NSString *admin = [root stringByAppendingPathComponent:@"var/lib/dpkg"];
     if ([manager fileExistsAtPath:adminSource]) {
         [manager removeItemAtPath:admin error:nil];
-        if (![manager copyItemAtPath:adminSource toPath:admin error:nil]) return NO;
+        if (![manager copyItemAtPath:adminSource toPath:admin error:nil]) {
+            [self report:@"prep: dpkg admin failed"];
+            return NO;
+        }
     }
     return YES;
 }
@@ -219,6 +289,18 @@ static NSString *gScriptBase64;
     if (![self prepareRuntimeRoot:root]) {
         [self report:@"runtime: cannot prepare %@", root];
         return;
+    }
+    NSString *aptMarker = [NSHomeDirectory()
+        stringByAppendingPathComponent:@"Documents/StikJIT/kg-apt"];
+    BOOL apt = [NSFileManager.defaultManager fileExistsAtPath:aptMarker];
+    NSString *aptArguments = @"update";
+    if (apt) {
+        NSString *contents = [NSString stringWithContentsOfFile:aptMarker
+            encoding:NSUTF8StringEncoding error:nil];
+        contents = [contents stringByTrimmingCharactersInSet:
+            NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (contents.length) aptArguments = [contents componentsSeparatedByCharactersInSet:
+            NSCharacterSet.newlineCharacterSet].firstObject;
     }
     NSString *deb = [group.path stringByAppendingPathComponent:@"test.deb"];
     NSString *installDeb = [group.path stringByAppendingPathComponent:@"install-test.deb"];
@@ -241,10 +323,12 @@ static NSString *gScriptBase64;
             }
         }
     }
-    BOOL unpack = !install && [NSFileManager.defaultManager fileExistsAtPath:deb];
+    BOOL unpack = !apt && !install && [NSFileManager.defaultManager fileExistsAtPath:deb];
     // dpkg's maintainer-script chroot needs root; the runtime already maps
     // /var/jb, so run the script chrootless with the guest root as instdir.
-    NSString *arguments = install
+    NSString *arguments = apt
+        ? aptArguments
+        : install
         ? [NSString stringWithFormat:@"--admindir=%@/var/lib/dpkg --instdir=%@ --force-script-chrootless -i %@",
                                      root, root, installDeb]
         : unpack
@@ -253,15 +337,16 @@ static NSString *gScriptBase64;
         : @"-l";
     [arguments writeToFile:[directory stringByAppendingPathComponent:@"runtime.args"]
         atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    [[root stringByAppendingPathComponent:@"usr/bin/dpkg"] writeToFile:
-        [directory stringByAppendingPathComponent:@"runtime.macho"]
+    NSString *program = apt ? [root stringByAppendingPathComponent:@"usr/bin/apt-get"]
+                            : [root stringByAppendingPathComponent:@"usr/bin/dpkg"];
+    [program writeToFile:[directory stringByAppendingPathComponent:@"runtime.macho"]
         atomically:YES encoding:NSUTF8StringEncoding error:nil];
     for (NSString *name in @[@"runtime.go", @"runtime.pid", @"runtime.status",
                              @"kagura-darwin-jit.txt"]) {
         [NSFileManager.defaultManager removeItemAtPath:
             [directory stringByAppendingPathComponent:name] error:nil];
     }
-    [self report:@"runtime: root=%@ install=%d unpack=%d", root, install, unpack];
+    [self report:@"runtime: root=%@ apt=%d install=%d unpack=%d", root, apt, install, unpack];
     [self startHelper:@"runtime" targetPID:0 completion:^(BOOL started) {
         if (!started) return;
         int helperPID = gLastHelperPID;

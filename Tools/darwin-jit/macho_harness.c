@@ -5,6 +5,7 @@
 #include "KGMachO.h"
 #include "dispatch.h"
 extern const char *KGCurrentHostCall(void);
+extern void KGDarwinJITDumpRecentCalls(void);
 
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -13,7 +14,15 @@ extern const char *KGCurrentHostCall(void);
 #include <stdarg.h>
 #include <stdlib.h>
 #include <ucontext.h>
+#include <execinfo.h>
+#include <mach/mach.h>
+#include <mach/vm_region.h>
 #include <unistd.h>
+
+// The iOS probe exports these for the heartbeat; the Mac harness only needs
+// the symbols to exist when the optional watchdog references them.
+unsigned long long KGDarwinJITSvcCount;
+unsigned long long KGDarwinJITInHostCall;
 
 int hv_user_svc_hook(HvCpu *cpu, uint32_t immediate) {
     return KGSyscall(cpu, immediate);
@@ -33,6 +42,23 @@ static void kg_on_signal(int signal, siginfo_t *info, void *context) {
                           (unsigned long long)uc->uc_mcontext->__ss.__x[2],
                           KGCurrentHostCall());
     if (length > 0) write(2, line, (size_t)length);
+    {
+        vm_address_t region = (vm_address_t)uc->uc_mcontext->__ss.__pc;
+        vm_size_t regionSize = 0;
+        vm_region_basic_info_data_64_t info;
+        mach_port_t object = MACH_PORT_NULL;
+        mach_msg_type_number_t infoCount = VM_REGION_BASIC_INFO_COUNT_64;
+        if (vm_region_64(mach_task_self(), &region, &regionSize, VM_REGION_BASIC_INFO_64,
+                         (vm_region_info_t)&info, &infoCount, &object) == KERN_SUCCESS) {
+            char mapLine[200];
+            int mapLength = snprintf(mapLine, sizeof(mapLine),
+                                     "crash-map: start=%p size=%llu prot=%x maxprot=%x\n",
+                                     (void *)region, (unsigned long long)regionSize,
+                                     info.protection, info.max_protection);
+            if (mapLength > 0) write(2, mapLine, (size_t)mapLength);
+        }
+        if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
+    }
     Dl_info symbol;
     if (dladdr((void *)uc->uc_mcontext->__ss.__pc, &symbol) && symbol.dli_sname) {
         char symbolLine[256];
@@ -51,6 +77,12 @@ static void kg_on_signal(int signal, siginfo_t *info, void *context) {
                                        (uintptr_t)symbol.dli_saddr),
                                 symbol.dli_fname ? symbol.dli_fname : "?");
         if (lrLength > 0) write(2, lrLine, (size_t)lrLength);
+    }
+    KGDarwinJITDumpRecentCalls();
+    {
+        void *frames[40];
+        int count = backtrace(frames, 40);
+        backtrace_symbols_fd(frames, count, 2);
     }
     _exit(128 + signal);
 }
@@ -81,7 +113,8 @@ int main(int argc, char **argv) {
         return 2;
     }
     static HvMachine machine;
-    if (hv_machine_init(&machine, 8 << 20) != 0) {
+    size_t jitMB = getenv("HV_JIT_MB") ? (size_t)atoi(getenv("HV_JIT_MB")) : 256;
+    if (hv_machine_init(&machine, jitMB << 20) != 0) {
         fprintf(stderr, "hv_machine_init failed\n");
         return 1;
     }

@@ -362,7 +362,7 @@ int KGDarwinJITProbeRun(void) {
     unlink(g_report_path[0] ? g_report_path : "");
     kg_report("start pid=%d cs=%08x debugged=%d\n", getpid(), kg_cs_status(),
               (kg_cs_status() >> 28) & 1);
-    KGDualMapping mapping = kg_allocate_jit(16u << 20);
+    KGDualMapping mapping = kg_allocate_jit(128u << 20);
     if (!mapping.rx || !mapping.rw) {
         kg_report("result=no-jit\n");
         return -1;

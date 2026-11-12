@@ -1,8 +1,41 @@
 diff --git a/core/exception.c b/core/exception.c
-index abf075c..5dc37dd 100644
+index abf075c..5ed9ebb 100644
 --- a/core/exception.c
 +++ b/core/exception.c
-@@ -230,6 +230,14 @@ int hv_exception_insn(HvCpu *cpu, uint32_t insn, uint64_t pc) {
+@@ -55,6 +55,32 @@ void hv_take_exception(HvCpu *cpu, int type, uint32_t esr, uint64_t far, int set
+     if (cpu->m->trace || cpu->m->log >= 2)
+         fprintf(stderr, "exception type %d esr %08x far %llx from pc %llx el%u\n", type, esr, (unsigned long long)far,
+                 (unsigned long long)ret, cpu->el);
++    if (cpu->el == 0 && type == HV_EXC_SYNC && getenv("KAGURA_FAULT_TRACE")) {
++        static int reported;
++        if (reported++ < 8)
++            fprintf(stderr, "guest fault pc=%llx esr=%08x far=%llx x0=%llx x1=%llx x2=%llx x3=%llx lr=%llx sp=%llx fp=%llx x19=%llx x20=%llx x27=%llx tp=%llx ro=%llx\n",
++                    (unsigned long long)ret, esr, (unsigned long long)far,
++                    (unsigned long long)cpu->x[0], (unsigned long long)cpu->x[1],
++                    (unsigned long long)cpu->x[2], (unsigned long long)cpu->x[3],
++                    (unsigned long long)cpu->x[30], (unsigned long long)cpu->sp,
++                    (unsigned long long)cpu->x[29], (unsigned long long)cpu->x[19],
++                    (unsigned long long)cpu->x[20], (unsigned long long)cpu->x[27],
++                    (unsigned long long)cpu->tpidr_el0, (unsigned long long)cpu->tpidrro_el0);
++            if (cpu->x[19] >= 0x100000000ull && cpu->x[19] < 0x200000000ull) {
++                const uint64_t *object = (const uint64_t *)(uintptr_t)cpu->x[19];
++                fprintf(stderr, "  obj19:");
++                for (int w = 0; w < 12; w++) fprintf(stderr, " %llx", (unsigned long long)object[w]);
++                fprintf(stderr, "\n");
++            }
++            uint64_t frame = cpu->x[29];
++            for (int depth = 0; depth < 12 && frame >= 0x100000000ull && (frame & 7) == 0; depth++) {
++                const uint64_t *words = (const uint64_t *)frame;
++                fprintf(stderr, "  frame[%d] fp=%llx lr=%llx\n", depth,
++                        (unsigned long long)frame, (unsigned long long)words[1]);
++                if (words[0] <= frame) break;
++                frame = words[0];
++            }
++    }
+     uint64_t offset = cpu->el == 0 ? 0x400 : cpu->spsel ? 0x200 : 0x000;
+     cpu->spsr_el1 = spsr;
+     cpu->elr_el1 = ret;
+@@ -230,6 +256,24 @@ int hv_exception_insn(HvCpu *cpu, uint32_t insn, uint64_t pc) {
          hv_debug_args(cpu);
      }
      if (opc == 0 && ll == 1) { /* SVC: ELR is the next instruction */
@@ -10,6 +43,16 @@ index abf075c..5dc37dd 100644
 +        cpu->pc = pc; /* the hook may re-enter the guest; give it the exact pc */
 +        if (cpu->el == 0 && hv_user_svc_hook && hv_user_svc_hook(cpu, imm16)) {
 +            extern int hv_user_svc_redirect;
++            /* The hook handled the call: go back through the dispatcher, which
++               honours cpu->halted and the redirect decision. Returning with a
++               stale HV_EXIT_EXCEPTION would let hv_helper fast-resume at pc+4
++               and the guest would run the code after the SVC (e.g. execlp's
++               failure path) instead of stopping. */
++            cpu->exit_reason = HV_EXIT_BRANCH;
++            if (getenv("KAGURA_SVC_TRACE"))
++                fprintf(stderr, "svc-hook imm=%x redirect=%d halted=%d pc=%llx\n",
++                        imm16, hv_user_svc_redirect, cpu->halted,
++                        (unsigned long long)pc);
 +            if (hv_user_svc_redirect) hv_user_svc_redirect = 0;
 +            else cpu->pc = pc + 4;
 +            return 1;

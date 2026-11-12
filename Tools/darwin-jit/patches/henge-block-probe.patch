@@ -1,0 +1,56 @@
+--- a/core/dispatch.c	2026-11-11 12:28:18
++++ b/core/dispatch.c	2026-11-11 11:01:54
+@@ -276,7 +276,7 @@
+     if (off < 0) off = getenv("HV_NO_FAST_RESUME") != NULL;
+     HvMachine *m = cpu->m;
+     HvPerCpu *p = cpu->pc_state;
+-    if (off || !m->chain || m->trace || m->log >= 2 || !p || cpu->pc == m->stop_pc || cpu->pc == m->stop_pc2 || cpu->halted || cpu->off) { if (m->stats_interval) m->stats.fr_fail[0]++; return NULL; }
++    if (off || !m->chain || m->trace || m->block_probe || m->log >= 2 || !p || cpu->pc == m->stop_pc || cpu->pc == m->stop_pc2 || cpu->halted || cpu->off) { if (m->stats_interval) m->stats.fr_fail[0]++; return NULL; }
+     if (__atomic_load_n(&cpu->exit_req, __ATOMIC_RELAXED) || __atomic_load_n(&m->flush_pending, __ATOMIC_RELAXED) ||
+         __atomic_load_n(&m->stw_active, __ATOMIC_RELAXED)) {
+         if (m->stats_interval) m->stats.fr_fail[1]++;
+@@ -1072,9 +1072,13 @@
+         }
+         /* The block before left through a chainable direct branch to this one: link them. */
+         /* Only if nothing in between (an abort, an interrupt) sent the CPU elsewhere. */
+-        if (pending_chain && !m->trace && b->va == chain_pc && b->flags == chain_flags) chain(m, pending_chain, b);
++        if (pending_chain && !m->trace && !m->block_probe && b->va == chain_pc && b->flags == chain_flags) chain(m, pending_chain, b);
+         pending_chain = NULL;
+         if (m->trace) fprintf(stderr, "block %llx el%u\n", (unsigned long long)cpu->pc, cpu->el);
++        if (m->block_probe) {
++            extern void kg_block_probe(HvCpu *) __attribute__((weak));
++            if (kg_block_probe && cpu->el == 0) kg_block_probe(cpu);
++        }
+         if (m->log >= 4 && host_pointer_check(cpu, prev_pc)) return HV_EXIT_UNSUPPORTED;
+         prev_pc = cpu->pc;
+         prev_b = b;
+--- a/core/machine.h	2026-11-11 12:28:18
++++ b/core/machine.h	2026-11-11 11:01:54
+@@ -233,6 +233,7 @@
+     uint32_t jit_gen;    /* full flushes so far, as blocks see them (HV_JIT_POISON checks) */
+     int gen_checks;
+     int trace;           /* print every block entered */
++    int block_probe;     /* call kg_block_probe for every block entry (diagnostics) */
+     int log;             /* 1: unknown sysregs, undefined instructions, unmapped accesses; 2: also every exception */
+     int slow_mem;        /* tests: send every load and store through hv_mem_emulate */
+     uint64_t switch_flush_pc[4]; /* HV_SWITCH_FLUSH=3: PCs of the TLBI VMALLE1s seen within 20 us of a TTBR0 change (xnu's pmap switch) */
+--- a/core/translate.c	2026-11-11 12:28:18
++++ b/core/translate.c	2026-11-11 11:03:22
+@@ -1947,7 +1947,7 @@
+     e->flags = b->flags;
+     e->slow_mem = m->slow_mem || hv_knob[HV_K_PREDSTAT]; /* HV_PREDSTAT (measuring): every access through hv_mem_emulate */
+     e->page = b->va & ~((1ull << HV_TLB_PAGE_BITS) - 1);
+-    e->no_ijc = !m->chain;
++    e->no_ijc = !m->chain || m->block_probe;
+     e->m = m;
+     e->nogroup = nogroup;
+     e->u_live = e->u_prev = 0;
+@@ -2061,7 +2061,7 @@
+     /* Exits in the page to blocks that exist already (or back to this one's
+        start) are chained now, in the copy about to be written: no trip through
+        the dispatcher to do it. As chain() does for the rest. */
+-    for (uint32_t k = 0; k < e->nsite && !m->trace; k++) { /* tracing logs every block entry */
++    for (uint32_t k = 0; k < e->nsite && !m->trace && !m->block_probe; k++) { /* tracing logs every block entry */
+         uint32_t slot = e->site[k].slot;
+         uint64_t t = e->site[k].target;
+         if (m->slot_xa[slot] || e->site[k].flags != b->flags || t == m->stop_pc || t == m->stop_pc2) continue; /* the dispatcher stops there */

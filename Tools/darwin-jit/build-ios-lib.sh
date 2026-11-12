@@ -43,6 +43,11 @@ if ! grep -q hv_run_nested "$DEST/core/dispatch.c" 2>/dev/null; then
         fail_stub "Henge nested-run patch failed"; exit $?;
     }
 fi
+if ! grep -q block_probe "$DEST/core/dispatch.c" 2>/dev/null; then
+    git -C "$DEST" apply "$ROOT/patches/henge-block-probe.patch" 2>/dev/null || {
+        fail_stub "Henge block-probe patch failed"; exit $?;
+    }
+fi
 
 # The appex and the app both run this phase; skip when nothing changed.
 if [ -f "$OUT" ] && [ "$OUT" -nt "$ROOT/KGMachO.c" ] && \

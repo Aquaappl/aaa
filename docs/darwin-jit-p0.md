@@ -762,6 +762,71 @@ dpkg/bash path does not need it (they are C).
 
 Next: apt (`apt-get install`).
 
+## apt on the guest runtime (state after P11)
+
+A **guest** libc++/libc++abi is now part of the recipe: build the LLVM runtimes
+for `arm64-apple-ios` (`libcxx`, `libcxxabi`, `-DLIBCXX_ENABLE_SHARED=ON
+-DLIBCXXABI_ENABLE_SHARED=ON`, `CMAKE_OSX_SYSROOT=$(xcrun --sdk iphoneos
+--show-sdk-path)`) and put `libc++.1.dylib` / `libc++abi.1.dylib` in
+`<root>/usr/lib`. The loader prefers those over the host copies
+(`kg_is_host_library`), so all C++ code and data are guest code.
+
+Process/fd model fixes that apt needs:
+
+- **Real pipes** with per-process fd tables, reference counting and
+  generations, plus a cooperative `select`/`pselect` (poll-based readiness,
+  deadlines, wake-ups). Writes that go through host stdio cannot wake a waiter,
+  so the scheduler re-checks blocked sets before forcing a timeout.
+- **Per-process saved stdio copies** (`F_DUPFD 900+`): a child's `dup2(…, 1)`
+  cannot steal the parent's stdout, and a zombie's copies are closed so pipes
+  reach EOF.
+- **Host cwd follows the guest cwd** (`chdir` + per-process cwd). Relative
+  paths that stay on the host (temp dirs under `/var/folders`) otherwise
+  resolve against the wrong directory and `dpkg-deb` cannot find its
+  extracted `control`.
+- **chroot-like path mapping**: every absolute path lives in the guest tree
+  except a host bypass list (`/dev`, `/System`, `/private`, `/var/mobile`,
+  `/var/folders`, …). Explicit `/var/jb/...` is always the guest tree, and a
+  symlink whose target is an absolute guest path is created with the host
+  path so the kernel can follow it.
+
+libc shims added for apt (all allocate into the guest heap):
+
+- `getaddrinfo`/`freeaddrinfo` (result chain and sockaddrs copied),
+- `getline`/`getdelim` (the host buffer is copied into the guest buffer apt
+  passes, and `*lineptr`/`*n` are updated),
+- `mmap` of regular files (read into a guest buffer) and anonymous maps,
+- `mkstemp`/`mkdtemp` family (host path translated, generated basename copied
+  back), `statvfs`, `symlink` targets, `kill(2)` on virtual pids, `pselect`,
+  and `SIGPIPE` kept ignored on the host.
+
+Verified end to end on macOS: `apt-get update` (local `file:` repo),
+`apt-get download`, `apt-get install --print-uris`, `dpkg --unpack`,
+`dpkg --configure`, and `apt-get install` (package reaches
+`install ok installed`). `apt-get update` over `http://apt.procurs.us` also
+connects, resolves and downloads.
+
+Two process-model bugs were fixed last:
+
+- `kg_request_exec` fell off the end of a non-void function, so the caller
+  read a garbage result, treated the exec as failed and let the guest run the
+  code after `execlp` while the run loop still performed the exec later.
+  dpkg printed `unable to execute … (No such file or directory)` for programs
+  that had in fact started. It now returns 1 explicitly.
+- The **JIT region size matters**: with the harness's old 8 MB region, apt's
+  workload filled the translator's block space and requested a flush; the
+  stop-the-world barrier then wedged because the emulated processes all share
+  one `HvCpu` per-CPU state. The harness now reserves 256 MB and the iOS probe
+  128 MB. With that, `apt-get install`, `remove` and `dpkg -l` run without
+  stalls or spurious errors.
+
+Final verified flow on macOS (local `file:` repo):
+
+    apt-get update      -> lists + Release committed
+    apt-get install -y  -> fetch, dpkg --unpack/--configure, install ok installed
+    apt-get remove -y   -> files removed, status cleared
+    dpkg -l             -> queries through dpkg-query
+
 ## Next milestones
 
 1. **iOS JIT region**: request a large region through the existing
@@ -786,3 +851,144 @@ Next: apt (`apt-get install`).
   when distributing binaries.
 - XNU: APSL 2.0; not linked. Use as a specification only unless a licensing
   review says otherwise.
+
+## Device run: apt-get over https (iOS 27.0.1)
+
+The runtime reaches the real repositories from the LiveProcess appex: the
+https method starts, exchanges `100 Capabilities`, connects to
+`apt.procurs.us`, `havoc.app` and `repo.chariz.com`, and all three
+`InRelease` files are downloaded and committed.
+
+One device-only hang was a runtime bug, not apt state:
+
+- Henge registers every `HvCpu` in `HvMachine::cpus[]` when it is reset, and
+  code-page protection (`hv_tlb_protect_code_page`, called from `lookup()` on
+  the first translation of a code page) walks that list. Our in-process
+  scheduler gives each emulated process its own `HvCpu`, but `cpus[0]` kept
+  pointing at the CPU of whichever process ran last. When that process was
+  reaped, `free(proc->cpu)` left a dangling pointer and the next translation
+  read `cpu->index` out of the freed 5 MB allocation. The JIT thread faulted
+  inside `hv_tlb_protect_code_page+0xc` with the guest PC still parked at
+  `pkgAcquire::Queue::Cycle`, which is what the watchdog reported.
+- Fixed by keeping `HvMachine::cpus[0]`/`cpu` in step with the scheduler
+  (`kg_proc_register_cpu` on every switch and at init, `kg_proc_unregister_cpu`
+  before `free(proc->cpu)` in `kg_proc_reap`).
+
+Diagnostics that found it stay behind env vars, off by default:
+`KAGURA_WATCHDOG` (guest PC/backtrace and per-host-thread PC/suspend state),
+`KAGURA_DEADLOCK_TRACE` (image bases, queue dump), `KAGURA_PIPE_TRACE`
+(pipe read/write/release accounting) and `KAGURA_STDIN_TRACE`.
+
+Open issue: after the `InRelease` files are committed, apt prints
+`Method https has died unexpectedly!` once per https queue and exits 100.
+The methods themselves exit 0 (they stop after their first request instead of
+blocking on stdin); apt then sees EOF on the response pipe. The same happens
+on the macOS harness, so it is in the shared process/select emulation, not in
+the device layer. The macOS harness reproduces it in seconds, which is the
+place to continue.
+
+### Why the methods stop (next lead)
+
+With `KAGURA_FAULT_TRACE=1` the https method takes a data abort at
+`libc++.1.dylib+0x24990`, the `std::string` copy constructor:
+
+    ldrsh w8, [x1, #0x17]      ; x1 = 0x10, far = 0x27
+
+so it copies a string from `0x10` (a null object plus a member offset). The
+same pc and register appear in every https instance. `KAGURA_DEADLOCK_TRACE`
+places the pc in libc++ and the exception log shows an EL0 synchronous
+external abort, which Henge delivers to the guest vector (VBAR is 0, so it
+lands at 0x200 and the process stops). The block ring earlier showed
+`std::__throw_bad_array_new_length` and libc++ locale/stream teardown, so the
+sequence is: a throw during method cleanup, unwinding into a landing pad, and
+a string copy from a not-yet-constructed member. Henge's `run()` returns
+`HV_EXIT_*` for that state and `KGMachORunMachine` currently treats any
+non-yield return as a clean process exit, which is why apt sees only EOF on
+the method pipe ("Method https has died unexpectedly").
+
+Next steps: log `__cxa_throw`/`_Unwind_RaiseException` calls and the size
+passed to the failing container operation, and make the run loop report the
+`hv_run` reason instead of assuming an exit.
+
+### TLS, stdio FILEs and signal handlers (device apt follow-up)
+
+After the CPU-list fix, `apt-get update` fetched every `InRelease` but each
+https method still died while it was cleaning up. Three separate process-model
+bugs were behind that:
+
+- **TLS was global.** `kg_tls_allocate()` returned one block for the whole
+  machine, so after a method exec()ed, `__tls_get_addr` in another process
+  returned the *new* process's block. libapt's thread-local `_GlobalError`
+  then lived in a different process's heap and `RevertToStack()` copied a
+  `std::string` from `0x10`. The block and its used size now live in
+  `KGProcState` (saved/restored on every switch) and are reset for each
+  loaded image set.
+- **The stdio FILE table is host code.** Guest copies of `FILE` carried
+  `__sread/__swrite/__sseek/__sclose` (host addresses). Gnutls' gnulib
+  `fseeko` fallback calls `_seek` directly, which Henge tried to translate as
+  guest code. The four pointers are now hidden in the guest copy (and never
+  merged back into the host FILE), so callers take their NULL fallback.
+- **`pthread_once` ran the guest init routine natively.** The host
+  `pthread_once` called a guest callback, which faults outside Henge. It is
+  now a guest-side shim that runs the routine through the interpreter.
+- **Signal handlers were registered with the host.** apt installs a SIGTERM
+  handler; the host then called the guest handler natively (SIGBUS at the
+  handler address, often during `getline`). `signal()`/`sigaction()` now keep
+  guest handlers in `KGProc` and never hand them to libSystem.
+
+`getline` on a pipe now sets the descriptor non-blocking and yields the
+reader (BlockedRead) on EAGAIN, so a host `getline` cannot stop the writer
+process from running.
+
+With those, the https methods survive their shutdown: the macOS harness gets
+past fetching and certificate verification and starts signature verification.
+
+Open: the gpgv path. apt's `ExecGPGV` reports
+`Splitting up P\x7f\x02\x10p into data and signature failed` — the `%s` file
+name is corrupted — and gpgv itself logs `[GNUPG:] NODATA`. The InRelease file
+on disk is a valid clearsigned file, so the detached-signature split reads a
+damaged `std::string` (or the wrong argument) in the forked child. This is the
+next thing to trace; `KAGURA_READ_DUMP=1` dumps the gpgv method's file reads
+and non-stdio pipe writes, and `KAGURA_STDIN_TRACE=1` dumps its stdin.
+
+### Device: fetching and certificates done, gpgv is the last step
+
+`KGJITSetup` now copies the CA bundle (`etc/ssl`) and `gpgv`/`gpg` into the
+runtime root together with the apt binaries. On device the https methods then
+verify the TLS certificates and apt commits every index:
+
+    Finished: /var/jb/var/lib/apt/lists/apt.procurs.us_dists_1900_InRelease
+    Finished: /var/jb/var/lib/apt/lists/havoc.app_._InRelease
+    Finished: /var/jb/var/lib/apt/lists/repo.chariz.com_._InRelease
+
+Signature verification is the remaining failure:
+`GPG error: ... Signed file isn't valid, got 'NODATA'`.
+
+The gpgv method calls `VerifyGetSigners(Path.c_str(), Itm->DestFile.c_str())`
+and forks before `ExecGPGV(outfile, file)`. In the forked child the first
+argument ends up empty, so `ExecGPGV` treats the item as detached and calls
+`VerifyDetachedSignatureFile("")`; `fopen("")` resolves to the runtime root,
+which is a directory, and the read fails with EISDIR (then apt writes the
+`[GNUPG:] NODATA` status). `KAGURA_READ_DUMP=1` shows it directly:
+
+    gpgv-open pid=20006 _fopen "" -> .../var/jb   lr=libapt ExecGPGV+2504
+
+The `std::string` object at the `c_str()` call is not empty (a 57-byte
+libc++ long string), but its data pointer points into the guest heap and the
+bytes read back as zero after the fork/switch. A fork snapshot of the heap
+is now taken (`kg_proc_save_heap(child)` in `kg_proc_fork`) and
+`posix_spawn` is emulated as a pending exec for libiosexec, but the string
+still comes back empty. Next: dump the string object and its data buffer
+across the child's first switch and find who zeroes or restores that range
+(the buffer sits near the end of the heap snapshot).
+
+The empty string is now measured: at the child's `fopen("")` the libc++ string
+object on the stack says length 57, but its data pointer is
+`guest_heap + 138624` while the child's fork snapshot is only 138528 bytes
+(`savedUsed == heapSaveUsed == 138528`). The buffer starts 96 bytes past the
+snapshot, i.e. it was allocated after the fork was taken, yet the child's
+string object points at it. In a real COW fork the child would still see the
+pre-fork buffer; our child is observing the parent's post-fork heap. The next
+fix is to make the stack/heap isolation airtight (the child's stack restore
+and the parent's post-fork allocations), then the gpgv argument will be the
+real path.

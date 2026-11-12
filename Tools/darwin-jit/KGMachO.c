@@ -26,13 +26,22 @@
 #include <mach-o/loader.h>
 #include <mach-o/nlist.h>
 #include <mach/arm/thread_status.h>
+#include <mach/mach.h>
+#include <mach/thread_act.h>
+#include <mach/vm_region.h>
 #include <mach-o/dyld.h>
 #include <mach/vm_prot.h>
 #include <libkern/OSCacheControl.h>
 #include <dirent.h>
 #include <objc/runtime.h>
 #include <grp.h>
+#include <netdb.h>
+#include <poll.h>
+#include <pthread.h>
+
+static void kg_proc_report(const char *format, ...) __attribute__((format(printf, 1, 2)));
 #include <pwd.h>
+#include <xlocale.h>
 #include <limits.h>
 #include <sys/stat.h>
 #include <locale.h>
@@ -391,6 +400,16 @@ static void kg_set_executable_dir(const char *path) {
 // /usr/lib and /System paths are the device's own libraries (dyld shared cache)
 // and are resolved through dlsym instead.
 static int kg_is_host_library(const char *name) {
+    // C++ programs must use a *guest* libc++/libc++abi: with the host copy all
+    // C++ data (vtables, typeinfo) lives in host memory and cannot be shared
+    // with guest objects. If the guest tree provides the library, load that.
+    const char *base = strrchr(name, '/');
+    base = base ? base + 1 : name;
+    if (!strncmp(base, "libc++", 6) || !strncmp(base, "libunwind", 9)) {
+        char candidate[KG_PATH_MAX];
+        snprintf(candidate, sizeof(candidate), "%s/usr/lib/%s", g_guest_root, base);
+        if (access(candidate, R_OK) == 0) return 0;
+    }
     return !strncmp(name, "/usr/lib/", 9) || !strncmp(name, "/System/", 8) ||
            !strncmp(name, "/Library/", 9);
 }
@@ -607,6 +626,9 @@ static int kg_load_guest_image(const char *path, const char *installName, int is
         fprintf(stderr, "image[%d] %s base=%llx slide=%lld deps=%d exports=%d\n", imageIndex, path,
                 (unsigned long long)loaded->base, (long long)loaded->slide, image->ndylibs,
                 g_exportCount);
+    else if (getenv("KAGURA_DEADLOCK_TRACE"))
+        kg_proc_report("image[%d] %s base=%llx slide=%lld\n", imageIndex, path,
+                        (unsigned long long)loaded->base, (long long)loaded->slide);
 
     if (depth >= 8)
         return kg_fail(error, errorSize, "dylib nesting too deep at %s", path);
@@ -667,6 +689,8 @@ typedef enum {
     KGHostGetoptKind,
     KGHostQsortKind,
     KGHostScandirKind,
+    KGHostPthreadOnceKind,
+    KGHostPosixSpawnKind,
     KGHostExecKind,
     KGHostFailKind,
     KGHostGetenvKind,
@@ -695,6 +719,17 @@ typedef enum {
     KGHostCxxNewKind,
     KGHostCxxDeleteKind,
     KGHostTlvKind,
+    KGHostLconvKind,
+    KGHostNopKind,
+    KGHostPopenKind,
+    KGHostPcloseKind,
+    KGHostSelectKind,
+    KGHostKillKind,
+    KGHostGetaddrinfoKind,
+    KGHostFreeaddrinfoKind,
+    KGHostGetlineKind,
+    KGHostMmapKind,
+    KGHostMunmapKind,
     KGHostExecListKind,
     KGHostSetjmpKind,
     KGHostLongjmpKind,
@@ -806,6 +841,7 @@ typedef struct {
 
 static KGFileProxy g_file_proxies[KG_MAX_FILE_PROXIES];
 static int g_file_proxy_count;
+static void kg_file_hide_vtable(void *block);
 
 static uint64_t kg_file_proxy_add(void *hostFile, int useGuestBuffer) {
     if (!hostFile) return 0;
@@ -831,21 +867,46 @@ static uint64_t kg_file_proxy_add(void *hostFile, int useGuestBuffer) {
     if (getenv("KG_TRACE"))
         fprintf(stderr, "file %p setvbuf=%d buffer=%p\n", hostFile, buffered, buffer);
     memcpy(guest, hostFile, KG_FILE_PROXY_SIZE);
+    kg_file_hide_vtable(guest);
     KGFileProxy *proxy = &g_file_proxies[g_file_proxy_count];
     proxy->guest = (uint64_t)(uintptr_t)guest;
     proxy->host = (uint64_t)(uintptr_t)hostFile;
     proxy->noSync = !useGuestBuffer;
     memcpy(proxy->last, hostFile, KG_FILE_PROXY_SIZE);
+    kg_file_hide_vtable(proxy->last);
     g_file_proxy_count++;
     return (uint64_t)(uintptr_t)guest;
 }
 
+// Never hand guest memory to libc as a FILE: a stray pointer into a guest
+// copy of __sF would make fflush/printf jump through NULL function pointers.
+extern FILE __sF[];
 static void *kg_file_host(uint64_t guestFile) {
     if (!guestFile) return NULL;
     for (int index = 0; index < g_file_proxy_count; index++)
         if (g_file_proxies[index].guest == guestFile)
             return (void *)(uintptr_t)g_file_proxies[index].host;
-    return (void *)(uintptr_t)guestFile;
+    FILE *pointer = (FILE *)(uintptr_t)guestFile;
+    if (pointer == stdin || pointer == stdout || pointer == stderr) return pointer;
+    if (pointer >= &__sF[0] && pointer < &__sF[20]) return pointer;
+    return NULL;
+}
+
+// The stdio function table holds host addresses. Guest code may inspect the
+// FILE (gnulib reads _flags) and gnutls' fseeko fallback calls _seek directly;
+// a host address there cannot be translated as guest code. Guest I/O goes
+// through our shims, which use the host FILE, so hide the table and let callers
+// take their NULL fallbacks.
+#define KG_FILE_VTABLE_WORD(word) \
+    ((word) == 0x38 / 8 || (word) == 0x40 / 8 || (word) == 0x48 / 8 || (word) == 0x50 / 8)
+
+static void kg_file_hide_vtable(void *block) {
+    if (!block) return;
+    uint64_t *words = (uint64_t *)block;
+    words[0x38 / 8] = 0; // _close
+    words[0x40 / 8] = 0; // _read
+    words[0x48 / 8] = 0; // _seek
+    words[0x50 / 8] = 0; // _write
 }
 
 // Merge only the words the guest changed since the last host snapshot. Copying
@@ -854,21 +915,31 @@ static void *kg_file_host(uint64_t guestFile) {
 static void kg_file_sync_to_host(void) {
     for (int index = 0; index < g_file_proxy_count; index++) {
         KGFileProxy *proxy = &g_file_proxies[index];
-        if (proxy->noSync) continue;
+        if (proxy->noSync || !proxy->host) continue;
+        // The host streams are shared by every emulated process; copying a
+        // guest's struct view over them can clobber libc's internal pointers.
+        if ((FILE *)(uintptr_t)proxy->host == stdin ||
+            (FILE *)(uintptr_t)proxy->host == stdout ||
+            (FILE *)(uintptr_t)proxy->host == stderr)
+            continue;
         uint64_t *guest = (uint64_t *)(uintptr_t)proxy->guest;
         uint64_t *host = (uint64_t *)(uintptr_t)proxy->host;
         uint64_t *last = (uint64_t *)(uintptr_t)proxy->last;
         for (size_t word = 0; word < KG_FILE_PROXY_SIZE / sizeof(uint64_t); word++)
-            if (guest[word] != last[word]) host[word] = guest[word];
+            if (!KG_FILE_VTABLE_WORD(word) && guest[word] != last[word])
+                host[word] = guest[word];
     }
 }
 
 static void kg_file_sync_from_host(void) {
     for (int index = 0; index < g_file_proxy_count; index++) {
         KGFileProxy *proxy = &g_file_proxies[index];
+        if (!proxy->host || !proxy->guest) continue; // retired by fclose
         memcpy((void *)(uintptr_t)proxy->guest, (void *)(uintptr_t)proxy->host,
                KG_FILE_PROXY_SIZE);
         memcpy(proxy->last, (void *)(uintptr_t)proxy->host, KG_FILE_PROXY_SIZE);
+        kg_file_hide_vtable((void *)(uintptr_t)proxy->guest);
+        kg_file_hide_vtable(proxy->last);
     }
 }
 
@@ -1025,7 +1096,6 @@ static void *kg_host_stub(const char *name) {
         {"_longjmp", (void *)kg_stub_zero},
         {"__longjmp", (void *)kg_stub_zero},
         {"_siglongjmp", (void *)kg_stub_zero},
-        {"___chkstk_darwin", (void *)kg_stub_zero},
         {"_atexit", (void *)kg_stub_zero},
         {"___cxa_atexit", (void *)kg_stub_zero},
         // Thread-local destructors would be guest pointers registered with
@@ -1046,6 +1116,11 @@ static KGHostKind kg_host_kind(const char *name) {
     if (!strncmp(name, "__Znw", 5) || !strncmp(name, "__Zna", 5)) return KGHostCxxNewKind;
     if (!strncmp(name, "__Zdl", 5) || !strncmp(name, "__Zda", 5)) return KGHostCxxDeleteKind;
     if (!strcmp(name, "__tlv_bootstrap")) return KGHostTlvKind;
+    // A leaf stack probe: must not clobber x0..x7 (callers keep live values in
+    // them), and guest RAM is already backed by host memory.
+    if (!strcmp(name, "___chkstk_darwin")) return KGHostNopKind;
+    if (!strcmp(name, "_localeconv") || !strcmp(name, "_localeconv_l"))
+        return KGHostLconvKind;
     if (!strcmp(name, "_malloc") || !strcmp(name, "_valloc")) return KGHostMallocKind;
     if (!strcmp(name, "_calloc")) return KGHostCallocKind;
     if (!strcmp(name, "_realloc") || !strcmp(name, "_reallocf")) return KGHostReallocKind;
@@ -1092,6 +1167,8 @@ static KGHostKind kg_host_kind(const char *name) {
         !strcmp(name, "_getopt_long_only"))
         return KGHostGetoptKind;
     if (!strcmp(name, "_qsort")) return KGHostQsortKind;
+    if (!strcmp(name, "_pthread_once"))
+        return KGHostPthreadOnceKind;
     if (!strcmp(name, "_scandir") || !strcmp(name, "_scandir_b"))
         return KGHostScandirKind;
     if (!strcmp(name, "_execv") || !strcmp(name, "_execvp") ||
@@ -1129,9 +1206,22 @@ static KGHostKind kg_host_kind(const char *name) {
     if (!strcmp(name, "_getgrgid") || !strcmp(name, "_getgrnam") ||
         !strcmp(name, "_getgrent"))
         return KGHostGroupKind;
-    if (!strcmp(name, "_posix_spawn") || !strcmp(name, "_posix_spawnp") ||
-        !strcmp(name, "_ie_system") || !strcmp(name, "_system") ||
-        !strcmp(name, "_popen") || !strcmp(name, "_ie_popen"))
+    if (!strcmp(name, "_select") || !strcmp(name, "_pselect")) return KGHostSelectKind;
+    if (!strcmp(name, "_kill")) return KGHostKillKind;
+    if (!strcmp(name, "_getaddrinfo")) return KGHostGetaddrinfoKind;
+    if (!strcmp(name, "_getline") || !strcmp(name, "_getdelim"))
+        return KGHostGetlineKind;
+    if (!strcmp(name, "_mmap")) return KGHostMmapKind;
+    if (!strcmp(name, "_munmap") || !strcmp(name, "_mprotect") ||
+        !strcmp(name, "_msync") || !strcmp(name, "_madvise"))
+        return KGHostMunmapKind;
+    if (!strcmp(name, "_freeaddrinfo")) return KGHostFreeaddrinfoKind;
+    if (!strcmp(name, "_popen")) return KGHostPopenKind;
+    if (!strcmp(name, "_pclose")) return KGHostPcloseKind;
+    if (!strcmp(name, "_posix_spawn") || !strcmp(name, "_posix_spawnp"))
+        return KGHostPosixSpawnKind;
+    if (!strcmp(name, "_ie_system") || !strcmp(name, "_system") ||
+        !strcmp(name, "_ie_popen") || !strcmp(name, "_ie_pclose"))
         return KGHostFailKind;
     return KGHostCallKind;
 }
@@ -1460,7 +1550,8 @@ static uint64_t kg_host_vtable_proxy(uint64_t hostStart, char *error, size_t err
     while (prefix < 8) {
         int executable = 0;
         size_t extent = 0;
-        if (!host[prefix]) break;
+        // Prefix words are integers/pointers to data (and are often 0, e.g.
+        // offset-to-top); keep going until the function slots start.
         kg_host_symbol_info((void *)(uintptr_t)host[prefix], &executable, &extent);
         if (executable) break;
         prefix++;
@@ -1637,12 +1728,17 @@ static const KGPathArgs g_path_args[] = {
     {"_chmod", {0, -1}}, {"_fchmodat", {1, -1}},
     {"_chown", {0, -1}}, {"_lchown", {0, -1}}, {"_fchownat", {1, -1}},
     {"_readlink", {0, -1}}, {"_readlinkat", {1, -1}},
-    {"_symlink", {1, -1}}, {"_link", {0, 1}}, {"_linkat", {1, 3}},
+    // A symlink target may point back into the guest tree (/var/jb/...):
+    // translate absolute targets so the host kernel can resolve them.
+    {"_symlink", {0, 1}}, {"_link", {0, 1}}, {"_linkat", {1, 3}},
     {"_opendir", {0, -1}}, {"_truncate", {0, -1}},
     {"_utimensat", {1, -1}}, {"_utimes", {0, -1}}, {"_lutimes", {0, -1}},
     {"_realpath", {0, -1}}, {"_statfs", {0, -1}}, {"_statfs64", {0, -1}},
+    {"_statvfs", {0, -1}}, {"_statvfs64", {0, -1}},
     {"_mkfifo", {0, -1}}, {"_mknod", {0, -1}},
     {"_chflags", {0, -1}}, {"_lchflags", {0, -1}},
+    {"_mkstemp", {0, -1}}, {"_mkstemps", {0, -1}}, {"_mktemp", {0, -1}},
+    {"_mkostemp", {0, -1}}, {"_mkostemps", {0, -1}}, {"_mkdtemp", {0, -1}},
     {NULL, {-1, -1}}
 };
 
@@ -1706,22 +1802,22 @@ static void kg_virtual_path(const char *path, char *out, size_t outSize) {
 }
 
 static int kg_guest_managed(const char *virtualPath) {
-    // Precise prefixes: /var and /private also hold host paths such as
-    // /var/folders and /private/var/folders, which must stay on the host.
-    static const char *prefixes[] = {
-        "/usr", "/bin", "/sbin", "/etc", "/Library", "/tmp",
-        "/var/jb", "/var/lib", "/var/cache", "/var/log", "/var/db", "/var/tmp",
-        "/private/var/jb", "/private/var/tmp",
+    // The runtime behaves like a chroot: every absolute path lives in the
+    // guest tree, except the few host namespaces the process itself needs
+    // (devices, host frameworks, the app container's temp dirs).
+    static const char *hostOnly[] = {
+        "/dev", "/System", "/Library/Frameworks", "/Applications",
+        "/private", "/var/mobile", "/var/folders", "/var/run", "/var/db",
         NULL
     };
     if (!strcmp(virtualPath, "/")) return 1;
-    for (int index = 0; prefixes[index]; index++) {
-        size_t length = strlen(prefixes[index]);
-        if (!strncmp(virtualPath, prefixes[index], length) &&
+    for (int index = 0; hostOnly[index]; index++) {
+        size_t length = strlen(hostOnly[index]);
+        if (!strncmp(virtualPath, hostOnly[index], length) &&
             (virtualPath[length] == '/' || virtualPath[length] == 0))
-            return 1;
+            return 0;
     }
-    return 0;
+    return 1;
 }
 
 // Returns 1 when the path was rewritten into out.
@@ -1732,7 +1828,9 @@ static int kg_translate_guest_path(const char *path, char *out, size_t outSize) 
                         (path[7] == '/' || path[7] == 0);
     char virtualPath[KG_PATH_MAX];
     kg_virtual_path(path, virtualPath, sizeof(virtualPath));
-    if (!kg_guest_managed(virtualPath)) return 0;
+    // An explicit /var/jb path is always the guest tree, even when its
+    // remainder (/repo, /opt, ...) is not one of the host-managed prefixes.
+    if (!explicitGuest && !kg_guest_managed(virtualPath)) return 0;
 
     char candidate[KG_PATH_MAX * 2];
     if (!strcmp(virtualPath, "/"))
@@ -1746,11 +1844,27 @@ static int kg_translate_guest_path(const char *path, char *out, size_t outSize) 
     return 1;
 }
 
+// Relative paths that stay on the host (e.g. a temp dir under /var/folders)
+// are resolved by the host kernel, so the host cwd must match the guest cwd.
+static void kg_sync_host_cwd(const char *virtualPath) {
+    char hostPath[KG_PATH_MAX * 2];
+    if (!virtualPath || !virtualPath[0]) return;
+    if (!strcmp(virtualPath, "/")) {
+        if (g_guest_root[0]) chdir(g_guest_root);
+        return;
+    }
+    if (kg_translate_guest_path(virtualPath, hostPath, sizeof(hostPath)))
+        chdir(hostPath);
+    else
+        chdir(virtualPath);
+}
+
 static void kg_set_virtual_cwd(const char *path) {
     if (!path || !path[0]) return;
     char virtualPath[KG_PATH_MAX];
     kg_virtual_path(path, virtualPath, sizeof(virtualPath));
     snprintf(g_virtual_cwd, sizeof(g_virtual_cwd), "%s", virtualPath);
+    kg_sync_host_cwd(g_virtual_cwd);
 }
 
 // getcwd() reports the virtual cwd.
@@ -2189,6 +2303,7 @@ enum {
     KGProcRunning,
     KGProcBlockedChild,
     KGProcBlockedRead,
+    KGProcBlockedSelect,
     KGProcZombie,
 };
 
@@ -2220,6 +2335,8 @@ typedef struct {
     int trampolineCount, dataCount;
     uint8_t *heap;
     size_t heapUsed;
+    uint64_t tlsBlock;
+    size_t tlsUsed;
     char *progname;
     uint64_t errnoSlot;
     char guestPath[KG_PATH_MAX * 2];
@@ -2244,6 +2361,17 @@ typedef struct {
     int exitStatus;      // wait(2) encoded
     int blockedPipe;
     int blockedChild;    // pid, or -1 for any child
+    int selectTimedOut;
+    int selectNfds;      // saved for a blocked select(): re-check on deadlock
+    uint64_t selectDeadline; // host monotonic ns, 0 = wait forever
+    // fd_set copies: every process shares one guest stack, so the guest's
+    // pointers are only valid while that process is the current one.
+    fd_set selectRead;
+    fd_set selectWrite;
+    fd_set selectExcept;
+    uint8_t selectHasRead;
+    uint8_t selectHasWrite;
+    uint8_t selectHasExcept;
     HvCpu *cpu;
     uint8_t *stackBase;
     size_t stackSize;
@@ -2260,6 +2388,11 @@ typedef struct {
     int stdioFds[3];                     // host fd behind guest stdin/out/err
     uint16_t pipeGen[KG_MAX_TRACKED_FDS];
     int fdMap[KG_MAX_TRACKED_FDS];       // guest fd -> private host fd (dup2)
+    uint64_t signalHandlers[32];         // guest handlers; 0 SIG_DFL, 1 SIG_IGN
+    int execPending;                     // posix_spawn child waiting for its exec
+    int execArgc;
+    char execPath[KG_PATH_MAX];
+    char execArgs[KG_EXEC_MAX_ARGS][KG_PATH_MAX];
     int hostErrno;
     int guestErrno;
     int parentPID;
@@ -2287,6 +2420,25 @@ static int g_procYield;
 static uint8_t *g_processStackBase;
 const char *g_currentHostCall;
 const char *KGCurrentHostCall(void) { return g_currentHostCall ? g_currentHostCall : "?"; }
+
+// Called from a host crash handler: the last imports each emulated process ran.
+void KGDarwinJITDumpRecentCalls(void) {
+    for (int ring = 0; ring < KG_MAX_PROCS; ring++) {
+        int total = g_lastCallCount[ring];
+        if (total == 0) continue;
+        char line[512];
+        int used = snprintf(line, sizeof(line), "recent[%d pid=%d]:", ring,
+                            ring < KG_MAX_PROCS ? g_procs[ring].pid : -1);
+        int count = total < 16 ? total : 16;
+        for (int step = 0; step < count && used < (int)sizeof(line) - 32; step++) {
+            int at = (total - count + step) % KG_LAST_CALLS;
+            used += snprintf(line + used, sizeof(line) - (size_t)used, " %s",
+                             g_lastCalls[ring][at].name ? g_lastCalls[ring][at].name : "?");
+        }
+        used += snprintf(line + used, sizeof(line) - (size_t)used, "\n");
+        if (used > 0) write(2, line, (size_t)used);
+    }
+}
 static size_t g_processStackSize;
 static HvMachine *g_procMachine;
 #define KG_PROC_HEAP_SIZE (64u << 20)
@@ -2297,10 +2449,37 @@ static KGProc *kg_proc_current(void);
 static void kg_fd_mark_open(KGProc *proc, int fd);
 static void kg_proc_report(const char *format, ...) __attribute__((format(printf, 1, 2)));
 
+// The per-pipe counters can drift when a process duplicates a stdio copy of a
+// pipe end; recompute them from the process tables before declaring a reader
+// stuck at an EOF that will never come.
+static void kg_pipe_recount_all(void) {
+    for (int slot = 0; slot < KG_MAX_PIPE_SLOTS; slot++) {
+        if (!g_pipes[slot].used) continue;
+        int readers = 0, writers = 0;
+        for (int index = 0; index < KG_MAX_PROCS; index++) {
+            KGProc *proc = &g_procs[index];
+            if (!proc->used) continue;
+            for (int fd = 0; fd < KG_MAX_TRACKED_FDS; fd++) {
+                if (!proc->pipeOpen[fd]) continue;
+                if (proc->pipeGen[fd] != g_fdGen[fd]) continue;
+                if (g_fdPipe[fd] != slot + 1) continue;
+                if (g_fdPipeWrite[fd]) writers++; else readers++;
+            }
+        }
+        g_pipes[slot].readers = readers;
+        g_pipes[slot].writers = writers;
+    }
+}
+
 static void kg_proc_wake_pipe(int pipeIndex) {
     for (int index = 0; index < KG_MAX_PROCS; index++) {
         KGProc *proc = &g_procs[index];
-        if (!proc->used || proc->state != KGProcBlockedRead) continue;
+        if (!proc->used) continue;
+        if (proc->state == KGProcBlockedSelect) {
+            proc->state = KGProcRunnable;
+            continue;
+        }
+        if (proc->state != KGProcBlockedRead) continue;
         if (proc->blockedPipe == pipeIndex) {
             proc->state = KGProcRunnable;
             proc->blockedPipe = -1;
@@ -2319,6 +2498,12 @@ static void kg_pipe_register_fd(KGProc *proc, int fd, int pipeIndex, int writeEn
     else g_pipes[pipeIndex].readers++;
 }
 
+static int kg_pipe_trace_on(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("KAGURA_PIPE_TRACE") != NULL;
+    return on;
+}
+
 // A process closing its copy of a pipe end must release the logical reference
 // even when another process (and therefore the host descriptor) keeps it.
 static void kg_pipe_release_fd(KGProc *proc, int fd) {
@@ -2331,6 +2516,11 @@ static void kg_pipe_release_fd(KGProc *proc, int fd) {
     index--;
     if (g_fdPipeWrite[fd]) g_pipes[index].writers--;
     else g_pipes[index].readers--;
+    if (kg_pipe_trace_on())
+        kg_proc_report("pipe-release pid=%d fd=%d pipe=%d end=%s writers=%d readers=%d rfd=%d wfd=%d\n",
+                       proc->pid, fd, index, g_fdPipeWrite[fd] ? "w" : "r",
+                       g_pipes[index].writers, g_pipes[index].readers,
+                       g_pipes[index].readFd, g_pipes[index].writeFd);
     kg_proc_wake_pipe(index);
     if (g_pipes[index].readers > 0 || g_pipes[index].writers > 0) return;
     for (int other = 0; other < KG_MAX_TRACKED_FDS; other++) {
@@ -2351,14 +2541,12 @@ static int kg_pipe_create(int out[2]) {
         if (!g_pipes[candidate].used) { index = candidate; break; }
     }
     if (index < 0) return -1;
-    const char *tmp = getenv("TMPDIR");
-    char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/kg-pipe.XXXXXX", tmp && tmp[0] ? tmp : "/tmp");
-    int writeFd = mkstemp(path);
-    if (writeFd < 0) return -1;
-    int readFd = open(path, O_RDONLY);
-    unlink(path);
-    if (readFd < 0) { close(writeFd); return -1; }
+    // A real pipe keeps select()/poll() semantics intact (apt's method
+    // protocol depends on them); the scheduler supplies the concurrency.
+    int created[2] = {-1, -1};
+    if (pipe(created) != 0) return -1;
+    int readFd = created[0];
+    int writeFd = created[1];
     g_pipes[index].readFd = readFd;
     g_pipes[index].writeFd = writeFd;
     g_pipes[index].readers = 0;
@@ -2378,16 +2566,61 @@ static int kg_pipe_create(int out[2]) {
 
 // True when a guest read would sit at the end of a pipe whose writer still
 // exists; the scheduler runs the writer instead of returning a premature EOF.
+// Readiness for select(): data or EOF is there, independent of O_NONBLOCK.
+static int kg_fd_resolve(KGProc *proc, int fd);
+
+static int kg_pipe_read_ready(int fd) {
+    if (fd < 0 || fd >= KG_MAX_TRACKED_FDS) return 0;
+    if (!g_fdPipe[fd] || g_fdPipeWrite[fd]) return 0;
+    struct pollfd probe = { .fd = fd, .events = POLLIN };
+    return poll(&probe, 1, 0) > 0;
+}
+
+static uint64_t kg_monotonic_ns(void) {
+    struct timespec time;
+    if (clock_gettime(CLOCK_MONOTONIC, &time) != 0) return 0;
+    return (uint64_t)time.tv_sec * 1000000000ull + (uint64_t)time.tv_nsec;
+}
+
+// True when a process blocked in select() already has a ready descriptor.
+// Needed because writes done through host stdio never reach our write hook,
+// so nobody would wake the waiter when the method answers.
+static int kg_select_ready_now(KGProc *proc) {
+    if (!proc || proc->selectNfds <= 0) return 0;
+    const fd_set *readSet = proc->selectHasRead ? &proc->selectRead : NULL;
+    const fd_set *writeSet = proc->selectHasWrite ? &proc->selectWrite : NULL;
+    for (int fd = 0; fd < proc->selectNfds && fd < FD_SETSIZE; fd++) {
+        int hostFd = kg_fd_resolve(proc, fd);
+        int reading = readSet && FD_ISSET(fd, readSet);
+        int writing = writeSet && FD_ISSET(fd, writeSet);
+        if (!reading && !writing) continue;
+        if (hostFd >= 0 && hostFd < KG_MAX_TRACKED_FDS && g_fdPipe[hostFd]) {
+            if (writing) return 1;
+            if (reading && kg_pipe_read_ready(hostFd)) return 1;
+            continue;
+        }
+        if (writing) return 1;
+        fd_set one;
+        FD_ZERO(&one);
+        FD_SET(fd, &one);
+        struct timeval zero = {0, 0};
+        if (select(fd + 1, &one, NULL, NULL, &zero) > 0) return 1;
+    }
+    return 0;
+}
+
 static int kg_pipe_read_would_block(int fd) {
     if (fd < 0 || fd >= KG_MAX_TRACKED_FDS) return 0;
     int index = g_fdPipe[fd];
     if (!index || g_fdPipeWrite[fd]) return 0;
+    // The caller asked for non-blocking I/O (apt sets its method pipes that
+    // way): an empty pipe is EAGAIN, never a reason to run the writer.
+    int flags = fcntl(fd, F_GETFL);
+    if (flags >= 0 && (flags & O_NONBLOCK)) return 0;
     KGPipe *pipe = &g_pipes[index - 1];
     if (pipe->writers <= 0) return 0;
-    struct stat status;
-    if (fstat(pipe->writeFd, &status) != 0) return 0;
-    off_t offset = lseek(fd, 0, SEEK_CUR);
-    return offset >= 0 && offset >= status.st_size;
+    struct pollfd probe = { .fd = fd, .events = POLLIN };
+    return poll(&probe, 1, 0) == 0;
 }
 
 // Virtual pipes only make sense with emulated processes: a host-fork child
@@ -2411,6 +2644,8 @@ static void kg_proc_capture(KGProc *proc) {
     state->dataCount = g_data_count;
     state->heap = g_guest_heap;
     state->heapUsed = g_guest_heap_used;
+    state->tlsBlock = g_tlsBlock;
+    state->tlsUsed = g_tlsUsed;
     state->progname = g_guest_progname;
     state->errnoSlot = g_errno_slot;
     memcpy(state->guestPath, g_guest_path, sizeof(state->guestPath));
@@ -2433,11 +2668,14 @@ static void kg_proc_apply(KGProc *proc) {
     g_data_count = state->dataCount;
     g_guest_heap = state->heap;
     g_guest_heap_used = state->heapUsed;
+    g_tlsBlock = state->tlsBlock;
+    g_tlsUsed = state->tlsUsed;
     g_guest_progname = state->progname;
     g_errno_slot = state->errnoSlot;
     memcpy(g_guest_path, state->guestPath, sizeof(state->guestPath));
     memcpy(g_executable_dir, state->executableDir, sizeof(state->executableDir));
     memcpy(g_virtual_cwd, state->cwd, sizeof(state->cwd));
+    kg_sync_host_cwd(g_virtual_cwd);
     g_guest_exit_status = state->exitStatus;
     memcpy(g_jump_slots, state->jumpSlots, sizeof(g_jump_slots));
     if (g_errno_slot) *(int *)(uintptr_t)g_errno_slot = proc->guestErrno;
@@ -2494,6 +2732,23 @@ static int kg_fd_closed_for(KGProc *proc, int fd) {
     return !proc->fdOpen[fd] || proc->fdGen[fd] != g_fdGen[fd];
 }
 
+// exec() closes descriptors marked FD_CLOEXEC; dpkg relies on that to detect
+// a failed exec through its error pipe.
+static void kg_proc_close_cloexec(KGProc *proc) {
+    if (!proc) return;
+    for (int fd = 3; fd < KG_MAX_TRACKED_FDS; fd++) {
+        if (!proc->fdOpen[fd] || proc->fdGen[fd] != g_fdGen[fd]) continue;
+        int flags = fcntl(fd, F_GETFD);
+        if (flags < 0 || !(flags & FD_CLOEXEC)) continue;
+        int reallyClosed = kg_fd_mark_closed(proc, fd);
+        kg_pipe_release_fd(proc, fd);
+        if (!reallyClosed) continue;
+        g_fdPipe[fd] = 0;
+        g_fdPipeWrite[fd] = 0;
+        close(fd);
+    }
+}
+
 static void kg_proc_drop_fds(KGProc *proc) {
     for (int fd = 0; fd < KG_MAX_TRACKED_FDS; fd++) {
         if (!proc->fdOpen[fd] || proc->fdGen[fd] != g_fdGen[fd]) continue;
@@ -2514,6 +2769,18 @@ static void kg_proc_drop_fds(KGProc *proc) {
 
 static KGProc *kg_proc_current(void) {
     return g_currentProc >= 0 ? &g_procs[g_currentProc] : NULL;
+}
+
+static int kg_proc_wake_select(int timedOut) {
+    int woke = 0;
+    for (int index = 0; index < KG_MAX_PROCS; index++) {
+        KGProc *proc = &g_procs[index];
+        if (!proc->used || proc->state != KGProcBlockedSelect) continue;
+        proc->state = KGProcRunnable;
+        if (timedOut) proc->selectTimedOut = 1;
+        woke = 1;
+    }
+    return woke;
 }
 
 static void kg_proc_wake_waiters(KGProc *exited) {
@@ -2593,6 +2860,28 @@ static void kg_proc_restore_heap(KGProc *proc) {
 // Guest stdio is the host FILE object, so the host's fd 0/1/2 has to follow
 // whichever process owns it. Only one process runs at a time, so moving the
 // host descriptors on a switch is safe and makes dup2(…, 1) work in scripts.
+// Saved stdio copies live well above the descriptors the guest opens, and
+// every process gets its own copies: a fork must not let one process's
+// dup2(..., 1) take away another process's stdout.
+static int kg_stdio_dup(int fd) {
+    if (fd < 0) return -1;
+    int copy = fcntl(fd, F_DUPFD, 900);
+    if (copy < 0) copy = fcntl(fd, F_DUPFD, 600);
+    if (copy < 0) copy = fcntl(fd, F_DUPFD, 512);
+    if (copy < 0) copy = dup(fd);
+    return copy;
+}
+
+// A zombie never writes again, so its saved stdio copies must go: a copy of a
+// method pipe's write end would otherwise keep the parent's reader from seeing
+// EOF (and the parent cannot reap while it is blocked in select()).
+static void kg_proc_close_stdio(KGProc *proc) {
+    for (int slot = 0; slot < 3; slot++) {
+        if (proc->stdioFds[slot] > 2) close(proc->stdioFds[slot]);
+        proc->stdioFds[slot] = -1;
+    }
+}
+
 static void kg_proc_apply_stdio(KGProc *proc) {
     for (int slot = 0; slot < 3; slot++) {
         int wanted = proc->stdioFds[slot];
@@ -2657,6 +2946,26 @@ static void kg_run_image_initializers(KGProc *proc) {
     }
 }
 
+// Henge keeps its own list of live CPUs so code-page protection can walk every
+// TLB. Our processes each own an HvCpu and only one runs at a time, so the list
+// must follow the scheduler: leave a reaped process's CPU there and the next
+// translation dereferences freed memory.
+static void kg_proc_register_cpu(KGProc *proc) {
+    if (!g_procMachine || !proc || !proc->cpu) return;
+    uint32_t index = proc->cpu->index;
+    if (index >= HV_MAX_CPUS) index = 0;
+    g_procMachine->cpus[index] = proc->cpu;
+    if (index == 0) g_procMachine->cpu = proc->cpu;
+    if (g_procMachine->ncpus <= (int)index) g_procMachine->ncpus = (int)index + 1;
+}
+
+static void kg_proc_unregister_cpu(KGProc *proc) {
+    if (!g_procMachine || !proc || !proc->cpu) return;
+    for (int slot = 0; slot < HV_MAX_CPUS; slot++)
+        if (g_procMachine->cpus[slot] == proc->cpu) g_procMachine->cpus[slot] = NULL;
+    if (g_procMachine->cpu == proc->cpu) g_procMachine->cpu = NULL;
+}
+
 static void kg_proc_switch_to(int index) {
     KGProc *from = kg_proc_current();
     KGProc *to = &g_procs[index];
@@ -2680,6 +2989,7 @@ static void kg_proc_switch_to(int index) {
     kg_proc_restore_heap(to);
     kg_proc_restore_regions(to);
     g_currentProc = index;
+    kg_proc_register_cpu(to);
     kg_proc_apply(to);
     kg_proc_apply_stdio(to);
 }
@@ -2708,14 +3018,16 @@ static int kg_proc_init(HvCpu *cpu) {
     root->cpu = malloc(sizeof(HvCpu));
     if (!root->cpu) return 0;
     *root->cpu = *cpu;
+    kg_proc_register_cpu(root);
     root->stackBase = g_processStackBase;
     root->stackSize = g_processStackSize;
     g_currentProc = 0;
     memset(g_fdRefs, 0, sizeof(g_fdRefs));
     memset(g_fdPipe, 0, sizeof(g_fdPipe));
-    root->stdioFds[0] = 0;
-    root->stdioFds[1] = 1;
-    root->stdioFds[2] = 2;
+    for (int slot = 0; slot < 3; slot++) {
+        int copy = kg_stdio_dup(slot);
+        root->stdioFds[slot] = copy >= 0 ? copy : slot;
+    }
     memset(g_fdPipeWrite, 0, sizeof(g_fdPipeWrite));
     for (int fd = 0; fd < KG_MAX_TRACKED_FDS; fd++) root->fdMap[fd] = -1;
     kg_fd_mark_open(root, 0);
@@ -2723,10 +3035,39 @@ static int kg_proc_init(HvCpu *cpu) {
     kg_fd_mark_open(root, 2);
     kg_proc_capture(root);
     kg_proc_build_regions(root);
+    kg_proc_apply_stdio(root);
     return 1;
 }
 
 static int kg_proc_count_live(void);
+static void kg_install_probes(void);
+static int g_probeCount;
+
+// Diagnose the emulated TLS: call libapt's thread_local accessor and show the
+// object it returns. A zeroed object means the compiler's guard/initializer
+// path did not run against the address __tls_get_addr hands out.
+static void kg_probe_error_object(HvCpu *cpu) {
+    uint64_t function = kg_find_export("__Z12_GetErrorObjv", -1);
+    if (!function) {
+        kg_proc_report("tlsprobe: _GetErrorObj not found\n");
+        return;
+    }
+    char error[256] = {0};
+    uint64_t first = kg_call_guest(cpu, function, 0, 0, error, sizeof(error));
+    uint64_t second = kg_call_guest(cpu, function, 0, 0, error, sizeof(error));
+    kg_proc_report("tlsprobe: pid=%d tp=%llx first=%llx second=%llx\n",
+                   kg_proc_current() ? kg_proc_current()->pid : -1,
+                   (unsigned long long)cpu->tpidr_el0,
+                   (unsigned long long)first, (unsigned long long)second);
+    if (first) {
+        const uint64_t *words = (const uint64_t *)(uintptr_t)first;
+        kg_proc_report("tlsprobe: obj %llx %llx %llx %llx %llx %llx %llx %llx\n",
+                       (unsigned long long)words[0], (unsigned long long)words[1],
+                       (unsigned long long)words[2], (unsigned long long)words[3],
+                       (unsigned long long)words[4], (unsigned long long)words[5],
+                       (unsigned long long)words[6], (unsigned long long)words[7]);
+    }
+}
 
 static int kg_proc_fork(HvCpu *cpu) {
     int index = -1;
@@ -2752,10 +3093,20 @@ static int kg_proc_fork(HvCpu *cpu) {
     child->state = KGProcRunnable;
     child->parentPID = parent->pid;
     child->saved = parent->saved;
+    // Snapshot the parent's heap now: the parent keeps running and may free or
+    // overwrite the very objects (std::string arguments, for one) the child
+    // inherited. Without this the child sees the parent's later writes.
+    kg_proc_save_heap(child);
+    if (getenv("KAGURA_SWITCH_DEBUG"))
+        kg_proc_report("fork: pid=%d heap snapshot used=%zu heapUsed=%zu\n",
+                       child->pid, child->heapSaveUsed, child->saved.heapUsed);
     memcpy(child->fdOpen, parent->fdOpen, sizeof(child->fdOpen));
     memcpy(child->fdGen, parent->fdGen, sizeof(child->fdGen));
     memcpy(child->pipeGen, parent->pipeGen, sizeof(child->pipeGen));
-    memcpy(child->stdioFds, parent->stdioFds, sizeof(child->stdioFds));
+    for (int slot = 0; slot < 3; slot++) {
+        int copy = kg_stdio_dup(parent->stdioFds[slot]);
+        child->stdioFds[slot] = copy >= 0 ? copy : parent->stdioFds[slot];
+    }
     for (int fd = 0; fd < KG_MAX_TRACKED_FDS; fd++)
         if (child->fdOpen[fd]) g_fdRefs[fd]++;
     for (int fd = 0; fd < KG_MAX_TRACKED_FDS; fd++) child->fdMap[fd] = parent->fdMap[fd];
@@ -2833,12 +3184,17 @@ static int kg_proc_reap(int wanted, int *status) {
         kg_proc_report("reap: %d refs 0/1/2 = %d/%d/%d\n", proc->pid,
                        g_fdRefs[0], g_fdRefs[1], g_fdRefs[2]);
     kg_proc_drop_fds(proc);
+    for (int slot = 0; slot < 3; slot++) {
+        if (proc->stdioFds[slot] > 2) close(proc->stdioFds[slot]);
+        proc->stdioFds[slot] = -1;
+    }
     if (getenv("KAGURA_PROC_TRACE"))
         kg_proc_report("reap: %d after refs = %d/%d/%d\n", proc->pid,
                        g_fdRefs[0], g_fdRefs[1], g_fdRefs[2]);
     kg_proc_free_regions(proc);
     free(proc->stackSave);
     free(proc->heapSave);
+    kg_proc_unregister_cpu(proc);
     free(proc->cpu);
     memset(proc, 0, sizeof(*proc));
     return pid;
@@ -2878,10 +3234,176 @@ static int kg_proc_count_live(void) {
     return live;
 }
 
+extern unsigned long long KGDarwinJITSvcCount;
+static volatile int g_watchdogRun;
+static volatile int g_blockPrintCountdown;
+static volatile unsigned long long g_blockEntries;
+static unsigned long long g_machineThreadPort;
+
+// Sample every host thread's PC from inside the process when the guest stops
+// making progress. Guest PC alone cannot tell translation, memory fault
+// handling or a host-call spin apart; the host PCs name the frame.
+static void kg_report_host_threads(void) {
+    thread_act_array_t threads = NULL;
+    mach_msg_type_number_t count = 0;
+    if (task_threads(mach_task_self(), &threads, &count) != KERN_SUCCESS) {
+        kg_proc_report("threads: task_threads failed\n");
+        return;
+    }
+    uintptr_t image = (uintptr_t)_dyld_get_image_header(0);
+    kg_proc_report("threads: image=%llx count=%u blocks=%llu machine=%llu\n",
+                   (unsigned long long)image, (unsigned)count,
+                   (unsigned long long)g_blockEntries, g_machineThreadPort);
+    if (g_procMachine) {
+        kg_proc_report("threads: jit=%p cap=%zu used=%zu nram=%d\n",
+                       (void *)g_procMachine->jit.base,
+                       g_procMachine->jit.capacity, g_procMachine->jit.used,
+                       g_procMachine->nram);
+        for (int ram = 0; ram < g_procMachine->nram && ram < 6; ram++)
+            kg_proc_report("threads: ram[%d]=%p size=%llu\n", ram,
+                           (void *)g_procMachine->ram[ram].host,
+                           (unsigned long long)g_procMachine->ram[ram].size);
+    }
+    for (mach_msg_type_number_t index = 0; index < count; index++) {
+        arm_thread_state64_t state;
+        mach_msg_type_number_t stateCount = ARM_THREAD_STATE64_COUNT;
+        if (thread_get_state(threads[index], ARM_THREAD_STATE64,
+                             (thread_state_t)&state, &stateCount) == KERN_SUCCESS) {
+            uint64_t pc = arm_thread_state64_get_pc(state);
+            uint64_t lr = arm_thread_state64_get_lr(state);
+            uint64_t sp = arm_thread_state64_get_sp(state);
+            uint64_t fp = arm_thread_state64_get_fp(state);
+            thread_basic_info_data_t basic;
+            mach_msg_type_number_t basicCount = THREAD_BASIC_INFO_COUNT;
+            const char *run = "?";
+            int suspend = -1;
+            if (thread_info(threads[index], THREAD_BASIC_INFO,
+                            (thread_info_t)&basic, &basicCount) == KERN_SUCCESS) {
+                suspend = basic.suspend_count;
+                switch (basic.run_state) {
+                case TH_STATE_RUNNING: run = "run"; break;
+                case TH_STATE_STOPPED: run = "stopped"; break;
+                case TH_STATE_WAITING: run = "wait"; break;
+                case TH_STATE_UNINTERRUPTIBLE: run = "unint"; break;
+                case TH_STATE_HALTED: run = "halted"; break;
+                default: break;
+                }
+            }
+            if ((unsigned long long)threads[index] == g_machineThreadPort) {
+                uint64_t cpuPointer = state.__x[0];
+                uint64_t probe = cpuPointer + offsetof(HvCpu, index);
+                vm_address_t region = (vm_address_t)probe;
+                vm_size_t regionSize = 0;
+                vm_region_basic_info_data_64_t info;
+                mach_port_t object = MACH_PORT_NULL;
+                mach_msg_type_number_t infoCount = VM_REGION_BASIC_INFO_COUNT_64;
+                kern_return_t kr = vm_region_64(mach_task_self(), &region,
+                                                &regionSize, VM_REGION_BASIC_INFO_64,
+                                                (vm_region_info_t)&info, &infoCount,
+                                                &object);
+                if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
+                kg_proc_report("threads:   machine x0=%llx x1=%llx x8=%llx x9=%llx x19=%llx x20=%llx\n",
+                               (unsigned long long)state.__x[0], (unsigned long long)state.__x[1],
+                               (unsigned long long)state.__x[8], (unsigned long long)state.__x[9],
+                               (unsigned long long)state.__x[19], (unsigned long long)state.__x[20]);
+                kg_proc_report("threads:   sizeof(HvCpu)=%zu indexOff=%zu procCpu=%llx probe=%llx kr=%d start=%llx size=%llx\n",
+                               sizeof(HvCpu), offsetof(HvCpu, index),
+                               (unsigned long long)(uintptr_t)(kg_proc_current() ? kg_proc_current()->cpu : NULL),
+                               (unsigned long long)probe, (int)kr,
+                               (unsigned long long)region, (unsigned long long)regionSize);
+            }
+            kg_proc_report("threads: [%u]%s pc=%llx (+%llx) lr=%llx sp=%llx fp=%llx %s susp=%d cpu=%d\n",
+                           (unsigned)index,
+                           (unsigned long long)threads[index] == g_machineThreadPort ? "*" : "",
+                           (unsigned long long)pc,
+                           (unsigned long long)(pc - image),
+                           (unsigned long long)lr, (unsigned long long)sp,
+                           (unsigned long long)fp, run, suspend,
+                           suspend >= 0 ? (int)basic.cpu_usage : -1);
+        } else {
+            kg_proc_report("threads: [%u] state failed\n", (unsigned)index);
+        }
+        mach_port_deallocate(mach_task_self(), threads[index]);
+    }
+    vm_deallocate(mach_task_self(), (vm_address_t)threads,
+                  count * sizeof(thread_t));
+}
+
+static void *kg_watchdog(void *argument) {
+    (void)argument;
+    while (g_watchdogRun) {
+        usleep(2000000);
+        if (!g_watchdogRun) break;
+        static unsigned long long lastSvc;
+        static int samples;
+        unsigned long long svc = KGDarwinJITSvcCount;
+        if (svc == lastSvc) {
+            g_blockPrintCountdown = 200;
+            if (samples < 6) { samples++; kg_report_host_threads(); }
+        } else {
+            samples = 0;
+        }
+        lastSvc = svc;
+        int index = g_currentProc;
+        if (index < 0 || !g_procs[index].used) continue;
+        KGProc *proc = &g_procs[index];
+        kg_proc_report("watchdog: pid=%d state=%d pc=%llx lr=%llx sp=%llx x0=%llx call=%s\n",
+                       proc->pid, proc->state,
+                       (unsigned long long)proc->cpu->pc,
+                       (unsigned long long)proc->cpu->x[30],
+                       (unsigned long long)proc->cpu->sp,
+                       (unsigned long long)proc->cpu->x[0],
+                       KGCurrentHostCall());
+        uint64_t q = proc->cpu->x[0];
+        if (g_guest_heap && q >= (uint64_t)(uintptr_t)g_guest_heap &&
+            q + 0x60 < (uint64_t)(uintptr_t)g_guest_heap + KG_GUEST_HEAP_SIZE &&
+            (q & 7) == 0) {
+            uint64_t items = *(uint64_t *)(uintptr_t)(q + 0x30);
+            uint64_t workers = *(uint64_t *)(uintptr_t)(q + 0x38);
+            uint64_t depth = *(uint64_t *)(uintptr_t)(q + 0x48);
+            uint64_t maxDepth = *(uint64_t *)(uintptr_t)(q + 0x50);
+            kg_proc_report("watchdog:   queue items=%llx workers=%llx depth=%llu max=%llu\n",
+                           (unsigned long long)items, (unsigned long long)workers,
+                           (unsigned long long)depth, (unsigned long long)maxDepth);
+            uint64_t item = items;
+            for (int node = 0; node < 6 && item >= (uint64_t)(uintptr_t)g_guest_heap &&
+                 item + 0x68 < (uint64_t)(uintptr_t)g_guest_heap + KG_GUEST_HEAP_SIZE; node++) {
+                uint64_t next = *(uint64_t *)(uintptr_t)(item + 0x60);
+                kg_proc_report("watchdog:   item[%d]=%llx next=%llx\n", node,
+                               (unsigned long long)item, (unsigned long long)next);
+                if (next == item) break;
+                item = next;
+            }
+        }
+        uint64_t frame = proc->cpu->x[29];
+        for (int depth = 0; depth < 10 && frame >= 0x100000000ull && (frame & 7) == 0; depth++) {
+            const uint64_t *words = (const uint64_t *)(uintptr_t)frame;
+            kg_proc_report("watchdog:   frame[%d] fp=%llx lr=%llx\n", depth,
+                           (unsigned long long)frame, (unsigned long long)words[1]);
+            if (words[0] <= frame) break;
+            frame = words[0];
+        }
+    }
+    return NULL;
+}
+
 int KGMachORunMachine(HvMachine *machine, HvCpu *cpu) {
     g_procMachine = machine;
+    g_machineThreadPort = (unsigned long long)pthread_mach_thread_np(pthread_self());
+    if (getenv("KAGURA_WATCHDOG")) {
+        g_watchdogRun = 1;
+        pthread_t thread;
+        if (pthread_create(&thread, NULL, kg_watchdog, NULL) == 0) pthread_detach(thread);
+    }
+    // Tools ignore SIGPIPE and handle EPIPE; the host must not die when a
+    // method's pipe closes first.
+    signal(SIGPIPE, SIG_IGN);
     if (!kg_proc_init(cpu)) return -1;
+    kg_install_probes();
+    if (g_probeCount > 0 || getenv("KAGURA_WATCHDOG")) machine->block_probe = 1;
     kg_run_image_initializers(kg_proc_current());
+    if (getenv("KAGURA_TLS_PROBE") && !kg_proc_current()->parentPID)
+        kg_probe_error_object(cpu);
     for (;;) {
         KGProc *proc = kg_proc_current();
         proc->state = KGProcRunning;
@@ -2897,6 +3419,32 @@ int KGMachORunMachine(HvMachine *machine, HvCpu *cpu) {
         if (getenv("KAGURA_LOOP_TRACE"))
             kg_proc_report("loop: return reason=%d halted=%d pc=%llx\n", runReason,
                            proc->cpu->halted, (unsigned long long)proc->cpu->pc);
+        if (proc->cpu->halted && !g_procYield && !g_exec_requested &&
+            getenv("KAGURA_DEADLOCK_TRACE")) {
+            static int haltedReports;
+            static uint64_t lastReport;
+            uint64_t stamp = kg_monotonic_ns();
+            if (lastReport == 0 || stamp - lastReport > 1000000000ull) {
+                lastReport = stamp;
+                if (haltedReports++ < 8)
+                    kg_proc_report("proc: %d halted pid=%d pc=%llx call=%s\n",
+                                   proc->pid, proc->pid,
+                                   (unsigned long long)proc->cpu->pc,
+                                   KGCurrentHostCall());
+            }
+        }
+        if (proc->execPending) {
+            proc->execPending = 0;
+            kg_proc_report("pending-exec pid=%d path=%s argc=%d\n",
+                           proc->pid, proc->execPath, proc->execArgc);
+            KGExecClear();
+            snprintf(g_exec_path, sizeof(g_exec_path), "%s", proc->execPath);
+            g_exec_argument_count = proc->execArgc;
+            for (int index = 0; index < proc->execArgc; index++)
+                g_exec_arguments[index] = proc->execArgs[index];
+            g_exec_arguments[proc->execArgc] = NULL;
+            g_exec_requested = 1;
+        }
         if (g_exec_requested) {
             char path[KG_PATH_MAX];
             snprintf(path, sizeof(path), "%s", g_exec_path);
@@ -2915,6 +3463,9 @@ int KGMachORunMachine(HvMachine *machine, HvCpu *cpu) {
                 kg_proc_report("proc: %d exec failed: %s\n", proc->pid, error);
                 proc->exitStatus = (127 & 0xff) << 8;
                 proc->state = KGProcZombie;
+                kg_proc_drop_fds(proc);
+                kg_proc_close_stdio(proc);
+                kg_proc_wake_select(0);
                 kg_proc_wake_waiters(proc);
                 if (!kg_proc_advance()) break;
                 continue;
@@ -2926,15 +3477,78 @@ int KGMachORunMachine(HvMachine *machine, HvCpu *cpu) {
             kg_proc_capture(proc);
             kg_proc_build_regions(proc);
             kg_run_image_initializers(proc);
+            if (getenv("KAGURA_TLS_PROBE")) kg_probe_error_object(proc->cpu);
             continue;
         }
         if (g_procYield) {
             g_procYield = 0;
             if (!kg_proc_advance()) {
+                kg_pipe_recount_all();
+                // A reader whose writer is already gone must see EOF before we
+                // wait for timed selects; otherwise the timed loop sleeps
+                // forever while this process stays blocked.
+                int readWoke = 0;
+                for (int index = 0; index < KG_MAX_PROCS; index++) {
+                    KGProc *waiting = &g_procs[index];
+                    if (!waiting->used || waiting->state != KGProcBlockedRead) continue;
+                    if (waiting->blockedPipe < 0) continue;
+                    if (g_pipes[waiting->blockedPipe].writers > 0) continue;
+                    waiting->state = KGProcRunnable;
+                    waiting->blockedPipe = -1;
+                    readWoke = 1;
+                }
+                if (readWoke && kg_proc_advance()) continue;
                 // A reader at the end of a pipe whose writer descriptor was
                 // inherited but will never be closed by a runnable process
                 // would wait forever. Nobody can write any more, so end it.
-                int woke = 0;
+                // Writes done through host stdio cannot wake a select waiter,
+                // so re-check the blocked sets first. Only when nothing at all
+                // became ready do we force timeouts to break a real deadlock.
+                int ready = 0;
+                for (int index = 0; index < KG_MAX_PROCS; index++) {
+                    KGProc *waiting = &g_procs[index];
+                    if (!waiting->used || waiting->state != KGProcBlockedSelect) continue;
+                    if (!kg_select_ready_now(waiting)) continue;
+                    waiting->state = KGProcRunnable;
+                    ready = 1;
+                }
+                if (ready && kg_proc_advance()) continue;
+                // Timed selects expire on their own deadline; a method pipe
+                // waits forever until the parent sends its next request.
+                uint64_t now = kg_monotonic_ns();
+                int woke = 0, pendingTimed = 0, infinite = 0;
+                for (int index = 0; index < KG_MAX_PROCS; index++) {
+                    KGProc *waiting = &g_procs[index];
+                    if (!waiting->used || waiting->state != KGProcBlockedSelect) continue;
+                    if (waiting->selectDeadline == 0) { infinite = 1; continue; }
+                    if (waiting->selectDeadline <= now) {
+                        waiting->state = KGProcRunnable;
+                        waiting->selectTimedOut = 1;
+                        woke = 1;
+                    } else {
+                        pendingTimed = 1;
+                    }
+                }
+                if (woke && kg_proc_advance()) continue;
+                if (pendingTimed) {
+                    // Only deadlines in the future are left: let time pass.
+                    static int idleSleeps;
+                    if (getenv("KAGURA_DEADLOCK_TRACE") && ++idleSleeps % 2000 == 0) {
+                        kg_proc_report("proc: idle 2s (%d live)\n", kg_proc_count_live());
+                        for (int index = 0; index < KG_MAX_PROCS; index++) {
+                            KGProc *idle = &g_procs[index];
+                            if (!idle->used) continue;
+                            kg_proc_report("proc:   %d state=%d pipe=%d child=%d pc=%llx\n",
+                                           idle->pid, idle->state, idle->blockedPipe,
+                                           idle->blockedChild,
+                                           (unsigned long long)idle->cpu->pc);
+                        }
+                    }
+                    usleep(1000);
+                    continue;
+                }
+                // A read blocked on a pipe whose writer is gone can never make
+                // progress: let it see EOF instead of spinning forever.
                 for (int index = 0; index < KG_MAX_PROCS; index++) {
                     KGProc *waiting = &g_procs[index];
                     if (!waiting->used || waiting->state != KGProcBlockedRead) continue;
@@ -2944,10 +3558,52 @@ int KGMachORunMachine(HvMachine *machine, HvCpu *cpu) {
                                    pipeIndex, (long)lseek(waiting->blockedPipe >= 0
                                        ? g_pipes[pipeIndex].writeFd : -1, 0, SEEK_END));
                     g_pipes[pipeIndex].writers = 0;
+                    if (g_pipes[pipeIndex].writeFd >= 0) {
+                        close(g_pipes[pipeIndex].writeFd);
+                        g_pipes[pipeIndex].writeFd = -1;
+                    }
                     waiting->state = KGProcRunnable;
                     waiting->blockedPipe = -1;
                     woke = 1;
                 }
+                if (woke && kg_proc_advance()) continue;
+                if (!infinite) {
+                    // No select waiter blocks forever: stay in the loop.
+                    continue;
+                }
+                // All remaining select waiters block forever: a real deadlock.
+                // Break it so the harness reports instead of hanging.
+                {
+                    kg_proc_report("proc: deadlock break (pid=%d)\n",
+                                   kg_proc_current() ? kg_proc_current()->pid : -1);
+                    for (int index = 0; index < KG_MAX_PROCS; index++) {
+                        KGProc *waiter = &g_procs[index];
+                        if (!waiter->used) continue;
+                        kg_proc_report("proc:  %d state=%d deadline=%llu pc=%llx nfds=%d\n",
+                                       waiter->pid, waiter->state,
+                                       (unsigned long long)waiter->selectDeadline,
+                                       (unsigned long long)waiter->cpu->pc,
+                                       waiter->selectNfds);
+                        const fd_set *rd = waiter->selectHasRead ? &waiter->selectRead : NULL;
+                        const fd_set *wr = waiter->selectHasWrite ? &waiter->selectWrite : NULL;
+                        for (int fd = 0; fd < waiter->selectNfds && fd < FD_SETSIZE; fd++) {
+                            if (!((rd && FD_ISSET(fd, rd)) || (wr && FD_ISSET(fd, wr)))) continue;
+                            int hostFd = kg_fd_resolve(waiter, fd);
+                            int slot = (hostFd >= 0 && hostFd < KG_MAX_TRACKED_FDS) ? g_fdPipe[hostFd] : 0;
+                            kg_proc_report("proc:    fd=%d%s host=%d pipe=%d rr=%d\n", fd,
+                                           (rd && FD_ISSET(fd, rd)) ? "r" : "w", hostFd, slot,
+                                           (rd && FD_ISSET(fd, rd)) ? kg_pipe_read_ready(hostFd) : -1);
+                        }
+                    }
+                }
+                for (int index = 0; index < KG_MAX_PROCS; index++) {
+                    KGProc *waiting = &g_procs[index];
+                    if (!waiting->used || waiting->state != KGProcBlockedSelect) continue;
+                    waiting->state = KGProcRunnable;
+                    waiting->selectTimedOut = 1;
+                    woke = 1;
+                }
+                if (woke && kg_proc_advance()) continue;
                 if (!woke) {
                     kg_proc_report("proc: deadlock (%d live)\n", kg_proc_count_live());
                     for (int index = 0; index < KG_MAX_PROCS; index++) {
@@ -2963,15 +3619,28 @@ int KGMachORunMachine(HvMachine *machine, HvCpu *cpu) {
             }
             continue;
         }
+        if (getenv("KAGURA_DEADLOCK_TRACE") && runReason != HV_EXIT_HALT)
+            kg_proc_report("proc: %d stopped reason=%d pc=%llx lr=%llx\n",
+                           proc->pid, runReason, (unsigned long long)proc->cpu->pc,
+                           (unsigned long long)proc->cpu->x[30]);
         proc->exitStatus = (KGGuestExitStatus() & 0xff) << 8;
         proc->state = KGProcZombie;
+        // A zombie never runs again, so release its descriptors now: a parent
+        // blocked in select() on the read end of a dead child's pipe cannot
+        // reap it first, and would otherwise wait for an EOF that never comes.
+        kg_proc_drop_fds(proc);
+        kg_proc_close_stdio(proc);
+        kg_proc_wake_select(0);
         // The guest never runs the host's exit path, so flush its stdio here.
-        fflush(NULL);
-        for (int index = 0; index < g_file_proxy_count; index++)
-            if (g_file_proxies[index].host)
-                fflush((FILE *)(uintptr_t)g_file_proxies[index].host);
-        kg_proc_report("proc: %d exited %d heap=%zu\n", proc->pid, KGGuestExitStatus(),
-                       proc->saved.heapUsed);
+        // fflush(NULL) would walk streams another emulated process may have
+        // already closed.
+        fflush(stdout);
+        fflush(stderr);
+        fflush(stdin);
+        kg_proc_report("proc: %d exited %d heap=%zu pc=%llx lr=%llx last=%s\n",
+                       proc->pid, KGGuestExitStatus(), proc->saved.heapUsed,
+                       (unsigned long long)proc->cpu->pc,
+                       (unsigned long long)proc->cpu->x[30], KGCurrentHostCall());
         if (getenv("KAGURA_PROC_TRACE")) {
             int ring = g_currentProc;
             int total = g_lastCallCount[ring];
@@ -2987,6 +3656,7 @@ int KGMachORunMachine(HvMachine *machine, HvCpu *cpu) {
         }
         kg_proc_wake_waiters(proc);
         if (!kg_proc_advance()) {
+            if (kg_proc_wake_select(1) && kg_proc_advance()) continue;
             if (kg_proc_count_live() > 0) {
             kg_proc_report("proc: no runnable process after %d exited\n", proc->pid);
             for (int index = 0; index < KG_MAX_PROCS; index++) {
@@ -3041,6 +3711,7 @@ static int kg_resolve_program(const char *name, char *out, size_t outSize) {
                                          "usr/local/bin", NULL };
     for (int index = 0; directories[index]; index++) {
         snprintf(out, outSize, "%s/%s/%s", g_guest_root, directories[index], name);
+        if (getenv("KG_TRACE")) fprintf(stderr, "resolve try %s\n", out);
         if (kg_file_exists(out)) return 0;
     }
     return -1;
@@ -3071,12 +3742,15 @@ static int kg_shebang(const char *path, char *interpreter, size_t interpreterSiz
     return interpreter[0] ? 1 : 0;
 }
 
-static void kg_request_exec(const char *path, char *const argv[]) {
+static int kg_request_exec(const char *path, char *const argv[]) {
     if (getenv("KG_TRACE")) fprintf(stderr, "exec path=%s\n", path ? path : "(null)");
     char resolved[KG_PATH_MAX];
     if (kg_resolve_program(path, resolved, sizeof(resolved)) != 0) {
         if (getenv("KG_TRACE")) fprintf(stderr, "exec resolve failed\n");
-        return;
+        kg_proc_report("exec-fail pid=%d path=%s\n",
+                       kg_proc_current() ? kg_proc_current()->pid : -1,
+                       path ? path : "(null)");
+        return 0;
     }
     char scriptPath[KG_PATH_MAX];
     snprintf(scriptPath, sizeof(scriptPath), "%s", resolved);
@@ -3088,7 +3762,7 @@ static void kg_request_exec(const char *path, char *const argv[]) {
     if (shebang &&
         kg_resolve_program(interpreter, interpreterResolved, sizeof(interpreterResolved)) != 0) {
         if (getenv("KG_TRACE")) fprintf(stderr, "shebang interpreter %s not found\n", interpreter);
-        return;
+        return 0;
     }
     snprintf(g_exec_path, sizeof(g_exec_path), "%s", shebang ? interpreterResolved : resolved);
     g_exec_argument_count = 0;
@@ -3128,6 +3802,10 @@ static void kg_request_exec(const char *path, char *const argv[]) {
         for (int index = 0; index < g_exec_argument_count; index++)
             fprintf(stderr, "  exec arg[%d]=%s\n", index, g_exec_arguments[index]);
     g_exec_requested = 1;
+    kg_proc_report("exec-request pid=%d path=%s -> %s\n",
+                   kg_proc_current() ? kg_proc_current()->pid : -1,
+                   path ? path : "(null)", g_exec_path);
+    return 1;
 }
 
 // ---------------------------------------------------------------------------
@@ -3162,6 +3840,87 @@ static int g_guest_returned;
 // run safe. Initializers run before that and need a plain hv_run.
 int g_guestRunDepth;
 
+// popen() for the guest: apt runs `dpkg --print-architecture` through it. Run
+// the command synchronously (guest exec, output into a file-backed pipe), then
+// hand the read side back as a FILE the guest can use.
+static uint64_t kg_popen(const char *command, const char *mode, KGProc *proc,
+                         char *error, size_t errorSize) {
+    if (!proc || !command) return 0;
+    int fds[2] = {-1, -1};
+    if (kg_pipe_create(fds) != 0) return 0;
+    int savedStdio = proc->stdioFds[1];
+    HvCpu *savedCpu = kg_push_cpu(proc->cpu);
+    if (!savedCpu) {
+        close(fds[0]);
+        close(fds[1]);
+        return 0;
+    }
+    int writeFd = fds[1];
+    if (writeFd != 1) {
+        int copy = kg_stdio_dup(writeFd);
+        dup2(writeFd, 1);
+        proc->stdioFds[1] = copy >= 0 ? copy : writeFd;
+    }
+    char interpreter[KG_PATH_MAX];
+    char commandLine[KG_PATH_MAX];
+    snprintf(commandLine, sizeof(commandLine), "%s", command);
+    char *argv[4] = {"/bin/sh", "-c", commandLine, NULL};
+    if (kg_resolve_program("/bin/sh", interpreter, sizeof(interpreter)) != 0)
+        snprintf(interpreter, sizeof(interpreter), "%s", "/bin/sh");
+    char loadError[512] = {0};
+    if (KGMachOLoad(interpreter, 3, argv, g_procMachine, proc->cpu,
+                    loadError, sizeof(loadError)) == 0) {
+        for (int guard = 0; guard < 64; guard++) {
+            proc->cpu->halted = 0;
+            // popen runs from inside a host import: the outer hv_run already
+            // holds the machine lock, so re-enter through the nested path.
+            hv_run_nested(proc->cpu);
+            if (!KGExecRequested()) break;
+            char nextPath[KG_PATH_MAX];
+            snprintf(nextPath, sizeof(nextPath), "%s", KGExecPath());
+            char execArgs[KG_EXEC_MAX_ARGS + 1][KG_PATH_MAX];
+            char *execArgv[KG_EXEC_MAX_ARGS + 1];
+            int count = KGExecArgc();
+            char *const *source = KGExecArgv();
+            for (int index = 0; index < count && index < KG_EXEC_MAX_ARGS; index++) {
+                snprintf(execArgs[index], KG_PATH_MAX, "%s", source[index]);
+                execArgv[index] = execArgs[index];
+            }
+            execArgv[count < KG_EXEC_MAX_ARGS ? count : KG_EXEC_MAX_ARGS] = NULL;
+            char nextError[512] = {0};
+            KGExecClear();
+            if (KGMachOLoad(nextPath, count, execArgv, g_procMachine, proc->cpu,
+                            nextError, sizeof(nextError)) != 0)
+                break;
+        }
+    } else if (getenv("KG_TRACE")) {
+        fprintf(stderr, "popen: cannot run /bin/sh: %s\n", loadError);
+    }
+    fflush(NULL);
+    kg_pop_cpu(proc->cpu, savedCpu);
+    kg_proc_apply(proc);
+    if (writeFd != 1) {
+        int produced = proc->stdioFds[1];
+        proc->stdioFds[1] = savedStdio;
+        dup2(savedStdio >= 0 ? savedStdio : 1, 1);
+        if (produced > 2 && produced != savedStdio) close(produced);
+        close(writeFd);
+    }
+    FILE *file = fdopen(fds[0], mode && mode[0] == 'w' ? "w" : "r");
+    if (!file) {
+        close(fds[0]);
+        return 0;
+    }
+    uint64_t proxy = kg_file_proxy_add(file, 1);
+    if (!proxy) {
+        fclose(file);
+        return 0;
+    }
+    if (getenv("KG_TRACE"))
+        fprintf(stderr, "popen: %s -> proxy=%llx\n", command, (unsigned long long)proxy);
+    return proxy;
+}
+
 static uint64_t kg_call_guest(HvCpu *cpu, uint64_t function, uint64_t a0, uint64_t a1,
                               char *error, size_t errorSize) {
     if (!function) return 0;
@@ -3180,8 +3939,7 @@ static uint64_t kg_call_guest(HvCpu *cpu, uint64_t function, uint64_t a0, uint64
     cpu->pc = function;
     cpu->halted = 0;
     g_guest_returned = 0;
-    if (g_guestRunDepth > 0) hv_run_nested(cpu);
-    else hv_run(cpu);
+    hv_run_nested(cpu);
     uint64_t result = cpu->x[0];
     int returned = g_guest_returned;
     g_guest_returned = savedReturned;
@@ -3593,6 +4351,12 @@ int KGMachOLoad(const char *path, int argc, char *const argv[],
     kg_set_executable_dir(path);
     g_imageCount = 0;
     g_exportCount = 0;
+    // A loaded image set gets its own TLS block and offsets: the TLV
+    // descriptors are written into this set's images, and keeping the global
+    // counters across exec() overflows the 64 KB block after a few programs,
+    // after which distinct thread_locals alias each other.
+    g_tlsBlock = 0;
+    g_tlsUsed = 0;
     if (!g_origin_pid) g_origin_pid = getpid();
 
     // Guest import trampolines (first 16 KB) and data proxies (second 16 KB).
@@ -3676,6 +4440,10 @@ int KGMachOLoad(const char *path, int argc, char *const argv[],
     hv_cpu_reset(cpu, machine);
     uint64_t tlsBlock = kg_tls_allocate();
     if (tlsBlock) cpu->tpidr_el0 = tlsBlock;
+    if (getenv("KAGURA_DEADLOCK_TRACE"))
+        kg_proc_report("tls: pid=%d block=%llx used=%zu of %u images=%d\n",
+                       getpid(), (unsigned long long)tlsBlock, g_tlsUsed,
+                       (unsigned)KG_TLS_BLOCK_SIZE, g_imageCount);
     cpu->cpacr_el1 = 3u << 20;
     // User mode: Henge normally starts at EL1; a Darwin process runs at EL0 so
     // `svc #0x80` goes to the host syscall hook instead of an EL1 vector.
@@ -3744,6 +4512,85 @@ int KGMachOLoad(const char *path, int argc, char *const argv[],
 const char *KGHostImportName(uint64_t index) {
     if (index >= (uint64_t)g_host_import_count) return "?";
     return g_host_imports[index].name;
+}
+
+
+// --- guest function probes (diagnostics) -----------------------------------
+// Internal C++ calls cannot be observed through the host-import shell. Henge
+// reports every block entry while machine->block_probe is set, so recording
+// exported function addresses is enough to see which of them run.
+typedef struct {
+    uint64_t target;
+    const char *name;
+} KGProbe;
+
+static KGProbe g_probes[32];
+static char g_probeNames[32][160];
+static int g_probeCount;
+
+static int g_probeWindow;
+
+void kg_block_probe(HvCpu *cpu) {
+    g_blockEntries++;
+    if (g_blockPrintCountdown > 0) {
+        g_blockPrintCountdown--;
+        kg_proc_report("block %llx lr=%llx x0=%llx\n", (unsigned long long)cpu->pc,
+                       (unsigned long long)cpu->x[30], (unsigned long long)cpu->x[0]);
+    }
+    if (getenv("KAGURA_WATCHDOG") && g_probeCount == 0) {
+        static uint64_t recent[8];
+        static uint64_t count;
+        recent[count & 7] = cpu->pc;
+        if (++count % 200000 == 0) {
+            char line[256];
+            int used = 0;
+            for (int index = 0; index < 8; index++)
+                used += snprintf(line + used, sizeof(line) - (size_t)used, " %llx",
+                                 (unsigned long long)recent[(count + index) & 7]);
+            kg_proc_report("blocks:%s\n", line);
+        }
+    }
+    if (g_probeWindow > 0) {
+        g_probeWindow--;
+        fprintf(stderr, "blk %llx lr=%llx x0=%llx\n", (unsigned long long)cpu->pc,
+                (unsigned long long)cpu->x[30], (unsigned long long)cpu->x[0]);
+    }
+    for (int index = 0; index < g_probeCount; index++) {
+        if (g_probes[index].target != cpu->pc) continue;
+        fprintf(stderr, "probe: %s pid=%d x0=%llx x1=%llx x2=%llx x3=%llx lr=%llx sp=%llx\n",
+                g_probes[index].name,
+                kg_proc_current() ? kg_proc_current()->pid : -1,
+                (unsigned long long)cpu->x[0], (unsigned long long)cpu->x[1],
+                (unsigned long long)cpu->x[2], (unsigned long long)cpu->x[3],
+                (unsigned long long)cpu->x[30], (unsigned long long)cpu->sp);
+        if (strstr(g_probes[index].name, "Startup")) g_probeWindow = 400;
+        break;
+    }
+}
+
+static void kg_install_probes(void) {
+    const char *list = getenv("KAGURA_GUEST_PROBES");
+    if (!list || !getenv("KAGURA_GUEST_PROBE_REPORT")) return;
+    char buffer[1024];
+    snprintf(buffer, sizeof(buffer), "%s", list);
+    char *save = NULL;
+    for (char *token = strtok_r(buffer, ",", &save); token; token = strtok_r(NULL, ",", &save)) {
+        if (g_probeCount >= 32) break;
+        uint64_t target = 0;
+        for (int image = 0; image < g_imageCount && !target; image++)
+            target = kg_find_export(token, image);
+        if (!target) {
+            fprintf(stderr, "probe: %s not found\n", token);
+            continue;
+        }
+        snprintf(g_probeNames[g_probeCount], sizeof(g_probeNames[0]), "%s", token);
+        g_probes[g_probeCount].target = target;
+        g_probes[g_probeCount].name = g_probeNames[g_probeCount];
+        g_probeCount++;
+    }
+    for (int index = 0; index < g_probeCount; index++)
+        fprintf(stderr, "probe: %s target=%llx\n", g_probes[index].name,
+                (unsigned long long)g_probes[index].target);
 }
 
 int KGSyscall(HvCpu *cpu, uint32_t immediate) {
@@ -3818,6 +4665,13 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
                                       (va_list)(uintptr_t)cpu->sp);
             } else {
                 streamArg = cpu->x[3];
+                const char *text = (const char *)(uintptr_t)cpu->x[0];
+                size_t length = (size_t)(cpu->x[1] * cpu->x[2]);
+                if (length > sizeof(clipped) - 1) length = sizeof(clipped) - 1;
+                if (text && length) {
+                    memcpy(clipped, text, length);
+                    clipped[length] = 0;
+                }
             }
             FILE *stream = (FILE *)(uintptr_t)kg_file_host(streamArg);
             int streamFd = stream ? fileno(stream) : -1;
@@ -4004,6 +4858,10 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
                 cpu->x[0] = 0; // fakeroot: uid/gid 0, set* succeed
                 break;
             case KGHostChdirKind:
+                if (getenv("KAGURA_FD_DEBUG"))
+                    kg_proc_report("chdir[%d] %s\n",
+                                   kg_proc_current() ? kg_proc_current()->pid : -1,
+                                   (const char *)(uintptr_t)cpu->x[0]);
                 kg_set_virtual_cwd((const char *)(uintptr_t)cpu->x[0]);
                 cpu->x[0] = 0;
                 break;
@@ -4102,11 +4960,110 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
                     break;
                 }
                 errno = 0;
+                // A pipe whose writers are logically gone must not block the
+                // host even if a stray descriptor still keeps it open.
+                int pipeReadFlags = -1;
+                int pipeEphemeralEof = 0;
+                if (fd >= 0 && fd < KG_MAX_TRACKED_FDS && g_fdPipe[fd] && !g_fdPipeWrite[fd]) {
+                    pipeReadFlags = fcntl(fd, F_GETFL);
+                    if (pipeReadFlags >= 0 && !(pipeReadFlags & O_NONBLOCK))
+                        fcntl(fd, F_SETFL, pipeReadFlags | O_NONBLOCK);
+                }
                 ssize_t got = read(fd, (void *)(uintptr_t)cpu->x[1], (size_t)cpu->x[2]);
                 int readErrno = errno;
+                if (pipeReadFlags >= 0) {
+                    if (got < 0 && readErrno == EAGAIN &&
+                        g_pipes[g_fdPipe[fd] - 1].writers <= 0) {
+                        got = 0;
+                        readErrno = 0;
+                        pipeEphemeralEof = 1;
+                    }
+                    fcntl(fd, F_SETFL, pipeReadFlags);
+                }
+                (void)pipeEphemeralEof;
+                if (kg_pipe_trace_on() && fd >= 0 && fd < KG_MAX_TRACKED_FDS && g_fdPipe[fd])
+                    kg_proc_report("pipe-read pid=%d fd=%d got=%lld errno=%d pipe=%d eof=%d ephemeral=%d writers=%d readers=%d rfd=%d wfd=%d\n",
+                                   kg_proc_current() ? kg_proc_current()->pid : -1,
+                                   (int)cpu->x[0], (long long)got, readErrno,
+                                   g_fdPipe[fd] - 1, got == 0, pipeEphemeralEof,
+                                   g_pipes[g_fdPipe[fd] - 1].writers,
+                                   g_pipes[g_fdPipe[fd] - 1].readers,
+                                   g_pipes[g_fdPipe[fd] - 1].readFd,
+                                   g_pipes[g_fdPipe[fd] - 1].writeFd);
+                if (getenv("KAGURA_STDIN_TRACE") && (int)cpu->x[0] == 0 && got > 0) {
+                    char dump[240];
+                    int used = 0;
+                    for (ssize_t at = 0; at < got && at < 60 && used < (int)sizeof(dump) - 8; at++) {
+                        unsigned char ch = ((const unsigned char *)(uintptr_t)cpu->x[1])[at];
+                        if (ch == '\n') { dump[used++] = '\\'; dump[used++] = 'n'; }
+                        else if (ch == '\r') { dump[used++] = '\\'; dump[used++] = 'r'; }
+                        else if (ch < 0x20 || ch >= 0x7f) used += snprintf(dump + used, sizeof(dump) - used, "\\x%02x", ch);
+                        else dump[used++] = (char)ch;
+                    }
+                    dump[used] = 0;
+                    kg_proc_report("stdin-data pid=%d len=%lld \"%s\"\n",
+                                   kg_proc_current() ? kg_proc_current()->pid : -1,
+                                   (long long)got, dump);
+                    const unsigned char *bytes = (const unsigned char *)(uintptr_t)cpu->x[1];
+                    size_t lineStart = 0;
+                    for (ssize_t at = 0; at <= got; at++) {
+                        int end = at == got || bytes[at] == '\n';
+                        if (!end) continue;
+                        int bad = 0;
+                        for (size_t k = lineStart; k < (size_t)at; k++)
+                            if (bytes[k] < 0x20 || bytes[k] >= 0x7f) { bad = 1; break; }
+                        if (bad) {
+                            char badDump[200];
+                            int usedBad = 0;
+                            size_t limit = lineStart + 80 < (size_t)at ? lineStart + 80 : (size_t)at;
+                            for (size_t k = lineStart; k < limit && usedBad < (int)sizeof(badDump) - 6; k++) {
+                                unsigned char ch = bytes[k];
+                                if (ch < 0x20 || ch >= 0x7f)
+                                    usedBad += snprintf(badDump + usedBad, sizeof(badDump) - usedBad, "\\x%02x", ch);
+                                else badDump[usedBad++] = (char)ch;
+                            }
+                            badDump[usedBad] = 0;
+                            kg_proc_report("stdin-bad pid=%d at=%zu \"%s\"\n",
+                                           kg_proc_current() ? kg_proc_current()->pid : -1,
+                                           lineStart, badDump);
+                        }
+                        lineStart = (size_t)at + 1;
+                    }
+                }
+                if (getenv("KAGURA_STDIN_TRACE") && (int)cpu->x[0] == 0)
+                    kg_proc_report("stdin-read pid=%d host=%d got=%lld errno=%d pipe=%d map=%d writers=%d\n",
+                                   kg_proc_current() ? kg_proc_current()->pid : -1, fd,
+                                   (long long)got, readErrno,
+                                   (fd >= 0 && fd < KG_MAX_TRACKED_FDS) ? g_fdPipe[fd] : -2,
+                                   (kg_proc_current() && (int)cpu->x[0] < KG_MAX_TRACKED_FDS)
+                                       ? kg_proc_current()->fdMap[(int)cpu->x[0]] : -2,
+                                   (fd >= 0 && fd < KG_MAX_TRACKED_FDS && g_fdPipe[fd])
+                                       ? g_pipes[g_fdPipe[fd] - 1].writers : -2);
+                if (getenv("KAGURA_READ_DUMP") && got > 0 && g_guest_progname &&
+                    !strcmp(g_guest_progname, "gpgv") && (fd < 0 || fd >= KG_MAX_TRACKED_FDS ||
+                    !g_fdPipe[fd])) {
+                    char dump[200];
+                    int used = 0;
+                    for (ssize_t at = 0; at < got && at < 80 && used < (int)sizeof(dump) - 6; at++) {
+                        unsigned char ch = ((const unsigned char *)(uintptr_t)cpu->x[1])[at];
+                        if (ch == '\n') { dump[used++] = '\\'; dump[used++] = 'n'; }
+                        else if (ch < 0x20 || ch >= 0x7f)
+                            used += snprintf(dump + used, sizeof(dump) - used, "\\x%02x", ch);
+                        else dump[used++] = (char)ch;
+                    }
+                    dump[used] = 0;
+                    kg_proc_report("file-read pid=%d fd=%d len=%lld \"%s\"\n",
+                                   kg_proc_current() ? kg_proc_current()->pid : -1,
+                                   (int)cpu->x[0], (long long)got, dump);
+                }
                 if (got < 0 && readErrno) kg_set_guest_errno(readErrno);
                 if (got > 0 && fd >= 0 && fd < KG_MAX_TRACKED_FDS && g_fdPipe[fd])
                     g_pipes[g_fdPipe[fd] - 1].bytesRead += got;
+                if ((getenv("KG_TRACE") || getenv("KAGURA_IO_TRACE")) && (int)cpu->x[0] >= 0)
+                    fprintf(stderr, "  guest read pid=%d fd=%d -> %lld errno=%d pipe=%d\n",
+                            kg_proc_current() ? kg_proc_current()->pid : -1,
+                            (int)cpu->x[0], (long long)got, readErrno,
+                            (fd >= 0 && fd < KG_MAX_TRACKED_FDS) ? g_fdPipe[fd] : -1);
                 cpu->x[0] = (uint64_t)got;
                 break;
             }
@@ -4126,6 +5083,31 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
                 errno = 0;
                 ssize_t put = write(fd, (const void *)(uintptr_t)cpu->x[1], (size_t)cpu->x[2]);
                 int writeErrno = errno;
+                if (kg_pipe_trace_on() && fd >= 0 && fd < KG_MAX_TRACKED_FDS && g_fdPipe[fd])
+                    kg_proc_report("pipe-write pid=%d fd=%d put=%lld errno=%d pipe=%d writers=%d readers=%d rfd=%d wfd=%d\n",
+                                   kg_proc_current() ? kg_proc_current()->pid : -1,
+                                   (int)cpu->x[0], (long long)put, writeErrno,
+                                   g_fdPipe[fd] - 1,
+                                   g_pipes[g_fdPipe[fd] - 1].writers,
+                                   g_pipes[g_fdPipe[fd] - 1].readers,
+                                   g_pipes[g_fdPipe[fd] - 1].readFd,
+                                   g_pipes[g_fdPipe[fd] - 1].writeFd);
+                if (getenv("KAGURA_READ_DUMP") && put > 0 && g_guest_progname &&
+                    !strcmp(g_guest_progname, "gpgv") && (int)cpu->x[0] > 2) {
+                    char dump[220];
+                    int used = 0;
+                    for (ssize_t at = 0; at < put && at < 100 && used < (int)sizeof(dump) - 6; at++) {
+                        unsigned char ch = ((const unsigned char *)(uintptr_t)cpu->x[1])[at];
+                        if (ch == '\n') { dump[used++] = '\\'; dump[used++] = 'n'; }
+                        else if (ch < 0x20 || ch >= 0x7f)
+                            used += snprintf(dump + used, sizeof(dump) - used, "\\x%02x", ch);
+                        else dump[used++] = (char)ch;
+                    }
+                    dump[used] = 0;
+                    kg_proc_report("pipe-write-data pid=%d fd=%d len=%lld \"%s\"\n",
+                                   kg_proc_current() ? kg_proc_current()->pid : -1,
+                                   (int)cpu->x[0], (long long)put, dump);
+                }
                 if (put < 0 && writeErrno) kg_set_guest_errno(writeErrno);
                 if (put < 0 && getenv("KAGURA_FD_DEBUG"))
                     kg_proc_report("write-fail[%d] guest=%d host=%d errno=%d refs=%d\n",
@@ -4133,7 +5115,12 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
                                    (int)cpu->x[0], fd, writeErrno,
                                    ((int)cpu->x[0] >= 0 && (int)cpu->x[0] < KG_MAX_TRACKED_FDS)
                                        ? g_fdRefs[(int)cpu->x[0]] : -1);
-                if (getenv("KAGURA_PROC_TRACE") && (fd == 1 || fd == 2) && put > 0) {
+                if (getenv("KAGURA_IO_TRACE"))
+                    fprintf(stderr, "  guest write pid=%d fd=%d -> %lld errno=%d pipe=%d\n",
+                            kg_proc_current() ? kg_proc_current()->pid : -1,
+                            (int)cpu->x[0], (long long)put, writeErrno,
+                            (fd >= 0 && fd < KG_MAX_TRACKED_FDS) ? g_fdPipe[fd] : -1);
+                if ((fd == 1 || fd == 2) && put > 0) {
                     char text[201];
                     size_t length = (size_t)put < sizeof(text) - 1 ? (size_t)put : sizeof(text) - 1;
                     memcpy(text, (const void *)(uintptr_t)cpu->x[1], length);
@@ -4144,6 +5131,14 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
                 if (fd >= 0 && fd < KG_MAX_TRACKED_FDS && g_fdPipe[fd] && g_fdPipeWrite[fd]) {
                     if (put > 0) g_pipes[g_fdPipe[fd] - 1].bytesWritten += put;
                     kg_proc_wake_pipe(g_fdPipe[fd] - 1);
+                } else if (put > 0 && kg_inprocess_mode()) {
+                    // A socket or inherited descriptor: wake select waiters
+                    // so they can re-check (the scheduler is single-threaded).
+                    for (int index = 0; index < KG_MAX_PROCS; index++) {
+                        KGProc *waiting = &g_procs[index];
+                        if (waiting->used && waiting->state == KGProcBlockedSelect)
+                            waiting->state = KGProcRunnable;
+                    }
                 }
                 cpu->x[0] = (uint64_t)put;
                 break;
@@ -4214,10 +5209,14 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
                         kg_pipe_register_fd(proc, duplicated, g_fdPipe[hostOld] - 1,
                                             g_fdPipeWrite[hostOld]);
                     if (newFd >= 0 && newFd < 3) {
-                        proc->stdioFds[newFd] = duplicated;
+                        int previous = proc->stdioFds[newFd];
+                        int copy = kg_stdio_dup(duplicated);
+                        proc->stdioFds[newFd] = copy >= 0 ? copy : duplicated;
                         // Move the host descriptor now: the guest's stdio FILE
                         // wraps it, so a later switch is not enough.
                         dup2(duplicated, newFd);
+                        if (previous > 2 && previous != proc->stdioFds[newFd])
+                            close(previous);
                     }
                     cpu->x[0] = (uint64_t)(int64_t)newFd;
                 } else {
@@ -4325,6 +5324,396 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
                 cpu->x[0] = kg_host_call_stacked(cpu->x[0], cpu->x[1], cpu->x[2],
                                                  cpu->x[3], cpu->x[4], cpu->x[5],
                                                  cpu->x[6], cpu->x[7]);
+                break;
+            }
+            case KGHostNopKind:
+                break;
+            case KGHostMmapKind: {
+                // A host mmap returns host memory the guest cannot address.
+                // Back file maps with a guest-heap copy and anonymous maps
+                // with zeroed guest memory.
+                size_t length = (size_t)cpu->x[1];
+                int protection = (int)cpu->x[2];
+                int flags = (int)cpu->x[3];
+                int fd = kg_fd_resolve(kg_proc_current(), (int)cpu->x[4]);
+                off_t offset = (off_t)cpu->x[5];
+                (void)protection;
+                if (length == 0) {
+                    kg_set_guest_errno(EINVAL);
+                    cpu->x[0] = (uint64_t)(intptr_t)-1;
+                    break;
+                }
+                uint8_t *buffer = kg_guest_heap_alloc(length);
+                if (!buffer) {
+                    kg_set_guest_errno(ENOMEM);
+                    cpu->x[0] = (uint64_t)(intptr_t)-1;
+                    break;
+                }
+                memset(buffer, 0, length);
+                if (fd >= 0 && !(flags & MAP_ANON)) {
+                    size_t done = 0;
+                    while (done < length) {
+                        errno = 0;
+                        ssize_t got = pread(fd, buffer + done, length - done, offset + (off_t)done);
+                        if (got < 0) {
+                            if (errno == EINTR) continue;
+                            break;
+                        }
+                        if (got == 0) break;
+                        done += (size_t)got;
+                    }
+                }
+                cpu->x[0] = (uint64_t)(uintptr_t)buffer;
+                break;
+            }
+            case KGHostMunmapKind:
+                cpu->x[0] = 0;
+                break;
+            case KGHostGetlineKind: {
+                // getline() allocates with the host malloc, which the guest
+                // cannot read; copy the line into a guest buffer instead.
+                int delimited = !strcmp(entry->name, "_getdelim");
+                uint64_t linePointerArg = cpu->x[0];
+                uint64_t sizeArg = cpu->x[1];
+                int delimiter = delimited ? (int)cpu->x[2] : '\n';
+                FILE *stream = (FILE *)(uintptr_t)kg_file_host(cpu->x[delimited ? 3 : 2]);
+                if (!stream || !linePointerArg || !sizeArg) {
+                    kg_set_guest_errno(EINVAL);
+                    cpu->x[0] = (uint64_t)(int64_t)-1;
+                    break;
+                }
+                // Do not let libc block the host thread on a pipe another
+                // emulated process has to fill: read non-blocking and yield.
+                int hostFd = fileno(stream);
+                int streamFlags = hostFd >= 0 ? fcntl(hostFd, F_GETFL, 0) : -1;
+                if (streamFlags >= 0 && hostFd >= 0 && hostFd < KG_MAX_TRACKED_FDS &&
+                    g_fdPipe[hostFd] && !g_fdPipeWrite[hostFd])
+                    fcntl(hostFd, F_SETFL, streamFlags | O_NONBLOCK);
+                char *hostLine = NULL;
+                size_t hostSize = 0;
+                errno = 0;
+                ssize_t got = delimited ? getdelim(&hostLine, &hostSize, delimiter, stream)
+                                        : getline(&hostLine, &hostSize, stream);
+                int lineErrno = errno;
+                if (streamFlags >= 0 && hostFd >= 0 && hostFd < KG_MAX_TRACKED_FDS &&
+                    g_fdPipe[hostFd] && !g_fdPipeWrite[hostFd])
+                    fcntl(hostFd, F_SETFL, streamFlags);
+                if (got < 0 && (lineErrno == EAGAIN || lineErrno == EWOULDBLOCK)) {
+                    int pipeSlot = (hostFd >= 0 && hostFd < KG_MAX_TRACKED_FDS)
+                                       ? g_fdPipe[hostFd] : 0;
+                    KGProc *reader = kg_proc_current();
+                    if (pipeSlot && reader && g_pipes[pipeSlot - 1].writers > 0) {
+                        free(hostLine);
+                        reader->blockedPipe = pipeSlot - 1;
+                        reader->state = KGProcBlockedRead;
+                        g_procYield = 1;
+                        hv_user_svc_redirect = 1;
+                        cpu->halted = 1;
+                        break;
+                    }
+                    kg_set_guest_errno(lineErrno);
+                    cpu->x[0] = (uint64_t)(int64_t)-1;
+                    free(hostLine);
+                    break;
+                }
+                if (got < 0 && getenv("KAGURA_READ_DUMP") && g_guest_progname &&
+                    !strcmp(g_guest_progname, "gpgv"))
+                    kg_proc_report("getline-eof pid=%d fd=%d errno=%d pos=%lld size=%lld\n",
+                                   kg_proc_current() ? kg_proc_current()->pid : -1,
+                                   hostFd, lineErrno,
+                                   hostFd >= 0 ? (long long)lseek(hostFd, 0, SEEK_CUR) : -1,
+                                   hostFd >= 0 ? (long long)lseek(hostFd, 0, SEEK_END) : -1);
+                if (got >= 0 && getenv("KAGURA_READ_DUMP") && g_guest_progname &&
+                    !strcmp(g_guest_progname, "gpgv")) {
+                    char dump[200];
+                    int used = 0;
+                    for (ssize_t at = 0; at < got && at < 70 && used < (int)sizeof(dump) - 6; at++) {
+                        unsigned char ch = (unsigned char)hostLine[at];
+                        if (ch == '\n') { dump[used++] = '\\'; dump[used++] = 'n'; }
+                        else if (ch < 0x20 || ch >= 0x7f)
+                            used += snprintf(dump + used, sizeof(dump) - used, "\\x%02x", ch);
+                        else dump[used++] = (char)ch;
+                    }
+                    dump[used] = 0;
+                    kg_proc_report("getline-data pid=%d len=%lld \"%s\"\n",
+                                   kg_proc_current() ? kg_proc_current()->pid : -1,
+                                   (long long)got, dump);
+                }
+                if (got >= 0) {
+                    char **guestLine = (char **)(uintptr_t)linePointerArg;
+                    size_t *guestSize = (size_t *)(uintptr_t)sizeArg;
+                    char *buffer = *guestLine;
+                    if (!buffer || *guestSize < (size_t)got + 1) {
+                        buffer = kg_guest_heap_alloc((size_t)got + 1);
+                        if (buffer) { *guestLine = buffer; *guestSize = (size_t)got + 1; }
+                    }
+                    if (!buffer) {
+                        free(hostLine);
+                        kg_set_guest_errno(ENOMEM);
+                        cpu->x[0] = (uint64_t)(int64_t)-1;
+                        break;
+                    }
+                    if (got > 0) memcpy(buffer, hostLine, (size_t)got);
+                    buffer[got] = 0;
+                } else if (lineErrno) {
+                    kg_set_guest_errno(lineErrno);
+                }
+                free(hostLine);
+                cpu->x[0] = (uint64_t)(int64_t)got;
+                break;
+            }
+            case KGHostGetaddrinfoKind: {
+                // The resolver returns host memory: build the whole chain in
+                // the guest heap so the method can walk it.
+                const char *node = (const char *)(uintptr_t)cpu->x[0];
+                const char *service = (const char *)(uintptr_t)cpu->x[1];
+                const struct addrinfo *hints = (const struct addrinfo *)(uintptr_t)cpu->x[2];
+                struct addrinfo **resultOut = (struct addrinfo **)(uintptr_t)cpu->x[3];
+                struct addrinfo hostHints;
+                memset(&hostHints, 0, sizeof(hostHints));
+                if (hints) {
+                    hostHints.ai_flags = hints->ai_flags;
+                    hostHints.ai_family = hints->ai_family;
+                    hostHints.ai_socktype = hints->ai_socktype;
+                    hostHints.ai_protocol = hints->ai_protocol;
+                }
+                struct addrinfo *result = NULL;
+                int code = getaddrinfo(node, service, hints ? &hostHints : NULL, &result);
+                struct addrinfo *head = NULL, *tail = NULL;
+                for (struct addrinfo *entry = result; entry; entry = entry->ai_next) {
+                    struct addrinfo *copy = kg_guest_heap_alloc(sizeof(*copy));
+                    if (!copy) break;
+                    memset(copy, 0, sizeof(*copy));
+                    copy->ai_flags = entry->ai_flags;
+                    copy->ai_family = entry->ai_family;
+                    copy->ai_socktype = entry->ai_socktype;
+                    copy->ai_protocol = entry->ai_protocol;
+                    copy->ai_addrlen = entry->ai_addrlen;
+                    if (entry->ai_addr && entry->ai_addrlen) {
+                        void *address = kg_guest_heap_alloc(entry->ai_addrlen);
+                        if (address) { memcpy(address, entry->ai_addr, entry->ai_addrlen); copy->ai_addr = address; }
+                    }
+                    if (entry->ai_canonname)
+                        copy->ai_canonname = kg_guest_strdup(entry->ai_canonname);
+                    if (tail) tail->ai_next = copy; else head = copy;
+                    tail = copy;
+                }
+                if (result) freeaddrinfo(result);
+                if (resultOut) *resultOut = head;
+                cpu->x[0] = (uint64_t)(int64_t)code;
+                break;
+            }
+            case KGHostFreeaddrinfoKind:
+                cpu->x[0] = 0;
+                break;
+            case KGHostKillKind: {
+                // apt signals its method process on shutdown; the pid is one of
+                // ours, never a host pid. Delivering a host signal would hit an
+                // unrelated process.
+                int pid = (int)cpu->x[0];
+                int signal = (int)cpu->x[1];
+                int index = kg_proc_pid_index(pid);
+                if (index > 0) {
+                    KGProc *target = &g_procs[index];
+                    if (target->state != KGProcZombie) {
+                        target->exitStatus = ((128 + (signal & 0x7f)) & 0xff) << 8;
+                        target->state = KGProcZombie;
+                        kg_proc_drop_fds(target);
+                        kg_proc_close_stdio(target);
+                        kg_proc_wake_select(0);
+                        kg_proc_wake_waiters(target);
+                        kg_proc_report("proc: %d killed by signal %d\n", pid, signal);
+                    }
+                    cpu->x[0] = 0;
+                } else if (pid == (int)getpid()) {
+                    cpu->x[0] = 0;
+                } else {
+                    kg_set_guest_errno(ESRCH);
+                    cpu->x[0] = (uint64_t)(int64_t)-1;
+                }
+                break;
+            }
+            case KGHostSelectKind: {
+                int nfds = (int)cpu->x[0];
+                fd_set *readSet = (fd_set *)(uintptr_t)cpu->x[1];
+                fd_set *writeSet = (fd_set *)(uintptr_t)cpu->x[2];
+                fd_set *exceptSet = (fd_set *)(uintptr_t)cpu->x[3];
+                struct timeval *timeout = (struct timeval *)(uintptr_t)cpu->x[4];
+                struct timeval pselectTimeout;
+                if (!strcmp(entry->name, "_pselect")) {
+                    // pselect takes a timespec (and a signal mask, ignored
+                    // here); convert so the cooperative path is shared.
+                    const struct timespec *ts =
+                        (const struct timespec *)(uintptr_t)cpu->x[4];
+                    if (ts) {
+                        pselectTimeout.tv_sec = ts->tv_sec;
+                        pselectTimeout.tv_usec = ts->tv_nsec / 1000;
+                        timeout = &pselectTimeout;
+                    } else {
+                        timeout = NULL;
+                    }
+                }
+                KGProc *proc = kg_proc_current();
+                // Always drive select cooperatively: a blocking host select
+                // would stop the emulated method processes that must produce
+                // the data. apt uses socketpairs as well as pipes here.
+                int virtual = 0;
+                for (int fd = 0; fd < nfds; fd++)
+                    if (fd < KG_MAX_TRACKED_FDS && g_fdPipe[fd]) { virtual = 1; break; }
+                fd_set readyRead, readyWrite;
+                FD_ZERO(&readyRead);
+                FD_ZERO(&readyWrite);
+                int ready = 0;
+                for (int fd = 0; fd < nfds && fd < FD_SETSIZE; fd++) {
+                    int hostFd = kg_fd_resolve(proc, fd);
+                    int index = (hostFd >= 0 && hostFd < KG_MAX_TRACKED_FDS)
+                                    ? g_fdPipe[hostFd] : 0;
+                    int reading = readSet && FD_ISSET(fd, readSet);
+                    int writing = writeSet && FD_ISSET(fd, writeSet);
+                    if (!reading && !writing) continue;
+                    if (index) {
+                        if (writing) {
+                            FD_SET(fd, &readyWrite);
+                            ready++;
+                        } else if (reading && kg_pipe_read_ready(hostFd)) {
+                            FD_SET(fd, &readyRead);
+                            ready++;
+                        }
+                        continue;
+                    }
+                    if (writing) {
+                        // A socket waiting for connect completion becomes
+                        // writable only when the connection is established:
+                        // ask the host instead of assuming it always is.
+                        fd_set one;
+                        FD_ZERO(&one);
+                        FD_SET(hostFd, &one);
+                        struct timeval zero = {0, 0};
+                        if (select(hostFd + 1, NULL, &one, NULL, &zero) > 0) {
+                            FD_SET(fd, &readyWrite);
+                            ready++;
+                        }
+                        continue;
+                    }
+                    fd_set one;
+                    FD_ZERO(&one);
+                    FD_SET(hostFd, &one);
+                    struct timeval zero = {0, 0};
+                    if (select(hostFd + 1, &one, NULL, NULL, &zero) > 0) {
+                        FD_SET(fd, &readyRead);
+                        ready++;
+                    }
+                }
+                if (getenv("KG_TRACE")) {
+                    fprintf(stderr, "select pid=%d lr=%llx nfds=%d virtual=%d ready=%d timeout=%ld.%06ld",
+                            kg_proc_current() ? kg_proc_current()->pid : -1,
+                            (unsigned long long)cpu->x[30],
+                            nfds, virtual, ready,
+                            timeout ? (long)timeout->tv_sec : -1,
+                            timeout ? (long)timeout->tv_usec : 0);
+                    for (int fd = 0; fd < nfds && fd < FD_SETSIZE; fd++)
+                        if ((readSet && FD_ISSET(fd, readSet)) ||
+                            (writeSet && FD_ISSET(fd, writeSet))) {
+                            int hostFd = kg_fd_resolve(kg_proc_current(), fd);
+                            int slot = (hostFd >= 0 && hostFd < KG_MAX_TRACKED_FDS)
+                                           ? g_fdPipe[hostFd] : 0;
+                            fprintf(stderr, " fd%d%s%s(host=%d pipe=%d readers=%d writers=%d rfd=%d wfd=%d wr=%d)",
+                                    fd,
+                                    readSet && FD_ISSET(fd, readSet) ? "r" : "",
+                                    writeSet && FD_ISSET(fd, writeSet) ? "w" : "",
+                                    hostFd, slot,
+                                    slot ? g_pipes[slot - 1].readers : -1,
+                                    slot ? g_pipes[slot - 1].writers : -1,
+                                    slot ? g_pipes[slot - 1].readFd : -1,
+                                    slot ? g_pipes[slot - 1].writeFd : -1,
+                                    slot ? g_fdRefs[g_pipes[slot - 1].writeFd] : -1);
+                        }
+                    fprintf(stderr, "\n");
+                }
+                if (ready == 0) {
+                    int immediate = proc && proc->selectTimedOut;
+                    if (getenv("KAGURA_STDIN_TRACE") && proc && readSet && nfds >= 1)
+                        kg_proc_report("select-zero pid=%d immediate=%d timeout=%s nfds=%d\n",
+                                       proc->pid, immediate, timeout ? "yes" : "no", nfds);
+                    if (proc) proc->selectTimedOut = 0;
+                    int wait = timeout == NULL ||
+                               timeout->tv_sec > 0 || timeout->tv_usec > 0;
+                    if (!immediate && wait && proc) {
+                        if (getenv("KG_TRACE"))
+                            fprintf(stderr, "select pid=%d BLOCK timeout=%ld.%06ld\n",
+                                    proc->pid,
+                                    timeout ? (long)timeout->tv_sec : -1,
+                                    timeout ? (long)timeout->tv_usec : 0);
+                        proc->state = KGProcBlockedSelect;
+                        proc->selectNfds = nfds;
+                        if (readSet) { proc->selectRead = *readSet; proc->selectHasRead = 1; }
+                        else proc->selectHasRead = 0;
+                        if (writeSet) { proc->selectWrite = *writeSet; proc->selectHasWrite = 1; }
+                        else proc->selectHasWrite = 0;
+                        if (exceptSet) { proc->selectExcept = *exceptSet; proc->selectHasExcept = 1; }
+                        else proc->selectHasExcept = 0;
+                        if (timeout)
+                            proc->selectDeadline = kg_monotonic_ns() +
+                                (uint64_t)timeout->tv_sec * 1000000000ull +
+                                (uint64_t)timeout->tv_usec * 1000ull;
+                        else
+                            proc->selectDeadline = 0;
+                        g_procYield = 1;
+                        hv_user_svc_redirect = 1;
+                        cpu->halted = 1;
+                        break;
+                    }
+                    if (readSet) FD_ZERO(readSet);
+                    if (writeSet) FD_ZERO(writeSet);
+                    if (exceptSet) FD_ZERO(exceptSet);
+                    cpu->x[0] = 0;
+                    break;
+                }
+                if (readSet) *readSet = readyRead;
+                if (writeSet) *writeSet = readyWrite;
+                if (exceptSet) FD_ZERO(exceptSet);
+                cpu->x[0] = (uint64_t)ready;
+                break;
+            }
+            case KGHostPopenKind: {
+                char popenError[256] = {0};
+                cpu->x[0] = kg_popen((const char *)(uintptr_t)cpu->x[0],
+                                     (const char *)(uintptr_t)cpu->x[1],
+                                     kg_proc_current(), popenError, sizeof(popenError));
+                break;
+            }
+            case KGHostPcloseKind: {
+                FILE *file = (FILE *)(uintptr_t)kg_file_host(cpu->x[0]);
+                cpu->x[0] = file ? (uint64_t)(int64_t)fclose(file) : (uint64_t)(int64_t)-1;
+                break;
+            }
+            case KGHostLconvKind: {
+                // struct lconv (and its strings) lives in host memory; the
+                // guest cannot read it, so copy it into the guest heap.
+                struct lconv *host = !strcmp(entry->name, "_localeconv_l")
+                                         ? localeconv_l((locale_t)(uintptr_t)cpu->x[0])
+                                         : localeconv();
+                if (!host) {
+                    cpu->x[0] = 0;
+                    break;
+                }
+                struct lconv *guest = kg_guest_heap_alloc(sizeof(*guest));
+                if (!guest) {
+                    cpu->x[0] = 0;
+                    break;
+                }
+                *guest = *host;
+                guest->decimal_point = kg_guest_strdup(host->decimal_point);
+                guest->thousands_sep = kg_guest_strdup(host->thousands_sep);
+                guest->grouping = kg_guest_strdup(host->grouping);
+                guest->int_curr_symbol = kg_guest_strdup(host->int_curr_symbol);
+                guest->currency_symbol = kg_guest_strdup(host->currency_symbol);
+                guest->mon_decimal_point = kg_guest_strdup(host->mon_decimal_point);
+                guest->mon_thousands_sep = kg_guest_strdup(host->mon_thousands_sep);
+                guest->mon_grouping = kg_guest_strdup(host->mon_grouping);
+                guest->positive_sign = kg_guest_strdup(host->positive_sign);
+                guest->negative_sign = kg_guest_strdup(host->negative_sign);
+                cpu->x[0] = (uint64_t)(uintptr_t)guest;
                 break;
             }
             case KGHostTlvKind: {
@@ -4547,15 +5936,27 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
                     cursor += 8;
                 }
                 arguments[count] = NULL;
-                kg_request_exec((const char *)(uintptr_t)cpu->x[0], arguments);
+                if (getenv("KAGURA_DEADLOCK_TRACE"))
+                    kg_proc_report("exec-list pid=%d path=%s argc=%d\n",
+                                   kg_proc_current() ? kg_proc_current()->pid : -1,
+                                   (const char *)(uintptr_t)cpu->x[0], count);
+                if (!kg_request_exec((const char *)(uintptr_t)cpu->x[0], arguments)) {
+                    kg_set_guest_errno(ENOENT);
+                    cpu->x[0] = (uint64_t)(int64_t)-1;
+                    break;
+                }
                 if (trace) fprintf(stderr, "exec requested -> %s\n", g_exec_path);
                 cpu->halted = 1;
                 break;
             }
             case KGHostExecKind:
                 // x0 = path, x1 = argv, x2 = envp
-                kg_request_exec((const char *)(uintptr_t)cpu->x[0],
-                                (char *const *)(uintptr_t)cpu->x[1]);
+                if (!kg_request_exec((const char *)(uintptr_t)cpu->x[0],
+                                     (char *const *)(uintptr_t)cpu->x[1])) {
+                    kg_set_guest_errno(ENOENT);
+                    cpu->x[0] = (uint64_t)(int64_t)-1;
+                    break;
+                }
                 if (trace) fprintf(stderr, "exec requested -> %s\n", g_exec_path);
                 cpu->halted = 1;
                 break;
@@ -4563,6 +5964,73 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
                 kg_set_guest_errno(ENOSYS);
                 cpu->x[0] = (uint64_t)(int64_t)-1;
                 break;
+            case KGHostPosixSpawnKind: {
+                // libiosexec implements execv/execvp with posix_spawn. Give the
+                // new process a pending exec and let the scheduler load it, so
+                // the caller keeps running and no guest code runs inside this
+                // host call.
+                uint64_t pidOut = cpu->x[0];
+                const char *spawnPath = (const char *)(uintptr_t)cpu->x[1];
+                char *const *spawnArgv = (char *const *)(uintptr_t)cpu->x[4];
+                char resolved[KG_PATH_MAX] = {0};
+                if (!spawnPath || kg_resolve_program(spawnPath, resolved, sizeof(resolved)) != 0) {
+                    cpu->x[0] = 2; // ENOENT
+                    break;
+                }
+                int childPid = kg_proc_fork(cpu);
+                if (childPid < 0) {
+                    cpu->x[0] = 11; // EAGAIN
+                    break;
+                }
+                int childIndex = kg_proc_pid_index(childPid);
+                KGProc *child = childIndex >= 0 ? &g_procs[childIndex] : NULL;
+                if (child) {
+                    child->execPending = 1;
+                    snprintf(child->execPath, sizeof(child->execPath), "%s", resolved);
+                    child->execArgc = 0;
+                    for (int index = 0; index < KG_EXEC_MAX_ARGS; index++) {
+                        const char *argument = spawnArgv ? spawnArgv[index] : NULL;
+                        if (!spawnArgv && index == 0) argument = resolved;
+                        if (!argument) break;
+                        snprintf(child->execArgs[child->execArgc], KG_PATH_MAX, "%s", argument);
+                        child->execArgc++;
+                        if (!spawnArgv) break;
+                    }
+                    if (child->execArgc == 0) {
+                        snprintf(child->execArgs[0], KG_PATH_MAX, "%s", resolved);
+                        child->execArgc = 1;
+                    }
+                }
+                if (pidOut) *(int *)(uintptr_t)pidOut = childPid;
+                kg_proc_report("spawn: pid=%d child=%d path=%s\n",
+                               kg_proc_current() ? kg_proc_current()->pid : -1,
+                               childPid, resolved);
+                cpu->x[0] = 0;
+                break;
+            }
+            case KGHostPthreadOnceKind: {
+                // libgnutls and libc++ call this with a guest init routine.
+                // Running the callback through the interpreter keeps it inside
+                // Henge; the host's pthread_once would call guest code natively.
+                uint64_t control = cpu->x[0];
+                uint64_t routine = cpu->x[1];
+                uint32_t state = 0;
+                if (control) memcpy(&state, (void *)(uintptr_t)control, sizeof(state));
+                if (state != 0xffffffffu) {
+                    if (control) {
+                        uint32_t running = 0xfffffffeu;
+                        memcpy((void *)(uintptr_t)control, &running, sizeof(running));
+                    }
+                    char onceError[256] = {0};
+                    kg_call_guest(cpu, routine, 0, 0, onceError, sizeof(onceError));
+                    if (control) {
+                        uint32_t done = 0xffffffffu;
+                        memcpy((void *)(uintptr_t)control, &done, sizeof(done));
+                    }
+                }
+                cpu->x[0] = 0;
+                break;
+            }
             case KGHostQsortKind: {
                 // Sort here and call the comparator through the interpreter.
                 // The guest-side blob used to spin on device inside Henge's
@@ -4610,12 +6078,36 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
                     ownershipPath = (const char *)(uintptr_t)cpu->x[entry->pathArg];
                 // Translate guest FILE proxies to host FILE pointers, and mirror
                 // the structure around the call so flag checks stay in sync.
+                int badStream = 0;
+                FILE *closingStream = NULL;
                 if (entry->kind == KGHostFileKind ||
                     entry->kind == KGHostFileResultKind) {
-                    if (entry->fileArg >= 0 && entry->fileArg < 8)
-                        cpu->x[entry->fileArg] =
-                            (uint64_t)(uintptr_t)kg_file_host(cpu->x[entry->fileArg]);
-                    kg_file_sync_to_host();
+                    if (entry->fileArg >= 0 && entry->fileArg < 8) {
+                        uint64_t rawStream = cpu->x[entry->fileArg];
+                        void *hostStream = kg_file_host(rawStream);
+                        if (!hostStream) badStream = 1;
+                        if (!strcmp(entry->name, "_fclose") && hostStream)
+                            closingStream = (FILE *)hostStream;
+                        cpu->x[entry->fileArg] = (uint64_t)(uintptr_t)hostStream;
+                    }
+                    // The host FILE is authoritative. Copying guest words back
+                    // risks overwriting libc's own pointers after a guest
+                    // buffer was reused, which crashes inside stdio.
+                }
+                if (badStream) {
+                    if (!strcmp(entry->name, "_fflush")) {
+                        // Only the known streams: fflush(NULL) walks libc's
+                        // global list, which emulated processes share and may
+                        // contain FILEs another process already closed.
+                        fflush(stdout);
+                        fflush(stderr);
+                        fflush(stdin);
+                        cpu->x[0] = 0;
+                    } else {
+                        kg_set_guest_errno(EBADF);
+                        cpu->x[0] = (uint64_t)(int64_t)-1;
+                    }
+                    break;
                 }
                 if (kg_inprocess_mode() && !strcmp(entry->name, "_fclose") &&
                     entry->fileArg >= 0 && entry->fileArg < 8) {
@@ -4644,6 +6136,15 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
                 static char pathBuffers[KG_MAX_PATH_ARG][KG_PATH_MAX];
                 static char *guestPathBuffers[KG_MAX_PATH_ARG];
                 const KGPathArgs *pathArgs = kg_path_args_for(entry->name);
+                // mkstemp() rewrites the XXXXXX in its template in place; the
+                // guest must see the generated name, not the host path.
+                int isMkstemp = !strcmp(entry->name, "_mkstemp") ||
+                                !strcmp(entry->name, "_mkstemps") ||
+                                !strcmp(entry->name, "_mkostemp") ||
+                                !strcmp(entry->name, "_mkostemps") ||
+                                !strcmp(entry->name, "_mkdtemp");
+                uint64_t mkstempGuestBuffer = 0;
+                const char *mkstempHostPath = NULL;
                 if (pathArgs) {
                     for (int slot = 0; slot < KG_MAX_PATH_ARG; slot++) {
                         int argument = pathArgs->arg[slot];
@@ -4656,14 +6157,78 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
                             guestPathBuffers[slot] = kg_guest_heap_alloc(KG_PATH_MAX);
                         char *translated = guestPathBuffers[slot] ? guestPathBuffers[slot]
                                                                   : pathBuffers[slot];
+                        if (!strcmp(entry->name, "_symlink") && argument == 0 &&
+                            guestPath && guestPath[0] != '/')
+                            continue;
                         if (guestPath &&
                             kg_translate_guest_path(guestPath, translated,
                                                     KG_PATH_MAX)) {
                             if (getenv("KG_TRACE"))
                                 fprintf(stderr, "path %s -> %s\n", guestPath, translated);
+                            if (isMkstemp && !mkstempGuestBuffer) {
+                                mkstempGuestBuffer = cpu->x[argument];
+                                mkstempHostPath = translated;
+                            }
+                            if (getenv("KAGURA_READ_DUMP") && g_guest_progname &&
+                                !strcmp(g_guest_progname, "gpgv") && guestPath && !guestPath[0]) {
+                                uint64_t object = cpu->x[23];
+                                const uint64_t *words = (const uint64_t *)(uintptr_t)object;
+                                KGProc *emptyProc = kg_proc_current();
+                                uint64_t dataPointer = words[0];
+                                kg_proc_report("gpgv-empty pid=%d x23=%llx w=%llx %llx %llx b17=%02x heap=%llx off=%lld savedUsed=%zu saveUsed=%zu\n",
+                                               emptyProc ? emptyProc->pid : -1,
+                                               (unsigned long long)object,
+                                               (unsigned long long)words[0], (unsigned long long)words[1],
+                                               (unsigned long long)words[2],
+                                               object ? ((const unsigned char *)(uintptr_t)object)[0x17] : 0,
+                                               (unsigned long long)(uintptr_t)g_guest_heap,
+                                               (long long)(dataPointer - (uint64_t)(uintptr_t)g_guest_heap),
+                                               emptyProc ? emptyProc->saved.heapUsed : 0,
+                                               emptyProc ? emptyProc->heapSaveUsed : 0);
+                            }
+                            if (getenv("KAGURA_READ_DUMP") && g_guest_progname &&
+                                !strcmp(g_guest_progname, "gpgv") &&
+                                (!strcmp(entry->name, "_fopen") || !strcmp(entry->name, "_open")))
+                                kg_proc_report("gpgv-open pid=%d %s \"%s\" -> \"%s\" lr=%llx\n",
+                                               kg_proc_current() ? kg_proc_current()->pid : -1,
+                                               entry->name, guestPath ? guestPath : "(null)",
+                                               translated, (unsigned long long)cpu->x[30]);
+                            if (getenv("KAGURA_CA_TRACE") && strstr(translated, "cacert"))
+                                kg_proc_report("ca-trace pid=%d %s -> %s\n",
+                                               kg_proc_current() ? kg_proc_current()->pid : -1,
+                                               entry->name, translated);
                             cpu->x[argument] = (uint64_t)(uintptr_t)translated;
                         }
                     }
+                }
+                // Keep signal registration in the guest. Handing a guest
+                // function pointer to the host signal() makes libSystem call
+                // guest code natively (apt installs a SIGTERM handler).
+                if (!strcmp(entry->name, "_signal") || !strcmp(entry->name, "_sigaction")) {
+                    int signum = (int)cpu->x[0];
+                    KGProc *signalProc = kg_proc_current();
+                    if (signum > 0 && signum < 32 && signalProc) {
+                        uint64_t previous = signalProc->signalHandlers[signum];
+                        if (entry->name[1] == 's' && !strcmp(entry->name + 1, "signal")) {
+                            signalProc->signalHandlers[signum] = cpu->x[1];
+                        } else {
+                            uint64_t action = cpu->x[1];
+                            uint64_t oldAction = cpu->x[2];
+                            if (action) {
+                                uint64_t handler = 0;
+                                memcpy(&handler, (void *)(uintptr_t)action, sizeof(handler));
+                                signalProc->signalHandlers[signum] = handler;
+                            }
+                            if (oldAction) {
+                                uint64_t old[2] = {previous, 0};
+                                memcpy((void *)(uintptr_t)oldAction, old, sizeof(old));
+                            }
+                        }
+                        cpu->x[0] = previous;
+                    } else {
+                        cpu->x[0] = (uint64_t)(int64_t)-1;
+                    }
+                    break;
                 }
                 // Copy the guest stack's outgoing-argument window onto the host
                 // stack so varargs (and >8-arg calls) reach libSystem.
@@ -4675,6 +6240,13 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
                                                        cpu->x[3], cpu->x[4], cpu->x[5],
                                                        cpu->x[6], cpu->x[7]);
                 int callErrno = errno;
+                if (getenv("KAGURA_CA_TRACE") && pathArgs) {
+                    for (int slot = 0; slot < KG_MAX_PATH_ARG; slot++)
+                        if (guestPathBuffers[slot] && strstr(guestPathBuffers[slot], "cacert"))
+                            kg_proc_report("ca-result pid=%d %s -> %lld errno=%d\n",
+                                           kg_proc_current() ? kg_proc_current()->pid : -1,
+                                           entry->name, (long long)result, callErrno);
+                }
                 if (callErrno && g_errno_slot) *(int *)(uintptr_t)g_errno_slot = callErrno;
                 if (entry->kind == KGHostFileKind ||
                     entry->kind == KGHostFileResultKind) {
@@ -4728,6 +6300,25 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
                             (long)result > 0 ? bytes[0] : 0, (long)result > 0 ? bytes[1] : 0,
                             (long)result > 0 ? bytes[2] : 0, (long)result > 0 ? bytes[3] : 0);
                 }
+                if (getenv("KG_TRACE") &&
+                    (!strcmp(entry->name, "_connect") || !strcmp(entry->name, "_socket") ||
+                     !strcmp(entry->name, "_poll") || !strcmp(entry->name, "_getsockopt") ||
+                     !strcmp(entry->name, "_select") || !strcmp(entry->name, "_close") ||
+                     !strcmp(entry->name, "_recv") || !strcmp(entry->name, "_send") ||
+                     !strcmp(entry->name, "_shutdown") || !strcmp(entry->name, "_recvfrom")))
+                    fprintf(stderr, "  => %s pid=%d result=%lld errno=%d\n", entry->name,
+                            kg_proc_current() ? kg_proc_current()->pid : -1,
+                            (long long)result, callErrno);
+                if (getenv("KAGURA_IO_TRACE") &&
+                    (!strcmp(entry->name, "_fflush") || !strcmp(entry->name, "_fwrite") ||
+                     !strcmp(entry->name, "_fputc") || !strcmp(entry->name, "_putc"))) {
+                    int arg = entry->fileArg >= 0 ? entry->fileArg : 0;
+                    FILE *stream = (FILE *)(uintptr_t)cpu->x[arg];
+                    fprintf(stderr, "  stdio pid=%d %s stream=%p host=%d -> %lld errno=%d\n",
+                            kg_proc_current() ? kg_proc_current()->pid : -1,
+                            entry->name, (void *)stream,
+                            stream ? fileno(stream) : -1, (long long)result, errno);
+                }
                 if (entry->kind == KGHostGetoptKind) kg_getopt_sync(0);
                 if (traceThis && (!strcmp(entry->name, "_unlinkat") ||
                                   !strcmp(entry->name, "_unlink") ||
@@ -4754,6 +6345,22 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
                      !strcmp(entry->name, "_accept")))
                     kg_fd_mark_open(kg_proc_current(), (int)result);
 
+                if (closingStream && (int64_t)result >= 0) {
+                    // The host FILE is gone: retire the proxy so a reused
+                    // guest address cannot map back to freed memory.
+                    for (int index = 0; index < g_file_proxy_count; index++) {
+                        if ((FILE *)(uintptr_t)g_file_proxies[index].host != closingStream) continue;
+                        g_file_proxies[index].host = 0;
+                        g_file_proxies[index].noSync = 1;
+                    }
+                }
+                if (isMkstemp && mkstempGuestBuffer && mkstempHostPath && (int64_t)result >= 0) {
+                    char *guestBuffer = (char *)(uintptr_t)mkstempGuestBuffer;
+                    const char *hostBase = strrchr(mkstempHostPath, '/');
+                    char *guestBase = strrchr(guestBuffer, '/');
+                    if (hostBase && guestBase)
+                        snprintf(guestBase + 1, strlen(hostBase) + 1, "%s", hostBase + 1);
+                }
                 if (entry->kind == KGHostTextResultKind && result) {
                     const char *text = kg_guest_strdup((const char *)(uintptr_t)result);
                     result = (uint64_t)(uintptr_t)text;
