@@ -992,3 +992,169 @@ pre-fork buffer; our child is observing the parent's post-fork heap. The next
 fix is to make the stack/heap isolation airtight (the child's stack restore
 and the parent's post-fork allocations), then the gpgv argument will be the
 real path.
+
+### Insecure diagnostic mode exposes the next failure
+
+`KAGURA_APT_INSECURE=1` adds
+`Acquire::AllowInsecureRepositories`/`APT::Get::AllowUnauthenticated` to the
+runtime's `zz-runtime.conf` (opt-in; the default remains verifying). With it
+apt accepts the repositories despite the broken gpgv method and moves on to
+fetching the `Packages` indexes. That fetch now fails on the device with:
+
+    E: ... Error writing to file - write (9: Bad file descriptor)
+       Problem closing the file ... - close (9: Bad file descriptor)
+
+so the next bug is in the fd/file-proxy lifetime of the https method, not in
+the signature path.
+
+For gpgv itself: the empty `FileGPG` string is written correctly by the copy
+into the temporary (`watch-after` shows the full path), but by the time
+`fopen` runs the first byte is NUL and the block header before the data
+pointer is zero — the data pointer is not a live guest-heap block payload.
+The string lives inside a larger object (the words after the 24-byte string
+are unrelated), so the buffer pointer is forged or the allocation came from
+an unexpected allocator. Henge's `watch_va` does not see the store (JIT fast
+path), and no host `memcpy`/`memset`/`str*` touches it, so the next step is a
+hardware watchpoint or a guest-side std::string probe.
+
+### fd numbers reused by files kept stale pipe identities
+
+In insecure mode apt then fails with
+
+    E: Unable to seek to 0
+    E: Unable to seek back in message for file .../apt.procurs.us_dists_1900_Release
+       - lseek (29: Illegal seek)
+
+A regular file had been given a descriptor number that still carried an old
+pipe entry in `g_fdPipe`, so the lseek shim answered ESPIPE. Clear the pipe
+identity whenever `pipe()` or an open-like call returns a descriptor, so a
+reused number is never mistaken for a pipe.
+
+### Hardware watchpoint on the gpgv path buffer
+
+`KAGURA_WATCH_STORE=1` dumps the buffer header right after the path copy
+(`watch-hdr`) and arms an ARM64 store watchpoint through
+`thread_set_state(ARM_DEBUG_STATE64)` (`WCR = 0x1ff5`).
+
+Immediately after the copy the allocation is healthy:
+
+    watch-hdr dst=... size=50 magic=4b41475552414842 first=2f626a2f7261762f
+    ("/var/jb/...")
+
+The watchpoint traps are delivered and single-step value capture works:
+
+    WATCHPOINT HIT ... hostpc=_platform_memmove+... watch=...217b0
+    WATCHPOINT GUEST pc=libc++abi+0x159dbc lr=libc++ basic_filebuf::open+68 ...
+    WATCHPOINT VALUE watch=...217b0 after=2f626a2f7261762f   ("/var/jb/")
+
+So the first stores into the buffer are legitimate path copies; they do not
+zero it. Re-arming on the same address keeps hitting the same instruction
+(the single-step/resume is not advancing; XNU may mask MDSCR_EL1.SS for user
+threads), so the next step is to drive the watchpoint from LLDB, which knows
+how to step over the store and re-arm, and to catch the later store that turns
+the first byte into NUL.
+
+### Root cause of the gpgv path corruption: FILE proxies leak across fork
+
+The watched buffer was overwritten inside `_fopen`, not by a guest store:
+
+    proxy-sync-overlap guest=7010021d90 watch=7010021de0 host=20b356418
+    trace-zero ... import=_fopen(27)
+
+A guest FILE proxy is a 256-byte copy in the guest heap. The proxy table was
+global, so a proxy the **parent** created after the fork had a guest address
+inside the **child's** heap (both bump-allocate from the same fork point). The
+child's `_fopen` then ran `kg_file_sync_from_host()` over every proxy, copying
+the host FILE struct over the child's `std::string` buffer — first byte 0,
+`fopen("")`, EISDIR, `[GNUPG:] NODATA`, and the control-character message.
+
+Fix: give each proxy an `owner` pid and a fork serial, and only use proxies
+that the current process created or inherited **before** its own fork
+(`owner == pid || serial < forkSerial`). After this, the NODATA / "Splitting
+up ..." / control-character errors disappear from `apt-get update`.
+
+The next step is the gpgv helper: the Procursus apt calls
+`/var/jb/usr/bin/apt-key` (which needs `kagura-gpgv-verify`). The harness now
+provides a small wrapper that execs `gpgv`; the gpgv method forks and then the
+child crashes before the exec reaches the loader, which is the next bug.
+
+After the proxy fix, `apt-get update` runs the gpgv method cleanly but the
+method reports `Unknown error executing apt-key`, and the `Popen` children
+forked for `apt-key --dump-options` never reach the loader's exec hook (no
+exec/spawn log). The Procursus build uses `Dir::Bin::apt-key`; the device's
+apt-key is a script calling the missing `kagura-gpgv-verify`. Next: make the
+apt-key/kagura-gpgv-verify pair exist in the runtime root and trace how
+libapt/libiosexec launches it (direct syscall vs import).
+
+A failed exec can leave a half-built, already unmapped heap; saving that heap
+on the next switch crashed the harness. `kg_proc_save_heap`/`restore_heap` now
+check the mapping, and the exec-failure path clears the heap state.
+
+### Wait and stdio follow-up (2026-11-13)
+
+The in-process dispatcher handles the distinct argument layouts of `wait`,
+`wait3`, `waitpid`, and `wait4`, and only reaps or wakes a process's own
+virtual children. A Henge fault loop is reported as a guest SIGSEGV instead
+of silently returning the previous exit status. `make -C Tools/darwin-jit
+test-wait` checks these wait variants, nonzero exit codes, a faulting child,
+and nested fork/stdio output; it also ran against a clean pinned Henge tree
+with the existing patches applied.
+
+Shared host stdio must not expose its host buffer to guest inline `putc` and
+`getc` macros. Its guest FILE proxies force the slow paths, and guest EOF/error
+flags are saved per virtual process. Stdio is flushed before switching process
+descriptors. Descriptor validation uses the resolved descriptor after `dup2`.
+Absolute links whose targets are in the guest root are returned by `readlink`
+in the `/var/jb` namespace rather than exposing the container path.
+
+In the existing macOS test root, `dpkg --configure -a` finished with guest
+status 0, zsh reached `install ok installed`, and `zsh -c` ran. That zsh test
+was not a clean installation: the root had been modified by earlier failures,
+grep and its dependency were supplied separately, and dpkg logged signal
+restoration warnings. Subsequently, with the clean patched Henge build,
+`apt-get update` verified Procursus's InRelease using gpgv and exited 0;
+installing the previously absent `hello` package from those lists also exited
+0, recorded `install ok installed`, and printed `Hello, Procursus!` when run.
+Guest TMPDIR is `/var/jb/tmp`, including in the guest's environment copy.
+The Henge patches now include RAM-region recycling. Guest heap cache entries,
+including host data-import slots, are invalidated when their backing region is
+released. The harness also translates `scandir` paths before opening them:
+without that translation dpkg could overlook pending update journals. After this
+fix, a copy of the previously interrupted test root recovered its journals with
+`dpkg --configure -a` and reinstalled `hello`, `unzip`, and `less` together
+with guest status 0. `make -C Tools/darwin-jit test-scandir` checks a guest
+filter callback, root-relative path translation, and repeated FILE open/close.
+
+The test root was not pristine; this does not establish general package
+compatibility. The signal-restoration warnings still appear. Complete
+filesystem write confinement, FILE lifetime under all fork patterns, and
+on-device package verification remain outstanding.
+
+### Effective apt trust store (2026-11-14)
+
+apt-key is still an in-process shim, but it no longer guesses keyrings. apt
+hands every child process a generated configuration through `APT_CONFIG`, and
+that file uses apt's own relative form (`Dir "/"`, `Dir::Etc
+"var/jb/etc/apt"`, `Dir::Etc::trusted "trusted.gpg"`). Treating relative
+values as invalid made signature verification fail with `Couldn't execute
+/var/jb/usr/bin/apt-key`, because apt-key exited before gpgv ran.
+
+`kg_apt_trust_paths` now reads the same configuration surface apt does:
+`APT_CONFIG` when present, otherwise `/var/jb/etc/apt/apt.conf` followed by
+`apt.conf.d` in sorted order, starting from Procursus's compiled-in defaults.
+`Dir::Etc::trusted` and `trustedparts` are expanded relative to `Dir::Etc`,
+which is expanded relative to `Dir`, exactly like `Configuration::FindFile`.
+`#include`, `#clear`, `$(...)` variables, broken quoting and unreadable files
+fail closed; an explicitly selected `--keyring` is never widened.
+
+`Tools/tests/test-jit-apt-config.sh` uses the guest's own `apt-config` as the
+oracle for both absolute and relative configurations and compares every
+keyring the shim passes to gpgv. With this in place, a signed
+`apt-get update` against `repo.chariz.com` completes with guest status 0 and
+writes the verified index into the guest lists directory.
+
+The write boundary now also covers `openat` with a dirfd, `fopen`, `unlink`,
+`rename`, `mkdir`, and `rmdir`, resolves guest symlinks without following
+them to the host, and refuses writes outside the guest root. That is why the
+verification fixtures must live under `/var/jb/...`; pointing apt at a host
+directory now fails instead of writing through the guest.

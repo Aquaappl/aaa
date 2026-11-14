@@ -15,6 +15,10 @@
 // Run the guest until every process exits; handles exec and emulated fork.
 int KGMachORunMachine(HvMachine *machine, HvCpu *cpu);
 
+// Declare host descriptors explicitly inherited by the next root guest.
+// Standard input/output/error are tracked independently.
+int KGMachOSetInheritedFDs(const int *fds, size_t count);
+
 int KGMachOLoad(const char *path, int argc, char *const argv[],
                 HvMachine *machine, HvCpu *cpu, char *error, size_t errorSize);
 

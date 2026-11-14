@@ -1,0 +1,156 @@
+--- a/core/machine.c
++++ b/core/machine.c
+@@ -345,8 +345,17 @@
+ }
+ 
+ int hv_machine_add_ram(HvMachine *m, uint64_t pa, uint64_t size, void *host, int readonly) {
+-    if (m->nram == HV_MAX_RAM) return -1;
+-    HvRam *r = &m->ram[m->nram++];
++    int slot = -1;
++    /* Slots retired by hv_machine_release_ram stay in the array: HvBlock keeps
++       a HvRam pointer, so the structs must never move. */
++    for (int i = 0; i < m->nram; i++)
++        if (m->ram[i].retired) { slot = i; break; }
++    if (slot < 0) {
++        if (m->nram == HV_MAX_RAM) return -1;
++        slot = m->nram++;
++    }
++    HvRam *r = &m->ram[slot];
++    memset(r, 0, sizeof *r); /* retired = 0: the slot is live again */
+     r->pa = pa;
+     r->size = size;
+     r->host = host;
+@@ -356,14 +365,45 @@
+     while ((1ull << r->pages_log2) < pages) r->pages_log2++;
+     /* A power of two, so translated code bounds-checks a page index with one shift (IC IVAU). */
+     r->code_pages = calloc((size_t)1 << r->pages_log2, 1);
+-    if (!m->main_ram || size > m->main_ram->size) m->main_ram = r;
++    /* A slot reused after a release keeps the same HvRam address, so the
++       main_ram pointer stays valid; only re-point it when it names nothing. */
++    if (!m->main_ram) m->main_ram = r;
+     r->page_gen = calloc(pages, sizeof *r->page_gen);
+     r->npages = pages;
+     r->whint = calloc(pages * HV_MAX_CPUS, sizeof *r->whint);
+     r->ijc_va = calloc(pages, sizeof *r->ijc_va);
+     return r->code_pages && r->page_gen && r->whint && r->ijc_va ? 0 : -1;
++}
++
++int hv_machine_ram_count(HvMachine *m) {
++    return m ? m->nram : 0;
++}
++
++uint64_t hv_machine_ram_pa(HvMachine *m, int index) {
++    if (!m || index < 0 || index >= m->nram || m->ram[index].retired) return 0;
++    return m->ram[index].pa;
+ }
+ 
++/* Retire a mapping so its slot can be handed to the next exec. The host
++   mapping is the caller's to unmap; the block caches that may still reference
++   this HvRam must be flushed first (hv_flush_blocks), because the freed page
++   arrays are what the translator indexes. */
++void hv_machine_release_ram(HvMachine *m, void *host) {
++    if (!m || !host) return;
++    for (int i = 0; i < m->nram; i++) {
++        HvRam *r = &m->ram[i];
++        if (r->host != host) continue;
++        free(r->code_pages);
++        free(r->page_gen);
++        free(r->whint);
++        free(r->ijc_va);
++        memset(r, 0, sizeof *r);
++        r->retired = 1;
++        if (m->main_ram == r) m->main_ram = NULL;
++        return;
++    }
++}
++
+ int hv_machine_add_mmio(HvMachine *m, uint64_t pa, uint64_t size, void *opaque,
+                         uint64_t (*read)(void *, uint64_t, unsigned),
+                         void (*write)(void *, uint64_t, uint64_t, unsigned), const char *name) {
+@@ -375,6 +415,7 @@
+ HvRam *hv_ram_lookup(HvMachine *m, uint64_t pa) {
+     for (int i = 0; i < m->nram; i++) {
+         HvRam *r = &m->ram[i];
++        if (r->retired) continue;
+         if (pa - r->pa < r->size) return r;
+     }
+     return NULL;
+@@ -548,6 +589,7 @@
+     if (m->ncpus <= (int)index) m->ncpus = (int)index + 1;
+     if (index == 0) m->cpu = cpu;
+     HvPerCpu *p = cpu->pc_state;
++    if (getenv("HV_RESET_TRACE")) fprintf(stderr, "reset cpu=%p index=%u m->ncpus=%d\n", (void *)cpu, index, m->ncpus);
+     /* Ids start over, so entries tagged with the old ones must go. */
+     for (int t = 0; t < HV_IJC_TABLES; t++)
+         if (p->ijc_tables_used >> t & 1) memset(p->ijc + (size_t)t * (HV_IJC_TABLE_BYTES / 8), 0, HV_IJC_TABLE_BYTES);
+--- a/core/machine.h
++++ b/core/machine.h
+@@ -25,6 +25,10 @@
+        0 none, ~0 more than one. So a code change drops just those cached targets (hv_invalidate_code). */
+     uint64_t *ijc_va;
+     size_t npages;
++    /* Set while the slot is free (hv_machine_release_ram). The struct stays in
++       place: HvBlock keeps a HvRam pointer, and a reused slot must not be
++       mistaken for a live region by a CPU that still has it cached. */
++    int retired;
+ } HvRam;
+ 
+ typedef struct HvMmio {
+@@ -295,6 +299,9 @@
+ int hv_machine_init_jit(HvMachine *m, void *rx, void *rw, size_t jit_bytes);
+ void hv_machine_free(HvMachine *m);
+ int hv_machine_add_ram(HvMachine *m, uint64_t pa, uint64_t size, void *host, int readonly);
++void hv_machine_release_ram(HvMachine *m, void *host);
++int hv_machine_ram_count(HvMachine *m);
++uint64_t hv_machine_ram_pa(HvMachine *m, int index);
+ int hv_machine_add_mmio(HvMachine *m, uint64_t pa, uint64_t size, void *opaque,
+                         uint64_t (*read)(void *, uint64_t, unsigned),
+                         void (*write)(void *, uint64_t, uint64_t, unsigned), const char *name);
+--- a/core/mmu.c
++++ b/core/mmu.c
+@@ -1020,7 +1020,8 @@
+     const uint8_t *host = (const uint8_t *)(uintptr_t)(va + (uint64_t)e->addend);
+     HvRam *ram = NULL;
+     for (int i = 0; i < m->nram; i++)
+-        if ((uint64_t)(host - m->ram[i].host) < m->ram[i].size) ram = &m->ram[i];
++        if (!m->ram[i].retired && (uint64_t)(host - m->ram[i].host) < m->ram[i].size)
++            ram = &m->ram[i];
+     if (!ram) return 0;
+     uint64_t pa = ram->pa + (uint64_t)(host - ram->host);
+     uint32_t gen = __atomic_load_n(&ram->page_gen[(pa - ram->pa) >> HV_TLB_PAGE_BITS], __ATOMIC_ACQUIRE);
+@@ -1124,7 +1125,8 @@
+ 
+ static HvRam *ram_of_host(HvMachine *m, const uint8_t *host) {
+     for (int i = 0; i < m->nram; i++)
+-        if ((uint64_t)(host - m->ram[i].host) < m->ram[i].size) return &m->ram[i];
++        if (!m->ram[i].retired && (uint64_t)(host - m->ram[i].host) < m->ram[i].size)
++            return &m->ram[i];
+     return NULL;
+ }
+ 
+--- a/core/dispatch.c
++++ b/core/dispatch.c
+@@ -48,11 +48,11 @@
+     if (poison < 0) poison = getenv("HV_JIT_POISON") != NULL;
+     m->gen_checks = poison;
+     if (poison) {
+-        size_t bytes = (size_t)m->jit.capacity * 4;
+-        uint32_t *rw = (uint32_t *)((uint8_t *)m->jit.base + m->jit.rw_diff);
+         /* rw_diff is the RX/WX alias offset for arm64e; 0 means the region is
+            already writable (macOS on Apple silicon), so writing at base+rw_diff
+            would land outside the mapping. */
++        size_t bytes = (size_t)m->jit.capacity * 4;
++        uint32_t *rw = (uint32_t *)((uint8_t *)m->jit.base + m->jit.rw_diff);
+ #if !defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
+         if (!m->jit.rw_diff) pthread_jit_write_protect_np(0);
+ #endif
+@@ -912,7 +912,8 @@
+         uint64_t v = cpu->x[r];
+         const char *what = NULL;
+         for (int i = 0; i < m->nram && !what; i++)
+-            if (v - (uint64_t)(uintptr_t)m->ram[i].host < m->ram[i].size && m->ram[i].pa != (uint64_t)(uintptr_t)m->ram[i].host)
++            if (!m->ram[i].retired && v - (uint64_t)(uintptr_t)m->ram[i].host < m->ram[i].size &&
++                m->ram[i].pa != (uint64_t)(uintptr_t)m->ram[i].host)
+                 what = "host copy of guest RAM";
+         if (v - (uint64_t)(uintptr_t)m->jit.base < m->jit.capacity * 4) what = "JIT region";
+         if (v - (uint64_t)(uintptr_t)cpu < sizeof *cpu) what = "HvCpu";

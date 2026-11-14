@@ -25,6 +25,19 @@ static NSString *gScriptBase64;
 
 @implementation KGJITSetup
 
++ (void)enableTargetPID:(int)pid {
+    if (pid <= 0) return;
+    NSString *home = NSHomeDirectory();
+    gPairingPath = [home stringByAppendingPathComponent:@"Documents/StikJIT/pairingFile.plist"];
+    if (![NSFileManager.defaultManager fileExistsAtPath:gPairingPath])
+        gPairingPath = [home stringByAppendingPathComponent:@"Documents/pairingFile.plist"];
+    NSString *scriptPath = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:
+        @"Frameworks/StikJIT.framework/universal.js"];
+    NSData *script = [NSData dataWithContentsOfFile:scriptPath];
+    gScriptBase64 = script.length ? [script base64EncodedStringWithOptions:0] : nil;
+    [self startHelper:@"enable" targetPID:pid completion:nil];
+}
+
 + (void)report:(NSString *)format, ... {
     va_list ap;
     va_start(ap, format);
@@ -166,7 +179,7 @@ static NSString *gScriptBase64;
         return NO;
     }
     NSArray<NSString *> *bins = @[@"dpkg", @"dpkg-deb", @"dpkg-query", @"dpkg-split",
-                                  @"dpkg-divert", @"tar", @"bash", @"rm", @"diff",
+                                  @"dpkg-divert", @"tar", @"bash", @"dash", @"rm", @"diff",
                                   @"apt-get", @"apt", @"apt-config", @"apt-cache",
                                   @"gpgv", @"gpg"];
     // Copy every library from the source tree: bash (maintainer scripts) needs
@@ -176,7 +189,7 @@ static NSString *gScriptBase64;
     for (NSString *name in [manager contentsOfDirectoryAtPath:sourceLib error:nil])
         if ([name hasSuffix:@".dylib"]) [libs addObject:name];
     for (NSString *directory in @[@"usr/bin", @"usr/lib", @"usr/libexec", @"usr/share",
-                                  @"bin", @"var/lib", @"var/tmp/kgtest-root",
+                                  @"bin", @"tmp", @"var/lib", @"var/tmp/kgtest-root",
                                   @"etc", @"var/log"]) {
         [manager createDirectoryAtPath:[root stringByAppendingPathComponent:directory]
             withIntermediateDirectories:YES attributes:nil error:nil];
@@ -235,12 +248,6 @@ static NSString *gScriptBase64;
         [manager createDirectoryAtPath:[root stringByAppendingPathComponent:relative]
             withIntermediateDirectories:YES attributes:nil error:nil];
     }
-    NSString *statusPath = [root stringByAppendingPathComponent:@"var/lib/dpkg/status"];
-    if (![manager fileExistsAtPath:statusPath]) {
-        [manager createDirectoryAtPath:[statusPath stringByDeletingLastPathComponent]
-            withIntermediateDirectories:YES attributes:nil error:nil];
-        [@"\n" writeToFile:statusPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    }
     // The device tree's 00-sbhost.conf names absolute container paths from the
     // app's Documents tree; inside the runtime root use the virtual /var/jb
     // paths so the libc++ streams go through this tree.
@@ -254,11 +261,69 @@ static NSString *gScriptBase64;
          "Dir::dpkg::cputable \"/var/jb/usr/share/dpkg/cputable\";\n"
          "Dir::dpkg::tupletable \"/var/jb/usr/share/dpkg/tupletable\";\n"
          "Dir::dpkg::triplettable \"/var/jb/usr/share/dpkg/triplettable\";\n"
-         "APT::Sandbox::User \"root\";\n"];
+         "APT::Sandbox::User \"root\";\n"
+         "Apt::Key::gpgvcommand \"/var/jb/usr/bin/gpgv\";\n"];
+    // Opt-in only: the runtime's gpgv path cannot verify signatures yet, so a
+    // diagnostic run may accept the repositories without authentication.
+    if (getenv("KAGURA_APT_INSECURE"))
+        conf = [conf stringByAppendingString:
+            @"Acquire::AllowInsecureRepositories \"true\";\n"
+             "APT::Get::AllowUnauthenticated \"true\";\n"];
     [conf writeToFile:runtimeConf atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    // apt's gpgv method runs `apt-key --quiet --readonly verify --status-fd FD
+    // sig data`. The real apt-key is a shell script that needs grep/awk/sed/gpg
+    // and `apt-config shell`, none of which this runtime provides; these shims
+    // translate that single invocation into gpgv over every shipped keyring.
+    NSString *aptKeyPath = [root stringByAppendingPathComponent:@"usr/bin/apt-key"];
+    NSString *verifyPath = [root stringByAppendingPathComponent:@"usr/bin/kagura-gpgv-verify"];
+    NSString *aptKeyScript =
+        @"#!/bin/sh\n"
+         "# KAGURA shim: apt's gpgv method calls this with --verify arguments.\n"
+         "exec /var/jb/usr/bin/kagura-gpgv-verify \"$@\"\n";
+    NSString *verifyScript =
+        @"#!/bin/sh\n"
+         "# KAGURA shim: turn apt-key's verify invocation into gpgv over every\n"
+         "# keyring the runtime ships.\n"
+         "fd=\n"
+         "while [ $# -gt 0 ]; do\n"
+         "    case $1 in\n"
+         "        --status-fd) fd=$2; shift 2 ;;\n"
+         "        --quiet|--readonly) shift ;;\n"
+         "        verify) shift ;;\n"
+         "        *) break ;;\n"
+         "    esac\n"
+         "done\n"
+         "sig=$1\n"
+         "data=$2\n"
+         "shift 2\n"
+         "set -- --status-fd \"$fd\"\n"
+         "for key in /var/jb/etc/apt/trusted.gpg.d/*.gpg /var/jb/etc/apt/trusted.gpg; do\n"
+         "    if [ -f \"$key\" ]; then set -- \"$@\" --keyring \"$key\"; fi\n"
+         "done\n"
+         "exec /var/jb/usr/bin/gpgv \"$@\" \"$sig\" \"$data\"\n";
+    [aptKeyScript writeToFile:aptKeyPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [verifyScript writeToFile:verifyPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [manager setAttributes:@{NSFilePosixPermissions: @0755}
+               ofItemAtPath:aptKeyPath error:nil];
+    [manager setAttributes:@{NSFilePosixPermissions: @0755}
+               ofItemAtPath:verifyPath error:nil];
+    // dash is the POSIX shell the Procursus scripts expect and needs only
+    // libedit, while bash drags in readline/history/ncurses.
     NSString *shell = [root stringByAppendingPathComponent:@"bin/sh"];
-    if (![manager fileExistsAtPath:shell]) {
-        [manager createSymbolicLinkAtPath:shell withDestinationPath:@"../usr/bin/bash" error:nil];
+    [manager removeItemAtPath:shell error:nil];
+    NSString *dash = [root stringByAppendingPathComponent:@"usr/bin/dash"];
+    [manager createSymbolicLinkAtPath:shell
+                  withDestinationPath:[manager fileExistsAtPath:dash]
+                                      ? @"../usr/bin/dash" : @"../usr/bin/bash"
+                                 error:nil];
+    NSString *bashLink = [root stringByAppendingPathComponent:@"bin/bash"];
+    NSString *bash = [root stringByAppendingPathComponent:@"usr/bin/bash"];
+    if (![manager attributesOfItemAtPath:bashLink error:nil] &&
+        [manager fileExistsAtPath:bash] &&
+        ![manager createSymbolicLinkAtPath:bashLink
+                      withDestinationPath:@"../usr/bin/bash" error:nil]) {
+        [self report:@"prep: cannot link /bin/bash"];
+        return NO;
     }
     // dpkg unpacks into the instdir; it must exist before the run.
     NSString *instdir = [root stringByAppendingPathComponent:@"var/tmp/kgtest-root"];
@@ -266,12 +331,35 @@ static NSString *gScriptBase64;
     [manager createDirectoryAtPath:instdir withIntermediateDirectories:YES attributes:nil error:nil];
     NSString *adminSource = [source stringByAppendingPathComponent:@"var/lib/dpkg"];
     NSString *admin = [root stringByAppendingPathComponent:@"var/lib/dpkg"];
-    if ([manager fileExistsAtPath:adminSource]) {
-        [manager removeItemAtPath:admin error:nil];
+    if (![manager fileExistsAtPath:admin] && [manager fileExistsAtPath:adminSource]) {
         if (![manager copyItemAtPath:adminSource toPath:admin error:nil]) {
             [self report:@"prep: dpkg admin failed"];
             return NO;
         }
+    }
+    if (![manager createDirectoryAtPath:admin withIntermediateDirectories:YES
+                              attributes:nil error:nil]) return NO;
+    NSString *statusPath = [admin stringByAppendingPathComponent:@"status"];
+    if (![manager fileExistsAtPath:statusPath] &&
+        ![@"\n" writeToFile:statusPath atomically:YES encoding:NSUTF8StringEncoding error:nil])
+        return NO;
+    // Procursus dpkg hard-codes Library/dpkg. Never replace an existing tree:
+    // it may contain another database or a pending recovery journal.
+    NSString *library = [root stringByAppendingPathComponent:@"Library"];
+    NSString *legacy = [library stringByAppendingPathComponent:@"dpkg"];
+    if (![manager createDirectoryAtPath:library withIntermediateDirectories:YES
+                              attributes:nil error:nil]) return NO;
+    NSDictionary *attributes = [manager attributesOfItemAtPath:legacy error:nil];
+    if (attributes) {
+        NSString *target = [manager destinationOfSymbolicLinkAtPath:legacy error:nil];
+        if (![target isEqualToString:@"../var/lib/dpkg"]) {
+            [self report:@"prep: conflicting dpkg database at %@; refusing to replace it", legacy];
+            return NO;
+        }
+    } else if (![manager createSymbolicLinkAtPath:legacy
+                            withDestinationPath:@"../var/lib/dpkg" error:nil]) {
+        [self report:@"prep: cannot link dpkg admin directory"];
+        return NO;
     }
     return YES;
 }

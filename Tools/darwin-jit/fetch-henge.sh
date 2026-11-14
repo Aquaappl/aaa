@@ -22,4 +22,11 @@ fi
 if ! grep -q hv_run_nested "$DEST/core/dispatch.c" 2>/dev/null; then
     git -C "$DEST" apply "$ROOT/patches/henge-nested-run.patch"
 fi
+if ! grep -q block_probe "$DEST/core/dispatch.c" 2>/dev/null; then
+    git -C "$DEST" apply "$ROOT/patches/henge-block-probe.patch"
+fi
+if ! grep -q hv_machine_release_ram "$DEST/core/machine.h" 2>/dev/null; then
+    git -C "$DEST" apply "$ROOT/patches/henge-ios-jit-protect.patch"
+    git -C "$DEST" apply "$ROOT/patches/henge-ram-recycle.patch"
+fi
 echo "Henge at $(git -C "$DEST" rev-parse HEAD) (EL0 SVC hook applied)"

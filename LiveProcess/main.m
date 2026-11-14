@@ -61,6 +61,8 @@ extern int KGPipeRoutineReply(xpc_object_t reply)
 #import "../Sources/Environment/KGAPTPayload.h"
 #import "../Sources/Guest/KGExecBridge.h"
 #import "../Sources/Runtime/KGDarwinJIT.h"
+#import "../Sources/Package/KGJITWorkerAdmission.h"
+#include <sys/wait.h>
 #import "../Sources/Package/KGPackageGroup.h"
 
 // Logging helpers. The launch request carries signing credentials (signingP12 /
@@ -771,6 +773,154 @@ static void KGProbeAppexExec(void) {
                         simText.length > 500 ? [[simText substringToIndex:500] UTF8String] : simText.UTF8String);
         }
     }
+}
+
+// Exercise the same spawn/wait boundary used by Sileo, without modifying the
+// package database. Each command uses a fresh one-shot JIT worker.
+static void KGProbeSileoJIT(void) {
+    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"kagura-sileo-jit-probe-%d.txt", getpid()]];
+    int fd = open(path.fileSystemRepresentation, O_CREAT | O_TRUNC | O_RDWR, 0600);
+    if (fd < 0) return;
+    char *envp[] = { (char *)"PATH=/var/jb/usr/bin:/var/jb/bin:/usr/bin:/bin", NULL };
+    char *version[] = { (char *)"/var/jb/usr/bin/apt-get", (char *)"--version", NULL };
+    char *invalid[] = { (char *)"/var/jb/usr/bin/apt-get", (char *)"--kagura-invalid-option", NULL };
+    char *simulate[] = { (char *)"/var/jb/usr/bin/apt-get", (char *)"-s", (char *)"-q",
+        (char *)"-f", (char *)"--allow-remove-essential", (char *)"--allow-change-held-packages",
+        (char *)"--allow-downgrades", (char *)"-oquiet::NoUpdate=true",
+        (char *)"-oApt::Get::HideAutoRemove=true", (char *)"-oquiet::NoProgress=true",
+        (char *)"-oquiet::NoStatistic=true", (char *)"-oDir::State::lists=/var/jb/var/lib/apt/sileolists/",
+        (char *)"-oAcquire::AllowUnsizedPackages=true", (char *)"install", (char *)"hello", NULL };
+    int first = KGExecBridgeRunCaptured(version[0], version, envp, fd, fd);
+    int second = KGExecBridgeRunCaptured(invalid[0], invalid, envp, fd, fd);
+    int third = KGExecBridgeRunCaptured(simulate[0], simulate, envp, fd, fd);
+    NSString *fd5Path = [path stringByAppendingString:@".fd5"];
+    NSString *fd6Path = [path stringByAppendingString:@".fd6"];
+    int fd5 = open(fd5Path.fileSystemRepresentation, O_CREAT | O_TRUNC | O_RDWR, 0600);
+    int fd6 = open(fd6Path.fileSystemRepresentation, O_CREAT | O_TRUNC | O_RDWR, 0600);
+    int progressStatus = -1;
+    NSString *testRoot = [@"/var/jb/tmp/kagura-sileo-jit-probe-"
+        stringByAppendingString:NSUUID.UUID.UUIDString];
+    NSString *lists = [testRoot stringByAppendingPathComponent:@"lists"];
+    NSString *source = [testRoot stringByAppendingPathComponent:@"sources.list"];
+    BOOL prepared = [NSFileManager.defaultManager createDirectoryAtPath:
+        [lists stringByAppendingPathComponent:@"partial"] withIntermediateDirectories:YES
+        attributes:nil error:nil] &&
+        [@"deb https://apt.procurs.us/ 1900 main\n" writeToFile:source atomically:YES
+            encoding:NSUTF8StringEncoding error:nil];
+    if (fd5 >= 0 && fd6 >= 0 && prepared) {
+        NSString *listsOption = [@"-oDir::State::lists=" stringByAppendingString:lists];
+        NSString *sourceOption = [@"-oDir::Etc::sourcelist=" stringByAppendingString:source];
+        char *progress[] = { (char *)"/var/jb/usr/bin/apt-get", (char *)"-q",
+            (char *)"-oAPT::Status-Fd=5", (char *)"-oDpkg::Status-Fd=6",
+            (char *)listsOption.UTF8String, (char *)sourceOption.UTF8String,
+            (char *)"-oDir::Etc::sourceparts=-", (char *)"-oDir::Cache::pkgcache=",
+            (char *)"-oDir::Cache::srcpkgcache=", (char *)"update", NULL };
+        posix_spawn_file_actions_t actions;
+        KGExecBridgeFaInit(&actions);
+        KGExecBridgeFaAddDup2(&actions, fd, 1);
+        KGExecBridgeFaAddDup2(&actions, fd, 2);
+        KGExecBridgeFaAddDup2(&actions, fd5, 5);
+        KGExecBridgeFaAddDup2(&actions, fd6, 6);
+        pid_t child = -1;
+        int result = KGExecBridgePosixSpawn(&child, progress[0], &actions, NULL, progress, envp);
+        KGExecBridgeFaDestroy(&actions);
+        int waitStatus = 0;
+        if (!result && KGExecBridgeWaitPid(child, &waitStatus, 0) == child && WIFEXITED(waitStatus))
+            progressStatus = WEXITSTATUS(waitStatus);
+    }
+    off_t fd5Bytes = fd5 >= 0 ? lseek(fd5, 0, SEEK_END) : -1;
+    off_t fd6Bytes = fd6 >= 0 ? lseek(fd6, 0, SEEK_END) : -1;
+    if (fd5 >= 0) close(fd5);
+    if (fd6 >= 0) close(fd6);
+    int wrongKeyStatus = -1;
+    if (progressStatus == 0) {
+        NSString *wrongLists = [testRoot stringByAppendingPathComponent:@"wrong-key-lists"];
+        NSString *wrongSource = [testRoot stringByAppendingPathComponent:@"wrong-key.sources.list"];
+        BOOL wrongReady = [NSFileManager.defaultManager createDirectoryAtPath:
+            [wrongLists stringByAppendingPathComponent:@"partial"] withIntermediateDirectories:YES
+            attributes:nil error:nil] &&
+            [@"deb [signed-by=/var/jb/etc/apt/trusted.gpg.d/havoc.gpg] https://apt.procurs.us/ 1900 main\n"
+                writeToFile:wrongSource atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        if (wrongReady) {
+            NSString *listsOption = [@"-oDir::State::lists=" stringByAppendingString:wrongLists];
+            NSString *sourceOption = [@"-oDir::Etc::sourcelist=" stringByAppendingString:wrongSource];
+            char *wrongKey[] = { (char *)"/var/jb/usr/bin/apt-get", (char *)"-q",
+                (char *)listsOption.UTF8String, (char *)sourceOption.UTF8String,
+                (char *)"-oDir::Etc::sourceparts=-", (char *)"-oDir::Cache::pkgcache=",
+                (char *)"-oDir::Cache::srcpkgcache=", (char *)"update", NULL };
+            wrongKeyStatus = KGExecBridgeRunCaptured(wrongKey[0], wrongKey, envp, fd, fd);
+        }
+    }
+    // Test installation into an isolated temporary dpkg root. This package has
+    // no maintainer scripts; the real Sileo status database is never changed.
+    int isolatedStatus = -1;
+    BOOL isolatedInstalled = NO;
+    off_t install5Bytes = -1, install6Bytes = -1;
+    if (progressStatus == 0) {
+        NSString *isolated = [testRoot stringByAppendingPathComponent:@"isolated"];
+        NSString *admin = [isolated stringByAppendingPathComponent:@"admin"];
+        NSString *archives = [isolated stringByAppendingPathComponent:@"archives"];
+        NSString *instdir = [isolated stringByAppendingPathComponent:@"instdir"];
+        BOOL ready = YES;
+        for (NSString *directory in @[[admin stringByAppendingPathComponent:@"info"],
+                                      [admin stringByAppendingPathComponent:@"updates"],
+                                      [admin stringByAppendingPathComponent:@"triggers"],
+                                      [archives stringByAppendingPathComponent:@"partial"], instdir]) {
+            if (![NSFileManager.defaultManager createDirectoryAtPath:directory
+                    withIntermediateDirectories:YES attributes:nil error:nil]) ready = NO;
+        }
+        NSString *statusPath = [admin stringByAppendingPathComponent:@"status"];
+        NSString *initial = @"Package: libiosexec1\nStatus: install ok installed\n"
+                             "Architecture: iphoneos-arm64\nVersion: 1.3.1\n"
+                             "Maintainer: KAGURA test\nDescription: isolated test prerequisite\n\n";
+        if (![initial writeToFile:statusPath atomically:YES encoding:NSUTF8StringEncoding error:nil]) ready = NO;
+        int install5 = open([[path stringByAppendingString:@".install5"] fileSystemRepresentation],
+                            O_CREAT | O_TRUNC | O_RDWR, 0600);
+        int install6 = open([[path stringByAppendingString:@".install6"] fileSystemRepresentation],
+                            O_CREAT | O_TRUNC | O_RDWR, 0600);
+        if (ready && install5 >= 0 && install6 >= 0) {
+            NSString *listsOption = [@"-oDir::State::lists=" stringByAppendingString:lists];
+            NSString *sourceOption = [@"-oDir::Etc::sourcelist=" stringByAppendingString:source];
+            NSString *statusOption = [@"-oDir::State::status=" stringByAppendingString:statusPath];
+            NSString *archiveOption = [@"-oDir::Cache::archives=" stringByAppendingString:archives];
+            NSString *adminOption = [@"-oDpkg::Options::=--admindir=" stringByAppendingString:admin];
+            NSString *instOption = [@"-oDpkg::Options::=--instdir=" stringByAppendingString:instdir];
+            char *install[] = { (char *)"/var/jb/usr/bin/apt-get", (char *)"-y",
+                (char *)listsOption.UTF8String, (char *)sourceOption.UTF8String,
+                (char *)"-oDir::Etc::sourceparts=-", (char *)statusOption.UTF8String,
+                (char *)archiveOption.UTF8String, (char *)adminOption.UTF8String,
+                (char *)instOption.UTF8String, (char *)"-oDpkg::Options::=--force-script-chrootless",
+                (char *)"-oDpkg::Options::=--status-fd=6", (char *)"-oAPT::Status-Fd=5",
+                (char *)"install", (char *)"hello", NULL };
+            posix_spawn_file_actions_t actions;
+            KGExecBridgeFaInit(&actions);
+            KGExecBridgeFaAddDup2(&actions, fd, 1);
+            KGExecBridgeFaAddDup2(&actions, fd, 2);
+            KGExecBridgeFaAddDup2(&actions, install5, 5);
+            KGExecBridgeFaAddDup2(&actions, install6, 6);
+            pid_t child = -1;
+            int result = KGExecBridgePosixSpawn(&child, install[0], &actions, NULL, install, envp);
+            KGExecBridgeFaDestroy(&actions);
+            int waitStatus = 0;
+            if (!result && KGExecBridgeWaitPid(child, &waitStatus, 0) == child && WIFEXITED(waitStatus))
+                isolatedStatus = WEXITSTATUS(waitStatus);
+        }
+        if (install5 >= 0) { install5Bytes = lseek(install5, 0, SEEK_END); close(install5); }
+        if (install6 >= 0) { install6Bytes = lseek(install6, 0, SEEK_END); close(install6); }
+        NSString *finalStatus = [NSString stringWithContentsOfFile:statusPath
+            encoding:NSUTF8StringEncoding error:nil];
+        isolatedInstalled = [finalStatus containsString:@"Package: hello\nStatus: install ok installed\n"] &&
+            [NSFileManager.defaultManager fileExistsAtPath:
+                [instdir stringByAppendingPathComponent:@"var/jb/usr/bin/hello"]];
+    }
+    dprintf(fd, "\nfirst=%d second=%d simulation=%d update=%d fd5=%lld fd6=%lld "
+                "wrongkey=%d isolated=%d installed=%d install5=%lld install6=%lld\n", first, second, third,
+            progressStatus, (long long)fd5Bytes, (long long)fd6Bytes, wrongKeyStatus, isolatedStatus,
+            isolatedInstalled, (long long)install5Bytes, (long long)install6Bytes);
+    close(fd);
+    // This directory was created with a fresh UUID by this probe only.
+    if (prepared) [NSFileManager.defaultManager removeItemAtPath:testRoot error:nil];
 }
 
 // Minimal appex-side UI driver for guests whose main() returns without handing a
@@ -1499,47 +1649,116 @@ static void KGRunSpawnFDProbe(NSString *bindfsRoot) {
     KGAppexPkgLog(@"spawn-fd-probe dpkg status=%d", status);
 }
 
-static int KGWorkerRunRequest(xpc_object_t request) {
+static int KGWorkerRunRequest(xpc_object_t request, NSString *bindfsRoot, BOOL jitWorker) {
     xpc_object_t argvValue = xpc_dictionary_get_value(request, "argv");
-    if (!argvValue || xpc_get_type(argvValue) != XPC_TYPE_ARRAY) return EINVAL;
+    if (!argvValue || xpc_get_type(argvValue) != XPC_TYPE_ARRAY) return -1;
     xpc_object_t envValue = xpc_dictionary_get_value(request, "env");
     xpc_object_t fdsValue = xpc_dictionary_get_value(request, "fds");
     xpc_object_t targetsValue = xpc_dictionary_get_value(request, "targets");
+    xpc_object_t closedValue = xpc_dictionary_get_value(request, "closedTargets");
     const char *cwd = xpc_dictionary_get_string(request, "cwd");
 
     int applied[16];
     int nApplied = 0;
+    int fdError = 0;
+    int sources[16];
+    int targets[16];
+    int nSources = 0;
+    BOOL closed[64] = {NO};
+    if (closedValue) {
+        if (xpc_get_type(closedValue) != XPC_TYPE_ARRAY || xpc_array_get_count(closedValue) > 5)
+            return -1;
+        for (size_t i = 0; i < xpc_array_get_count(closedValue); i++) {
+            xpc_object_t item = xpc_array_get_value(closedValue, i);
+            if (!item || xpc_get_type(item) != XPC_TYPE_INT64) return -1;
+            int64_t target = xpc_array_get_int64(closedValue, i);
+            if (target != 0 && target != 1 && target != 2 && target != 5 && target != 6)
+                return -1;
+            if (closed[target]) return -1;
+            closed[target] = YES;
+        }
+    }
+    if ((fdsValue || targetsValue) &&
+        (!fdsValue || !targetsValue || xpc_get_type(fdsValue) != XPC_TYPE_ARRAY ||
+         xpc_get_type(targetsValue) != XPC_TYPE_ARRAY ||
+         xpc_array_get_count(fdsValue) != xpc_array_get_count(targetsValue) ||
+         xpc_array_get_count(fdsValue) > 16)) return -1;
     if (fdsValue && targetsValue &&
         xpc_get_type(fdsValue) == XPC_TYPE_ARRAY && xpc_get_type(targetsValue) == XPC_TYPE_ARRAY) {
         size_t count = MIN(xpc_array_get_count(fdsValue), xpc_array_get_count(targetsValue));
         for (size_t i = 0; i < count && i < 16; i++) {
             xpc_object_t object = xpc_array_get_value(fdsValue, i);
-            if (!object || xpc_get_type(object) != XPC_TYPE_FD) continue;
-            int fd = xpc_fd_dup(object);
+            xpc_object_t targetObject = xpc_array_get_value(targetsValue, i);
+            if (!object || xpc_get_type(object) != XPC_TYPE_FD || !targetObject ||
+                xpc_get_type(targetObject) != XPC_TYPE_INT64) { fdError = EINVAL; break; }
             int64_t target = xpc_array_get_int64(targetsValue, i);
-            if (fd < 0) continue;
-            if (target >= 0 && target < 64 && target != fd) {
-                if (dup2(fd, (int)target) < 0)
-                    KGAppexPkgLog(@"worker dup2 %d->%lld failed errno=%d", fd, target, errno);
-                close(fd);
-                applied[nApplied++] = (int)target;
-            } else {
-                applied[nApplied++] = fd;
+            if (target < 0 || target >= 64 || closed[target]) { fdError = EINVAL; break; }
+            int fd = xpc_fd_dup(object);
+            if (fd < 0) { fdError = errno ? errno : EBADF; break; }
+            // Stage all sources outside the target range before dup2. Without
+            // this, applying one target can overwrite a later source FD.
+            int staged = fcntl(fd, F_DUPFD_CLOEXEC, 64);
+            int savedErrno = errno;
+            close(fd);
+            if (staged < 0) { fdError = savedErrno ? savedErrno : EBADF; break; }
+            sources[nSources] = staged;
+            targets[nSources++] = (int)target;
+        }
+        if (!fdError) {
+            for (int target = 0; target < 64; target++)
+                if (closed[target]) close(target);
+            for (int i = 0; i < nSources; i++) {
+                if (dup2(sources[i], targets[i]) < 0) {
+                    fdError = errno ? errno : EBADF;
+                    break;
+                }
+                BOOL recorded = NO;
+                for (int j = 0; j < nApplied; j++)
+                    if (applied[j] == targets[i]) recorded = YES;
+                if (!recorded) applied[nApplied++] = targets[i];
             }
         }
     }
+    if (!fdsValue && !fdError)
+        for (int target = 0; target < 64; target++)
+            if (closed[target]) close(target);
+    for (int i = 0; i < nSources; i++) close(sources[i]);
+    if (fdError) {
+        for (int i = 0; i < nApplied; i++) close(applied[i]);
+        KGAppexPkgLog(@"worker rejected descriptor mapping: %d", fdError);
+        return -1; // bridge treats a negative result as spawn failure, not exit status
+    }
 
     size_t argc = xpc_array_get_count(argvValue);
+    if (!argc || argc > 4096) {
+        for (int i = 0; i < nApplied; i++) close(applied[i]);
+        return -1;
+    }
     char **argv = calloc(argc + 1, sizeof(char *));
-    if (!argv) return ENOMEM;
+    if (!argv) {
+        for (int i = 0; i < nApplied; i++) close(applied[i]);
+        return -1;
+    }
     for (size_t i = 0; i < argc; i++) {
         const char *value = xpc_array_get_string(argvValue, i);
-        argv[i] = strdup(value ?: "");
+        if (!value || !(argv[i] = strdup(value))) {
+            for (size_t j = 0; j < i; j++) free(argv[j]);
+            free(argv);
+            for (int j = 0; j < nApplied; j++) close(applied[j]);
+            return -1;
+        }
     }
     char **envp = NULL;
     size_t envc = 0;
     if (envValue && xpc_get_type(envValue) == XPC_TYPE_ARRAY) {
-        envp = calloc(xpc_array_get_count(envValue) + 3, sizeof(char *));
+        size_t inputCount = xpc_array_get_count(envValue);
+        if (inputCount <= 4096) envp = calloc(inputCount + 3, sizeof(char *));
+        if (!envp) {
+            for (size_t i = 0; i < argc; i++) free(argv[i]);
+            free(argv);
+            for (int i = 0; i < nApplied; i++) close(applied[i]);
+            return -1;
+        }
         for (size_t i = 0; i < xpc_array_get_count(envValue); i++) {
             const char *value = xpc_array_get_string(envValue, i);
             if (!value) continue;
@@ -1560,12 +1779,52 @@ static int KGWorkerRunRequest(xpc_object_t request) {
     }
     if (!envp) {
         envp = calloc(3, sizeof(char *));
+        if (!envp) {
+            for (size_t i = 0; i < argc; i++) free(argv[i]);
+            free(argv);
+            for (int i = 0; i < nApplied; i++) close(applied[i]);
+            return -1;
+        }
         envp[0] = strdup("PATH=/var/jb/usr/bin:/var/jb/usr/sbin:/var/jb/bin:/usr/bin:/bin");
         envp[1] = strdup("HOME=/var/jb/var/mobile");
         envc = 2;
     }
     if (cwd) chdir(cwd);
-    int status = KGExecBridgeRunCaptured(argv[0], argv, envp, 1, 2);
+    int status = -1;
+    if (jitWorker) {
+        NSString *name = [NSString stringWithUTF8String:argv[0] ?: ""].lastPathComponent;
+        if ([name isEqualToString:@"apt"] || [name isEqualToString:@"apt-get"]) {
+            NSString *root = [bindfsRoot stringByAppendingPathComponent:@"var/jb"];
+            NSString *program = [root stringByAppendingPathComponent:
+                [@"usr/bin" stringByAppendingPathComponent:name]];
+            // This worker is one-shot, so the supplied environment can be
+            // installed without affecting another request. Do not let the
+            // caller override JIT controls or the dynamic loader configuration.
+            for (size_t i = 0; i < envc; i++) {
+                const char *equal = envp[i] ? strchr(envp[i], '=') : NULL;
+                if (!equal || equal == envp[i]) continue;
+                size_t length = (size_t)(equal - envp[i]);
+                if (length >= 256) continue;
+                char key[256];
+                memcpy(key, envp[i], length);
+                key[length] = 0;
+                if (!strncmp(key, "KAGURA_", 7) || !strncmp(key, "SBHOST_", 7) ||
+                    !strncmp(key, "DYLD_", 5)) continue;
+                setenv(key, equal + 1, 1);
+            }
+            setenv("KAGURA_GUEST_ROOT", root.fileSystemRepresentation, 1);
+            setenv("KAGURA_GUEST_FORK", "inprocess", 1);
+            setenv("KAGURA_JIT_APT_KEY_SHIM", "1", 1);
+            int waitStatus = 0;
+            if (KGDarwinJITRunCommandWithFDs(program.fileSystemRepresentation, (int)argc, argv,
+                                             applied, (size_t)nApplied, &waitStatus) == 0) {
+                if (WIFEXITED(waitStatus)) status = WEXITSTATUS(waitStatus);
+                else if (WIFSIGNALED(waitStatus)) status = 128 + WTERMSIG(waitStatus);
+            }
+        }
+    } else {
+        status = KGExecBridgeRunCaptured(argv[0], argv, envp, 1, 2);
+    }
     // Close the descriptors we borrowed from Sileo: the reader must see EOF
     // when the command finishes (this is also what ends the queued UI state).
     for (int i = 0; i < nApplied; i++) {
@@ -1582,13 +1841,39 @@ static int KGWorkerRunRequest(xpc_object_t request) {
 // Persistent worker used by the Sileo guest for apt/dpkg. It owns its own fd
 // table, so the status/progress descriptors Sileo passes reach apt without the
 // guard/EOF problems of the in-process bridge.
+static uint32_t KGRuntimeCSStatus(void);
 static void KGRunPackageWorker(NSDictionary *appInfo, NSString *bindfsRoot) {
     setenv("KAGURA_REMOTE_PKG", "1", 1);
+    BOOL jitWorker = [appInfo[@"jitWorker"] boolValue];
+    if (jitWorker) {
+        BOOL ready = NO;
+        for (int attempt = 0; attempt < 300; attempt++) {
+            if ((KGRuntimeCSStatus() >> 28) & 1) { ready = YES; break; }
+            usleep(100000);
+        }
+        if (!ready) {
+            KGAppexPkgLog(@"worker JIT attach timed out");
+            return;
+        }
+    }
     mach_port_t service = MACH_PORT_NULL;
+    NSString *jitService = appInfo[@"jitService"];
+    if (jitWorker && (![jitService isKindOfClass:NSString.class] ||
+                      ![jitService hasPrefix:@"group.jp.amania.kagura.jit."])) return;
     kern_return_t checkIn = bootstrap_check_in(bootstrap_port,
-        "group.jp.amania.kagura.pkg", &service);
+        jitWorker ? jitService.UTF8String : "group.jp.amania.kagura.pkg", &service);
     KGAppexPkgLog(@"worker check-in=%d port=%u root=%@", checkIn, service, bindfsRoot);
     if (checkIn != KERN_SUCCESS) return;
+    if (jitWorker) {
+        NSString *ready = KGJITWorkerReadyPath();
+        NSString *directory = ready.stringByDeletingLastPathComponent;
+        int made = directory ? (int)syscall(SYS_mkdir, directory.fileSystemRepresentation, 0700) : -1;
+        if (!ready || (made != 0 && errno != EEXIST) ||
+            !KGJITWorkerWriteCoordination(ready, jitService)) {
+            KGAppexPkgLog(@"worker could not publish JIT readiness");
+            return;
+        }
+    }
     for (;;) {
         xpc_object_t request = NULL;
         int receiveError = KGPipeReceive(service, &request, 0);
@@ -1596,11 +1881,23 @@ static void KGRunPackageWorker(NSDictionary *appInfo, NSString *bindfsRoot) {
             KGAppexPkgLog(@"worker receive ended error=%d", receiveError);
             break;
         }
-        int status = KGWorkerRunRequest(request);
+        int status = KGWorkerRunRequest(request, bindfsRoot, jitWorker);
         xpc_object_t reply = xpc_dictionary_create_reply(request);
         xpc_dictionary_set_int64(reply, "status", status);
         int replyError = KGPipeRoutineReply(reply);
         if (replyError) KGAppexPkgLog(@"worker reply failed error=%d", replyError);
+        // The extension host can stay alive after its request handler returns.
+        // Exit the one-shot process after replying so the host can replace it.
+        if (jitWorker) {
+            if (!replyError) {
+                NSString *directory = [KGPackageGroupURL().path stringByAppendingPathComponent:@"JITStatus"];
+                BOOL recorded = KGJITWorkerWriteCoordination(
+                    [directory stringByAppendingPathComponent:@"sileo-worker.completed"],
+                    [NSString stringWithFormat:@"%d", getpid()]);
+                KGAppexPkgLog(@"worker completion pid=%d recorded=%d path=%@", getpid(), recorded, directory);
+            }
+            _exit(replyError ? 1 : 0);
+        }
     }
 }
 
@@ -1642,6 +1939,7 @@ static int KGRunPackageCommand(NSDictionary *appInfo, NSString *resolvedBindfsRo
     KGWritePackageFD(statusFD, @"APT");
     if ([appInfo[@"spawnWorker"] boolValue]) {
         KGRunPackageWorker(appInfo, bindfsRoot);
+        if ([appInfo[@"jitWorker"] boolValue]) _exit(1);
         if (statusFD >= 0) close(statusFD);
         if (outputFD >= 0) close(outputFD);
         return 0;
@@ -2099,6 +2397,7 @@ int LiveProcessMain(int argc, char *argv[]) {
     // iOS 26+ cannot use the dyld lib-validation bypass; the guest runs without a JIT certificate.
     setenv("KAGURA_SKIP_CERT_CHECK", "1", 1);
     if ([appInfo[@"guestDiagnostics"] boolValue]) setenv("KAGURA_GUEST_DIAG", "1", 1);
+    if ([appInfo[@"sileoJIT"] boolValue]) setenv("KAGURA_SILEO_JIT", "1", 1);
 
     NSString *installDeb = appInfo[@"sileoInstallDeb"];
     if ([installDeb isKindOfClass:NSString.class] && installDeb.length) {
@@ -2229,6 +2528,8 @@ int LiveProcessMain(int argc, char *argv[]) {
         KGAPTPayloadInstall();
         KGGuestLogf("liveprocess: exec bridge/apt payload ready");
         [KGGuestSigning reportLaunchStage:@"aptReady" code:0];
+        if ([appInfo[@"sileoJITProbe"] boolValue] && [appInfo[@"sileoJIT"] boolValue])
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ KGProbeSileoJIT(); });
         if ([appInfo[@"execProbe"] boolValue]) {
             KGProbeAptInstallOnly();
             KGProbeAppexExec();

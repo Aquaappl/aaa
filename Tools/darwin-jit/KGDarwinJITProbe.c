@@ -22,6 +22,7 @@
 #include <limits.h>
 #include <ptrauth.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -29,6 +30,7 @@
 #include <string.h>
 #include <sys/syscall.h>
 #include <sys/ucontext.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "dispatch.h"
@@ -50,6 +52,7 @@ volatile uint64_t KGDarwinJITSvcCount;
 volatile uint64_t KGDarwinJITInHostCall;
 volatile uint64_t KGDarwinJITHostCallPc;
 char KGDarwinJITHostCallName[96];
+static atomic_flag gJITCommandUsed = ATOMIC_FLAG_INIT;
 
 static int kg_trace_cap(void) {
     static int cap = -1;
@@ -291,7 +294,8 @@ static int kg_run_guest(void *rx, void *rw, size_t size) {
     return -1;
 }
 
-static int kg_run_macho(const char *path, void *rx, void *rw, size_t size) {
+static int kg_run_macho(const char *path, void *rx, void *rw, size_t size,
+                        int argc, char *const argv[], int *waitStatus) {
     static HvMachine machine;
     if (hv_machine_init_jit(&machine, rx, rw, size) != 0) {
         kg_report("macho: hv_machine_init_jit failed\n");
@@ -306,7 +310,7 @@ static int kg_run_macho(const char *path, void *rx, void *rw, size_t size) {
     int guestArgc = 1;
     guestArgv[0] = (char *)path;
     const char *extra = getenv("KAGURA_JIT_ARGS");
-    if (extra && extra[0]) {
+    if (!argv && extra && extra[0]) {
         const char *cursor = extra;
         while (*cursor && guestArgc < 8) {
             while (*cursor == ' ') cursor++;
@@ -333,7 +337,10 @@ static int kg_run_macho(const char *path, void *rx, void *rw, size_t size) {
             while (*cursor == ' ') cursor++;
         }
     }
-    if (KGMachOLoad(path, guestArgc, guestArgv, &machine, &cpu, error, sizeof(error)) != 0) {
+    if (argv) {
+        guestArgc = argc;
+    }
+    if (KGMachOLoad(path, guestArgc, argv ? argv : guestArgv, &machine, &cpu, error, sizeof(error)) != 0) {
         kg_report("macho: load failed: %s\n", error);
         return -1;
     }
@@ -342,6 +349,7 @@ static int kg_run_macho(const char *path, void *rx, void *rw, size_t size) {
         kg_report("macho: run failed\n");
         return -1;
     }
+    if (waitStatus) *waitStatus = runStatus;
     if (KGForkedChild()) {
         kg_report("fork: child exiting status=%d\n", KGGuestExitStatus());
         if (getenv("KG_TRACE")) {
@@ -359,6 +367,10 @@ static int kg_run_macho(const char *path, void *rx, void *rw, size_t size) {
 }
 
 int KGDarwinJITProbeRun(void) {
+    if (atomic_flag_test_and_set_explicit(&gJITCommandUsed, memory_order_acq_rel)) {
+        errno = EBUSY;
+        return -1;
+    }
     unlink(g_report_path[0] ? g_report_path : "");
     kg_report("start pid=%d cs=%08x debugged=%d\n", getpid(), kg_cs_status(),
               (kg_cs_status() >> 28) & 1);
@@ -382,13 +394,58 @@ int KGDarwinJITProbeRun(void) {
             snprintf(machoPath, sizeof(machoPath), "%s/Documents/StikJIT/probe.macho", home);
     }
     int guest = -1;
+    int waitStatus = 0;
     if (machoPath[0] && access(machoPath, R_OK) == 0) {
         kg_report("macho=%s\n", machoPath);
-        guest = kg_run_macho(machoPath, mapping.rx, mapping.rw, mapping.size);
+        guest = kg_run_macho(machoPath, mapping.rx, mapping.rw, mapping.size, 0, NULL, &waitStatus);
+        if (guest == 0) {
+            if (WIFEXITED(waitStatus)) guest = WEXITSTATUS(waitStatus);
+            else if (WIFSIGNALED(waitStatus)) guest = 128 + WTERMSIG(waitStatus);
+            else guest = -1;
+        }
     } else {
         kg_report("macho=none, using raw guest\n");
         guest = kg_run_guest(mapping.rx, mapping.rw, mapping.size);
     }
     kg_report("result=%s\n", guest == 0 ? "ok" : "guest-failed");
     return guest;
+}
+
+int KGDarwinJITRunCommandWithFDs(const char *path, int argc, char *const argv[],
+                                 const int *fds, size_t fdCount, int *waitStatus) {
+    if (!path || !path[0] || argc < 1 || !argv || !waitStatus) {
+        errno = EINVAL;
+        return -1;
+    }
+    for (int index = 0; index < argc; index++) {
+        if (!argv[index]) {
+            errno = EINVAL;
+            return -1;
+        }
+    }
+    if (argv[argc]) {
+        errno = EINVAL;
+        return -1;
+    }
+    // The machine and loader have process-global state and no teardown yet.
+    // Fail closed rather than corrupt a previous guest on reuse or overlap.
+    if (atomic_flag_test_and_set_explicit(&gJITCommandUsed, memory_order_acq_rel)) {
+        errno = EBUSY;
+        return -1;
+    }
+    if (KGMachOSetInheritedFDs(fds, fdCount) != 0) return -1;
+    KGDualMapping mapping = kg_allocate_jit(128u << 20);
+    int result = -1;
+    if (mapping.rx && mapping.rw && kg_jit_selftest(mapping) == 0)
+        result = kg_run_macho(path, mapping.rx, mapping.rw, mapping.size, argc, argv, waitStatus);
+    // Release the StikJIT debugger even on load failure. Each command uses a
+    // new worker; leaving the debugger attached leaks an extension per request.
+    g_expecting_trap = 1;
+    kg_brk_detach();
+    g_expecting_trap = 0;
+    return result;
+}
+
+int KGDarwinJITRunCommand(const char *path, int argc, char *const argv[], int *waitStatus) {
+    return KGDarwinJITRunCommandWithFDs(path, argc, argv, NULL, 0, waitStatus);
 }

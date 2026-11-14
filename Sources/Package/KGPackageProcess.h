@@ -20,6 +20,7 @@ NS_ASSUME_NONNULL_BEGIN
 // Persistent package worker (apt/dpkg) and its diagnostic probe.
 + (BOOL)startWorker;
 + (void)runWorkerProbe;
++ (void)runJITWorkerProbe;
 
 @end
 

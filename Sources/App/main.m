@@ -1276,11 +1276,18 @@ static void KGRunSpawnFDProbeIfRequested(void) {
 static void KGRunWorkerIfRequested(void) {
     // Start the native package worker only when the remote apt path is enabled;
     // otherwise it would sit idle for every KAGURA launch.
-    if (KGRGetenv("KAGURA_REMOTE_APT") || KGRGetenv("KAGURA_PKG_WORKER"))
+    if (KGRGetenv("KAGURA_REMOTE_APT") || KGRGetenv("KAGURA_PKG_WORKER") ||
+        KGRGetenv("KAGURA_SILEO_JIT"))
         [KGPackageProcess startWorker];
 }
 
 static void KGRunWorkerProbeIfRequested(void) {
+    if (KGRGetenv("KAGURA_JIT_WORKER_PROBE")) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                       dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            [KGPackageProcess runJITWorkerProbe];
+        });
+    }
     if (!KGRGetenv("KAGURA_WORKER_PROBE")) return;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{

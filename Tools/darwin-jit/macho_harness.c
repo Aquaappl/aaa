@@ -6,6 +6,16 @@
 #include "dispatch.h"
 extern const char *KGCurrentHostCall(void);
 extern void KGDarwinJITDumpRecentCalls(void);
+extern volatile int KGDarwinJITWatchActive;
+extern uint64_t KGDarwinJITLastGuestPc;
+extern uint64_t KGDarwinJITWatchAddress(void);
+extern void KGDarwinJITClearStoreWatch(void);
+extern int KGDarwinJITGetGuestState(uint64_t *out);
+extern int KGDarwinJITSetStoreWatch(uint64_t address);
+extern int KGDarwinJITStepPending(void);
+extern void KGDarwinJITArmSingleStep(void);
+extern void KGDarwinJITFinishSingleStep(void);
+extern uint64_t KGDarwinJITSingleStepWatch(void);
 
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -28,8 +38,80 @@ int hv_user_svc_hook(HvCpu *cpu, uint32_t immediate) {
     return KGSyscall(cpu, immediate);
 }
 
+// The guest dup2()s its own stdio onto host fds 0/1/2 while a redirected
+// process runs, so the harness's diagnostics must go to a private descriptor.
+static int kg_diag_fd(void) {
+    static int fd = -2;
+    if (fd == -2) {
+        fd = fcntl(2, F_DUPFD, 900);
+        if (fd < 0) fd = 2;
+    }
+    return fd;
+}
+
 // Host code is called for every import, so report where a host-side crash hit
 // instead of just dying with SIGSEGV.
+static void kg_watch_trap(int signum, siginfo_t *info, void *context) {
+    if (KGDarwinJITStepPending()) {
+        static uint64_t lastWatch;
+        static int valueHits;
+        uint64_t watch = KGDarwinJITSingleStepWatch();
+        uint64_t after = watch ? *(const uint64_t *)(uintptr_t)watch : 0;
+        char stepLine[240];
+        int stepLength = snprintf(stepLine, sizeof(stepLine),
+                                  "WATCHPOINT VALUE watch=%llx after=%llx hits=%d\n",
+                                  (unsigned long long)watch, (unsigned long long)after,
+                                  valueHits);
+        if (stepLength > 0) write(kg_diag_fd(), stepLine, (size_t)stepLength);
+        KGDarwinJITFinishSingleStep();
+        (void)lastWatch;
+        (void)valueHits;
+        return;
+    }
+    if (!KGDarwinJITWatchActive) {
+        signal(SIGTRAP, SIG_DFL);
+        raise(SIGTRAP);
+        return;
+    }
+    ucontext_t *uc = (ucontext_t *)context;
+    uint64_t watch = KGDarwinJITWatchAddress();
+    uint64_t hostDst = uc->uc_mcontext->__ss.__x[0];
+    uint64_t hostSrc = uc->uc_mcontext->__ss.__x[1];
+    uint64_t hostLen = uc->uc_mcontext->__ss.__x[2];
+    char source[80];
+    int used = 0;
+    if (hostSrc >= 0x100000000ull && hostSrc < 0x800000000000ull) {
+        for (int at = 0; at < 40 && used < (int)sizeof(source) - 2; at++) {
+            unsigned char ch = ((const unsigned char *)(uintptr_t)hostSrc)[at];
+            source[used++] = (ch >= 0x20 && ch < 0x7f) ? (char)ch : '.';
+        }
+    }
+    source[used] = 0;
+    char line[512];
+    int length = snprintf(line, sizeof(line),
+                          "WATCHPOINT HIT sig=%d addr=%p hostpc=%p guestpc=%llx watch=%llx first=%llx dst=%llx src=%llx len=%llu srctext=\"%s\"\n",
+                          signum, info->si_addr,
+                          (void *)uc->uc_mcontext->__ss.__pc,
+                          (unsigned long long)KGDarwinJITLastGuestPc,
+                          (unsigned long long)watch,
+                          (unsigned long long)(watch ? *(const uint64_t *)(uintptr_t)watch : 0),
+                          (unsigned long long)hostDst, (unsigned long long)hostSrc,
+                          (unsigned long long)hostLen, source);
+    if (length > 0) write(kg_diag_fd(), line, (size_t)length);
+    uint64_t guest[8] = {0};
+    if (KGDarwinJITGetGuestState(guest)) {
+        char state[320];
+        int stateLength = snprintf(state, sizeof(state),
+                                   "WATCHPOINT GUEST pc=%llx lr=%llx x0=%llx x1=%llx x2=%llx x3=%llx x19=%llx x23=%llx\n",
+                                   (unsigned long long)guest[0], (unsigned long long)guest[1],
+                                   (unsigned long long)guest[2], (unsigned long long)guest[3],
+                                   (unsigned long long)guest[4], (unsigned long long)guest[5],
+                                   (unsigned long long)guest[6], (unsigned long long)guest[7]);
+        if (stateLength > 0) write(kg_diag_fd(), state, (size_t)stateLength);
+    }
+    KGDarwinJITArmSingleStep();
+}
+
 static void kg_on_signal(int signal, siginfo_t *info, void *context) {
     ucontext_t *uc = (ucontext_t *)context;
     char line[160];
@@ -41,7 +123,7 @@ static void kg_on_signal(int signal, siginfo_t *info, void *context) {
                           (void *)uc->uc_mcontext->__ss.__x[1],
                           (unsigned long long)uc->uc_mcontext->__ss.__x[2],
                           KGCurrentHostCall());
-    if (length > 0) write(2, line, (size_t)length);
+    if (length > 0) write(kg_diag_fd(), line, (size_t)length);
     {
         vm_address_t region = (vm_address_t)uc->uc_mcontext->__ss.__pc;
         vm_size_t regionSize = 0;
@@ -55,7 +137,7 @@ static void kg_on_signal(int signal, siginfo_t *info, void *context) {
                                      "crash-map: start=%p size=%llu prot=%x maxprot=%x\n",
                                      (void *)region, (unsigned long long)regionSize,
                                      info.protection, info.max_protection);
-            if (mapLength > 0) write(2, mapLine, (size_t)mapLength);
+            if (mapLength > 0) write(kg_diag_fd(), mapLine, (size_t)mapLength);
         }
         if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
     }
@@ -67,7 +149,7 @@ static void kg_on_signal(int signal, siginfo_t *info, void *context) {
                                     (long)((uintptr_t)uc->uc_mcontext->__ss.__pc -
                                            (uintptr_t)symbol.dli_saddr),
                                     symbol.dli_fname ? symbol.dli_fname : "?");
-        if (symbolLength > 0) write(2, symbolLine, (size_t)symbolLength);
+        if (symbolLength > 0) write(kg_diag_fd(), symbolLine, (size_t)symbolLength);
     }
     if (dladdr((void *)uc->uc_mcontext->__ss.__lr, &symbol) && symbol.dli_sname) {
         char lrLine[256];
@@ -76,13 +158,13 @@ static void kg_on_signal(int signal, siginfo_t *info, void *context) {
                                 (long)((uintptr_t)uc->uc_mcontext->__ss.__lr -
                                        (uintptr_t)symbol.dli_saddr),
                                 symbol.dli_fname ? symbol.dli_fname : "?");
-        if (lrLength > 0) write(2, lrLine, (size_t)lrLength);
+        if (lrLength > 0) write(kg_diag_fd(), lrLine, (size_t)lrLength);
     }
     KGDarwinJITDumpRecentCalls();
     {
         void *frames[40];
         int count = backtrace(frames, 40);
-        backtrace_symbols_fd(frames, count, 2);
+        backtrace_symbols_fd(frames, count, kg_diag_fd());
     }
     _exit(128 + signal);
 }
@@ -103,7 +185,7 @@ void KGDarwinJITReportLine(const char *format, ...) {
         (void)ignored;
         close(fd);
     }
-    ssize_t ignored = write(2, line, (size_t)length);
+    ssize_t ignored = write(kg_diag_fd(), line, (size_t)length);
     (void)ignored;
 }
 
@@ -127,8 +209,25 @@ int main(int argc, char **argv) {
     sigaction(SIGSEGV, &action, NULL);
     sigaction(SIGBUS, &action, NULL);
     sigaction(SIGILL, &action, NULL);
+    const char *watchMode = getenv("KAGURA_WATCH_STORE");
+    if (!watchMode || strcmp(watchMode, "lldb") != 0) {
+        struct sigaction trap;
+        memset(&trap, 0, sizeof(trap));
+        trap.sa_flags = SA_SIGINFO;
+        trap.sa_sigaction = kg_watch_trap;
+        sigemptyset(&trap.sa_mask);
+        sigaction(SIGTRAP, &trap, NULL);
+    }
     static HvCpu cpu;
     char error[512] = {0};
+    const char *inherited = getenv("KAGURA_HARNESS_INHERIT_FD");
+    if (inherited && inherited[0]) {
+        char *end = NULL;
+        long fd = strtol(inherited, &end, 10);
+        if (!end || *end || fd < 0 || fd > 511) return 2;
+        int descriptor = (int)fd;
+        if (KGMachOSetInheritedFDs(&descriptor, 1) != 0) return 2;
+    }
     if (KGMachOLoad(argv[1], argc - 1, argv + 1, &machine, &cpu, error,
                     sizeof(error)) != 0) {
         fprintf(stderr, "load: %s\n", error);
@@ -143,7 +242,7 @@ int main(int argc, char **argv) {
         if (getenv("KG_TRACE")) {
             char line[96];
             int n = snprintf(line, sizeof(line), "child exit status=%d\n", KGGuestExitStatus());
-            if (n > 0) write(2, line, (size_t)n);
+            if (n > 0) write(kg_diag_fd(), line, (size_t)n);
         }
         fflush(NULL);
         _exit(KGGuestExitStatus() & 0xff);

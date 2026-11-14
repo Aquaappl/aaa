@@ -9,6 +9,8 @@
 // Henge probe. Results go to tmp/kagura-jit-setup.txt.
 @interface KGJITSetup : NSObject
 + (void)enable;
+// Attach the built-in debugger to an already running helper process.
++ (void)enableTargetPID:(int)pid;
 @end
 
 #endif /* KGJITSetup_h */

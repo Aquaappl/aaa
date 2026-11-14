@@ -1,0 +1,29 @@
+--- a/core/dispatch.c
++++ b/core/dispatch.c
+@@ -8,6 +8,9 @@
+ #include <dlfcn.h>
+ #include <string.h>
+ #include <unistd.h>
++#if TARGET_OS_OSX
++#include <pthread.h>
++#endif
+ 
+ #include "exception.h"
+ #include "memop.h"
+@@ -47,7 +50,16 @@
+     if (poison) {
+         size_t bytes = (size_t)m->jit.capacity * 4;
+         uint32_t *rw = (uint32_t *)((uint8_t *)m->jit.base + m->jit.rw_diff);
++        /* rw_diff is the RX/WX alias offset for arm64e; 0 means the region is
++           already writable (macOS on Apple silicon), so writing at base+rw_diff
++           would land outside the mapping. */
++#if !defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
++        if (!m->jit.rw_diff) pthread_jit_write_protect_np(0);
++#endif
+         for (size_t i = 0; i < bytes / 4; i++) rw[i] = 0;
++#if !defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
++        if (!m->jit.rw_diff) pthread_jit_write_protect_np(1);
++#endif
+         hv_jit_finish(&m->jit, m->jit.base, m->jit.capacity);
+     }
+ }

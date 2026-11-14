@@ -15,7 +15,21 @@ mkdir -p "$OUT_DIR"
 fail_stub() {
     echo "KGDarwinJIT: $1; building stub" >&2
     local stub="$OUT_DIR/kgdarwinjit-stub.c"
-    printf 'int KGDarwinJITProbeRun(void) { return -1; }\n' > "$stub"
+    cat > "$stub" <<'EOF'
+#include <errno.h>
+#include <stddef.h>
+int KGDarwinJITProbeRun(void) { return -1; }
+int KGDarwinJITRunCommand(const char *path, int argc, char *const argv[], int *status) {
+    (void)path; (void)argc; (void)argv; (void)status;
+    errno = ENOTSUP;
+    return -1;
+}
+int KGDarwinJITRunCommandWithFDs(const char *path, int argc, char *const argv[],
+                                 const int *fds, size_t count, int *status) {
+    (void)fds; (void)count;
+    return KGDarwinJITRunCommand(path, argc, argv, status);
+}
+EOF
     local cc=(xcrun --sdk "${PLATFORM_NAME:-iphoneos}" clang)
     "${cc[@]}" -arch "${ARCHS%% *}" -mios-version-min="${IPHONEOS_DEPLOYMENT_TARGET:-17.0}" \
         -isysroot "${SDKROOT:-$(xcrun --sdk "${PLATFORM_NAME:-iphoneos}" --show-sdk-path)}" \
@@ -46,6 +60,16 @@ fi
 if ! grep -q block_probe "$DEST/core/dispatch.c" 2>/dev/null; then
     git -C "$DEST" apply "$ROOT/patches/henge-block-probe.patch" 2>/dev/null || {
         fail_stub "Henge block-probe patch failed"; exit $?;
+    }
+fi
+if ! grep -q TARGET_OS_OSX "$DEST/core/dispatch.c" 2>/dev/null; then
+    git -C "$DEST" apply "$ROOT/patches/henge-ios-jit-protect.patch" 2>/dev/null || {
+        fail_stub "Henge iOS JIT patch failed"; exit $?;
+    }
+fi
+if ! grep -q hv_machine_release_ram "$DEST/core/machine.h" 2>/dev/null; then
+    git -C "$DEST" apply "$ROOT/patches/henge-ram-recycle.patch" 2>/dev/null || {
+        fail_stub "Henge RAM recycling patch failed"; exit $?;
     }
 fi
 

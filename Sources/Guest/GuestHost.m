@@ -692,6 +692,8 @@ static NSString *KGHostLiveProcessIdentifier(NSError **error) {
     // Opt-in diagnostics for guest-side resource pressure (descriptor counts).
     userInfo[@"guestDiagnostics"] = @(KGRGetenv("KAGURA_GUEST_DIAG") != NULL);
     userInfo[@"execProbe"] = @(KGRGetenv("KAGURA_APEX_EXEC_PROBE") != NULL);
+    userInfo[@"sileoJIT"] = @(KGRGetenv("KAGURA_SILEO_JIT") != NULL);
+    userInfo[@"sileoJITProbe"] = @(KGRGetenv("KAGURA_SILEO_JIT_PROBE") != NULL);
     // Explicit opt-in integration test. Only forward this named input, never the
     // host environment wholesale (the extension has its own sandbox and HOME).
     const char *installProbe = KGRGetenv("KAGURA_SILEO_INSTALL_DEB");

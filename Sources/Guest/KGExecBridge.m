@@ -66,6 +66,7 @@ extern int KGPipeRoutine(xpc_object_t pipe, xpc_object_t message, xpc_object_t *
 #import "KGExecutionLease.h"
 #import "KGVirtualCommand.h"
 #import "KGExecArguments.h"
+#import "../Package/KGJITWorkerAdmission.h"
 #import "../litehook/src/litehook.h"
 
 extern char **environ;
@@ -410,6 +411,7 @@ static pthread_cond_t g_procExitCond = PTHREAD_COND_INITIALIZER;
 
 static void finishProc(EBProc *p, int status) {
     pthread_mutex_lock(&p->lock);
+    pid_t finishedPid = p->vpid;
     p->status = status;
     p->done = 1;
     pthread_cond_broadcast(&p->cond);
@@ -419,8 +421,8 @@ static void finishProc(EBProc *p, int status) {
     pthread_mutex_unlock(&g_procExitLock);
     atomic_fetch_sub_explicit(&g_activeProcCount, 1, memory_order_relaxed);
     (void)pthread_setspecific(g_tlsProc, NULL);
-    signalVirtualProcSources(p->vpid);
-    if (atomic_load_explicit(&g_fakePtyVirtualPid, memory_order_relaxed) == p->vpid) {
+    signalVirtualProcSources(finishedPid);
+    if (atomic_load_explicit(&g_fakePtyVirtualPid, memory_order_relaxed) == finishedPid) {
         atomic_store_explicit(&g_fakePtySessionActive, 0, memory_order_relaxed);
         atomic_store_explicit(&g_fakePtyClosePending, 0, memory_order_relaxed);
         atomic_store_explicit(&g_fakePtyVirtualPid, -1, memory_order_relaxed);
@@ -432,7 +434,7 @@ static void finishProc(EBProc *p, int status) {
             EBLOG(@"closed fake-pty master fd=%d after virtual shell exit", master);
         }
     }
-    EBLOG(@"proc %d finished status=%#x", p->vpid, status);
+    EBLOG(@"proc %d finished status=%#x", finishedPid, status);
 }
 
 typedef struct { int fd; int saved; } EBSavedFd;
@@ -844,30 +846,186 @@ static void ebFreeSpawnArgv(char ***owned) {
 // EXC_GUARD and EOF problems of the in-process bridge.
 static pid_t finishForkChildWithoutExec(int code);
 
+// Materialize the final descriptor state in the caller before it returns from
+// posix_spawn. In particular, dup2(1, 2) must see any earlier action on fd 1,
+// not the caller's original fd 1. Only the descriptors consumed by apt are
+// transferred; unsupported file actions fail closed in the JIT path.
+static BOOL ebJITRemoteFileActions(NSArray<NSValue *> *shadow,
+                                   xpc_object_t fds, xpc_object_t targets,
+                                   xpc_object_t closed) {
+    NSMutableDictionary<NSNumber *, id> *state = [NSMutableDictionary dictionary];
+    for (NSValue *value in shadow) {
+        EBAction action;
+        [value getValue:&action];
+        if (action.type == 5) return NO; // remote cwd actions need explicit support
+        if (action.fd < 0 || action.fd >= 64) {
+            if (action.type == 3) continue; // closing an untransferred source
+            return NO;
+        }
+        NSNumber *target = @(action.fd);
+        if (action.type == 3) {
+            state[target] = NSNull.null;
+        } else if (action.type == 2) {
+            id source = action.newfd >= 0 && action.newfd < 64 ? state[@(action.newfd)] : nil;
+            if (source == NSNull.null || action.newfd < 0) return NO;
+            if (!source) {
+                xpc_object_t descriptor = xpc_fd_create(action.newfd);
+                if (!descriptor) return NO;
+                source = (id)descriptor;
+            }
+            state[target] = source;
+        } else if (action.type == 1) {
+            // Do not open or create guest paths in the Sileo process. /dev/null
+            // is the only open action needed by the current spawn boundary.
+            if (!action.path || strcmp(action.path, "/dev/null")) return NO;
+            int descriptorFD = open("/dev/null", action.oflag, action.mode);
+            if (descriptorFD < 0) return NO;
+            xpc_object_t descriptor = xpc_fd_create(descriptorFD);
+            close(descriptorFD);
+            if (!descriptor) return NO;
+            state[target] = (id)descriptor;
+        } else if (action.type != 4) {
+            return NO;
+        }
+    }
+    const int forwarded[] = {0, 1, 2, 5, 6};
+    for (size_t index = 0; index < sizeof(forwarded) / sizeof(forwarded[0]); index++) {
+        int target = forwarded[index];
+        id descriptor = state[@(target)];
+        if (descriptor == NSNull.null) {
+            xpc_array_set_int64(closed, XPC_ARRAY_APPEND, target);
+            continue;
+        }
+        if (!descriptor) {
+            int flags = fcntl(target, F_GETFD);
+            if (flags < 0 || (flags & FD_CLOEXEC)) {
+                xpc_array_set_int64(closed, XPC_ARRAY_APPEND, target);
+                continue;
+            }
+            descriptor = (id)xpc_fd_create(target);
+            if (!descriptor) return NO;
+        }
+        xpc_array_append_value(fds, (xpc_object_t)descriptor);
+        xpc_array_set_int64(targets, XPC_ARRAY_APPEND, target);
+    }
+    return YES;
+}
+
+static int ebStartJITRemoteApt(const posix_spawn_file_actions_t *fa, char *const argv[],
+                               char *const envp[], pid_t *asyncPid) {
+    xpc_object_t request = xpc_dictionary_create(NULL, NULL, 0);
+    xpc_object_t arguments = xpc_array_create(NULL, 0);
+    xpc_object_t environment = xpc_array_create(NULL, 0);
+    xpc_object_t fds = xpc_array_create(NULL, 0);
+    xpc_object_t targets = xpc_array_create(NULL, 0);
+    xpc_object_t closed = xpc_array_create(NULL, 0);
+    if (!request || !arguments || !environment || !fds || !targets || !closed) return -1;
+    for (size_t index = 0; argv && argv[index]; index++)
+        xpc_array_set_string(arguments, XPC_ARRAY_APPEND, argv[index]);
+    for (size_t index = 0; envp && envp[index]; index++)
+        xpc_array_set_string(environment, XPC_ARRAY_APPEND, envp[index]);
+    NSArray<NSValue *> *shadow = nil;
+    if (fa) {
+        pthread_mutex_lock(&g_faLock);
+        NSValue *key = [NSValue valueWithPointer:(void *)fa];
+        shadow = [g_faShadow[key] copy];
+        [g_faShadow removeObjectForKey:key];
+        pthread_mutex_unlock(&g_faLock);
+    }
+    BOOL validActions = (!fa || shadow) && ebJITRemoteFileActions(shadow, fds, targets, closed);
+    for (NSValue *value in shadow) {
+        EBAction action;
+        [value getValue:&action];
+        free(action.path);
+    }
+    if (!validActions) {
+        EBLOG(@"JIT apt rejected unsupported or invalid file actions");
+        return -1;
+    }
+    xpc_dictionary_set_value(request, "argv", arguments);
+    xpc_dictionary_set_value(request, "env", environment);
+    xpc_dictionary_set_value(request, "fds", fds);
+    xpc_dictionary_set_value(request, "targets", targets);
+    xpc_dictionary_set_value(request, "closedTargets", closed);
+    char cwd[PATH_MAX];
+    if (getcwd(cwd, sizeof(cwd))) xpc_dictionary_set_string(request, "cwd", cwd);
+
+    EBProc *proc = calloc(1, sizeof(*proc));
+    if (!proc) return -1;
+    proc->statusSourceFd = -1;
+    proc->progressSourceFd = -1;
+    pthread_mutex_init(&proc->lock, NULL);
+    pthread_cond_init(&proc->cond, NULL);
+    pthread_mutex_init(&proc->applyLock, NULL);
+    pthread_cond_init(&proc->applyCond, NULL);
+    EBProc *parent = tlsProc();
+    proc->parentVpid = parent ? parent->vpid : -1;
+    pthread_mutex_lock(&g_procsLock);
+    proc->vpid = g_nextPid++;
+    [g_procs addObject:[NSValue valueWithPointer:proc]];
+    pthread_mutex_unlock(&g_procsLock);
+    *asyncPid = proc->vpid;
+    atomic_fetch_add_explicit(&g_activeProcCount, 1, memory_order_relaxed);
+    // Sileo gets the virtual pid immediately. XPC owns copies of all source
+    // descriptors before the caller can close its originals.
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *service = KGJITWorkerClaimReady();
+        mach_port_t port = MACH_PORT_NULL;
+        int transport = -1;
+        int status = 127;
+        if (service && bootstrap_look_up(bootstrap_port, service.UTF8String, &port) == KERN_SUCCESS) {
+            xpc_object_t pipe = KGPipeCreateFromPort(port, 0);
+            if (pipe) {
+                xpc_object_t reply = NULL;
+                transport = KGPipeRoutine(pipe, request, &reply);
+                xpc_object_t value = reply && xpc_get_type(reply) == XPC_TYPE_DICTIONARY ?
+                    xpc_dictionary_get_value(reply, "status") : NULL;
+                if (!transport && value && xpc_get_type(value) == XPC_TYPE_INT64) {
+                    int workerStatus = (int)xpc_int64_get_value(value);
+                    if (workerStatus >= 0 && workerStatus <= 255) status = workerStatus;
+                }
+            } else {
+                KGJITWorkerReturnReady(service);
+            }
+            mach_port_deallocate(mach_task_self(), port);
+        } else if (service) {
+            KGJITWorkerReturnReady(service);
+        }
+        EBLOG(@"JIT apt async pid=%d status=%d transport=%d", proc->vpid, status, transport);
+        finishProc(proc, (status & 0xff) << 8);
+    });
+    return 0;
+}
+
 static int ebRemoteAptWorker(const posix_spawn_file_actions_t *fa, char *const argv[],
-                             char *const envp[]) {
+                             char *const envp[], pid_t *asyncPid) {
     // Opt-in only: Sileo's APTWrapper does not reap the completed virtual pid the
     // way this proxy returns it, so the package action never reaches the queue.
     // Keep the worker transport available for the next spawn-shim step.
-    if (!KGRGetenv("KAGURA_REMOTE_APT")) return INT_MIN;
+    BOOL jitRequested = KGRGetenv("KAGURA_SILEO_JIT") != NULL;
+    if (!KGRGetenv("KAGURA_REMOTE_APT") && !jitRequested) return INT_MIN;
     if (KGRGetenv("KAGURA_REMOTE_PKG")) return INT_MIN;   // already inside the worker
+    if (jitRequested) return ebStartJITRemoteApt(fa, argv, envp, asyncPid);
     static mach_port_t worker = MACH_PORT_NULL;
     static time_t retryAfter = 0;
-    if (worker == MACH_PORT_NULL) {
+    mach_port_t selectedWorker = worker;
+    if (selectedWorker == MACH_PORT_NULL) {
         time_t now = time(NULL);
         if (now < retryAfter) return INT_MIN;
         for (int attempt = 0; attempt < 20; attempt++) {
-            if (bootstrap_look_up(bootstrap_port, "group.jp.amania.kagura.pkg", &worker) == KERN_SUCCESS)
+            const char *serviceName = "group.jp.amania.kagura.pkg";
+            if (bootstrap_look_up(bootstrap_port, serviceName, &selectedWorker) == KERN_SUCCESS)
                 break;
-            worker = MACH_PORT_NULL;
+            selectedWorker = MACH_PORT_NULL;
             usleep(100 * 1000);
         }
-        if (worker == MACH_PORT_NULL) {
+        if (selectedWorker == MACH_PORT_NULL) {
             retryAfter = now + 10;
             return INT_MIN;
         }
+        worker = selectedWorker;
     }
-    xpc_object_t pipe = KGPipeCreateFromPort(worker, 0);
+    xpc_object_t pipe = KGPipeCreateFromPort(selectedWorker, 0);
     if (!pipe) return INT_MIN;
     xpc_object_t request = xpc_dictionary_create(NULL, NULL, 0);
     xpc_object_t argvArray = xpc_array_create(NULL, 0);
@@ -900,12 +1058,48 @@ static int ebRemoteAptWorker(const posix_spawn_file_actions_t *fa, char *const a
     xpc_dictionary_set_value(request, "targets", targetsArray);
     char cwd[PATH_MAX];
     if (getcwd(cwd, sizeof(cwd))) xpc_dictionary_set_string(request, "cwd", cwd);
+    if (KGRGetenv("KAGURA_REMOTE_APT_ASYNC")) {
+        EBProc *proc = calloc(1, sizeof(*proc));
+        if (!proc) return -1;
+        proc->statusSourceFd = -1;
+        proc->progressSourceFd = -1;
+        pthread_mutex_init(&proc->lock, NULL);
+        pthread_cond_init(&proc->cond, NULL);
+        pthread_mutex_init(&proc->applyLock, NULL);
+        pthread_cond_init(&proc->applyCond, NULL);
+        EBProc *parent = tlsProc();
+        proc->parentVpid = parent ? parent->vpid : -1;
+        pthread_mutex_lock(&g_procsLock);
+        proc->vpid = g_nextPid++;
+        [g_procs addObject:[NSValue valueWithPointer:proc]];
+        pthread_mutex_unlock(&g_procsLock);
+        *asyncPid = proc->vpid;
+        atomic_fetch_add_explicit(&g_activeProcCount, 1, memory_order_relaxed);
+        // Build the XPC request (including FD copies) before returning from
+        // spawn: Sileo may close its source descriptors immediately afterwards.
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            xpc_object_t asyncReply = NULL;
+            int transport = KGPipeRoutine(pipe, request, &asyncReply);
+            int status = 127;
+            xpc_object_t statusValue = asyncReply && xpc_get_type(asyncReply) == XPC_TYPE_DICTIONARY
+                ? xpc_dictionary_get_value(asyncReply, "status") : NULL;
+            if (!transport && statusValue && xpc_get_type(statusValue) == XPC_TYPE_INT64) {
+                int workerStatus = (int)xpc_dictionary_get_int64(asyncReply, "status");
+                if (workerStatus >= 0 && workerStatus <= 255) status = workerStatus;
+            }
+            EBLOG(@"remote apt async pid=%d status=%d transport=%d", proc->vpid, status, transport);
+            finishProc(proc, (status & 0xff) << 8);
+        });
+        return 0;
+    }
     xpc_object_t reply = NULL;
     int error = KGPipeRoutine(pipe, request, &reply);
     if (error || !reply || xpc_get_type(reply) != XPC_TYPE_DICTIONARY) {
         EBLOG(@"remote apt worker failed error=%d", error);
         return -1;   // do not fall back: the worker may already have run the command
     }
+    xpc_object_t statusValue = xpc_dictionary_get_value(reply, "status");
+    if (!statusValue || xpc_get_type(statusValue) != XPC_TYPE_INT64) return -1;
     int status = (int)xpc_dictionary_get_int64(reply, "status");
     EBLOG(@"remote apt %s -> status=%d", (argv && argv[0]) ? argv[0] : "-", status);
     return status;
@@ -1251,14 +1445,15 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
     // stdout progress. This is the in-process equivalent of a terminal session.
     if (path && argv && (strstr(path, "apt-get") || strcmp(path, "/var/jb/usr/bin/apt") == 0 ||
                          strcmp(path, "/usr/bin/apt") == 0)) {
-        int remote = ebRemoteAptWorker(fa, argv, envp);
+        pid_t asyncPid = -1;
+        int remote = ebRemoteAptWorker(fa, argv, envp, &asyncPid);
         if (remote != INT_MIN) {
             if (remote < 0) {
                 if (pid) *pid = -1;
                 errno = EIO;
                 return EIO;
             }
-            pid_t vpid = finishForkChildWithoutExec(remote);
+            pid_t vpid = asyncPid >= 0 ? asyncPid : finishForkChildWithoutExec(remote);
             if (pid) *pid = vpid;
             return 0;
         }
@@ -2701,6 +2896,13 @@ static int h_kill(pid_t pid, int sig) {
         int master = atomic_exchange_explicit(&g_fakePtyMaster, -1, memory_order_relaxed);
         if (master >= 0 && o_close) o_close(master);
         return 0;
+    }
+    if (pid > 0 && findProc(pid)) {
+        if (sig == 0) return 0;
+        // A virtual pid must never be sent to the host kernel: it might refer
+        // to an unrelated process. Remote cancellation is not implemented.
+        errno = ENOTSUP;
+        return -1;
     }
     return o_kill ? o_kill(pid, sig) : -1;
 }

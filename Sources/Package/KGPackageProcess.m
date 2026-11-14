@@ -1,5 +1,7 @@
 #import "KGPackageProcess.h"
 #import "KGPackageGroup.h"
+#import "KGJITWorkerAdmission.h"
+#import "../Runtime/KGJITSetup.h"
 #import <signal.h>
 #import <unistd.h>
 #import <stdlib.h>
@@ -34,6 +36,8 @@ static int gSpawnWriteFD = -1;
 static BOOL gSpawnFDProbeMode = NO;
 static NSExtension *gWorkerExtension;
 static NSUUID *gWorkerRequestID;
+static dispatch_source_t gJITWorkerMonitor;
+static unsigned gJITWorkerFailures;
 
 // Private PlugInKit surface shared with KGGuestHost. Declared locally so this
 // helper does not depend on the guest host object graph.
@@ -132,6 +136,14 @@ static NSUUID *gWorkerRequestID;
         @"packageContainer": @"SileoData",
         @"spawnWorker": @YES,
     } mutableCopy];
+    BOOL jitWorker = getenv("KAGURA_SILEO_JIT") != NULL;
+    if (jitWorker) {
+        info[@"jitWorker"] = @YES;
+        info[@"jitService"] = [@"group.jp.amania.kagura.jit."
+            stringByAppendingString:NSUUID.UUID.UUIDString];
+        NSString *ready = KGJITWorkerReadyPath();
+        if (ready) syscall(SYS_unlink, ready.fileSystemRepresentation);
+    }
     if (bookmark) info[@"bookmarks"] = @[bookmark];
     Class environment = NSClassFromString(@"KGEnvironmentStore");
     if (environment) {
@@ -153,15 +165,51 @@ static NSUUID *gWorkerRequestID;
         }
         gWorkerExtension = extension;
         gWorkerRequestID = identifierUUID;
-        CLOG("[worker] started pid=%d", [extension pidForRequestIdentifier:identifierUUID]);
+        int pid = [extension pidForRequestIdentifier:identifierUUID];
+        CLOG("[worker] started pid=%d", pid);
+        if (jitWorker && pid > 0) {
+            [KGJITSetup enableTargetPID:pid];
+            // The current JIT loader is one-shot. Replace the worker only after
+            // its previous process exits; never run two guests in one machine.
+            gJITWorkerMonitor = dispatch_source_create(DISPATCH_SOURCE_TYPE_PROC,
+                (uintptr_t)pid, DISPATCH_PROC_EXIT, dispatch_get_main_queue());
+            if (gJITWorkerMonitor) {
+                dispatch_source_t monitor = gJITWorkerMonitor;
+                dispatch_source_set_event_handler(monitor, ^{
+                    dispatch_source_cancel(monitor);
+                    gJITWorkerMonitor = nil;
+                    gWorkerExtension = nil;
+                    gWorkerRequestID = nil;
+                    NSString *completionPath = [[KGPackageGroupURL().path
+                        stringByAppendingPathComponent:@"JITStatus"]
+                        stringByAppendingPathComponent:@"sileo-worker.completed"];
+                    NSString *completed = KGJITWorkerReadCoordination(completionPath);
+                    CLOG("[worker] pid=%d completion=%s path=%s", pid,
+                         completed.UTF8String ?: "-", completionPath.UTF8String ?: "-");
+                    if (completed.intValue == pid) {
+                        gJITWorkerFailures = 0;
+                        syscall(SYS_unlink, completionPath.fileSystemRepresentation);
+                    } else if (++gJITWorkerFailures >= 3) {
+                        CLOG("[worker] stopping JIT worker after repeated startup failures");
+                        return;
+                    }
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC),
+                        dispatch_get_main_queue(), ^{ [self startWorker]; });
+                });
+                dispatch_resume(monitor);
+            }
+        }
     }];
     return YES;
 }
 
 + (int)runWorkerCommand:(NSArray<NSString *> *)argv outFd:(int)outFd {
+    NSString *jitService = getenv("KAGURA_SILEO_JIT") ? KGJITWorkerClaimReady() : nil;
+    if (getenv("KAGURA_SILEO_JIT") && !jitService) return -1;
     mach_port_t service = MACH_PORT_NULL;
     for (int attempt = 0; attempt < 100; attempt++) {
-        if (bootstrap_look_up(bootstrap_port, KGPackageWorkerService, &service) == KERN_SUCCESS)
+        const char *serviceName = jitService ? jitService.UTF8String : KGPackageWorkerService;
+        if (bootstrap_look_up(bootstrap_port, serviceName, &service) == KERN_SUCCESS)
             break;
         service = MACH_PORT_NULL;
         usleep(200 * 1000);
@@ -204,11 +252,27 @@ static NSUUID *gWorkerRequestID;
     xpc_object_t reply = NULL;
     int error = KGPipeRoutine(pipe, request, &reply);
     int status = -3;
-    if (!error && reply && xpc_get_type(reply) == XPC_TYPE_DICTIONARY)
+    xpc_object_t statusValue = reply && xpc_get_type(reply) == XPC_TYPE_DICTIONARY ?
+        xpc_dictionary_get_value(reply, "status") : NULL;
+    if (!error && statusValue && xpc_get_type(statusValue) == XPC_TYPE_INT64)
         status = (int)xpc_dictionary_get_int64(reply, "status");
     CLOG("[worker] command=%s routine=%d status=%d",
          [argv componentsJoinedByString:@" "].UTF8String ?: "-", error, status);
     return status;
+}
+
++ (void)runJITWorkerProbe {
+    int fds[2] = {-1, -1};
+    if (pipe(fds) != 0) return;
+    int status = [self runWorkerCommand:@[@"/var/jb/usr/bin/apt-get", @"--version"] outFd:fds[1]];
+    close(fds[1]);
+    char buffer[4096] = {0};
+    ssize_t count = read(fds[0], buffer, sizeof(buffer) - 1);
+    close(fds[0]);
+    if (count < 0) count = 0;
+    NSString *report = [NSString stringWithFormat:@"status=%d\n%.*s", status, (int)count, buffer];
+    [report writeToFile:[NSTemporaryDirectory() stringByAppendingPathComponent:@"kagura-jit-worker-probe.txt"]
+              atomically:YES encoding:NSUTF8StringEncoding error:nil];
 }
 
 + (void)runWorkerProbe {
