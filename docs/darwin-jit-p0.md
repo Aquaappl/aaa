@@ -1155,6 +1155,12 @@ writes the verified index into the guest lists directory.
 
 The write boundary now also covers `openat` with a dirfd, `fopen`, `unlink`,
 `rename`, `mkdir`, and `rmdir`, resolves guest symlinks without following
-them to the host, and refuses writes outside the guest root. That is why the
+them to the host, and refuses writes outside the guest root. `open` and
+`openat` are variadic, so the creation mode is the first variadic argument
+and the guest ABI passes it on the stack; reading a register instead created
+files with a stale mode (dpkg's 0640 database lock came out as 0150, and the
+next dpkg invocation could no longer lock the database, so `apt-get remove`
+failed). The boundary reads the stack argument and the write-boundary test
+asserts the resulting 0640/0600 modes. That is why the
 verification fixtures must live under `/var/jb/...`; pointing apt at a host
 directory now fails instead of writing through the guest.

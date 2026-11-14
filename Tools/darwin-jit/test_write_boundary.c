@@ -92,6 +92,37 @@ int main(int argc, char **argv) {
         puts("internal mkdir or rmdir failed");
         failures++;
     }
+    // open/openat are variadic: the mode is passed on the stack. Reading a
+    // register instead used to create files with a stale mode.
+    mode_t previousMask = umask(0);
+    int modeFile = open("/var/jb/Library/dpkg/mode-status", O_WRONLY | O_CREAT | O_TRUNC, 0640);
+    if (modeFile < 0) {
+        puts("mode probe open failed");
+        failures++;
+    } else {
+        close(modeFile);
+        struct stat st;
+        if (stat("/var/jb/Library/dpkg/mode-status", &st) != 0 ||
+            (st.st_mode & 07777) != 0640) {
+            printf("open mode not honoured (asked 0640, got %04o)\n", st.st_mode & 07777);
+            failures++;
+        }
+        unlink("/var/jb/Library/dpkg/mode-status");
+    }
+    modeFile = openat(AT_FDCWD, "/var/jb/Library/dpkg/mode-at", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (modeFile < 0) {
+        puts("mode probe openat failed");
+        failures++;
+    } else {
+        close(modeFile);
+        struct stat st;
+        if (stat("/var/jb/Library/dpkg/mode-at", &st) != 0 || (st.st_mode & 07777) != 0600) {
+            printf("openat mode not honoured (asked 0600, got %04o)\n", st.st_mode & 07777);
+            failures++;
+        }
+        unlink("/var/jb/Library/dpkg/mode-at");
+    }
+    umask(previousMask);
     if (!failures) puts("symlink writes denied and guest write allowed");
     return failures ? 1 : 0;
 }

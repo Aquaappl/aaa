@@ -7852,7 +7852,14 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
                     errno = saved;
                     result = (uint64_t)(int64_t)rc;
                 } else if (writingOpen && openInGuest) {
-                    mode_t mode = isFopen ? 0666 : (mode_t)cpu->x[isOpenAt ? 3 : 2];
+                    // open/openat are variadic: the mode is the first variadic
+                    // argument and the guest ABI passes it on the stack, not in
+                    // x2/x3. Reading a register here creates files with a stale
+                    // mode (dpkg's 0640 lock used to come out as 0150).
+                    mode_t mode = 0;
+                    if (isFopen) mode = 0666;
+                    else if (openFlags & O_CREAT)
+                        mode = (mode_t)*(uint32_t *)(uintptr_t)cpu->sp;
                     int fd = kg_open_guest_nofollow(openPath, openFlags, mode);
                     if (isFopen) {
                         FILE *file = fd < 0 ? NULL : fdopen(fd, fileMode);
