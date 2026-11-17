@@ -72,6 +72,7 @@
 		50EDCD99B53314B440FE804F /* KGOnboardingController.m in Sources */ = {isa = PBXBuildFile; fileRef = 59ADF9FE705BF213831B5F62 /* KGOnboardingController.m */; };
 		55403CDD7AE9BD9E7CE9DE1A /* KGVirtualFD.c in Sources */ = {isa = PBXBuildFile; fileRef = 269727CCE6CA7C07F1164598 /* KGVirtualFD.c */; };
 		559B2008ADDA08C332B69ADD /* KGStdioRedirect.mm in Sources */ = {isa = PBXBuildFile; fileRef = EF94487890BAF27D9A496F22 /* KGStdioRedirect.mm */; };
+		56031CC86830DC841B986132 /* KGSpringBoardCompat.m in Sources */ = {isa = PBXBuildFile; fileRef = 6C8F858A12A629578674E2DD /* KGSpringBoardCompat.m */; };
 		579E28F18F3348057E39FA3A /* arith_yacc.c in Sources */ = {isa = PBXBuildFile; fileRef = A341C42284A35B1386A47AD1 /* arith_yacc.c */; };
 		5CC8AD18B3FB81D479CB12E1 /* KGVirtualCommand.c in Sources */ = {isa = PBXBuildFile; fileRef = 2A728F04CAB823B99B9DC6A7 /* KGVirtualCommand.c */; };
 		5E0BBE8906EA2BAB91EADB20 /* error.h in Headers */ = {isa = PBXBuildFile; fileRef = 982C0345780479631B3DDD8F /* error.h */; settings = {ATTRIBUTES = (Public, ); }; };
@@ -391,6 +392,7 @@
 		610D0F20396FB07C0CF3A572 /* main.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = main.m; sourceTree = "<group>"; };
 		625DBF9DE844F60037A9736E /* KGBootTheme.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGBootTheme.h; sourceTree = "<group>"; };
 		631C8ED1E6ADD870E4319079 /* KGStatusBar.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGStatusBar.h; sourceTree = "<group>"; };
+		6473FCD2563859643009E5C4 /* KGJITWorkerAdmission.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGJITWorkerAdmission.h; sourceTree = "<group>"; };
 		64E76A6A9CAA7D049360D0F4 /* SileoPayload */ = {isa = PBXFileReference; lastKnownFileType = folder; name = SileoPayload; path = Resources/SileoPayload; sourceTree = SOURCE_ROOT; };
 		66E5ED84E271AC159DBC118A /* KGNativeIconInput.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGNativeIconInput.m; sourceTree = "<group>"; };
 		67F9D5213D7ADE4E421275A0 /* KGJITSetup.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGJITSetup.h; sourceTree = "<group>"; };
@@ -398,6 +400,7 @@
 		6A3708F92C0B22DE0FAE1C51 /* KAGURASettings.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = KAGURASettings.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		6B33E020D163CD2CF94E5991 /* token.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = token.h; sourceTree = "<group>"; };
 		6B5E8E80B1DCD99AB80DF795 /* KGSwizzle.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGSwizzle.h; sourceTree = "<group>"; };
+		6C8F858A12A629578674E2DD /* KGSpringBoardCompat.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KGSpringBoardCompat.m; sourceTree = "<group>"; };
 		6D9F535103F4E9CE8988B094 /* tools.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = tools.c; sourceTree = "<group>"; };
 		6E09E69576EEFF4EFD4DDDB4 /* GuestHost.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = GuestHost.h; sourceTree = "<group>"; };
 		6E971CBE1FD0D60C5D99C3E2 /* KGBootloader.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KGBootloader.h; sourceTree = "<group>"; };
@@ -614,6 +617,7 @@
 		0F27FD6EBA4BE3FD45EF6854 /* Package */ = {
 			isa = PBXGroup;
 			children = (
+				6473FCD2563859643009E5C4 /* KGJITWorkerAdmission.h */,
 				43E7F5772F206F36E77199D9 /* KGPackageGroup.h */,
 				558E14E1DAF3F1F02479DC86 /* KGPackageProcess.h */,
 				5F77C632123B43BD68065115 /* KGPackageProcess.m */,
@@ -989,6 +993,7 @@
 			isa = PBXGroup;
 			children = (
 				4694443072B47DB3FCF0B080 /* KGHostShared.h */,
+				6C8F858A12A629578674E2DD /* KGSpringBoardCompat.m */,
 				7A326BE31BA3A4456C49D3B0 /* KGTweakHost.m */,
 				90807D9CE5CC162F3C101B1B /* KGTweakPolicy.h */,
 				1E08258CAD5DEF133DED3DAB /* KGTweakPolicy.m */,
@@ -1183,6 +1188,7 @@
 				CE7A49BF7F8D34958578CA8D /* Frameworks */,
 				4DAB46D731670366F7B00EC4 /* Embed Frameworks */,
 				C505058A511DA0051B431399 /* Sign bundled busybox */,
+				A8B2B3063CEE966DF92C6971 /* Sign bundled bash payload */,
 				E23F5823E06374CE7DE7EE7D /* Sign bundled apt payload */,
 				262DD890D0662319F3A9486B /* Place isolated guest tool epochs */,
 			);
@@ -1213,6 +1219,8 @@
 				D87CBD554996A6FAE764FFAB /* Bundle Wallpaper guest */,
 				7777E8D2BEEE37EF040579D6 /* Sign guest support dependencies */,
 				310140B7DF31C153B30810D5 /* Sign bundled busybox */,
+				A60019C491AA0BD089E45985 /* Sign tweak hook engines */,
+				CFEFC11C047A9E3A3C36AD83 /* Sign bundled bash payload */,
 				B894AB7DF805EB0660F58F0E /* Place isolated guest tool epochs */,
 				3BE72A51C64E98188193546A /* Sign bundled crypto payload */,
 				E59805E10CACCD83BB121343 /* Build KAGURA theme extension */,
@@ -1611,6 +1619,44 @@
 			shellPath = /bin/sh;
 			shellScript = "set -eu\n/bin/zsh \"${SRCROOT}/Tools/extensions/build-tweaksettings.sh\" \\\n  \"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/Extensions/kagura-tweaksettings\"\nif [ \"${CODE_SIGNING_ALLOWED:-NO}\" = YES ] && [ -n \"${EXPANDED_CODE_SIGN_IDENTITY:-}\" ]; then\n  /usr/bin/codesign --force --sign \"$EXPANDED_CODE_SIGN_IDENTITY\" \\\n    \"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/Extensions/kagura-tweaksettings/KAGURATweakSettings.dylib\"\nfi\n";
 		};
+		A60019C491AA0BD089E45985 /* Sign tweak hook engines */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Sign tweak hook engines";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -eu\nif [ \"${CODE_SIGNING_ALLOWED:-NO}\" = YES ] && [ -n \"${EXPANDED_CODE_SIGN_IDENTITY:-}\" ]; then\n  for binary in \\\n    \"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/Extensions/ellekit/KGEllekit.dylib\" \\\n    \"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/Extensions/substrate/KGCydiaSubstrate.dylib\" \\\n    \"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/Extensions/substrate/KGSpringBoardCompat.dylib\"; do\n    /usr/bin/codesign --force --sign \"$EXPANDED_CODE_SIGN_IDENTITY\" \"$binary\"\n  done\nfi\n";
+		};
+		A8B2B3063CEE966DF92C6971 /* Sign bundled bash payload */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Sign bundled bash payload";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -eu\nif [ \"${CODE_SIGNING_ALLOWED:-NO}\" = YES ] && [ -n \"${EXPANDED_CODE_SIGN_IDENTITY:-}\" ]; then\n  /usr/bin/find \"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/BashPayload\" -type f | while IFS= read -r binary; do\n    case \"$(/usr/bin/file -b \"$binary\")\" in\n      *Mach-O*) /usr/bin/codesign --force --sign \"$EXPANDED_CODE_SIGN_IDENTITY\" \"$binary\" ;;\n    esac\n  done\nfi\n";
+		};
 		AC4CC1DC9122E8CAA7CC0CEC /* Remove obsolete bundled firmware */ = {
 			isa = PBXShellScriptBuildPhase;
 			alwaysOutOfDate = 1;
@@ -1686,6 +1732,25 @@
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
 			shellScript = "set -eu\nif [ \"${CODE_SIGNING_ALLOWED:-NO}\" = YES ] && [ -n \"${EXPANDED_CODE_SIGN_IDENTITY:-}\" ]; then\n  /usr/bin/codesign --force --sign \"$EXPANDED_CODE_SIGN_IDENTITY\" \\\n    \"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/libBusyBox.dylib\"\nfi\n";
+		};
+		CFEFC11C047A9E3A3C36AD83 /* Sign bundled bash payload */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Sign bundled bash payload";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -eu\nif [ \"${CODE_SIGNING_ALLOWED:-NO}\" = YES ] && [ -n \"${EXPANDED_CODE_SIGN_IDENTITY:-}\" ]; then\n  /usr/bin/find \"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/BashPayload\" -type f | while IFS= read -r binary; do\n    case \"$(/usr/bin/file -b \"$binary\")\" in\n      *Mach-O*) /usr/bin/codesign --force --sign \"$EXPANDED_CODE_SIGN_IDENTITY\" \"$binary\" ;;\n    esac\n  done\nfi\n";
 		};
 		D87CBD554996A6FAE764FFAB /* Bundle Wallpaper guest */ = {
 			isa = PBXShellScriptBuildPhase;
@@ -1945,6 +2010,7 @@
 				AE3950901C3B58F55C3DD2AF /* KGSSHInputWriter.swift in Sources */,
 				D773E3008BC7511A5D834347 /* KGSSHServer.swift in Sources */,
 				E27D5959E7CBE5E69A0FEA65 /* KGSetupRunner.m in Sources */,
+				56031CC86830DC841B986132 /* KGSpringBoardCompat.m in Sources */,
 				BC9F19EF1022F40964FC0C30 /* KGStatusBar.m in Sources */,
 				C574924DA49705587FDD2F59 /* KGStdioRedirect.mm in Sources */,
 				71C0B53C3247B44F7157530F /* KGSupportLibrary.m in Sources */,

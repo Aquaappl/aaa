@@ -79,6 +79,10 @@ static id g_sbh_model;
 static int g_tweaks_loaded = 0;
 static BOOL g_tweak_bundle_spoof = NO;
 static BOOL g_springboard_notified = NO;
+static id g_springboard_lifecycle_target;
+static id (*g_sbh_original_frontmost_application)(id, SEL);
+static BOOL g_sbh_front_display_ready;
+static NSString *const kSBHFrontApplicationThreadKey = @"jp.amania.kagura.front-application";
 static NSBundle *g_main_bundle = nil;
 static NSString *(*g_orig_bundleIdentifier)(id, SEL) = NULL;
 static NSString *g_tweak_process_name = nil;
@@ -153,6 +157,31 @@ static void sbh_install_process_identity_spoof(void) {
     CLOG("[compat] process identity %s/%s -> SpringBoard on %s",
          current.UTF8String ?: "-", executable.UTF8String ?: "-", class_getName(concrete));
 }
+static id sbh_accessibility_frontmost_application(id self, SEL selector) {
+    id application = NSThread.currentThread.threadDictionary[kSBHFrontApplicationThreadKey];
+    return application ?: (g_sbh_original_frontmost_application ? g_sbh_original_frontmost_application(self, selector) : nil);
+}
+static void sbh_safe_front_display_changed(id self, SEL selector, id display) {}
+void sbh_notify_front_application(id application) {
+    if (!application || !g_sbh_front_display_ready || !g_springboard_lifecycle_target) return;
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{ sbh_notify_front_application(application); });
+        return;
+    }
+    SEL selector = sel_registerName("frontDisplayDidChange:");
+    NSMutableDictionary *thread = NSThread.currentThread.threadDictionary;
+    id previous = thread[kSBHFrontApplicationThreadKey];
+    thread[kSBHFrontApplicationThreadKey] = application;
+    @try {
+        ((void (*)(id, SEL, id))objc_msgSend)(g_springboard_lifecycle_target, selector, application);
+        CLOG("[compat] front display change delivered class=%s", class_getName(object_getClass(application)));
+    } @catch (NSException *exception) {
+        CLOG("[compat] front display change exception: %s", exception.reason.UTF8String ?: "-");
+    } @finally {
+        if (previous) thread[kSBHFrontApplicationThreadKey] = previous;
+        else [thread removeObjectForKey:kSBHFrontApplicationThreadKey];
+    }
+}
 void sbh_notify_springboard_class(void) {
     if (g_springboard_notified) return;
     g_springboard_notified = YES;
@@ -161,11 +190,13 @@ void sbh_notify_springboard_class(void) {
     id target = nil;
     CLOG("[compat] SpringBoard class=%s super=%s", class_getName(cls), class_getName(class_getSuperclass(cls)));
     target = class_createInstance(cls, 0);
+    g_springboard_lifecycle_target = target;
     CLOG("[compat] SpringBoard instance=%p class=%s responds=%d", target,
          target ? class_getName([target class]) : "-",
          target ? (int)[target respondsToSelector:sel_registerName("applicationDidFinishLaunching:")] : 0);
     if (!target) {
         target = [UIApplication sharedApplication];
+        g_springboard_lifecycle_target = target;
         CLOG("[compat] SpringBoard shared=%p class=%s responds=%d", target,
              target ? class_getName([target class]) : "-",
              target ? (int)[target respondsToSelector:sel_registerName("applicationDidFinishLaunching:")] : 0);
@@ -195,6 +226,7 @@ static void *sbh_dlopen_tweak(const char *path) {
         g_tweak_bundle_spoof = oldSpoof;
     }
 }
+
 void sbh_clear_tweak_pending(void) {
     const char *home = getenv("HOME");
     if (!home) return;
@@ -205,17 +237,34 @@ void sbh_clear_tweak_pending(void) {
 static void sbh_install_springboard_compat(void) {
     sbh_install_bundle_identity_spoof();
     sbh_install_process_identity_spoof();
-    // KAGURA is not SpringBoard's UIApplication, so the real SpringBoard
-    // applicationDidFinishLaunching: cannot run here (it starts system services
-    // and blocks). Replace only its original implementation with a no-op before
-    // tweaks hook it; their %orig then returns and their post-launch code runs.
+    // Install a safe original before tweaks hook the selector. SpringBoard's
+    // real launch starts system services and must not run inside this host.
     Class springBoardClass = NSClassFromString(@"SpringBoard");
-    if (springBoardClass) {
-        Method launchMethod = class_getInstanceMethod(springBoardClass, sel_registerName("applicationDidFinishLaunching:"));
-        if (launchMethod) {
-            method_setImplementation(launchMethod, imp_implementationWithBlock(^(id self, id application) {}));
-            CLOG("[compat] neutralized SpringBoard applicationDidFinishLaunching:");
-        }
+    Method launchMethod = class_getInstanceMethod(springBoardClass, sel_registerName("applicationDidFinishLaunching:"));
+    if (launchMethod) {
+        method_setImplementation(launchMethod, imp_implementationWithBlock(^(id self, id application) {}));
+        CLOG("[compat] installed safe SpringBoard launch original before tweaks");
+    }
+    // Keep the real SpringBoard implementation out of the synthetic lifecycle.
+    // Tweaks can wrap this safe original and query the frontmost guest during
+    // the synchronous notification without changing normal UIKit queries.
+    SEL frontSelector = sel_registerName("frontDisplayDidChange:");
+    SEL accessibilitySelector = sel_registerName("_accessibilityFrontMostApplication");
+    Class applicationClass = object_getClass(UIApplication.sharedApplication);
+    Method frontMethod = class_getInstanceMethod(springBoardClass, frontSelector);
+    Method accessibilityMethod = class_getInstanceMethod(applicationClass, accessibilitySelector);
+    BOOL accessibilityReady = NO;
+    if (accessibilityMethod && KGMethodSignaturesMatch(method_getTypeEncoding(accessibilityMethod), "@@:"))
+        accessibilityReady = KGReplaceInstanceMethod(applicationClass, accessibilitySelector,
+            (IMP)sbh_accessibility_frontmost_application, (IMP *)&g_sbh_original_frontmost_application, "@@:");
+    else if (!accessibilityMethod && applicationClass)
+        accessibilityReady = class_addMethod(applicationClass, accessibilitySelector,
+            (IMP)sbh_accessibility_frontmost_application, "@@:");
+    if (frontMethod && accessibilityReady &&
+        KGMethodSignaturesMatch(method_getTypeEncoding(frontMethod), "v@:@") &&
+        KGReplaceInstanceMethod(springBoardClass, frontSelector, (IMP)sbh_safe_front_display_changed, NULL, "v@:@")) {
+        g_sbh_front_display_ready = YES;
+        CLOG("[compat] front display guest bridge installed");
     }
     Class controller = NSClassFromString(@"SBIconController");
     BOOL created = NO;
@@ -363,6 +412,10 @@ static void sbh_install_springboard_compat(void) {
     sbh_add_instance_method(dockModel, sel_registerName("gridSize"), ^KGGridSize(id self) { return (KGGridSize){4, 1}; }, "{KGGridSize=SS}@:");
     sbh_add_instance_method(dockModel, sel_registerName("setGridSize:"), ^(id self, KGGridSize grid) {}, "v@:{KGGridSize=SS}");
     sbh_add_instance_method(dockModel, sel_registerName("changeGridSize:options:"), ^(id self, KGGridSize grid, NSUInteger options) {}, "v@:{KGGridSize=SS}Q");
+    // iOS 27 removed SBSceneManagerCoordinator, but tweaks still bind its class
+    // symbol. The host binary exports the compatibility class itself
+    // (KGSpringBoardCompat), so dyld resolves the binding without a rewrite.
+    sbh_compat_class("SBSceneManagerCoordinator", NSObject.class);
     Class dbPageControl = sbh_compat_class("SBDashBoardPageControl", UIPageControl.class);
     sbh_add_instance_method(dbPageControl, sel_registerName("initWithFrame:"), ^id(id self, CGRect frame) {
         struct objc_super sup = { self, class_getSuperclass(object_getClass(self)) };
@@ -762,10 +815,47 @@ static void sbh_refresh_tweak_links(NSString *directory) {
     KGRefreshHostLink([directory stringByAppendingPathComponent:@".jbroot"], bootstrap, nil);
     KGRefreshHostLink([directory stringByAppendingPathComponent:@"libprefs"],
         [bootstrap stringByAppendingPathComponent:@"usr/lib/libprefs.dylib"], nil);
+    // iOS 27 dropped SBSceneManagerCoordinator. A tweak that binds the class
+    // through SpringBoard.framework fails to load, so point that library at a
+    // small compatibility image exporting the class instead.
+    NSString *compat = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:
+        @"Extensions/substrate/KGSpringBoardCompat.dylib"];
+    if ([NSFileManager.defaultManager fileExistsAtPath:compat]) {
+        KGRefreshHostLink([directory stringByAppendingPathComponent:@"SpringBoard"], compat, nil);
+        KGRefreshHostLink([directory stringByAppendingPathComponent:compat.lastPathComponent], compat, nil);
+    }
 }
 void KGHostRefreshTweakLinks(NSString *directory) { sbh_refresh_tweak_links(directory); }
 static BOOL sbh_system_provides_library(NSString *path) {
     return _dyld_shared_cache_contains_path(path.fileSystemRepresentation);
+}
+// iOS 27 dropped SBSceneManagerCoordinator, and dyld resolves a tweak's class
+// binding against the exact library named in its load command. Point that
+// command at the compatibility image so the binding resolves.
+static BOOL sbh_redirect_springboard_library(NSString *path, NSError **error) {
+    BOOL needsRedirect = NO;
+    for (NSString *dependency in KGMachOLoadInfo(path)[@"dylibs"]) {
+        if ([dependency hasSuffix:@"SpringBoard.framework/SpringBoard"]) {
+            needsRedirect = YES;
+            break;
+        }
+    }
+    if (!needsRedirect) return YES;
+    NSString *compat = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:
+        @"Extensions/substrate/KGSpringBoardCompat.dylib"];
+    if (![NSFileManager.defaultManager fileExistsAtPath:compat]) return YES;
+    NSString *replacement = [@"@loader_path/" stringByAppendingString:compat.lastPathComponent];
+    NSString *directory = path.stringByDeletingLastPathComponent;
+    KGRefreshHostLink([directory stringByAppendingPathComponent:compat.lastPathComponent], compat, nil);
+    NSError *rewriteError = nil;
+    if (![KGIPAInstaller rewriteTweakDependenciesAtPath:path
+            replacements:@{@"SpringBoard.framework/SpringBoard": replacement} error:&rewriteError]) {
+        CLOG("[tw] SpringBoard redirect failed for %s: %s", path.lastPathComponent.UTF8String,
+            rewriteError.localizedDescription.UTF8String ?: "-");
+        return NO;
+    }
+    // The rewritten load command changes the code; sign the result again.
+    return [KGIPAInstaller prepareTweakAtPath:path error:error];
 }
 static NSString *sbh_prepare_tweak_library(NSString *source, NSError **error) {
     NSString *real = source.stringByResolvingSymlinksInPath;
@@ -787,7 +877,8 @@ static NSString *sbh_prepare_tweak_library(NSString *source, NSError **error) {
     }
     NSString *prepared = KGPrepareInstalledSupportLibrary(real, sbh_tweak_cache(), sbh_tweak_signing_context(),
         ^BOOL(NSString *binary, NSError **prepareError) {
-            return [KGIPAInstaller prepareTweakAtPath:binary error:prepareError];
+            if (![KGIPAInstaller prepareTweakAtPath:binary error:prepareError]) return NO;
+            return sbh_redirect_springboard_library(binary, prepareError);
         }, error);
     if (!prepared) return nil;
     sbh_refresh_tweak_links(prepared.stringByDeletingLastPathComponent);
@@ -865,6 +956,99 @@ static void sbh_install_tweak_dlopen(void) {
         g_tweak_source_directories = [NSMutableDictionary dictionary];
         litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)dlopen, (void *)sbh_tweak_dlopen, NULL);
     });
+}
+
+// Cephei 1.x selects an IPC client when sandbox_check denies access to a
+// preference domain. Its jailbreak service is not present in this host; use
+// the same shared domains as the CFPreferences bridge instead.
+static id (*g_cephei_ipc_send)(id, SEL, NSUInteger, id, id);
+static id sbh_cephei_ipc_send(id self, SEL command, NSUInteger type, id key, id value) {
+    @try {
+        SEL identifierSelector = sel_registerName("identifier");
+        NSString *identifier = ((id (*)(id, SEL))objc_msgSend)(self, identifierSelector);
+        if (KGRGetenv("KAGURA_CIRCLE_TRACE"))
+            CLOG("[circle-trace] Cephei IPC domain=%s type=%lu key=%s shared=%d", identifier.UTF8String ?: "-",
+                 (unsigned long)type, [key isKindOfClass:NSString.class] ? [key UTF8String] : "-",
+                 [g_shared_preference_domains containsObject:identifier]);
+        if (![identifier isKindOfClass:NSString.class] || ![g_shared_preference_domains containsObject:identifier])
+            return g_cephei_ipc_send(self, command, type, key, value);
+        NSUserDefaults *defaults = [[NSUserDefaults alloc] initWithSuiteName:identifier];
+        // Cephei releases use different message numbers. Only intercept the
+        // observed keyed reads; never report an unverified write as successful.
+        if ((type == 1 || type == 2) && [key isKindOfClass:NSString.class] && !value)
+            return [defaults objectForKey:key];
+        return g_cephei_ipc_send(self, command, type, key, value);
+    } @catch (NSException *exception) {
+        CLOG("[preferences] Cephei bridge exception: %s", exception.reason.UTF8String ?: "-");
+        return nil;
+    }
+}
+static void sbh_install_cephei_ipc_bridge(void) {
+    if (g_cephei_ipc_send) return;
+    Class cls = NSClassFromString(@"HBPreferencesIPC");
+    SEL selector = sel_registerName("_sendMessageType:key:value:");
+    Method method = class_getInstanceMethod(cls, selector);
+    if (!method || method_getNumberOfArguments(method) != 5) return;
+    NSMethodSignature *sig = [cls instanceMethodSignatureForSelector:selector];
+    if (sig.methodReturnType[0] != '@' || [sig getArgumentTypeAtIndex:2][0] != 'Q' ||
+        [sig getArgumentTypeAtIndex:3][0] != '@' || [sig getArgumentTypeAtIndex:4][0] != '@') return;
+    if (KGReplaceInstanceMethod(cls, selector, (IMP)sbh_cephei_ipc_send,
+            (void **)&g_cephei_ipc_send, method_getTypeEncoding(method)))
+        CLOG("[preferences] Cephei IPC bridge installed for shared domains");
+}
+
+static void (*g_circle_trace_register_bool)(id, SEL, BOOL *, BOOL, id);
+static void sbh_circle_trace_register_bool(id self, SEL command, BOOL *value, BOOL fallback, id key);
+static void (*g_circle_trace_ipc_register_bool)(id, SEL, BOOL *, BOOL, id);
+static void sbh_circle_trace_ipc_bool(id self, SEL command, BOOL *value, BOOL fallback, id key) {
+    g_circle_trace_ipc_register_bool(self, command, value, fallback, key);
+    if ([key isEqual:@"kEnabled"])
+        CLOG("[circle-trace] HBPreferencesIPC kEnabled fallback=%d value=%d", fallback, value ? *value : -1);
+}
+static id (*g_circle_trace_preferences_init)(id, SEL, id);
+static id sbh_circle_trace_preferences_init(id self, SEL command, id identifier) {
+    id result = g_circle_trace_preferences_init(self, command, identifier);
+    if ([identifier isEqual:@"com.sugiuta.circleapps15"]) {
+        CLOG("[circle-trace] HBPreferences init result=%p class=%s", result,
+             result ? class_getName(object_getClass(result)) : "nil");
+        Class cls = object_getClass(result);
+        SEL selector = sel_registerName("registerBool:default:forKey:");
+        Method method = class_getInstanceMethod(cls, selector);
+        if (method && !g_circle_trace_ipc_register_bool &&
+            method_getImplementation(method) != (IMP)sbh_circle_trace_register_bool)
+            KGReplaceInstanceMethod(cls, selector, (IMP)sbh_circle_trace_ipc_bool,
+                (void **)&g_circle_trace_ipc_register_bool, method_getTypeEncoding(method));
+    }
+    return result;
+}
+static void sbh_circle_trace_register_bool(id self, SEL command, BOOL *value, BOOL fallback, id key) {
+    g_circle_trace_register_bool(self, command, value, fallback, key);
+    if ([key isEqual:@"kEnabled"]) {
+        CLOG("[circle-trace] HBPreferences kEnabled fallback=%d value=%d", fallback, value ? *value : -1);
+    }
+}
+static void sbh_install_circle_preferences_trace(void) {
+    if (!KGRGetenv("KAGURA_CIRCLE_TRACE") || g_circle_trace_register_bool) return;
+    Class cls = NSClassFromString(@"HBPreferences");
+    SEL selector = sel_registerName("registerBool:default:forKey:");
+    Method method = class_getInstanceMethod(cls, selector);
+    if (!method || method_getNumberOfArguments(method) != 5) return;
+    NSMethodSignature *signature = [cls instanceMethodSignatureForSelector:selector];
+    if (signature.methodReturnType[0] != 'v' || [signature getArgumentTypeAtIndex:2][0] != '^' ||
+        ([signature getArgumentTypeAtIndex:3][0] != 'B' && [signature getArgumentTypeAtIndex:3][0] != 'c') ||
+        [signature getArgumentTypeAtIndex:4][0] != '@') return;
+    KGReplaceInstanceMethod(cls, selector, (IMP)sbh_circle_trace_register_bool,
+        (void **)&g_circle_trace_register_bool, method_getTypeEncoding(method));
+    SEL initSelector = sel_registerName("initWithIdentifier:");
+    Method initMethod = class_getInstanceMethod(cls, initSelector);
+    if (initMethod && method_getNumberOfArguments(initMethod) == 3) {
+        NSMethodSignature *initSignature = [cls instanceMethodSignatureForSelector:initSelector];
+        if (initSignature.methodReturnType[0] == '@' && [initSignature getArgumentTypeAtIndex:2][0] == '@')
+            KGReplaceInstanceMethod(cls, initSelector, (IMP)sbh_circle_trace_preferences_init,
+                (void **)&g_circle_trace_preferences_init, method_getTypeEncoding(initMethod));
+    }
+    CLOG("[circle-trace] UIDevice model=%s preferences trace=%d", UIDevice.currentDevice.model.UTF8String,
+         g_circle_trace_register_bool != NULL);
 }
 
 int sbh_load_tweaks(void) {
@@ -993,6 +1177,28 @@ int sbh_load_tweaks(void) {
     int loaded = 0;
     for (NSString *path in loadPaths) {
         NSString *name = path.lastPathComponent.stringByDeletingPathExtension;
+        // Paired device-specific builds can register identical Objective-C
+        // classes before their constructors inspect the device idiom. Loading
+        // both allows the wrong image to win class registration.
+        NSString *otherSuffix = nil;
+        NSString *ownSuffix = nil;
+        UIUserInterfaceIdiom idiom = UIDevice.currentDevice.userInterfaceIdiom;
+        if (idiom == UIUserInterfaceIdiomPhone && [name hasSuffix:@"iPad"]) {
+            ownSuffix = @"iPad"; otherSuffix = @"iPhone";
+        } else if (idiom == UIUserInterfaceIdiomPad && [name hasSuffix:@"iPhone"]) {
+            ownSuffix = @"iPhone"; otherSuffix = @"iPad";
+        }
+        if (ownSuffix) {
+            NSString *peer = [[name substringToIndex:name.length - ownSuffix.length] stringByAppendingString:otherSuffix];
+            BOOL hasPeer = NO;
+            for (NSString *candidate in loadPaths) {
+                if ([candidate.lastPathComponent.stringByDeletingPathExtension isEqualToString:peer]) { hasPeer = YES; break; }
+            }
+            if (hasPeer && KGTweakNameIsEnabled(peer, only, skip, disabled)) {
+                CLOG("[tw] skip alternate device variant: %s", name.UTF8String);
+                continue;
+            }
+        }
         if ((!only || [only containsObject:name]) && [disabled containsObject:name])
             CLOG("[tw] skip disabled: %s", name.UTF8String);
         if ([name containsString:@"KGProbeTweak"] || !KGTweakNameIsEnabled(name, only, skip, disabled)) continue;
@@ -1016,7 +1222,34 @@ int sbh_load_tweaks(void) {
         snprintf(g_last_tweak_name, sizeof(g_last_tweak_name), "%s", marker.UTF8String);
         @try {
             sbh_load_tweak_dependencies(path, g_tweak_source_directories[path] ?: path.stringByDeletingLastPathComponent);
-            void *handle = sbh_dlopen_tweak(path.fileSystemRepresentation);
+            sbh_install_cephei_ipc_bridge();
+            sbh_install_circle_preferences_trace();
+            // Never rewrite an installed file, even temporarily: a crash could
+            // leave dpkg's copy changed. Prepare a separate, versioned copy.
+            NSString *target = path;
+            BOOL needsRedirect = NO;
+            for (NSString *dependency in KGMachOLoadInfo(path)[@"dylibs"]) {
+                if ([dependency hasSuffix:@"SpringBoard.framework/SpringBoard"]) {
+                    needsRedirect = YES;
+                    break;
+                }
+            }
+            if (needsRedirect) {
+                NSError *redirectError = nil;
+                NSString *context = [sbh_tweak_signing_context() stringByAppendingString:@":springboard-compat-v1"];
+                target = KGPrepareInstalledSupportLibrary(path, sbh_tweak_cache(), context,
+                    ^BOOL(NSString *binary, NSError **error) {
+                        return sbh_redirect_springboard_library(binary, error);
+                    }, &redirectError);
+                if (!target) {
+                    CLOG("[tw] SpringBoard copy preparation failed for %s: %s", name.UTF8String,
+                         redirectError.localizedDescription.UTF8String ?: "-");
+                    continue;
+                }
+                g_tweak_source_directories[target] = g_tweak_source_directories[path] ?: path.stringByDeletingLastPathComponent;
+                sbh_refresh_tweak_links(target.stringByDeletingLastPathComponent);
+            }
+            void *handle = sbh_dlopen_tweak(target.fileSystemRepresentation);
             if (handle) loaded++;
             const char *error = handle ? "" : dlerror();
             CLOG("[tw] dlopen %s => %p %s", path.lastPathComponent.UTF8String, handle, error ?: "unknown loader error");

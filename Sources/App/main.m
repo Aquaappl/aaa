@@ -3426,6 +3426,7 @@ static void sbh_prepare_catalog_proxy(id proxy, NSDictionary *record) {
 }
 
 static BOOL sbh_bundle_is_uninstalled(NSString *identifier);
+static UIImage *sbh_catalog_icon_image(NSDictionary *entry);
 static void sbh_unmark_bundle_uninstalled(NSString *identifier);
 static void sbh_refresh_native_library(id model);
 static void sbh_log_icon_state(const char *reason);
@@ -3515,6 +3516,32 @@ static void sbh_build_local_apps(void) {
     }
     g_sbh_local_apps = [apps copy];
     CLOG("[catalog] discovered=%lu visible=%lu (container apps only)", (unsigned long)catalog.count, (unsigned long)apps.count);
+    // The Tweak Settings guest runs in a different process. Publish only the
+    // actual home catalog, not LaunchServices' device-wide application list.
+    NSMutableArray *selectionCatalog = [NSMutableArray array];
+    for (id app in g_sbh_local_apps) {
+        @try {
+            NSString *identifier = ((id (*)(id, SEL))objc_msgSend)(app, sel_registerName("bundleIdentifier"));
+            NSDictionary *record = [identifier isKindOfClass:NSString.class] ? catalog[identifier] : nil;
+            if (record && [record[@"name"] isKindOfClass:NSString.class] && [record[@"path"] isKindOfClass:NSString.class]) {
+                NSMutableDictionary *entry = [@{@"id": identifier, @"name": record[@"name"], @"path": record[@"path"]} mutableCopy];
+                UIImage *icon = sbh_catalog_icon_image(record);
+                NSData *iconData = icon ? UIImagePNGRepresentation(icon) : nil;
+                if (iconData.length) entry[@"iconPNG"] = iconData;
+                [selectionCatalog addObject:entry];
+            }
+        } @catch (NSException *exception) {
+            CLOG("[catalog] selection entry exception: %s", exception.reason.UTF8String ?: "-");
+        }
+    }
+    NSString *catalogDirectory = [documents stringByAppendingPathComponent:@"Library/KAGURA/HomeCatalog"];
+    NSError *catalogError = nil;
+    if ([fm createDirectoryAtPath:catalogDirectory withIntermediateDirectories:YES attributes:nil error:&catalogError]) {
+        NSString *catalogPath = [catalogDirectory stringByAppendingPathComponent:@"applications.plist"];
+        if (![selectionCatalog writeToFile:catalogPath atomically:YES])
+            CLOG("[catalog] failed to publish selection catalog");
+        else CLOG("[catalog] published selection catalog count=%lu", (unsigned long)selectionCatalog.count);
+    } else CLOG("[catalog] failed to create selection catalog: %s", catalogError.localizedDescription.UTF8String ?: "-");
 }
 
 static IMP g_sbh_iic_orig[12];
@@ -3603,6 +3630,62 @@ static UIImage* sbh_catalog_icon_image(NSDictionary* entry) {
         return shaped;
     }
     return img;
+}
+
+// SpringBoard tweaks ask UIKit for an icon by bundle identifier. KAGURA's
+// sandboxed guest apps are not registered with device LaunchServices, so use
+// the same catalog artwork as the home for managed bundle IDs only.
+static UIImage *(*g_sbh_original_application_icon)(id, SEL, NSString *, int, CGFloat);
+// The launcher draws this image itself, without the home's icon view or a
+// theme extension. Apply the standard iOS corner ratio so managed icons keep
+// their shape there even when no icon theme is enabled.
+static UIImage *sbh_launcher_shaped_icon(UIImage *image) {
+    if (!image || image.size.width < 2.0 || image.size.height < 2.0) return image;
+    CGFloat width = image.size.width, height = image.size.height;
+    CGFloat radius = MIN(width * 0.225, height * 0.5);
+    if (radius <= 0.5) return image;
+    UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat defaultFormat];
+    format.scale = image.scale;
+    format.opaque = NO;
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:image.size format:format];
+    UIImage *shaped = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+        UIBezierPath *path = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(0, 0, width, height)
+                                                       cornerRadius:radius];
+        [path addClip];
+        [image drawInRect:CGRectMake(0, 0, width, height)];
+    }];
+    return shaped ?: image;
+}
+static UIImage *sbh_application_icon_for_bundle(id self, SEL selector, NSString *identifier, int format, CGFloat scale) {
+    @try {
+        NSDictionary *entry = [identifier isKindOfClass:NSString.class] ? g_sbh_guest_catalog[identifier] : nil;
+        UIImage *image = entry ? sbh_launcher_shaped_icon(sbh_catalog_icon_image(entry)) : nil;
+        if (image) {
+            CLOG("[icon-api] managed application image bundle=%s", identifier.UTF8String);
+            return image;
+        }
+    } @catch (NSException *exception) {
+        CLOG("[icon-api] managed application image exception: %s", exception.reason.UTF8String ?: "-");
+    }
+    return g_sbh_original_application_icon ? g_sbh_original_application_icon(self, selector, identifier, format, scale) : nil;
+}
+static void sbh_install_application_icon_lookup(void) {
+    SEL selector = sel_registerName("_applicationIconImageForBundleIdentifier:format:scale:");
+    Class meta = object_getClass(UIImage.class);
+    Method method = class_getClassMethod(UIImage.class, selector);
+    if (!method || !meta) return;
+    NSMethodSignature *signature = [UIImage methodSignatureForSelector:selector];
+    if (!signature || signature.numberOfArguments != 5 || signature.methodReturnType[0] != '@' ||
+        [signature getArgumentTypeAtIndex:2][0] != '@' || [signature getArgumentTypeAtIndex:3][0] != 'i' ||
+        [signature getArgumentTypeAtIndex:4][0] != 'd') {
+        CLOG("[icon-api] unsupported application icon method signature");
+        return;
+    }
+    IMP original = method_getImplementation(method);
+    if (!class_addMethod(meta, selector, (IMP)sbh_application_icon_for_bundle, method_getTypeEncoding(method)))
+        original = method_setImplementation(method, (IMP)sbh_application_icon_for_bundle);
+    g_sbh_original_application_icon = (void *)original;
+    CLOG("[icon-api] managed application icon lookup installed");
 }
 static IMP g_sbh_avoid_first_page_original;
 static IMP g_sbh_original_model_grid;
@@ -5817,6 +5900,7 @@ static void sbh_run_dpkg_configure(void) {
         });
     });
 }
+
 static void sbh_reset_tweak_safety(void) {
     NSString *home = NSHomeDirectory();
     NSString *dir = [home stringByAppendingPathComponent:@"Documents/tweaks"];
@@ -7020,6 +7104,7 @@ static BOOL KGURLRouterLaunchRecord(NSDictionary *record, NSURL *url, NSString *
     if (!alreadyVisible) sbh_show_launch_wait(record[@"name"] ?: record[@"id"]);
     NSString *error = nil;
     BOOL ok = [[KGGuestHost shared] launchTarget:target inWindowScene:scene pendingURL:url error:&error];
+    if (ok) sbh_notify_front_application([[KGLocalApplicationInfoController new] applicationWithBundleIdentifier:record[@"id"]]);
     URLLOG("[url] route %s -> %s ok=%d err=%s", url.absoluteString.UTF8String,
          [record[@"id"] UTF8String], ok, error.UTF8String ?: "-");
     if (!ok) {
@@ -7405,13 +7490,53 @@ static BOOL sbh_launch_guest_from_icon_view(UIView *iconView, const char *origin
         else sbh_show_launch_wait(name);
         NSString *error = nil;
         BOOL ok = [[KGGuestHost shared] launchOrResumeSafeInWindowScene:iconView.window.windowScene error:&error];
+        if (ok) sbh_notify_front_application([[KGLocalApplicationInfoController new] applicationWithBundleIdentifier:bundleID]);
         if (!ok) { sbh_hide_launch_wait(); KGGuestEndLaunchZoom(); }
         CLOG("[guest] %s apex launch ok=%d err=%s", origin, ok, error.UTF8String ?: "-");
     } else {
         extern void KGGuestInProcLaunchOrResume(UIWindowScene *, UIWindow *, UIView *);
         KGGuestInProcLaunchOrResume(iconView.window.windowScene, iconView.window, iconView);
+        sbh_notify_front_application([[KGLocalApplicationInfoController new] applicationWithBundleIdentifier:bundleID]);
     }
     return YES;
+}
+
+static BOOL (*g_sbh_original_launch_application)(id, SEL, NSString *, BOOL);
+static BOOL sbh_launch_managed_application(id self, SEL selector, NSString *bundleID, BOOL suspended) {
+    if (![bundleID isKindOfClass:NSString.class] || suspended ||
+        (!sbh_bundle_is_sileo(bundleID) && !g_sbh_guest_catalog[bundleID])) {
+        return g_sbh_original_launch_application ? g_sbh_original_launch_application(self, selector, bundleID, suspended) : NO;
+    }
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{ sbh_launch_managed_application(self, selector, bundleID, NO); });
+        return YES;
+    }
+    NSMutableArray *views = [NSMutableArray array];
+    if (g_sbh_homeView) [views addObject:g_sbh_homeView];
+    Class iconClass = NSClassFromString(@"SBIconView");
+    while (views.count) {
+        UIView *view = views.lastObject;
+        [views removeLastObject];
+        [views addObjectsFromArray:view.subviews];
+        if (iconClass && [view isKindOfClass:iconClass] &&
+            [sbh_icon_bundle_id(sbh_icv_icon(view)) isEqualToString:bundleID])
+            return sbh_launch_guest_from_icon_view(view, "tweak-launch");
+    }
+    CLOG("[guest] tweak-launch icon unavailable bundle=%s", bundleID.UTF8String);
+    return NO;
+}
+
+static void sbh_install_tweak_application_launch(void) {
+    Class cls = object_getClass(UIApplication.sharedApplication);
+    SEL selector = sel_registerName("launchApplicationWithIdentifier:suspended:");
+    Method method = class_getInstanceMethod(cls, selector);
+    if (method) {
+        if (KGMethodSignaturesMatch(method_getTypeEncoding(method), "B@:@B"))
+            KGReplaceInstanceMethod(cls, selector, (IMP)sbh_launch_managed_application,
+                (IMP *)&g_sbh_original_launch_application, "B@:@B");
+    } else if (cls) {
+        class_addMethod(cls, selector, (IMP)sbh_launch_managed_application, "B@:@B");
+    }
 }
 
 static void sbh_present_catalog(UIViewController *presenter, BOOL library, UIWindowScene *scene) {
@@ -7422,6 +7547,7 @@ static void sbh_present_catalog(UIViewController *presenter, BOOL library, UIWin
         sbh_set_guest_target_for_bundle(bundleID);
         NSString *error = nil;
         BOOL ok = [[KGGuestHost shared] launchOrResumeSafeInWindowScene:scene error:&error];
+        if (ok) sbh_notify_front_application([[KGLocalApplicationInfoController new] applicationWithBundleIdentifier:bundleID]);
         CLOG("[catalog] launch %s ok=%d err=%s", bundleID.UTF8String, ok, error.UTF8String ?: "(nil)");
     };
     UIViewController *controller = library ? KGCreateHomeLibraryController(apps, launch)
@@ -9995,7 +10121,16 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
          (unsigned long)w.windowScene.windows.count);
     // Hooks were installed before home construction. Deliver lifecycle only
     // once the real model/controller graph is available to their callbacks.
+    sbh_install_tweak_application_launch();
+    sbh_install_application_icon_lookup();
     sbh_notify_springboard_class();
+    const char *frontSelftest = KGRGetenv("KAGURA_FRONT_APP_SELFTEST");
+    if (frontSelftest && frontSelftest[0]) {
+        NSString *identifier = [NSString stringWithUTF8String:frontSelftest];
+        id application = [[KGLocalApplicationInfoController new] applicationWithBundleIdentifier:identifier];
+        CLOG("[compat] front display selftest app=%p", application);
+        sbh_notify_front_application(application);
+    }
     sbh_start_icon_state_monitor();
     if (g_sbh_state_ignored_ids.count) {
         sbh_hide_state_ignored_views(g_sbh_homeView);

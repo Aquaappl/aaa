@@ -17,6 +17,7 @@ extern int g_tweak_hook_missing;
 // Tweak host (Tweaks/KGTweakHost.m)
 int sbh_load_tweaks(void);
 void sbh_notify_springboard_class(void);
+void sbh_notify_front_application(id application);
 void sbh_clear_tweak_pending(void);
 
 // Home (main.m)

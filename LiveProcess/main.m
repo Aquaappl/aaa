@@ -1902,6 +1902,10 @@ static void KGRunPackageWorker(NSDictionary *appInfo, NSString *bindfsRoot) {
 }
 
 static int KGRunPackageCommand(NSDictionary *appInfo, NSString *resolvedBindfsRoot, NSString *resolvedDocumentsRoot) {    (void)resolvedDocumentsRoot;
+    if ([appInfo[@"packageIOTrace"] boolValue]) {
+        setenv("KAGURA_EBLOG_IO", "1", 1);
+        setenv("KAGURA_CRASH_TRACE", "1", 1);
+    }
     NSString *statusPath = appInfo[@"packageStatusPath"];
     NSString *bindfsRoot = appInfo[@"bindfsRoot"] ?: resolvedBindfsRoot;
     KGAppexPkgLog(@"branch root=%@ status=%@", bindfsRoot, statusPath);
@@ -2278,6 +2282,123 @@ static int KGJITHelperMain(NSDictionary *appInfo) {
     return 0;
 }
 
+// AltList normally enumerates device-wide LaunchServices records. Tweak
+// Settings should instead offer precisely the host's managed home catalog.
+@interface KGAltListApplication : NSObject
+@property(nonatomic, copy) NSString *identifier;
+@property(nonatomic, copy) NSString *name;
+@property(nonatomic, copy) NSString *path;
+@end
+@implementation KGAltListApplication
+- (NSString *)atl_bundleIdentifier { return self.identifier; }
+- (NSString *)atl_fastDisplayName { return self.name; }
+- (NSString *)atl_nameToDisplay { return self.name; }
+- (BOOL)atl_isHidden { return NO; }
+- (BOOL)atl_isSystemApplication { return NO; }
+- (BOOL)atl_isUserApplication { return YES; }
+- (NSString *)bundleIdentifier { return self.identifier; }
+- (NSString *)applicationIdentifier { return self.identifier; }
+- (NSString *)localizedName { return self.name; }
+- (NSString *)applicationType { return @"User"; }
+- (NSURL *)bundleURL { return [NSURL fileURLWithPath:self.path isDirectory:YES]; }
+@end
+
+static NSString *g_kgAltListCatalogPath;
+static void (*g_kgAltListOriginalEnumerate)(id, SEL, NSUInteger, void (^)(id));
+static id (*g_kgAltListOriginalAll)(id, SEL);
+static UIImage *(*g_kgAltListOriginalIcon)(id, SEL, NSString *, int, CGFloat);
+static BOOL KGAltListCaller(void *address) {
+    Dl_info info = {0};
+    return dladdr(address, &info) && info.dli_fname && strstr(info.dli_fname, "AltList");
+}
+static NSArray *KGAltListHomeApplications(void) {
+    NSArray *records = [NSArray arrayWithContentsOfFile:g_kgAltListCatalogPath];
+    if (![records isKindOfClass:NSArray.class]) {
+        KGGuestLogf("altlist: home catalog unavailable");
+        return @[];
+    }
+    NSMutableArray *result = [NSMutableArray array];
+    for (id record in records) {
+        if (![record isKindOfClass:NSDictionary.class] ||
+            ![record[@"id"] isKindOfClass:NSString.class] || ![record[@"id"] length] ||
+            ![record[@"name"] isKindOfClass:NSString.class] || ![record[@"name"] length] ||
+            ![record[@"path"] isKindOfClass:NSString.class] || ![record[@"path"] length]) continue;
+        KGAltListApplication *app = [KGAltListApplication new];
+        app.identifier = record[@"id"];
+        app.name = record[@"name"];
+        app.path = record[@"path"];
+        [result addObject:app];
+    }
+    KGGuestLogf("altlist: KAGURA home applications=%lu", (unsigned long)result.count);
+    return result;
+}
+static void KGAltListEnumerate(id self, SEL selector, NSUInteger type, void (^block)(id)) {
+    if (!KGAltListCaller(__builtin_return_address(0))) {
+        g_kgAltListOriginalEnumerate(self, selector, type, block);
+        return;
+    }
+    // AltList requests types 0 and 1 separately. Return managed apps once.
+    if (type == 0 && block) for (id app in KGAltListHomeApplications()) block(app);
+}
+static id KGAltListAll(id self, SEL selector) {
+    return KGAltListCaller(__builtin_return_address(0)) ? KGAltListHomeApplications() :
+        g_kgAltListOriginalAll(self, selector);
+}
+static UIImage *KGAltListIcon(id self, SEL selector, NSString *identifier, int format, CGFloat scale) {
+    if (KGAltListCaller(__builtin_return_address(0)) && [identifier isKindOfClass:NSString.class]) {
+        NSArray *records = [NSArray arrayWithContentsOfFile:g_kgAltListCatalogPath];
+        for (id record in records) {
+            if (![record isKindOfClass:NSDictionary.class] || ![record[@"id"] isEqual:identifier]) continue;
+            NSData *data = [record[@"iconPNG"] isKindOfClass:NSData.class] ? record[@"iconPNG"] : nil;
+            UIImage *image = data.length ? [UIImage imageWithData:data scale:scale > 0 ? scale : 1] : nil;
+            if (image) {
+                KGGuestLogf("altlist: served managed icon %s", identifier.UTF8String);
+                return image;
+            }
+            break;
+        }
+    }
+    return g_kgAltListOriginalIcon ? g_kgAltListOriginalIcon(self, selector, identifier, format, scale) : nil;
+}
+static void KGInstallAltListHomeCatalog(NSString *documents) {
+    if (!documents.length) return;
+    g_kgAltListCatalogPath = [documents stringByAppendingPathComponent:@"Library/KAGURA/HomeCatalog/applications.plist"];
+    Class cls = NSClassFromString(@"LSApplicationWorkspace");
+    SEL enumerate = sel_registerName("enumerateApplicationsOfType:block:");
+    Method method = class_getInstanceMethod(cls, enumerate);
+    NSMethodSignature *sig = method ? [cls instanceMethodSignatureForSelector:enumerate] : nil;
+    if (sig && sig.numberOfArguments == 4 && sig.methodReturnType[0] == 'v' &&
+        [sig getArgumentTypeAtIndex:2][0] == 'Q' && [sig getArgumentTypeAtIndex:3][0] == '@') {
+        IMP original = method_getImplementation(method);
+        if (!class_addMethod(cls, enumerate, (IMP)KGAltListEnumerate, method_getTypeEncoding(method)))
+            original = method_setImplementation(method, (IMP)KGAltListEnumerate);
+        g_kgAltListOriginalEnumerate = (void *)original;
+    }
+    SEL all = sel_registerName("allInstalledApplications");
+    method = class_getInstanceMethod(cls, all);
+    sig = method ? [cls instanceMethodSignatureForSelector:all] : nil;
+    if (sig && sig.numberOfArguments == 2 && sig.methodReturnType[0] == '@') {
+        IMP original = method_getImplementation(method);
+        if (!class_addMethod(cls, all, (IMP)KGAltListAll, method_getTypeEncoding(method)))
+            original = method_setImplementation(method, (IMP)KGAltListAll);
+        g_kgAltListOriginalAll = (void *)original;
+    }
+    SEL icon = sel_registerName("_applicationIconImageForBundleIdentifier:format:scale:");
+    Class imageMeta = object_getClass(UIImage.class);
+    method = class_getClassMethod(UIImage.class, icon);
+    sig = method ? [UIImage methodSignatureForSelector:icon] : nil;
+    if (sig && sig.numberOfArguments == 5 && sig.methodReturnType[0] == '@' &&
+        [sig getArgumentTypeAtIndex:2][0] == '@' && [sig getArgumentTypeAtIndex:3][0] == 'i' &&
+        [sig getArgumentTypeAtIndex:4][0] == 'd') {
+        IMP original = method_getImplementation(method);
+        if (!class_addMethod(imageMeta, icon, (IMP)KGAltListIcon, method_getTypeEncoding(method)))
+            original = method_setImplementation(method, (IMP)KGAltListIcon);
+        g_kgAltListOriginalIcon = (void *)original;
+    }
+    KGGuestLogf("altlist: KAGURA catalog bridge enumerate=%d fallback=%d icon=%d",
+                g_kgAltListOriginalEnumerate != NULL, g_kgAltListOriginalAll != NULL, g_kgAltListOriginalIcon != NULL);
+}
+
 int LiveProcessMain(int argc, char *argv[]) {
     static int entries;
     int entry = ++entries;
@@ -2520,6 +2641,11 @@ int LiveProcessMain(int argc, char *argv[]) {
     KGAppexBindfsStart(bindfsRoot,
                        @(getenv("HOME") ?: "/tmp"),
                        appInfo[@"selectedContainer"] ?: @"SileoData");
+    if ([appInfo[@"selected"] isEqualToString:@"TweakSettingsGuest.app"]) {
+        NSString *hostHome = [appInfo[@"lcHomePath"] isKindOfClass:NSString.class] ? appInfo[@"lcHomePath"] : nil;
+        NSString *documents = hostHome.length ? [hostHome stringByAppendingPathComponent:@"Documents"] : resolvedDocumentsRoot;
+        KGInstallAltListHomeCatalog(documents);
+    }
     KGApplyGuestFileLimit();
     KGScheduleGuestDiagnostics();
     [KGGuestSigning reportLaunchStage:@"bindfsReady" code:0];

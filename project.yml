@@ -161,6 +161,29 @@ targets:
             /usr/bin/codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" \
               "${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/libBusyBox.dylib"
           fi
+      - name: Sign tweak hook engines
+        basedOnDependencyAnalysis: false
+        script: |
+          set -eu
+          if [ "${CODE_SIGNING_ALLOWED:-NO}" = YES ] && [ -n "${EXPANDED_CODE_SIGN_IDENTITY:-}" ]; then
+            for binary in \
+              "${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/Extensions/ellekit/KGEllekit.dylib" \
+              "${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/Extensions/substrate/KGCydiaSubstrate.dylib" \
+              "${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/Extensions/substrate/KGSpringBoardCompat.dylib"; do
+              /usr/bin/codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" "$binary"
+            done
+          fi
+      - name: Sign bundled bash payload
+        basedOnDependencyAnalysis: false
+        script: |
+          set -eu
+          if [ "${CODE_SIGNING_ALLOWED:-NO}" = YES ] && [ -n "${EXPANDED_CODE_SIGN_IDENTITY:-}" ]; then
+            /usr/bin/find "${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/BashPayload" -type f | while IFS= read -r binary; do
+              case "$(/usr/bin/file -b "$binary")" in
+                *Mach-O*) /usr/bin/codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" "$binary" ;;
+              esac
+            done
+          fi
       - name: Place isolated guest tool epochs
         basedOnDependencyAnalysis: false
         script: |
@@ -389,6 +412,17 @@ targets:
           if [ "${CODE_SIGNING_ALLOWED:-NO}" = YES ] && [ -n "${EXPANDED_CODE_SIGN_IDENTITY:-}" ]; then
             /usr/bin/codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" \
               "${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/libBusyBox.dylib"
+          fi
+      - name: Sign bundled bash payload
+        basedOnDependencyAnalysis: false
+        script: |
+          set -eu
+          if [ "${CODE_SIGNING_ALLOWED:-NO}" = YES ] && [ -n "${EXPANDED_CODE_SIGN_IDENTITY:-}" ]; then
+            /usr/bin/find "${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/BashPayload" -type f | while IFS= read -r binary; do
+              case "$(/usr/bin/file -b "$binary")" in
+                *Mach-O*) /usr/bin/codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" "$binary" ;;
+              esac
+            done
           fi
       - name: Sign bundled apt payload
         basedOnDependencyAnalysis: false
