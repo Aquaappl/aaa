@@ -5,7 +5,7 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 INCLUDES=()
 for d in App Guest CoverSheet Poster Signing Environment Home Runtime Tweaks BindFS LC; do INCLUDES+=(-I "$ROOT/Sources/$d"); done
 BUILD=$(mktemp -d "${TMPDIR:-/tmp}/kagura-tweak-tests.XXXXXX")
-trap 'rm -f "$BUILD/installed-tweaks" "$BUILD/policy" "$BUILD/hooks" "$BUILD/paths" "$BUILD/support" "$BUILD/support-runtime" "$BUILD/native-input" "$BUILD/tweak-settings" "$BUILD/in-place-signing" "$BUILD/extensions" "$BUILD/FixtureSupport/provider.dylib" "$BUILD/OtherSupport/provider.dylib"; rmdir "$BUILD/OtherSupport" "$BUILD/FixtureSupport" "$BUILD"' EXIT
+trap 'rm -f "$BUILD/localization" "$BUILD/installed-tweaks" "$BUILD/policy" "$BUILD/hooks" "$BUILD/paths" "$BUILD/support" "$BUILD/support-runtime" "$BUILD/native-input" "$BUILD/tweak-settings" "$BUILD/in-place-signing" "$BUILD/extensions" "$BUILD/FixtureSupport/provider.dylib" "$BUILD/OtherSupport/provider.dylib"; rmdir "$BUILD/OtherSupport" "$BUILD/FixtureSupport" "$BUILD"' EXIT
 
 xcrun clang -fobjc-arc -fblocks -framework Foundation -I "$ROOT/Sources" "${INCLUDES[@]}" \
   "$ROOT/Sources/Tweaks/KGTweakPolicy.m" "$ROOT/Tools/tests/tweak-policy.m" \
@@ -64,6 +64,12 @@ xcrun clang -fobjc-arc -fblocks -framework Foundation -I "$ROOT/Sources" "${INCL
   -o "$BUILD/extensions"
 "$BUILD/extensions"
 "$BUILD/in-place-signing"
+
+# UI text lives in Resources/Localization; every source key needs a translation.
+xcrun clang -fobjc-arc -fblocks -framework Foundation -I "$ROOT/Sources" "${INCLUDES[@]}" \
+  "$ROOT/Sources/Runtime/KGLanguage.m" "$ROOT/Sources/Runtime/KGLocalizedText.m" \
+  "$ROOT/Tools/tests/localization.m" -o "$BUILD/localization"
+KAGURA_SOURCE_ROOT="$ROOT" "$BUILD/localization" "$ROOT"
 
 # URL bridge contract between the host router and the guest hook. Static checks
 # only; device behaviour is verified separately.

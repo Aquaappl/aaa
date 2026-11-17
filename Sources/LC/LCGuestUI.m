@@ -30,6 +30,7 @@
 #import "KGExecBridge.h"
 #import "KGAPTPayload.h"
 #import "GuestHost.h"
+#import "KGLocalizedText.h"
 #include <spawn.h>
 #include <sys/stat.h>
 #include <dlfcn.h>
@@ -3100,7 +3101,7 @@ static void KGShowLaunchPlaceholder(UIWindowScene *scene, UIImage *icon, NSStrin
     if (scene && !g_launchWindow.windowScene) g_launchWindow.windowScene = scene;
     g_launchIconImageView.image = icon;
     g_launchIconImageView.hidden = (icon == nil);
-    g_launchLabel.text = name.length ? name : @"起動中…";
+    g_launchLabel.text = name.length ? name : KGLocalizedText(@"Launching…", nil);
     [g_launchSpinner startAnimating];
     g_launchWindow.alpha = 1.0;
     g_launchWindow.hidden = NO;
@@ -3205,14 +3206,14 @@ void KGGuestInProcLaunchOrResume(UIWindowScene *scene, UIWindow *homeWindow, UIV
     cell.textLabel.text = app[@"name"];
     NSString *state = app[@"state"];
     BOOL running = [state isEqual:@"running"] || [state isEqual:@"launching"];
-    cell.detailTextLabel.text = state.length ? (running ? @"実行中" : @"停止中") : app[@"bundle"];
+    cell.detailTextLabel.text = state.length ? (running ? KGLocalizedText(@"Running", nil) : KGLocalizedText(@"Stopped", nil)) : app[@"bundle"];
     cell.detailTextLabel.textColor = running ? [UIColor systemGreenColor] : [UIColor secondaryLabelColor];
     if (app[@"snapshot"] && [app[@"snapshot"] isKindOfClass:UIImage.class]) cell.imageView.image = app[@"snapshot"];
     cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     return cell;
 }
 - (NSString *)tableView:(UITableView *)tv titleForHeaderInSection:(NSInteger)section {
-    return @"タップで切り替え / 左スワイプで終了";
+    return KGLocalizedText(@"Tap to switch, swipe left to quit", nil);
 }
 - (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tv deselectRowAtIndexPath:indexPath animated:YES];
@@ -3235,13 +3236,13 @@ void KGGuestInProcLaunchOrResume(UIWindowScene *scene, UIWindow *homeWindow, UIV
 - (UISwipeActionsConfiguration *)tableView:(UITableView *)tv trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
     NSDictionary *app = self.apps[indexPath.row];
     UIContextualAction *close = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleDestructive
-                                                                        title:@"終了"
+                                                                        title:KGLocalizedText(@"Quit", nil)
                                                                       handler:^(UIContextualAction *action, UIView *src, void (^completion)(BOOL)) {
         NSString *target = [NSString stringWithFormat:@"%@:%@", app[@"app"], app[@"container"]];
         void (^finish)(BOOL, NSString *) = ^(BOOL success, NSString *error) {
             if (!success) {
                 completion(NO);
-                UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"アプリを終了できません" message:error ?: @"もう一度お試しください。" preferredStyle:UIAlertControllerStyleAlert];
+                UIAlertController *alert = [UIAlertController alertControllerWithTitle:KGLocalizedText(@"Could not quit the app", nil) message:error ?: KGLocalizedText(@"Try again.", nil) preferredStyle:UIAlertControllerStyleAlert];
                 [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
                 [self presentViewController:alert animated:YES completion:nil];
                 return;

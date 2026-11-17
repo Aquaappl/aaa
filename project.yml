@@ -43,6 +43,11 @@ targets:
         buildPhase: resources
       - path: Resources/Assets.xcassets
         buildPhase: resources
+      # UI text tables. Keys are the English source strings; ja.strings is the
+      # reference translation. Add <language>.strings here to ship a language.
+      - path: Resources/Localization
+        type: folder
+        buildPhase: resources
       # Debug-only signing identity for staged guests. The release packager strips this
       # directory; OSS builds normally have it absent and import a p12 instead.
       - path: Resources/P12

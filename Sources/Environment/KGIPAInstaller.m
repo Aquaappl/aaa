@@ -5,6 +5,7 @@
 #import "KGGuestSigning.h"
 #import "KGInstalledTweaks.h"
 #import "LCMachOUtils.h"
+#import "KGLocalizedText.h"
 #import <mach-o/loader.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -44,7 +45,7 @@ static BOOL IPASignPreparedTree(NSString *path, NSError **error) {
     NSDictionary *context = IPAPreparationContext();
     if (!context) {
         if (error) *error = [NSError errorWithDomain:@"KAGURA.IPA" code:2 userInfo:@{NSLocalizedDescriptionKey:
-            @"署名設定を確認してください。有効な証明書とLiveProcessのTeamが一致する必要があります。"}];
+            KGLocalizedText(@"Check the signing settings. A valid certificate must match the LiveProcess team.", nil)}];
         return NO;
     }
     NSDictionary *credentials = context[@"credentials"];
@@ -300,7 +301,7 @@ extern void KGHostRefreshTweakLinks(NSString *directory);
             NSFileManager *fm = NSFileManager.defaultManager;
             NSString *apps = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/Applications"];
             if (![[appPath stringByDeletingLastPathComponent] isEqual:apps] || ![appPath.pathExtension isEqual:@"app"])
-                return IPAError(error, @"このアプリはIPAの再インストールが必要です。");
+                return IPAError(error, KGLocalizedText(@"This app has to be reinstalled from its IPA.", nil));
             NSString *candidate = [apps stringByAppendingPathComponent:[@".kagura-repair-" stringByAppendingString:NSUUID.UUID.UUIDString]];
             if (![fm copyItemAtPath:appPath toPath:candidate error:error]) { [fm removeItemAtPath:candidate error:nil]; return NO; }
             BOOL ok = NO;
@@ -308,13 +309,13 @@ extern void KGHostRefreshTweakLinks(NSString *directory);
                 NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[candidate stringByAppendingPathComponent:@"Info.plist"]];
                 NSString *exe = info[@"CFBundleExecutable"];
                 if (![exe isKindOfClass:NSString.class] || !exe.length || ![exe.lastPathComponent isEqual:exe])
-                    return IPAError(error, @"実行ファイル情報が不正です。IPAを再インストールしてください。");
+                    return IPAError(error, KGLocalizedText(@"The executable information is invalid. Reinstall the IPA.", nil));
                 NSString *binary = [candidate stringByAppendingPathComponent:exe];
                 struct mach_header_64 header = {0};
                 int fd = open(binary.fileSystemRepresentation, O_RDONLY);
                 BOOL valid = fd >= 0 && read(fd, &header, sizeof(header)) == sizeof(header) && header.magic == MH_MAGIC_64;
                 if (fd >= 0) close(fd);
-                if (!valid) return IPAError(error, @"実行ファイルが破損しています。IPAを再インストールしてください。");
+                if (!valid) return IPAError(error, KGLocalizedText(@"The executable is damaged. Reinstall the IPA.", nil));
                 // exec conversion is not blindly repeated on already patched dylibs.
                 if (header.filetype == MH_EXECUTE) {
                     if (!IPAPatchMainExecutable(binary, NULL, error)) return NO;
@@ -324,7 +325,7 @@ extern void KGHostRefreshTweakLinks(NSString *directory);
                 return ok;
             } @finally { if (!ok) [fm removeItemAtPath:candidate error:nil]; }
         } @catch (NSException *exception) {
-            return IPAError(error, @"修復を完了できませんでした。元のアプリは保持されています。");
+            return IPAError(error, KGLocalizedText(@"The repair could not be completed. The original app is kept.", nil));
         } @finally { atomic_store(&gIPAPreparing, false); }
     }
 }

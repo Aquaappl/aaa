@@ -1,0 +1,13 @@
+/*
+ * KAGURA UI text — English source.
+ *
+ * English is the source language: every key is the English text used in the
+ * code, so this table is intentionally empty. Keep it as the template for new
+ * languages: copy it, translate the values, and save as <language>.strings in
+ * this directory. Missing keys fall back to the source text.
+ *
+ * Translators: ja.strings holds the reference Japanese translation and lists
+ * every key currently used by the UI.
+ */
+{
+}

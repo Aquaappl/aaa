@@ -127,12 +127,13 @@ class HostPolicy(unittest.TestCase):
 
     def test_unknown_scheme_never_leaves_kagura_automatically(self):
         custom = block(HOST, "static void KGURLRouterOpenCustom", "static void KGURLRouterProcessNext")
-        self.assertIn('@"外部アプリで開く"', custom)
+        # UI text now comes from the localization table, keyed by English.
+        self.assertIn('KGLocalizedText(@"Open in an external app", nil)', custom)
         # The external action is one item inside a confirmation sheet; there is no
         # path that opens the URL without an explicit choice.
         self.assertLess(custom.index("KGURLRouterChoose"), custom.index("KGURLRouterOpenExternally"))
         chooser = block(HOST, "static void KGURLRouterChoose", "static void KGURLRouterOpenHTTP")
-        self.assertIn('@"キャンセル"', chooser)
+        self.assertIn('KGLocalizedText(@"Cancel", nil)', chooser)
         self.assertIn("UIAlertControllerStyleActionSheet", chooser)
 
     def test_external_open_is_an_explicit_bypass(self):

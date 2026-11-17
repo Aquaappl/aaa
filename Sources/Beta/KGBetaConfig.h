@@ -1,5 +1,6 @@
 #pragma once
 #import <Foundation/Foundation.h>
+#import "KGLocalizedText.h"
 
 // Real values live in KGBetaConfig.local.h (gitignored). A clean checkout still
 // builds; telemetry is simply disabled until the local header is supplied.
@@ -42,7 +43,12 @@ static inline BOOL KGBetaIsJapanese(void) {
     return [KGBetaLanguageCode() isEqualToString:@"ja"];
 }
 
+// Onboarding text is translated from the English source in
+// Resources/Localization; the Japanese argument stays as the reference
+// translation for keys that are not in the table yet.
 static inline NSString *KGBetaText(NSString *japanese, NSString *english) {
+    NSString *translated = KGTranslationForKey(english);
+    if (translated) return translated;
     return KGBetaIsJapanese() ? japanese : english;
 }
 

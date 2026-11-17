@@ -8,6 +8,7 @@
 #import "KGIPAInstaller.h"
 #import "KGExtension.h"
 #import "KGLanguage.h"
+#import "KGLocalizedText.h"
 #import "KGBootTheme.h"
 #import "KGBootExtensionsViewController.h"
 #import "KGCSigner.h"
@@ -192,7 +193,7 @@ static UIFont *KGBootFont(CGFloat size, BOOL light, UIFontTextStyle style) {
         [stack.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor constant:-48],
     ]];
     __weak typeof(self) weakSelf = self;
-    if (back) [self action:KGLocalized(@"Back", @"戻る") in:stack handler:^{ [weakSelf showMenu]; }];
+    if (back) [self action:KGLocalizedText(@"Back", nil) in:stack handler:^{ [weakSelf showMenu]; }];
     UILabel *heading = [[UILabel alloc] init];
     heading.text = title;
     heading.textColor = KGBootTheme.text;
@@ -328,15 +329,15 @@ static UIFont *KGBootFont(CGFloat size, BOOL light, UIFontTextStyle style) {
     NSString *bundled = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"Extensions"];
     NSString *user = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/Library/KAGURA/Extensions/user"];
     NSArray *extensions = KGExtensionsDiscover(bundled, user, KGExtensionHostVersion, nil);
-    NSString *firmwareValue = firmware[@"version"] ?: KGLocalized(@"Not installed", @"未導入");
-    NSString *signingValue = signing[@"team"] ?: KGLocalized(@"Not configured", @"未設定");
+    NSString *firmwareValue = firmware[@"version"] ?: KGLocalizedText(@"Not installed", nil);
+    NSString *signingValue = signing[@"team"] ?: KGLocalizedText(@"Not configured", nil);
     NSString *extensionValue = [NSString stringWithFormat:@"%lu", (unsigned long)extensions.count];
     if (KGExtensionSafeModeEnabled(user)) extensionValue = [extensionValue stringByAppendingString:
-        KGLocalized(@" · Safe mode", @" · セーフモード")];
+        KGLocalizedText(@" · Safe mode", nil)];
     NSArray *rows = @[
-        @[KGLocalized(@"Firmware", @"ファームウェア"), firmwareValue, firmware ? @"checkmark.circle" : @"exclamationmark.circle"],
-        @[KGLocalized(@"Signing", @"署名ID"), signingValue, signing ? @"checkmark.circle" : @"exclamationmark.circle"],
-        @[KGLocalized(@"Extensions", @"拡張機能"), extensionValue, @"square.stack.3d.up"],
+        @[KGLocalizedText(@"Firmware", nil), firmwareValue, firmware ? @"checkmark.circle" : @"exclamationmark.circle"],
+        @[KGLocalizedText(@"Signing", nil), signingValue, signing ? @"checkmark.circle" : @"exclamationmark.circle"],
+        @[KGLocalizedText(@"Extensions", nil), extensionValue, @"square.stack.3d.up"],
     ];
     for (NSArray *row in rows) {
         UILabel *label = [UILabel new];
@@ -377,7 +378,7 @@ static UIFont *KGBootFont(CGFloat size, BOOL light, UIFontTextStyle style) {
     UIView *line = [KGBootTheme hairline];
     [bar addSubview:line];
     UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
-    [button setTitle:KGLocalized(@"Continue", @"続ける") forState:UIControlStateNormal];
+    [button setTitle:KGLocalizedText(@"Continue", nil) forState:UIControlStateNormal];
     [button setTitleColor:UIColor.blackColor forState:UIControlStateNormal];
     button.titleLabel.font = [KGBootTheme titleFont];
     button.backgroundColor = KGBootTheme.accent;
@@ -430,6 +431,7 @@ static UIFont *KGBootFont(CGFloat size, BOOL light, UIFontTextStyle style) {
                                              color:KGBootTheme.accentText tracking:2.0];
     UIButton *language = [UIButton buttonWithType:UIButtonTypeSystem];
     [language setTitle:(KGLanguageIsJapanese() ? @"EN" : @"日本語") forState:UIControlStateNormal];
+    // The button shows the language it switches to, so it is not translated.
     [language setTitleColor:KGBootTheme.accentText forState:UIControlStateNormal];
     language.titleLabel.font = [KGBootTheme smallFont];
     language.layer.borderColor = KGBootTheme.accent.CGColor;
@@ -455,40 +457,40 @@ static UIFont *KGBootFont(CGFloat size, BOOL light, UIFontTextStyle style) {
     NSString *user = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/Library/KAGURA/Extensions/user"];
     NSArray *extensions = KGExtensionsDiscover(bundled, user, KGExtensionHostVersion, nil);
 
-    [self section:KGLocalized(@"START", @"開始") in:stack];
-    [self menuRow:KGLocalized(@"Setup", @"セットアップ")
-         subtitle:KGLocalized(@"Firmware, signing identity and onboarding", @"ファームウェア・署名ID・オンボーディング")
+    [self section:KGLocalizedText(@"START", nil) in:stack];
+    [self menuRow:KGLocalizedText(@"Setup", nil)
+         subtitle:KGLocalizedText(@"Firmware, signing identity and onboarding", nil)
              icon:@"gearshape" in:stack handler:^{ [weakSelf showSetup]; }];
 
-    [self section:KGLocalized(@"ENVIRONMENT", @"環境") in:stack];
-    [self menuRow:KGLocalized(@"Firmware", @"ファームウェア")
-         subtitle:(firmware[@"version"] ? [NSString stringWithFormat:@"%@ %@", KGLocalized(@"Version", @"バージョン"), firmware[@"version"]]
-                                        : KGLocalized(@"Not installed", @"未導入"))
+    [self section:KGLocalizedText(@"ENVIRONMENT", nil) in:stack];
+    [self menuRow:KGLocalizedText(@"Firmware", nil)
+         subtitle:(firmware[@"version"] ? [NSString stringWithFormat:@"%@ %@", KGLocalizedText(@"Version", nil), firmware[@"version"]]
+                                        : KGLocalizedText(@"Not installed", nil))
              icon:@"shippingbox" in:stack handler:^{ [weakSelf showFirmware]; }];
-    [self menuRow:KGLocalized(@"Signing", @"署名ID")
-         subtitle:(signing[@"team"] ?: KGLocalized(@"Not configured", @"未設定"))
+    [self menuRow:KGLocalizedText(@"Signing", nil)
+         subtitle:(signing[@"team"] ?: KGLocalizedText(@"Not configured", nil))
              icon:@"checkmark.seal" in:stack handler:^{ [weakSelf showSigning]; }];
-    [self menuRow:KGLocalized(@"Extensions", @"拡張機能")
-         subtitle:[NSString stringWithFormat:KGLocalized(@"%lu loaded", @"%lu 個読み込み"), (unsigned long)extensions.count]
+    [self menuRow:KGLocalizedText(@"Extensions", nil)
+         subtitle:[NSString stringWithFormat:KGLocalizedText(@"%lu loaded", nil), (unsigned long)extensions.count]
              icon:@"puzzlepiece.extension" in:stack handler:^{ [weakSelf showExtensions]; }];
 
-    [self section:KGLocalized(@"TOOLS", @"ツール") in:stack];
-    [self menuRow:KGLocalized(@"Install IPA", @"IPAをインストール")
-         subtitle:KGLocalized(@"Sign and place a local app", @"ローカルのアプリを署名して配置")
+    [self section:KGLocalizedText(@"TOOLS", nil) in:stack];
+    [self menuRow:KGLocalizedText(@"Install IPA", nil)
+         subtitle:KGLocalizedText(@"Sign and place a local app", nil)
              icon:@"square.and.arrow.down" in:stack handler:^{ [weakSelf pickIPA]; }];
-    [self menuRow:KGLocalized(@"Logs", @"ログ")
-         subtitle:KGLocalized(@"Host, guest and apt output", @"ホスト・ゲスト・apt の出力")
+    [self menuRow:KGLocalizedText(@"Logs", nil)
+         subtitle:KGLocalizedText(@"Host, guest and apt output", nil)
              icon:@"doc.text.magnifyingglass" in:stack handler:^{ [weakSelf showLogs]; }];
     [self menuRow:@"SSH"
-         subtitle:KGLocalized(@"Remote shell", @"リモートシェル")
+         subtitle:KGLocalizedText(@"Remote shell", nil)
              icon:@"terminal" in:stack handler:^{ [weakSelf showSSH]; }];
     [self menuRow:@"Package Process Probe"
-         subtitle:KGLocalized(@"Run dpkg in a separate process", @"dpkgを別プロセスで実行")
+         subtitle:KGLocalizedText(@"Run dpkg in a separate process", nil)
              icon:@"shippingbox" in:stack handler:^{ [weakSelf runPackageProcessProbe]; }];
 
-    [self section:KGLocalized(@"RECOVERY", @"リカバリ") in:stack];
-    [self menuRow:KGLocalized(@"Recovery", @"リカバリ")
-         subtitle:KGLocalized(@"Logs, uninstall and repair", @"ログ・アンインストール・修復")
+    [self section:KGLocalizedText(@"RECOVERY", nil) in:stack];
+    [self menuRow:KGLocalizedText(@"Recovery", nil)
+         subtitle:KGLocalizedText(@"Logs, uninstall and repair", nil)
              icon:@"arrow.counterclockwise" in:stack handler:^{ [weakSelf showRecovery]; }];
 
     [self addContinueBar];

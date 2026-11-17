@@ -2,6 +2,7 @@
 #import "KGBootExtensionStore.h"
 #import "KGBootTheme.h"
 #import "KGLanguage.h"
+#import "KGLocalizedText.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 static NSString *KGBootExtensionIcon(NSString *identifier) {
@@ -27,38 +28,38 @@ static NSString *KGBootExtensionIcon(NSString *identifier) {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = KGLocalized(@"Extensions", @"拡張機能");
+    self.title = KGLocalizedText(@"Extensions", nil);
     self.view.backgroundColor = KGBootTheme.background;
     UIView *header = [UIView new];
     header.translatesAutoresizingMaskIntoConstraints = NO;
     UIButton *back = [UIButton buttonWithType:UIButtonTypeSystem];
     [back setImage:[KGBootTheme iconNamed:@"chevron.left"] forState:UIControlStateNormal];
     back.tintColor = KGBootTheme.accentText;
-    back.accessibilityLabel = KGLocalized(@"Back", @"戻る");
+    back.accessibilityLabel = KGLocalizedText(@"Back", nil);
     [back addAction:[UIAction actionWithHandler:^(__unused UIAction *action) {
         [self.navigationController dismissViewControllerAnimated:YES completion:nil];
     }] forControlEvents:UIControlEventTouchUpInside];
     UILabel *title = [UILabel new];
-    title.text = KGLocalized(@"Extensions", @"拡張機能");
+    title.text = KGLocalizedText(@"Extensions", nil);
     title.textColor = KGBootTheme.text;
     title.font = [KGBootTheme displayFont:24];
     title.adjustsFontForContentSizeCategory = YES;
     UIButton *add = [UIButton buttonWithType:UIButtonTypeSystem];
     [add setImage:[KGBootTheme iconNamed:@"plus"] forState:UIControlStateNormal];
     add.tintColor = KGBootTheme.accentText;
-    add.accessibilityLabel = KGLocalized(@"Add extension", @"拡張機能を追加");
+    add.accessibilityLabel = KGLocalizedText(@"Add extension", nil);
     [add addAction:[UIAction actionWithHandler:^(__unused UIAction *action) {
         [self addExtension:nil];
     }] forControlEvents:UIControlEventTouchUpInside];
     UIButton *edit = [UIButton buttonWithType:UIButtonTypeSystem];
-    [edit setTitle:KGLocalized(@"Edit", @"編集") forState:UIControlStateNormal];
+    [edit setTitle:KGLocalizedText(@"Edit", nil) forState:UIControlStateNormal];
     [edit setTitleColor:KGBootTheme.accentText forState:UIControlStateNormal];
     edit.titleLabel.font = [KGBootTheme smallFont];
     edit.tag = 1;
     [edit addAction:[UIAction actionWithHandler:^(__unused UIAction *action) {
         BOOL editing = !self.isEditing;
         [self setEditing:editing animated:YES];
-        [edit setTitle:(editing ? KGLocalized(@"Done", @"完了") : KGLocalized(@"Edit", @"編集"))
+        [edit setTitle:(editing ? KGLocalizedText(@"Done", nil) : KGLocalizedText(@"Edit", nil))
               forState:UIControlStateNormal];
     }] forControlEvents:UIControlEventTouchUpInside];
     UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[back, title, [UIView new], add, edit]];
@@ -154,17 +155,14 @@ static NSString *KGBootExtensionIcon(NSString *identifier) {
     return 1;
 }
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    return @[KGLocalized(@"System", @"システム"),
-             KGLocalized(@"User", @"ユーザー"),
-             KGLocalized(@"Options", @"オプション")][section];
+    return @[KGLocalizedText(@"System", nil),
+             KGLocalizedText(@"User", nil),
+             KGLocalizedText(@"Options", nil)][section];
 }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    if (section == 0) return KGLocalized(@"Bundled extensions cannot be deleted. Tap one to add or remove a user override.",
-                                         @"同梱のシステム拡張は削除できません。タップするとユーザー版の上書きを追加/解除できます。");
-    if (section == 1) return KGLocalized(@"Swipe to delete. Tap Edit to reorder user extensions. Restart KAGURA to apply.",
-                                         @"スワイプで削除。編集でユーザー拡張を並べ替え。反映には KAGURA の再起動が必要です。");
-    return KGLocalized(@"Safe mode skips every user extension without deleting files.",
-                       @"セーフモードはファイルを消さずに全ユーザー拡張をスキップします。");
+    if (section == 0) return KGLocalizedText(@"Bundled extensions cannot be deleted. Tap one to add or remove a user override.", nil);
+    if (section == 1) return KGLocalizedText(@"Swipe to delete. Tap Edit to reorder user extensions. Restart KAGURA to apply.", nil);
+    return KGLocalizedText(@"Safe mode skips every user extension without deleting files.", nil);
 }
 
 - (void)tableView:(UITableView *)tableView willDisplayHeaderView:(UIView *)view forSection:(NSInteger)section {
@@ -202,15 +200,15 @@ static NSString *KGBootExtensionIcon(NSString *identifier) {
         BOOL valid = [info[@"valid"] boolValue];
         cell.textLabel.text = identifier;
         cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@", info[@"version"] ?: @"-",
-            overridden ? KGLocalized(@"Overridden by user copy", @"ユーザー版で上書き") : KGLocalized(@"System", @"システム")];
+            overridden ? KGLocalizedText(@"Overridden by user copy", nil) : KGLocalizedText(@"System", nil)];
         cell.imageView.image = [KGBootTheme iconNamed:(valid ? KGBootExtensionIcon(identifier) : @"exclamationmark.triangle")];
         cell.imageView.tintColor = overridden || !valid ? KGBootTheme.accentText : KGBootTheme.muted;
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
     } else if (indexPath.section == 1) {
         if (self.userIDs.count == 0) {
-            cell.textLabel.text = KGLocalized(@"No user extensions", @"ユーザー拡張機能はありません");
-            cell.detailTextLabel.text = KGLocalized(@"Add a .dylib with the + button.", @"＋ ボタンから .dylib を追加します。");
+            cell.textLabel.text = KGLocalizedText(@"No user extensions", nil);
+            cell.detailTextLabel.text = KGLocalizedText(@"Add a .dylib with the + button.", nil);
             cell.imageView.image = [KGBootTheme iconNamed:@"puzzlepiece.extension"];
             cell.imageView.tintColor = KGBootTheme.muted;
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
@@ -223,15 +221,14 @@ static NSString *KGBootExtensionIcon(NSString *identifier) {
         cell.textLabel.text = identifier;
         cell.detailTextLabel.text = valid
             ? [NSString stringWithFormat:@"%@ · %@ %@", info[@"version"] ?: @"-",
-               KGLocalized(@"scope", @"スコープ"), info[@"scope"] ?: @"host"]
-            : [NSString stringWithFormat:@"%@: %@", KGLocalized(@"Invalid", @"無効"), info[@"error"] ?: @"-"];
+               KGLocalizedText(@"scope", nil), info[@"scope"] ?: @"host"]
+            : [NSString stringWithFormat:@"%@: %@", KGLocalizedText(@"Invalid", nil), info[@"error"] ?: @"-"];
         cell.imageView.image = [KGBootTheme iconNamed:(valid ? KGBootExtensionIcon(identifier) : @"exclamationmark.triangle")];
         cell.imageView.tintColor = valid ? KGBootTheme.accentText : KGBootTheme.accentText;
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     } else {
-        cell.textLabel.text = KGLocalized(@"Safe mode", @"セーフモード");
-        cell.detailTextLabel.text = KGLocalized(@"Skip every user extension on the next launch",
-                                                @"次回起動時に全ユーザー拡張をスキップ");
+        cell.textLabel.text = KGLocalizedText(@"Safe mode", nil);
+        cell.detailTextLabel.text = KGLocalizedText(@"Skip every user extension on the next launch", nil);
         cell.imageView.image = [KGBootTheme iconNamed:@"shield.lefthalf.filled"];
         cell.imageView.tintColor = KGBootTheme.muted;
         UISwitch *safe = [UISwitch new];
@@ -267,8 +264,7 @@ static NSString *KGBootExtensionIcon(NSString *identifier) {
     self.userIDs = users;
     NSError *error = nil;
     if (![KGBootExtensionStore writeOrder:[KGBootExtensionStore orderWithUserIdentifiers:users] error:&error])
-        [self showError:error.localizedDescription ?: KGLocalized(@"Could not save the load order.",
-                                                                  @"読み込み順を保存できませんでした。")];
+        [self showError:error.localizedDescription ?: KGLocalizedText(@"Could not save the load order.", nil)];
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -278,16 +274,16 @@ static NSString *KGBootExtensionIcon(NSString *identifier) {
     } else if (indexPath.section == 1 && self.userIDs.count) {
         NSString *identifier = self.userIDs[indexPath.row];
         UIAlertController *alert = [UIAlertController alertControllerWithTitle:identifier
-            message:[NSString stringWithFormat:@"%@\n%@", KGLocalized(@"User extension", @"ユーザー拡張"),
+            message:[NSString stringWithFormat:@"%@\n%@", KGLocalizedText(@"User extension", nil),
                      [KGBootExtensionStore inspectUser:identifier][@"error"] ?: @""]
             preferredStyle:UIAlertControllerStyleActionSheet];
         __weak typeof(self) weakSelf = self;
-        [alert addAction:[UIAlertAction actionWithTitle:KGLocalized(@"Delete", @"削除")
+        [alert addAction:[UIAlertAction actionWithTitle:KGLocalizedText(@"Delete", nil)
             style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action) {
                 [KGBootExtensionStore deleteExtension:identifier];
                 [weakSelf reloadData];
             }]];
-        [alert addAction:[UIAlertAction actionWithTitle:KGLocalized(@"Cancel", @"キャンセル")
+        [alert addAction:[UIAlertAction actionWithTitle:KGLocalizedText(@"Cancel", nil)
             style:UIAlertActionStyleCancel handler:nil]];
         alert.popoverPresentationController.sourceView = self.view;
         alert.popoverPresentationController.sourceRect = [tableView rectForRowAtIndexPath:indexPath];
@@ -310,12 +306,12 @@ static NSString *KGBootExtensionIcon(NSString *identifier) {
     } else {
         if (![self.userIDs containsObject:identifier]) return;
         UIAlertController *alert = [UIAlertController alertControllerWithTitle:
-            KGLocalized(@"Remove override?", @"上書きを解除しますか？")
+            KGLocalizedText(@"Remove override?", nil)
             message:identifier preferredStyle:UIAlertControllerStyleAlert];
         __weak typeof(self) weakSelf = self;
-        [alert addAction:[UIAlertAction actionWithTitle:KGLocalized(@"Cancel", @"キャンセル")
+        [alert addAction:[UIAlertAction actionWithTitle:KGLocalizedText(@"Cancel", nil)
             style:UIAlertActionStyleCancel handler:^(__unused UIAlertAction *action) { [weakSelf reloadData]; }]];
-        [alert addAction:[UIAlertAction actionWithTitle:KGLocalized(@"Remove", @"解除")
+        [alert addAction:[UIAlertAction actionWithTitle:KGLocalizedText(@"Remove", nil)
             style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action) {
                 [KGBootExtensionStore deleteExtension:identifier];
                 [weakSelf reloadData];
@@ -326,12 +322,12 @@ static NSString *KGBootExtensionIcon(NSString *identifier) {
 - (void)toggleOverrideFor:(NSString *)identifier {
     if ([self.userIDs containsObject:identifier]) {
         UIAlertController *alert = [UIAlertController alertControllerWithTitle:
-            KGLocalized(@"Remove override?", @"上書きを解除しますか？")
+            KGLocalizedText(@"Remove override?", nil)
             message:identifier preferredStyle:UIAlertControllerStyleAlert];
         __weak typeof(self) weakSelf = self;
-        [alert addAction:[UIAlertAction actionWithTitle:KGLocalized(@"Cancel", @"キャンセル")
+        [alert addAction:[UIAlertAction actionWithTitle:KGLocalizedText(@"Cancel", nil)
             style:UIAlertActionStyleCancel handler:nil]];
-        [alert addAction:[UIAlertAction actionWithTitle:KGLocalized(@"Remove", @"解除")
+        [alert addAction:[UIAlertAction actionWithTitle:KGLocalizedText(@"Remove", nil)
             style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action) {
                 [KGBootExtensionStore deleteExtension:identifier];
                 [weakSelf reloadData];
@@ -343,11 +339,9 @@ static NSString *KGBootExtensionIcon(NSString *identifier) {
 }
 - (void)safeModeChanged:(UISwitch *)sender {
     [KGBootExtensionStore setSafeMode:sender.isOn];
-    [self showNotice:KGLocalized(@"Safe mode", @"セーフモード")
-             message:(sender.isOn ? KGLocalized(@"User extensions will be skipped on the next launch.",
-                                                @"次回起動時にユーザー拡張をスキップします。")
-                                  : KGLocalized(@"User extensions will load on the next launch.",
-                                                @"次回起動時にユーザー拡張を読み込みます。"))];
+    [self showNotice:KGLocalizedText(@"Safe mode", nil)
+             message:(sender.isOn ? KGLocalizedText(@"User extensions will be skipped on the next launch.", nil)
+                                  : KGLocalizedText(@"User extensions will load on the next launch.", nil))];
 }
 
 - (void)addExtension:(id)sender {
@@ -370,7 +364,7 @@ static NSString *KGBootExtensionIcon(NSString *identifier) {
     NSString *overrideID = self.pendingOverrideID;
     self.pendingOverrideID = nil;
     self.installing = YES;
-    self.navigationItem.prompt = KGLocalized(@"Adding extension…", @"拡張機能を追加中…");
+    self.navigationItem.prompt = KGLocalizedText(@"Adding extension…", nil);
     self.view.userInteractionEnabled = NO;
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -383,10 +377,9 @@ static NSString *KGBootExtensionIcon(NSString *identifier) {
             self.navigationItem.prompt = nil;
             self.view.userInteractionEnabled = YES;
             [self reloadData];
-            if (!ok) [self showError:error.localizedDescription ?: KGLocalized(@"Could not add the extension.",
-                                                                               @"拡張機能を追加できませんでした。")];
-            else [self showNotice:KGLocalized(@"Extension added", @"拡張機能を追加しました")
-                          message:KGLocalized(@"Restart KAGURA to apply.", @"反映には KAGURA の再起動が必要です。")];
+            if (!ok) [self showError:error.localizedDescription ?: KGLocalizedText(@"Could not add the extension.", nil)];
+            else [self showNotice:KGLocalizedText(@"Extension added", nil)
+                          message:KGLocalizedText(@"Restart KAGURA to apply.", nil)];
         });
     });
 }
@@ -395,7 +388,7 @@ static NSString *KGBootExtensionIcon(NSString *identifier) {
     [self reloadData];
 }
 - (void)showError:(NSString *)message {
-    [self showNotice:KGLocalized(@"Error", @"エラー") message:message];
+    [self showNotice:KGLocalizedText(@"Error", nil) message:message];
 }
 - (void)showNotice:(NSString *)title message:(NSString *)message {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message

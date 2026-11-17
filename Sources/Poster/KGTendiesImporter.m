@@ -1,6 +1,7 @@
 #import "KGTendiesImporter.h"
 #import "KGFirmwareArchive.h"
 #import <objc/runtime.h>
+#import "KGLocalizedText.h"
 
 // Community poster format (.tendies = zipped descriptor folders). The layout and
 // the identifier files are documented by the poster-sharing community; this
@@ -115,14 +116,14 @@ static NSString *const KGTendiesPhotosPosterExtension = @"com.apple.PhotosUIPriv
         if (scoped) [url stopAccessingSecurityScopedResource];
         if (!extracted) {
             [fm removeItemAtPath:stage error:nil];
-            done(nil, [NSString stringWithFormat:@"展開に失敗しました: %@",
-                       error.localizedDescription ?: @"zip以外のファイルの可能性があります"]);
+            done(nil, KGLocalizedText(@"Could not extract the archive: %@",
+                       error.localizedDescription ?: KGLocalizedText(@"it may not be a zip file", nil)));
             return;
         }
         NSDictionary<NSString *, NSArray<NSURL *> *> *extensions = [self descriptorExtensionsAtPath:stageURL];
         if (!extensions.count) {
             [fm removeItemAtPath:stage error:nil];
-            done(nil, @"descriptor フォルダが見つかりません。このファイルは.tendiesではない可能性があります。");
+            done(nil, KGLocalizedText(@"No descriptor folder was found. This file may not be a .tendies poster.", nil));
             return;
         }
         NSURL *store = [self posterStoreDirectory];
@@ -153,11 +154,10 @@ static NSString *const KGTendiesPhotosPosterExtension = @"com.apple.PhotosUIPriv
         }
         [fm removeItemAtPath:stage error:nil];
         if (!imported) {
-            done(nil, @"読み込めるポスターがありませんでした。");
+            done(nil, KGLocalizedText(@"No poster could be imported.", nil));
             return;
         }
-        done([NSString stringWithFormat:@"%lu個のポスターをKAGURAに読み込みました。",
-              (unsigned long)imported], nil);
+        done(KGLocalizedText(@"Imported %lu poster(s) into KAGURA.", (unsigned long)imported), nil);
     });
 }
 

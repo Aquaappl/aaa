@@ -113,6 +113,7 @@ static NSArray<NSString *> *KGTendiesValidDescriptorNames(NSURL *store) {
 #import "KAGURAThemeAPI.h"
 #import "KAGURAURLAPI.h"
 #import "KGLanguage.h"
+#import "KGLocalizedText.h"
 #import "KGAPTPayload.h"
 #import "KGCSigner.h"
 #import "KGElfPackager.h"
@@ -4279,14 +4280,14 @@ static void sbh_icon_close_box_tapped(id self, SEL c, id iconView) {
     if (!presenter) return;
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:
         [NSString stringWithFormat:@"「%@」", name]
-        message:@"ホーム画面から削除するか、アプリを削除できます。"
+        message:KGLocalizedText(@"Remove it from the home screen, or delete the app.", nil)
         preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"ホーム画面から削除" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+    [alert addAction:[UIAlertAction actionWithTitle:KGLocalizedText(@"Remove from Home Screen", nil) style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
         sbh_add_icon_to_ignored_list(icon);
         sbh_save_home_state();
         sbh_log_icon_state("home-remove");
     }]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"削除" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+    [alert addAction:[UIAlertAction actionWithTitle:KGLocalizedText(@"Delete", nil) style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
         sbh_remove_icon_from_home_screen(iconView, icon);
         sbh_mark_bundle_uninstalled(bundleID);
         NSString *path = record[@"path"];
@@ -4294,7 +4295,7 @@ static void sbh_icon_close_box_tapped(id self, SEL c, id iconView) {
         sbh_save_home_state();
         CLOG("[uninstall] removed %s", bundleID.UTF8String);
     }]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"キャンセル" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:KGLocalizedText(@"Cancel", nil) style:UIAlertActionStyleCancel handler:nil]];
     [presenter presentViewController:alert animated:YES completion:nil];
 }
 static void sbh_install_close_box_hooks(void) {
@@ -4528,10 +4529,10 @@ static void KGIPAShowIdentityImported(void) {
     NSDateFormatter *format = [[NSDateFormatter alloc] init];
     format.locale = [NSLocale localeWithLocaleIdentifier:@"en_US"];
     format.dateStyle = NSDateFormatterMediumStyle;
-    KGIPAAlert(KGLocalized(@"Identity Imported", @"署名IDをインポートしました"),
-        [NSString stringWithFormat:KGLocalized(@"%@\nExpires %@\nRestart KAGURA to re-sign staged guests.",
-            @"%@\n有効期限 %@\n反映には KAGURA の再起動が必要です。"),
-            info[@"name"] ?: @"Certificate", info[@"expires"] ? [format stringFromDate:info[@"expires"]] : @""]);
+    KGIPAAlert(KGLocalizedText(@"Identity Imported", nil),
+        KGLocalizedText(@"%@\nExpires %@\nRestart KAGURA to re-sign staged guests.",
+            info[@"name"] ?: KGLocalizedText(@"Certificate", nil),
+            info[@"expires"] ? [format stringFromDate:info[@"expires"]] : @""));
 }
 static void KGIPAPromptP12Password(NSData *p12, NSString *reason) {
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -4549,22 +4550,20 @@ static void KGIPAPromptP12Password(NSData *p12, NSString *reason) {
                 return;
             }
             UIAlertController *alert = [UIAlertController alertControllerWithTitle:
-                KGLocalized(@"Certificate password", @"証明書のパスワード")
-                message:[NSString stringWithFormat:
-                    KGLocalized(@"The store certificate could not be opened. Enter its password.\n\n%@",
-                                @"ストアの証明書を開けませんでした。パスワードを入力してください。\n\n%@"),
-                    reason ?: @""]
+                KGLocalizedText(@"Certificate password", nil)
+                message:KGLocalizedText(@"The store certificate could not be opened. Enter its password.\n\n%@",
+                    reason ?: @"")
                 preferredStyle:UIAlertControllerStyleAlert];
             [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
-                field.placeholder = KGLocalized(@"p12 password", @"p12 パスワード");
+                field.placeholder = KGLocalizedText(@"p12 password", nil);
                 field.secureTextEntry = YES;
                 field.autocorrectionType = UITextAutocorrectionTypeNo;
                 field.autocapitalizationType = UITextAutocapitalizationTypeNone;
             }];
             __weak UIAlertController *weakAlert = alert;
-            [alert addAction:[UIAlertAction actionWithTitle:KGLocalized(@"Cancel", @"キャンセル")
+            [alert addAction:[UIAlertAction actionWithTitle:KGLocalizedText(@"Cancel", nil)
                 style:UIAlertActionStyleCancel handler:nil]];
-            [alert addAction:[UIAlertAction actionWithTitle:KGLocalized(@"Import", @"インポート")
+            [alert addAction:[UIAlertAction actionWithTitle:KGLocalizedText(@"Import", nil)
                 style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
                     NSString *password = weakAlert.textFields.firstObject.text ?: @"";
                     NSError *error = nil;
@@ -4572,7 +4571,7 @@ static void KGIPAPromptP12Password(NSData *p12, NSString *reason) {
                         KGIPAShowIdentityImported();
                         CLOG("[ipa] certificate imported with prompted password");
                     } else {
-                        KGIPAAlert(KGLocalized(@"Import Identity", @"署名IDのインポート"),
+                        KGIPAAlert(KGLocalizedText(@"Import Identity", nil),
                                    error.localizedDescription ?: @"Could not import the certificate.");
                     }
                 }]];
@@ -5969,8 +5968,8 @@ static BOOL KGHandleSharedIPA(NSURL *url) {
                 [fm removeItemAtPath:directory error:nil];
                 dispatch_async(dispatch_get_main_queue(), ^{
                     g_sbh_importing_ipa = NO;
-                    KGURLRouterAlert(@"壁紙の読み込みに失敗",
-                        (copyError ?: coordinationError).localizedDescription ?: @"ファイルを読み取れませんでした。");
+                    KGURLRouterAlert(KGLocalizedText(@"Could not load the wallpaper", nil),
+                        (copyError ?: coordinationError).localizedDescription ?: KGLocalizedText(@"The file could not be read.", nil));
                 });
                 return;
             }
@@ -5980,11 +5979,11 @@ static BOOL KGHandleSharedIPA(NSURL *url) {
                     g_sbh_importing_ipa = NO;
                     [fm removeItemAtPath:directory error:nil];
                     if (error) {
-                        KGURLRouterAlert(@"壁紙の読み込みに失敗", error);
+                        KGURLRouterAlert(KGLocalizedText(@"Could not load the wallpaper", nil), error);
                         return;
                     }
-                    KGURLRouterAlert(@"ポスターを読み込みました",
-                        [NSString stringWithFormat:@"%@\n\n壁紙としての表示はまだ対応していません。", summary]);
+                    KGURLRouterAlert(KGLocalizedText(@"Poster imported", nil),
+                        KGLocalizedText(@"%@\n\nShowing posters as the wallpaper is not supported yet.", summary));
                 });
             }];
         });
@@ -6592,7 +6591,7 @@ static BOOL KGHandleIPAURL(NSURL *url) {
                 [detail containsString:@"-25265"]) {
                 KGIPAPromptP12Password(p12, detail);
             } else {
-                KGIPAAlert(KGLocalized(@"Import Identity", @"署名IDのインポート"),
+                KGIPAAlert(KGLocalizedText(@"Import Identity", nil),
                            detail.length ? detail : @"Could not import the certificate.");
             }
         }
@@ -7079,7 +7078,7 @@ static void KGURLRouterOpenExternally(NSURL *url, void (^done)(void)) {
                        dispatch_get_main_queue(), ^{ g_sbh_url_allow_external = NO; });
         [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:^(BOOL success) {
             g_sbh_url_allow_external = NO;
-            if (!success) KGURLRouterAlert(@"リンクを開けません", @"このURLを開けるアプリが見つかりませんでした。");
+            if (!success) KGURLRouterAlert(KGLocalizedText(@"Cannot open link", nil), KGLocalizedText(@"No app could open this URL.", nil));
             if (done) done();
         }];
     });
@@ -7088,7 +7087,7 @@ static void KGURLRouterOpenExternally(NSURL *url, void (^done)(void)) {
 static BOOL KGURLRouterLaunchRecord(NSDictionary *record, NSURL *url, NSString *source) {
     if (!record || !url) return NO;
     UIWindowScene *scene = KGURLRouterWindowScene();
-    if (!scene) { KGURLRouterAlert(@"リンクを開けません", @"表示中のウィンドウがありません。"); return NO; }
+    if (!scene) { KGURLRouterAlert(KGLocalizedText(@"Cannot open link", nil), KGLocalizedText(@"There is no window on screen.", nil)); return NO; }
     sbh_set_guest_target_for_bundle(record[@"id"]);
     NSString *target = [NSString stringWithFormat:@"%@:%@:%@", record[@"app"], record[@"container"], record[@"name"]];
     // A cold launch takes seconds (extension spawn + scene setup). Show the same
@@ -7109,7 +7108,7 @@ static BOOL KGURLRouterLaunchRecord(NSDictionary *record, NSURL *url, NSString *
          [record[@"id"] UTF8String], ok, error.UTF8String ?: "-");
     if (!ok) {
         sbh_hide_launch_wait();
-        KGURLRouterAlert(@"リンクを開けません", error ?: [NSString stringWithFormat:@"%@ を起動できませんでした。", record[@"name"] ?: @"アプリ"]);
+        KGURLRouterAlert(KGLocalizedText(@"Cannot open link", nil), error ?: KGLocalizedText(@"Could not launch %@.", record[@"name"] ?: KGLocalizedText(@"the app", nil)));
     }
     return ok;
 }
@@ -7127,7 +7126,7 @@ static void KGURLRouterChoose(NSString *title, NSString *message, NSArray<NSDict
         }
         UIAlertController *sheet = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleActionSheet];
         for (NSDictionary *record in apps) {
-            NSString *name = record[@"name"] ?: record[@"id"] ?: @"アプリ";
+            NSString *name = record[@"name"] ?: record[@"id"] ?: KGLocalizedText(@"App", nil);
             [sheet addAction:[UIAlertAction actionWithTitle:name style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
                 if (completion) completion(record, NO);
             }]];
@@ -7138,7 +7137,7 @@ static void KGURLRouterChoose(NSString *title, NSString *message, NSArray<NSDict
                 if (completion) completion(nil, YES);
             }]];
         }
-        [sheet addAction:[UIAlertAction actionWithTitle:@"キャンセル" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) {
+        [sheet addAction:[UIAlertAction actionWithTitle:KGLocalizedText(@"Cancel", nil) style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) {
             URLLOG("[url] external open cancelled: %s", title.UTF8String);
             if (completion) completion(nil, NO);
         }]];
@@ -7173,8 +7172,10 @@ static void KGURLRouterOpenHTTP(NSURL *url, NSString *source, void (^done)(void)
         if (done) done();
         return;
     }
-    NSString *message = [NSString stringWithFormat:@"%@ で開きます。選んだアプリをKAGURA内のブラウザとして記憶します。", source.length ? source : @"リンク"];
-    KGURLRouterChoose(@"リンクを開くアプリ", message, browsers, browsers.count ? @"Safariで開く（外部）" : @"Safariで開く（外部）",
+    NSString *message = KGLocalizedText(@"Open with %@. The chosen app is remembered as KAGURA's in-app browser.",
+                                        source.length ? source : KGLocalizedText(@"the link", nil));
+    KGURLRouterChoose(KGLocalizedText(@"Open link with", nil), message, browsers,
+                      KGLocalizedText(@"Open in Safari (external)", nil),
                       ^(NSDictionary *record, BOOL external) {
         if (external) KGURLRouterOpenExternally(url, done);
         else {
@@ -7202,9 +7203,9 @@ static void KGURLRouterOpenCustom(NSURL *url, NSString *source, void (^done)(voi
         if (done) done();
         return;
     }
-    NSString *title = apps.count ? @"リンクを開くアプリ" : @"リンクを開くアプリがありません";
-    NSString *message = [NSString stringWithFormat:@"%@ をKAGURA内で開きます。", url.scheme ?: @"このURL"];
-    KGURLRouterChoose(title, message, apps, @"外部アプリで開く", ^(NSDictionary *record, BOOL external) {
+    NSString *title = apps.count ? KGLocalizedText(@"Open link with", nil) : KGLocalizedText(@"No app can open this link", nil);
+    NSString *message = KGLocalizedText(@"Open %@ inside KAGURA.", url.scheme ?: KGLocalizedText(@"this URL", nil));
+    KGURLRouterChoose(title, message, apps, KGLocalizedText(@"Open in an external app", nil), ^(NSDictionary *record, BOOL external) {
         if (external) KGURLRouterOpenExternally(url, done);
         else { KGURLRouterLaunchRecord(record, url, source); if (done) done(); }
     });
@@ -7229,8 +7230,8 @@ static void KGURLRouterProcessNext(void) {
     if ([request[@"unhandled"] boolValue]) {
         // The guest could not consume a URL that KAGURA decided was an in-app
         // target. Never fall out to the system on our own; ask explicitly.
-        NSString *message = [NSString stringWithFormat:@"%@ をKAGURA内で開けるアプリが見つかりませんでした。", url.absoluteString];
-        KGURLRouterChoose(@"リンクを開けません", message, @[], @"外部アプリで開く",
+        NSString *message = KGLocalizedText(@"No app inside KAGURA can open %@.", url.absoluteString);
+        KGURLRouterChoose(KGLocalizedText(@"Cannot open link", nil), message, @[], KGLocalizedText(@"Open in an external app", nil),
                           ^(NSDictionary *record, BOOL external) {
             if (external) KGURLRouterOpenExternally(url, done);
             else if (done) done();
@@ -7239,7 +7240,7 @@ static void KGURLRouterProcessNext(void) {
     }
     NSString *routerScheme = url.scheme.lowercaseString;
     if ([routerScheme isEqualToString:@"kagura"] || [routerScheme isEqualToString:@"kagurafree"]) {
-        if (!KGHandleIPAURL(url)) KGURLRouterAlert(@"KAGURA", @"このKAGURAリンクは未対応です。");
+        if (!KGHandleIPAURL(url)) KGURLRouterAlert(@"KAGURA", KGLocalizedText(@"This KAGURA link is not supported.", nil));
         done();
         return;
     }
@@ -7286,24 +7287,24 @@ static void KGURLRouterPresentBrowserSettings(void) {
         NSArray *browsers = KGURLRouterBrowserApps();
         NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:KGInternalBrowserDefaultsKey];
         NSString *message = browsers.count
-            ? @"HTTP(S)リンクをKAGURA内で開くアプリを選びます。"
-            : @"HTTP(S)リンクを開けるアプリがKAGURA内に見つかりません。";
-        UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"KAGURA内ブラウザ"
+            ? KGLocalizedText(@"Choose the app that opens HTTP(S) links inside KAGURA.", nil)
+            : KGLocalizedText(@"No app inside KAGURA can open HTTP(S) links.", nil);
+        UIAlertController *sheet = [UIAlertController alertControllerWithTitle:KGLocalizedText(@"KAGURA in-app browser", nil)
                                                                        message:message
                                                                 preferredStyle:UIAlertControllerStyleActionSheet];
         for (NSDictionary *record in browsers) {
-            NSString *name = record[@"name"] ?: record[@"id"] ?: @"アプリ";
+            NSString *name = record[@"name"] ?: record[@"id"] ?: KGLocalizedText(@"App", nil);
             BOOL current = [record[@"id"] isEqual:saved];
-            NSString *title = current ? [NSString stringWithFormat:@"%@（現在）", name] : name;
+            NSString *title = current ? KGLocalizedText(@"%@ (current)", name) : name;
             [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
                 [NSUserDefaults.standardUserDefaults setObject:record[@"id"] forKey:KGInternalBrowserDefaultsKey];
                 URLLOG("[url] default browser set to %s", [record[@"id"] UTF8String]);
             }]];
         }
-        [sheet addAction:[UIAlertAction actionWithTitle:@"毎回選ぶ" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [sheet addAction:[UIAlertAction actionWithTitle:KGLocalizedText(@"Ask every time", nil) style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
             [NSUserDefaults.standardUserDefaults removeObjectForKey:KGInternalBrowserDefaultsKey];
         }]];
-        [sheet addAction:[UIAlertAction actionWithTitle:@"キャンセル" style:UIAlertActionStyleCancel handler:nil]];
+        [sheet addAction:[UIAlertAction actionWithTitle:KGLocalizedText(@"Cancel", nil) style:UIAlertActionStyleCancel handler:nil]];
         if (sheet.popoverPresentationController) {
             sheet.popoverPresentationController.sourceView = presenter.view;
             sheet.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(presenter.view.bounds),

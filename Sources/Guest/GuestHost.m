@@ -14,6 +14,7 @@
 #import "KGRuntime.h"
 #import "KGAppScheme.h"
 #import "KGHostPaths.h"
+#import "KGLocalizedText.h"
 #import <mach-o/dyld.h>
 #import <dlfcn.h>
 #import <objc/runtime.h>
@@ -368,12 +369,12 @@ static NSString *KGHostLiveProcessIdentifier(NSError **error) {
     }
     for (KGGuestHost *session in [KGGuestHost shared].guestSessions.allValues) {
         if (session.repairing) {
-            if (errorMessage) *errorMessage = @"アプリの修復中です。完了までお待ちください。";
+            if (errorMessage) *errorMessage = KGLocalizedText(@"The app is being repaired. Please wait for it to finish.", nil);
             return NO;
         }
     }
     if ([KGIPAInstaller isPreparingApps]) {
-        if (errorMessage) *errorMessage = @"アプリの準備中です。完了までお待ちください。";
+        if (errorMessage) *errorMessage = KGLocalizedText(@"The app is being prepared. Please wait for it to finish.", nil);
         return NO;
     }
     if (self != [KGGuestHost shared])
@@ -403,7 +404,7 @@ static NSString *KGHostLiveProcessIdentifier(NSError **error) {
     }
     if (url) next.pendingURL = url;
     if (next.repairing || [KGIPAInstaller isPreparingApps]) {
-        if (errorMessage) *errorMessage = @"アプリの準備中です。完了後にもう一度お試しください。";
+        if (errorMessage) *errorMessage = KGLocalizedText(@"The app is being prepared. Try again once it finishes.", nil);
         return NO;
     }
     next.repairRetry = NO;
@@ -452,13 +453,13 @@ static NSString *KGHostLiveProcessIdentifier(NSError **error) {
 
 - (void)terminateTarget:(NSString *)target completion:(void (^)(BOOL, NSString *))completion {
     NSArray *parts = [target componentsSeparatedByString:@":"];
-    if (self != [KGGuestHost shared] || parts.count < 2) { completion(NO, @"無効なアプリです。"); return; }
+    if (self != [KGGuestHost shared] || parts.count < 2) { completion(NO, KGLocalizedText(@"This app is not valid.", nil)); return; }
     NSString *key = [NSString stringWithFormat:@"%@:%@", parts[0], parts[1]];
     KGGuestHost *session = self.guestSessions[key];
-    if (session.launching) { completion(NO, @"起動中です。しばらくしてからお試しください。"); return; }
+    if (session.launching) { completion(NO, KGLocalizedText(@"It is launching. Try again in a moment.", nil)); return; }
     if (session.guestRunning) {
         if (!session.exitNotification || notify_post(session.exitNotification.UTF8String) != NOTIFY_STATUS_OK) {
-            completion(NO, @"終了要求を送信できませんでした。"); return;
+            completion(NO, KGLocalizedText(@"The quit request could not be sent.", nil)); return;
         }
     }
     [self checkTerminationOfSession:session key:key parts:parts remaining:25 completion:completion];
@@ -467,7 +468,7 @@ static NSString *KGHostLiveProcessIdentifier(NSError **error) {
 - (void)checkTerminationOfSession:(KGGuestHost *)session key:(NSString *)key parts:(NSArray *)parts
                          remaining:(NSUInteger)remaining completion:(void (^)(BOOL, NSString *))completion {
     if (session.guestRunning) {
-        if (!remaining) { completion(NO, @"アプリの終了を確認できませんでした。"); return; }
+        if (!remaining) { completion(NO, KGLocalizedText(@"The app did not confirm that it quit.", nil)); return; }
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 5), dispatch_get_main_queue(), ^{
             [self checkTerminationOfSession:session key:key parts:parts remaining:remaining - 1 completion:completion];
         });
@@ -526,7 +527,7 @@ static NSString *KGHostLiveProcessIdentifier(NSError **error) {
     self.launchTiming = KGRGetenv("KAGURA_LAUNCH_TIMING") != NULL;
     self.launchStarted = NSProcessInfo.processInfo.systemUptime;
     if ([KGIPAInstaller isPreparingApps]) {
-        if (errorMessage) *errorMessage = @"アプリの準備中です。";
+        if (errorMessage) *errorMessage = KGLocalizedText(@"The app is being prepared.", nil);
         return NO;
     }
     if (!windowScene) {
@@ -1659,12 +1660,13 @@ static void KGDismissGuestKeyboard(void) {
     }
     KGHostDismissGuestLaunchWait();
     KGGuestEndLaunchZoom(); KGHideLoadingOverlay(); KGHideLaunchPlaceholder();
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"起動に時間がかかっています"
-        message:@"準備またはロードの完了を確認できません。署名が原因とは限りません。" preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"待機する" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:KGLocalizedText(@"The app is taking a long time to launch", nil)
+        message:KGLocalizedText(@"It has not finished preparing or loading. Signing is not necessarily the cause.", nil)
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:KGLocalizedText(@"Keep waiting", nil) style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) {
         if (self.generation == generation) [self startLaunchMonitor:generation];
     }]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"終了する" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+    [alert addAction:[UIAlertAction actionWithTitle:KGLocalizedText(@"Quit it", nil) style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
         if (self.generation == generation) {
             [self terminateGuest]; KGGuestEndLaunchZoom(); KGHideLoadingOverlay(); KGHideLaunchPlaceholder();
         }
@@ -1703,25 +1705,31 @@ static void KGDismissGuestKeyboard(void) {
         });
         return;
     }
-    NSString *message = code == 1 ? @"アプリの準備または署名の更新が必要です。署名設定に有効な証明書があることを確認してください。" :
-        @"修復・再署名で改善する場合があります。署名以外の原因でも起動に失敗することがあります。";
-    if (self.repairRetry) message = @"修復後も起動できませんでした。IPAの再インストールやアプリの互換性を確認してください。";
-    NSString *stage = @{@1:@"準備・署名", @2:@"アプリのコピー", @3:@"実行ファイルのロード", @4:@"Bundleのロード", @5:@"エントリポイント", @6:@"ゲストの初期化またはmain終了", @7:@"ゲストの例外"}[@(code)] ?: @"原因不明の終了または起動要求の失敗";
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"アプリを起動できませんでした"
-        message:[message stringByAppendingFormat:@"\n\n段階: %@", stage] preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"閉じる" style:UIAlertActionStyleCancel handler:nil]];
+    NSString *message = code == 1 ? KGLocalizedText(@"The app needs to be prepared or its signature refreshed. Check that the signing settings hold a valid certificate.", nil) :
+        KGLocalizedText(@"Repairing and re-signing may help. A launch can also fail for reasons other than signing.", nil);
+    if (self.repairRetry) message = KGLocalizedText(@"The app still does not launch after repair. Reinstall the IPA or check that the app is compatible.", nil);
+    NSString *stage = @{@1:KGLocalizedText(@"preparing and signing", nil), @2:KGLocalizedText(@"copying the app", nil),
+                        @3:KGLocalizedText(@"loading the executable", nil), @4:KGLocalizedText(@"loading the bundle", nil),
+                        @5:KGLocalizedText(@"entry point", nil), @6:KGLocalizedText(@"guest initialization or main returned", nil),
+                        @7:KGLocalizedText(@"guest exception", nil)}[@(code)] ?:
+        KGLocalizedText(@"an unknown exit or a failed launch request", nil);
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:KGLocalizedText(@"Could not launch the app", nil)
+        message:[message stringByAppendingFormat:@"\n\n%@", KGLocalizedText(@"Stage: %@", stage)]
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:KGLocalizedText(@"Close", nil) style:UIAlertActionStyleCancel handler:nil]];
     NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:[@"Documents/Applications/" stringByAppendingString:self.selectedApp]];
     BOOL ipa = [NSFileManager.defaultManager fileExistsAtPath:[path stringByAppendingPathComponent:@"LCAppInfo.plist"]];
     if (!self.repairRetry && ipa) {
-        [alert addAction:[UIAlertAction actionWithTitle:@"修復・再署名" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [alert addAction:[UIAlertAction actionWithTitle:KGLocalizedText(@"Repair and re-sign", nil) style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
             if (self.generation != generation || self.repairing) return;
             self.repairing = YES;
             [presenter dismissViewControllerAnimated:YES completion:^{
                 // Other containers must not keep the executable mapped during replacement.
                 for (KGGuestHost *session in [[KGGuestHost shared].guestSessions.allValues copy])
                     if (session != self && [session.selectedApp isEqual:self.selectedApp]) [session terminateGuest];
-                UIAlertController *progress = [UIAlertController alertControllerWithTitle:@"修復・再署名中"
-                    message:@"アプリのデータは保持されます。完了までお待ちください。" preferredStyle:UIAlertControllerStyleAlert];
+                UIAlertController *progress = [UIAlertController alertControllerWithTitle:KGLocalizedText(@"Repairing and re-signing", nil)
+                    message:KGLocalizedText(@"The app's data is kept. Please wait for it to finish.", nil)
+                    preferredStyle:UIAlertControllerStyleAlert];
                 [presenter presentViewController:progress animated:YES completion:^{
                     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                         NSError *error = nil;
@@ -1751,10 +1759,10 @@ static void KGDismissGuestKeyboard(void) {
         return;
     }
     if (!ok) {
-        UIAlertController *failed = [UIAlertController alertControllerWithTitle:@"修復できませんでした"
-            message:@"元のアプリとデータは保持されています。Bootloader → Signing の証明書を確認してください。破損したIPAは再インストールが必要です。"
+        UIAlertController *failed = [UIAlertController alertControllerWithTitle:KGLocalizedText(@"Repair failed", nil)
+            message:KGLocalizedText(@"The original app and its data are kept. Check the certificate in Bootloader → Signing. A damaged IPA has to be reinstalled.", nil)
             preferredStyle:UIAlertControllerStyleAlert];
-        [failed addAction:[UIAlertAction actionWithTitle:@"閉じる" style:UIAlertActionStyleCancel handler:nil]];
+        [failed addAction:[UIAlertAction actionWithTitle:KGLocalizedText(@"Close", nil) style:UIAlertActionStyleCancel handler:nil]];
         [presenter presentViewController:failed animated:YES completion:nil];
         return;
     }
