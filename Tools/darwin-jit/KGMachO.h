@@ -38,4 +38,7 @@ void KGExecClear(void);
 // weak hv_user_svc_hook in core/exception.c. Returns 1 when handled.
 int KGSyscall(HvCpu *cpu, uint32_t immediate);
 
+// Guest image containing a host address, for crash diagnosis (NULL if none).
+const char *KGGuestImageAt(uint64_t address);
+
 #endif /* KGMachO_h */

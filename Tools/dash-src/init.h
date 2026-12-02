@@ -38,3 +38,10 @@ void init(void);
 void exitreset(void);
 void forkreset(void);
 void reset(void);
+
+/* KAGURA: KAGURA's in-process fork emulation runs dash's fork child on the
+ * same thread and address space as the parent, so the child's subshell reset
+ * (forkreset, shlvl++, jobctl) would corrupt the parent's input stack, traps
+ * and job control. The host bridge bumps this around the child branch; a real
+ * fork gives the parent a private copy, which is what skipping restores. */
+extern int dash_emulated_child;

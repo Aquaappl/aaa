@@ -102,10 +102,12 @@ static BOOL KGAptStage(void) {
 
 static void KGAptRebindImages(void) {
     const char *stage = KGAptStageDir().fileSystemRepresentation;
+    NSString *bundlePath = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"APTPayload"];
+    const char *bundle = bundlePath.fileSystemRepresentation;
     uint32_t n = _dyld_image_count();
     for (uint32_t i = 0; i < n; i++) {
         const char *name = _dyld_get_image_name(i);
-        if (!name || !strstr(name, stage)) continue;
+        if (!name || (!strstr(name, stage) && !strstr(name, bundle))) continue;
         KGExecBridgeRebindGuestImage((void *)_dyld_get_image_header(i));
         KGAPTPLog("[apt] rebound spawn hooks in %s\n", name);
     }
@@ -115,9 +117,14 @@ static void **g_aptConfiguration;
 static void (*g_aptClearConfiguration)(void *);
 
 static void *KGAptLoadMain(const char *name) {
-    NSString *path = [KGAptStageDir() stringByAppendingPathComponent:
-                      [NSString stringWithUTF8String:name]];
+    NSString *component = [NSString stringWithUTF8String:name];
+    NSString *path = [[[NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"APTPayload"]
+                       stringByAppendingPathComponent:component] copy];
     void *h = dlopen(path.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
+    if (!h) {
+        path = [KGAptStageDir() stringByAppendingPathComponent:component];
+        h = dlopen(path.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
+    }
     if (!h) {
         KGAPTPLog("[apt] dlopen %s failed: %s\n", path.UTF8String, dlerror());
         return NULL;
@@ -397,6 +404,18 @@ typedef int (*KGXZInit)(KGXZStream *, uint64_t, uint32_t);
 typedef int (*KGXZCode)(KGXZStream *, int);
 typedef void (*KGXZEnd)(KGXZStream *);
 
+// The extension bundles and signs these libraries with its own identity.
+// Loading from that immutable bundle avoids iOS rejecting executable code in
+// the writable staging directory. Keep the staged path for imported payloads.
+static void *KGAptOpenCompressionLibrary(NSString *name) {
+    NSString *bundled = [[NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"APTPayload"]
+                         stringByAppendingPathComponent:name];
+    void *handle = dlopen(bundled.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
+    if (handle) return handle;
+    NSString *staged = [KGAptStageDir() stringByAppendingPathComponent:name];
+    return dlopen(staged.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
+}
+
 static int KGAptXzMain(int argc, char **argv, char **envp) {
     (void)envp;
     const char *inputPath = NULL;
@@ -414,8 +433,7 @@ static int KGAptXzMain(int argc, char **argv, char **envp) {
             continue;
         if (a[0] != '-') inputPath = a;
     }
-    NSString *lib = [KGAptStageDir() stringByAppendingPathComponent:@"lzmasbh.5.dylib"];
-    void *handle = dlopen(lib.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
+    void *handle = KGAptOpenCompressionLibrary(@"lzmasbh.5.dylib");
     if (!handle) {
         dprintf(2, "xz: cannot load liblzma: %s\n", dlerror());
         return 1;
@@ -506,8 +524,7 @@ static int KGAptZstdMain(int argc, char **argv, char **envp) {
         else if (a[0] != '-') inputPath = a;
     }
     if (!decompress) { dprintf(2, "zstd: only decompression is supported\n"); return 1; }
-    NSString *lib = [KGAptStageDir() stringByAppendingPathComponent:@"zstdsbh.1.dylib"];
-    void *handle = dlopen(lib.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
+    void *handle = KGAptOpenCompressionLibrary(@"zstdsbh.1.dylib");
     if (!handle) { dprintf(2, "zstd: cannot load libzstd: %s\n", dlerror()); return 1; }
     typedef void *(*Create)(void);
     typedef size_t (*Free)(void *);

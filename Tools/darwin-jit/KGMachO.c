@@ -734,6 +734,7 @@ typedef enum {
     KGHostDupKind,
     KGHostDup2Kind,
     KGHostSeekKind,
+    KGHostFileSeekKind,
     KGHostFstatKind,
     KGHostIsattyKind,
     KGHostFcntlKind,
@@ -1360,7 +1361,17 @@ static KGHostKind kg_host_kind(const char *name) {
     if (!strcmp(name, "_write")) return KGHostWriteKind;
     if (!strcmp(name, "_dup")) return KGHostDupKind;
     if (!strcmp(name, "_dup2")) return KGHostDup2Kind;
+    // lseek's second argument is off_t, so a guest caller puts it in x1. A
+    // plain host call would read the low 32 bits (a 64-bit offset would be
+    // truncated) and lose the descriptor mapping.
     if (!strcmp(name, "_lseek")) return KGHostSeekKind;
+    // FILE-position calls take a FILE*, which belongs to the host, and a 64-bit
+    // offset in a register. The plain host call would read the offset's low
+    // 32 bits (dpkg-split's 60-byte ar header seek became 60 << 32).
+    if (!strcmp(name, "_fseeko") || !strcmp(name, "_fseeko64") ||
+        !strcmp(name, "_ftello") || !strcmp(name, "_ftello64") ||
+        !strcmp(name, "_fgetpos") || !strcmp(name, "_fsetpos"))
+        return KGHostFileSeekKind;
     if (!strcmp(name, "_fstat") || !strcmp(name, "_fstat64")) return KGHostFstatKind;
     if (!strcmp(name, "_isatty")) return KGHostIsattyKind;
     if (!strcmp(name, "_fcntl")) return KGHostFcntlKind;
@@ -2800,6 +2811,17 @@ void KGDarwinJITDumpRecentCalls(void) {
         if (used > 0) write(2, line, (size_t)used);
     }
 }
+// Which guest image contains an address, for crash diagnosis: a fault inside a
+// guest dylib that the host called as native code looks like a random offset.
+const char *KGGuestImageAt(uint64_t address) {
+    for (int index = 0; index < g_imageCount; index++) {
+        if (address >= g_images[index].base &&
+            address < g_images[index].base + g_images[index].mapSize)
+            return g_images[index].path;
+    }
+    return NULL;
+}
+
 static size_t g_processStackSize;
 static HvMachine *g_procMachine;
 #define KG_PROC_HEAP_SIZE (64u << 20)
@@ -6614,7 +6636,32 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
                 cpu->x[0] = (uint64_t)moved;
                 break;
             }
+            case KGHostFileSeekKind: {
+                FILE *file = (FILE *)(uintptr_t)cpu->x[0];
+                const char *called = entry->name;
+                if (!strcmp(called, "_fseeko") || !strcmp(called, "_fseeko64")) {
+                    errno = 0;
+                    int result = fseeko(file, (off_t)cpu->x[1], (int)cpu->x[2]);
+                    int seekErrno = errno;
+                    if (result != 0 && seekErrno) kg_set_guest_errno(seekErrno);
+                    cpu->x[0] = (uint64_t)(int64_t)result;
+                } else if (!strcmp(called, "_ftello") || !strcmp(called, "_ftello64")) {
+                    errno = 0;
+                    off_t position = ftello(file);
+                    int seekErrno = errno;
+                    if (position < 0 && seekErrno) kg_set_guest_errno(seekErrno);
+                    cpu->x[0] = (uint64_t)position;
+                } else if (!strcmp(called, "_fgetpos")) {
+                    fpos_t *position = (fpos_t *)(uintptr_t)cpu->x[1];
+                    cpu->x[0] = (uint64_t)(int64_t)(position ? fgetpos(file, position) : -1);
+                } else {
+                    const fpos_t *position = (const fpos_t *)(uintptr_t)cpu->x[1];
+                    cpu->x[0] = (uint64_t)(int64_t)(position ? fsetpos(file, position) : -1);
+                }
+                break;
+            }
             case KGHostFstatKind: {
+                kg_proc_report("DBG enter fstat pid=%d\n", g_currentProc);
                 int fd = kg_fd_resolve(kg_proc_current(), (int)cpu->x[0]);
                 if (fd >= 0 && fd < KG_MAX_TRACKED_FDS && g_fdPipe[fd]) {
                     struct stat *status = (struct stat *)(uintptr_t)cpu->x[1];
@@ -6633,12 +6680,16 @@ int KGSyscall(HvCpu *cpu, uint32_t immediate) {
                 {
                     const char *traceProg = getenv("KAGURA_TRACE_PROG");
                     struct stat *st = (struct stat *)(uintptr_t)cpu->x[1];
+                    kg_proc_report("DBG fstat prog=%s trace=%s pid=%d\n",
+                                   g_guest_progname ? g_guest_progname : "?",
+                                   traceProg ? traceProg : "?", g_currentProc);
                     if (traceProg && ((g_guest_progname && !strcmp(traceProg, g_guest_progname)) ||
-                                      (g_currentProc >= 0 && atoi(traceProg) == g_procs[g_currentProc].pid)))
+                                      (g_currentProc >= 0 && atoi(traceProg) == g_procs[g_currentProc].pid))) {
                         kg_proc_report("fstat[%d] fd=%d -> %d mode=%o pipe=%d\n",
                                        g_currentProc >= 0 ? g_procs[g_currentProc].pid : -1,
                                        fd, result, result == 0 && st ? (unsigned)st->st_mode : 0,
                                        (fd >= 0 && fd < KG_MAX_TRACKED_FDS) ? g_fdPipe[fd] : 0);
+                    }
                 }
                 if (result != 0 && statErrno) kg_set_guest_errno(statErrno);
                 cpu->x[0] = (uint64_t)(int64_t)result;

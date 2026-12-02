@@ -357,8 +357,23 @@ static void KGStatusLog(NSString *format, ...) {
 // Hosts UIKit's own status bar view with data we build from the device. The
 // classes are private but present on iOS 27; every call is feature-checked so a
 // missing class degrades to "nothing drawn" instead of a crash.
+// getenv is rebound to the guest-scoped hook while a guest runs, so read the
+// real process environment directly.
+static BOOL KGStatusDebugEnabled(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        extern char **environ;
+        const char *want = "KAGURA_STATUS_DEBUG=";
+        size_t wl = strlen(want);
+        enabled = 0;
+        for (char **e = environ; e && *e; e++)
+            if (!strncmp(*e, want, wl)) { enabled = 1; break; }
+    }
+    return enabled != 0;
+}
+
 static void KGStatusDebug(NSString *format, ...) {
-    if (!getenv("KAGURA_STATUS_DEBUG")) return;
+    if (!KGStatusDebugEnabled()) return;
     va_list args;
     va_start(args, format);
     NSString *line = [[NSString alloc] initWithFormat:format arguments:args];
@@ -398,8 +413,12 @@ static void KGStatusDebug(NSString *format, ...) {
         CGFloat measured = scene.statusBarManager.statusBarFrame.size.height;
         if (measured > 1) height = measured;
     } @catch (__unused NSException *exception) {}
+    // Track the host's width rather than the screen's: the host is inset for
+    // the always-on bottom bar, and a screen-wide bar drifted sideways against
+    // it. FlexibleWidth then follows later host resizes.
+    CGFloat width = hostView.bounds.size.width > 1 ? hostView.bounds.size.width : screen.width;
     KGSystemStatusBar *bar = [[KGSystemStatusBar alloc] initWithFrame:
-        CGRectMake(0, 0, screen.width, height)];
+        CGRectMake(0, 0, width, height)];
     bar.autoresizingMask = UIViewAutoresizingFlexibleWidth;
     bar.backgroundColor = UIColor.clearColor;
     bar.userInteractionEnabled = NO;      // never steal touches from the home screen
@@ -785,22 +804,50 @@ static void KGStatusDebug(NSString *format, ...) {
     UIView *compat = _legacyBattery;
     UIView *superview = modern.superview;
     if (!modern || !compat || !superview) return;
-    CGRect frame = [modern convertRect:modern.bounds toView:superview];
-    if (compat.superview != superview) {
+    // Keep the compat view inside the modern battery's own hierarchy and size it
+    // to that view. Moving it up to the superview converted a frame the modern
+    // bar had not laid out yet, which is how the battery jumped from the right
+    // edge to the left.
+    if (compat.superview != modern) {
         [compat removeFromSuperview];
-        compat.frame = frame;
-        compat.autoresizingMask = UIViewAutoresizingNone;
-        [superview addSubview:compat];
-    } else {
-        compat.frame = frame;
+        [modern addSubview:compat];
     }
-    modern.hidden = YES;
+    compat.frame = modern.bounds;
+    compat.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    // Hide only the modern artwork, not the container that positions it.
+    for (UIView *sub in modern.subviews) sub.hidden = YES;
+}
+
+// Diagnostic: record where UIStatusBar_Modern actually placed its items, so a
+// misplaced bar can be fixed from measured values instead of guesses.
+- (void)logBarGeometry {
+    if (!KGStatusDebugEnabled()) return;
+    NSMutableString *detail = [NSMutableString string];
+    for (UIView *sub in _bar.subviews) {
+        [detail appendFormat:@"\n  %@ frame=%@ bounds=%@ hidden=%d", NSStringFromClass(sub.class),
+         NSStringFromCGRect(sub.frame), NSStringFromCGRect(sub.bounds), (int)sub.hidden];
+        for (UIView *inner in sub.subviews) {
+            [detail appendFormat:@"\n    %@ frame=%@ hidden=%d", NSStringFromClass(inner.class),
+             NSStringFromCGRect(inner.frame), (int)inner.hidden];
+        }
+    }
+    KGStatusDebug(@"bar self=%@ host=%@ barFrame=%@ barBounds=%@ legacy=%@ legacyFrame=%@%@",
+                  NSStringFromCGRect(self.frame),
+                  NSStringFromClass(self.superview.class),
+                  NSStringFromCGRect(_bar.frame), NSStringFromCGRect(_bar.bounds),
+                  NSStringFromClass(_legacyBattery.class),
+                  _legacyBattery ? NSStringFromCGRect(_legacyBattery.frame) : @"-",
+                  detail);
 }
 
 - (void)refresh {
     if (![self prepareBar]) { KGStatusLog(@"status bar: bar unavailable"); return; }
     self.hidden = NO;
-    _bar.frame = self.bounds;
+    // Do not assign _bar.frame on every tick: UIStatusBar_Modern owns its own
+    // layout and a per-second override re-ran its internal layout, scattering
+    // the items (clock/battery bouncing, overlapping). Match the host only when
+    // it actually differs.
+    if (!CGRectEqualToRect(_bar.frame, self.bounds)) _bar.frame = self.bounds;
     NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
     // Guests publish their style in the scene, so consult it every tick; the
     // pixel sampler is expensive and only runs on the home or every 5 seconds.
@@ -843,8 +890,11 @@ static void KGStatusDebug(NSString *format, ...) {
         _forcedOnce = YES;
         [_bar setNeedsLayout];
         [_bar layoutIfNeeded];
-        [self installLegacyBatteryCompat];
-        [self promoteLegacyBattery];
+        // Use the modern bar's own battery. Overlaying _UIBatteryView on it made
+        // the item jump between the right edge, the left edge and the origin,
+        // because its frame was converted while the bar was still laying out.
+        // Tweak compatibility is not worth a broken status bar.
+        [self logBarGeometry];
         KGStatusLog(@"status bar refresh: frame=%@ subviews=%@ data=%@",
                     NSStringFromCGRect(_bar.frame), _bar.subviews, data);
     } @catch (NSException *exception) {

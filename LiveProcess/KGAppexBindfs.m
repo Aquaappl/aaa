@@ -724,6 +724,20 @@ static int h_utimensat(int fd, const char *path, const struct timespec ts[2], in
     return o_utimensat(fd, ab_map(path, buf, sizeof(buf), 1), ts, flags);
 }
 
+// Bash can bind directly to kernel entry points whose addresses differ from
+// the libSystem addresses used by the ordinary pointer-matching rebinder.
+__attribute__((used, visibility("default")))
+void *KGAppexBindfsPathHook(const char *name) {
+    if (!name) return NULL;
+    if (!strcmp(name, "stat")) return (void *)h_stat;
+    if (!strcmp(name, "lstat")) return (void *)h_lstat;
+    if (!strcmp(name, "faccessat")) return (void *)h_faccessat;
+    if (!strcmp(name, "open")) return (void *)h_open;
+    if (!strcmp(name, "fopen")) return (void *)h_fopen;
+    if (!strcmp(name, "opendir")) return (void *)h_opendir;
+    return NULL;
+}
+
 static void *ab_real_symbol(const char *name) {
     void *p = dlsym(RTLD_NEXT, name);
     if (!p) p = dlsym(RTLD_DEFAULT, name);

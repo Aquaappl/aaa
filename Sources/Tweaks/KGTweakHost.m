@@ -79,6 +79,7 @@ static id g_sbh_model;
 static int g_tweaks_loaded = 0;
 static BOOL g_tweak_bundle_spoof = NO;
 static BOOL g_springboard_notified = NO;
+
 static id g_springboard_lifecycle_target;
 static id (*g_sbh_original_frontmost_application)(id, SEL);
 static BOOL g_sbh_front_display_ready;
@@ -217,6 +218,36 @@ void sbh_notify_springboard_class(void) {
         }
     }
 }
+
+// A tweak that hooks applicationDidFinishLaunching: gets nothing from the
+// single delivery above when it loads afterwards. Run its own implementation
+// with the host hook temporarily installed as the original, so its %orig does
+// not rebuild the home. Used only for tweaks that opt in (see KGTweakHost).
+void sbh_deliver_springboard_launch_to_tweaks(void) {
+    Class cls = NSClassFromString(@"SpringBoard");
+    if (!cls) return;
+    SEL selector = sel_registerName("applicationDidFinishLaunching:");
+    Method method = class_getInstanceMethod(cls, selector);
+    if (!method) return;
+    IMP tweakHook = method_getImplementation(method);
+    IMP hostHook = (IMP)dlsym(RTLD_DEFAULT, "sbh_host_springboard_launch_imp");
+    if (hostHook) hostHook = ((IMP (*)(void))hostHook)();
+    if (!tweakHook || !hostHook || tweakHook == hostHook) {
+        CLOG("[compat] no late tweak hook on SpringBoard launch");
+        return;
+    }
+    id target = g_springboard_lifecycle_target ?: class_createInstance(cls, 0);
+    if (!target) return;
+    method_setImplementation(method, hostHook);
+    @try {
+        ((void (*)(id, SEL, id))objc_msgSend)(target, selector, [UIApplication sharedApplication]);
+        CLOG("[compat] SpringBoard launch delivered to late tweaks");
+    } @catch (NSException *exception) {
+        CLOG("[compat] late tweak launch exception: %s", exception.reason.UTF8String ?: "-");
+    }
+    method_setImplementation(method, tweakHook);
+}
+
 static void *sbh_dlopen_tweak(const char *path) {
     BOOL oldSpoof = g_tweak_bundle_spoof;
     g_tweak_bundle_spoof = YES;
@@ -1226,7 +1257,25 @@ int sbh_load_tweaks(void) {
             sbh_install_circle_preferences_trace();
             // Never rewrite an installed file, even temporarily: a crash could
             // leave dpkg's copy changed. Prepare a separate, versioned copy.
+            // A library dropped in by hand (Documents/tweaks) has no package
+            // signature; prepare a signed copy so it is not rejected by dyld.
             NSString *target = path;
+            if (![path hasPrefix:sbh_tweak_cache()]) {
+                NSError *copyError = nil;
+                NSString *preparedCopy = KGPrepareInstalledSupportLibrary(path, sbh_tweak_cache(),
+                    [sbh_tweak_signing_context() stringByAppendingString:@":loose-v1"],
+                    ^BOOL(NSString *binary, NSError **error) {
+                        return [KGIPAInstaller prepareTweakAtPath:binary error:error];
+                    }, &copyError);
+                if (preparedCopy) {
+                    g_tweak_source_directories[preparedCopy] = path.stringByDeletingLastPathComponent;
+                    sbh_refresh_tweak_links(preparedCopy.stringByDeletingLastPathComponent);
+                    target = preparedCopy;
+                } else {
+                    CLOG("[tw] signing copy failed for %s: %s", name.UTF8String,
+                         copyError.localizedDescription.UTF8String ?: "-");
+                }
+            }
             BOOL needsRedirect = NO;
             for (NSString *dependency in KGMachOLoadInfo(path)[@"dylibs"]) {
                 if ([dependency hasSuffix:@"SpringBoard.framework/SpringBoard"]) {
@@ -1250,7 +1299,13 @@ int sbh_load_tweaks(void) {
                 sbh_refresh_tweak_links(target.stringByDeletingLastPathComponent);
             }
             void *handle = sbh_dlopen_tweak(target.fileSystemRepresentation);
-            if (handle) loaded++;
+            if (handle) {
+                loaded++;
+                // Tweaks that hook the SpringBoard lifecycle loaded after its one
+                // delivery. Let them opt in to a late delivery by name.
+                for (NSString *late in KGParseTweakNames(KGRGetenv("KAGURA_LATE_LAUNCH_TWEAKS")))
+                    if ([late isEqualToString:name]) sbh_deliver_springboard_launch_to_tweaks();
+            }
             const char *error = handle ? "" : dlerror();
             CLOG("[tw] dlopen %s => %p %s", path.lastPathComponent.UTF8String, handle, error ?: "unknown loader error");
         } @catch (NSException *exception) {

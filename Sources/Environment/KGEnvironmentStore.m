@@ -9,6 +9,7 @@ extern void CLOG(const char *format, ...);
 #import "KGSetupRunner.h"
 #import "KGDpkgDatabase.h"
 #import <Security/Security.h>
+#import "KGLocalSigning.h"
 #import <CommonCrypto/CommonDigest.h>
 #include <mach-o/loader.h>
 #include <stdlib.h>
@@ -813,7 +814,9 @@ static NSString *KGLoadingProcessIdentifier(void) {
     if (credentials[@"p12"]) return credentials;
     NSData *bundled = [NSData dataWithContentsOfFile:[HostBundle stringByAppendingPathComponent:@"P12/devidentity.p12"]];
     if (!bundled) return nil;
-    return @{@"p12": bundled, @"password": @"7216"};
+    NSString *password = KGLocalSigningPassword();
+    if (!password.length) return nil;
+    return @{@"p12": bundled, @"password": password};
 }
 + (NSDictionary *)signingCredentials {
     NSDictionary *credentials = KGMigratedCredentials();

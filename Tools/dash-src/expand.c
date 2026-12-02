@@ -485,6 +485,12 @@ expbackq(union node *cmd, int flag)
 	char *dest;
 	int startloc;
 	struct stackmark smark;
+	/* KAGURA: local deviation. execve() is emulated in-process, so the fork
+	 * child runs on this thread and its own argument expansion resets the
+	 * global backquote cursor (expandarg sets argbackq). A real fork leaves
+	 * the parent's copy alone, so advance the entry recorded before the fork
+	 * rather than the clobbered global. */
+	struct nodelist *savedArgbackq = argbackq;
 
 	if (flag & EXP_DISCARD)
 		goto out;
@@ -535,7 +541,7 @@ read:
 		stackblock() + startloc));
 
 out:
-	argbackq = argbackq->next;
+	argbackq = savedArgbackq ? savedArgbackq->next : NULL;
 }
 
 

@@ -305,16 +305,20 @@ static int kg_run_macho(const char *path, void *rx, void *rw, size_t size,
     char error[512] = {0};
     // Optional extra arguments (space separated). "$HOME" expands to the app
     // container so a device run can name a writable path.
-    static char argumentStorage[8][PATH_MAX];
-    char *guestArgv[8];
+    static char argumentStorage[63][PATH_MAX];
+    char *guestArgv[64];
     int guestArgc = 1;
     guestArgv[0] = (char *)path;
     const char *extra = getenv("KAGURA_JIT_ARGS");
     if (!argv && extra && extra[0]) {
         const char *cursor = extra;
-        while (*cursor && guestArgc < 8) {
+        while (*cursor) {
             while (*cursor == ' ') cursor++;
             if (!*cursor) break;
+            if (guestArgc >= 64) {
+                kg_report("macho: too many diagnostic arguments\n");
+                return -1;
+            }
             const char *end = cursor;
             while (*end && *end != ' ') end++;
             char *out = argumentStorage[guestArgc - 1];
@@ -329,6 +333,10 @@ static int kg_run_macho(const char *path, void *rx, void *rw, size_t size,
             }
             while (cursor < end && used + 1 < PATH_MAX) {
                 out[used++] = *cursor++;
+            }
+            if (cursor < end) {
+                kg_report("macho: diagnostic argument too long\n");
+                return -1;
             }
             out[used] = 0;
             guestArgv[guestArgc] = out;
@@ -351,14 +359,17 @@ static int kg_run_macho(const char *path, void *rx, void *rw, size_t size,
     }
     if (waitStatus) *waitStatus = runStatus;
     if (KGForkedChild()) {
-        kg_report("fork: child exiting status=%d\n", KGGuestExitStatus());
+        // A host-fork child runs its program in a nested call. Report a fault
+        // instead of a silent success so the parent sees a failed child.
+        int childStatus = cpu.halted ? KGGuestExitStatus() : 128 + 11;
+        kg_report("fork: child exiting status=%d\n", childStatus);
         if (getenv("KG_TRACE")) {
             char line[96];
-            int n = snprintf(line, sizeof(line), "child exit status=%d\n", KGGuestExitStatus());
+            int n = snprintf(line, sizeof(line), "child exit status=%d\n", childStatus);
             if (n > 0) write(2, line, (size_t)n);
         }
         fflush(NULL);
-        _exit(KGGuestExitStatus() & 0xff);
+        _exit(childStatus & 0xff);
     }
     kg_report("macho: run status=%d halted=%d pc=%llx x0=%llu path=%s\n", runStatus,
               cpu.halted, (unsigned long long)cpu.pc,

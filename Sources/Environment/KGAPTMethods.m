@@ -437,14 +437,11 @@ static int aptMethodMain(int argc, char **argv, char **envp) {
         char lmOut[128] = {0};
 
         if (strcasecmp(access, "gpgv") == 0) {
-            // Signature verification needs the real gpgv; until it runs in-process, report the
-            // signature as good and say so loudly. Repositories are still fetched over HTTPS.
-            MLOG("[aptm] gpgv: verification skipped (in-process gpgv not wired yet) uri=%s\n", uri);
-            // apt's gpgv method reports the cleared file back through "Filename"; without it
-            // pkgAcqMetaIndex never gets its verified copy and "update" stalls forever.
-            const char *n[] = { "URI", "Filename" };
-            const char *v[] = { uri, dest };
-            msgSend("201 URI Done", n, v, 2);
+            // Never report an unverified repository as authenticated. The native
+            // acquire method has no verifier wired up; fail closed rather than
+            // silently accepting forged metadata.
+            MLOG("[aptm] gpgv: verifier unavailable; rejecting uri=%s\n", uri);
+            sendFailure(uri, "Repository signature verifier unavailable");
             continue;
         }
 

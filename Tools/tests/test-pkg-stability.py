@@ -14,6 +14,8 @@ BINDFS = (ROOT / "Sources/BindFS/KGBindFS.m").read_text()
 EXEC = (ROOT / "Sources/Guest/KGExecBridge.m").read_text()
 PKG = (ROOT / "Sources/Package/KGPackageProcess.m").read_text()
 APPEX = (ROOT / "LiveProcess/main.m").read_text()
+APT = (ROOT / "Sources/Environment/KGAPTPayload.m").read_text()
+METHODS = (ROOT / "Sources/Environment/KGAPTMethods.m").read_text()
 
 
 class BindFSContracts(unittest.TestCase):
@@ -75,6 +77,24 @@ class PackageProcessContracts(unittest.TestCase):
 
 
 class AptInstallContracts(unittest.TestCase):
+    def test_unwired_gpgv_method_fails_closed(self):
+        gpgv = METHODS.split('if (strcasecmp(access, "gpgv") == 0)', 1)[1].split('if (strcasecmp(access, "file") == 0)', 1)[0]
+        self.assertIn('sendFailure(uri, "Repository signature verifier unavailable")', gpgv)
+        self.assertNotIn('msgSend("201 URI Done"', gpgv)
+
+    def test_compression_loads_signed_extension_bundle_first(self):
+        helper = APT.split("static void *KGAptOpenCompressionLibrary", 1)[1].split("static int KGAptXzMain", 1)[0]
+        self.assertLess(helper.index("NSBundle.mainBundle.bundlePath"), helper.index("KGAptStageDir()"))
+        self.assertIn('KGAptOpenCompressionLibrary(@"lzmasbh.5.dylib")', APT)
+        self.assertIn('KGAptOpenCompressionLibrary(@"zstdsbh.1.dylib")', APT)
+
+    def test_apt_loads_and_rebinds_bundled_images(self):
+        loader = APT.split("static void *KGAptLoadMain", 1)[1].split("static int (*g_aptGetMain)", 1)[0]
+        self.assertLess(loader.index("NSBundle.mainBundle.bundlePath"), loader.index("KGAptStageDir()"))
+        rebinder = APT.split("static void KGAptRebindImages", 1)[1].split("static void **g_aptConfiguration", 1)[0]
+        self.assertIn('stringByAppendingPathComponent:@"APTPayload"', rebinder)
+        self.assertIn("strstr(name, bundle)", rebinder)
+
     def test_apt_archives_are_prefetched_from_the_same_lists(self):
         # Sileo runs apt with --no-download after its own downloader. When that
         # downloader skipped or version-mismatched a dependency, apt must find the
@@ -86,9 +106,42 @@ class AptInstallContracts(unittest.TestCase):
 
 
 class MaintainerScriptContracts(unittest.TestCase):
+    def test_bash_child_does_not_free_parent_heap(self):
+        hook = EXEC.split("static void h_bashFree(void *pointer)", 1)[1].split("\n}", 1)[0]
+        self.assertIn("g_child && g_child->active", hook)
+        self.assertIn("free(pointer)", hook)
+        rebind = EXEC.split('if (!strcmp(bn, "bash"))', 1)[1].split("\n    }", 1)[0]
+        self.assertIn("(void *)free", rebind)
+        self.assertIn("(void *)h_bashFree", rebind)
+        loader = EXEC.split('g_bashMain = dlsym(bh, "main");', 1)[1].split(
+            'KGExecBridgeRegister("/var/jb/bin/bash"', 1)[0]
+        self.assertIn("litehook_rebind_symbol", loader)
+        self.assertIn("(void *)h_bashFree", loader)
+
+    def test_bash_gets_bindfs_hooks_after_dlopen(self):
+        loader = EXEC.split('g_bashMain = dlsym(bh, "main");', 1)[1].split(
+            'KGExecBridgeRegister("/var/jb/bin/bash"', 1)[0]
+        self.assertIn('{"stat", "lstat", "faccessat",', loader)
+        self.assertIn('"open", "fopen", "opendir", NULL}', loader)
+        self.assertIn("ebRebindByNameInImage(mh, names[i], hook, YES)", loader)
+
+    def test_fork_restores_stack_before_reading_tls_result(self):
+        fork = EXEC.split("static pid_t h_fork(void)", 1)[1].split("// vfork is rebound", 1)[0]
+        self.assertIn('"mov %0, sp"', fork)
+        self.assertIn("ebStackSave(c, (const void *)stackPointer)", fork)
+        self.assertIn("ebStackRestore(cc);\n        return g_child->vpid;", fork)
+
+    def test_vfork_uses_fork_entry_directly(self):
+        self.assertNotIn("static pid_t h_vfork(", EXEC)
+        self.assertIn('if (!strcmp(name, "vfork")) return (void *)h_fork;', EXEC)
+        self.assertIn('ebRebindAllImages((void *)o_vfork, (void *)h_fork)', EXEC)
+
     def test_scripts_are_wrapped_not_mutated(self):
         self.assertIn("ebWriteMaintScriptCopy", EXEC)
-        self.assertIn("/var/lib/kagura/maintscripts", EXEC)
+        self.assertIn("/var/jb/var/lib/kagura/maintscripts", EXEC)
+        # /var/lib is not a bindfs prefix: mapping it hits the device's real
+        # /var/lib and mkdir fails with EPERM, disabling the wrapper entirely.
+        self.assertNotIn('KGBindfsMapPath("/var/lib/kagura', EXEC)
         # The old helpers opened the package-owned file for writing and replaced
         # its contents. Reintroducing either would make dpkg installs destructive.
         self.assertNotIn("KGEnsureGawkPostinstNoop", EXEC)
@@ -98,6 +151,23 @@ class MaintainerScriptContracts(unittest.TestCase):
         self.assertIn("sbreload()", EXEC)
         self.assertIn("launchctl()", EXEC)
         self.assertIn("killall()", EXEC)
+        # securityd is a real system daemon: the guest killall reached it and
+        # took the host process down with it (libsandy never left half-configured).
+        self.assertIn("*securityd*", EXEC)
+
+    def test_bash_scripts_do_not_fall_back_to_dash(self):
+        self.assertIn("ebMaintScriptRequestsBash(realScript)", EXEC)
+        self.assertIn('ebRegisteredShell("/var/jb/bin/bash")', EXEC)
+        self.assertIn('Bash maintainer script requires unavailable interpreter', EXEC)
+
+    def test_update_alternatives_is_skipped_without_forking(self):
+        # The dash vfork bridge loses the calling shell after this command
+        # (the child exits 0, the parent then _exit(127)). Replace the command
+        # word in the runtime copy with the `true' builtin instead of defining a
+        # hyphenated shell function, which `sh' rejects as an invalid identifier.
+        self.assertIn("ebSkipUpdateAlternatives(joined", EXEC)
+        self.assertNotIn("update-alternatives() {", EXEC)
+        self.assertIn("withTemplate:@\"$1true\"", EXEC)
 
 
 if __name__ == "__main__":

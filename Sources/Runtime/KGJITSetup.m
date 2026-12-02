@@ -235,11 +235,9 @@ static NSString *gScriptBase64;
         [manager createDirectoryAtPath:[root stringByAppendingPathComponent:relative]
             withIntermediateDirectories:YES attributes:nil error:nil];
     }
-    // A previous run may have left apt's advisory lock file behind; removing it
-    // gives this run a fresh inode instead of waiting on a dead helper.
-    for (NSString *relative in @[@"var/lib/apt/lists/lock",
-                                  @"var/cache/apt/archives/lock",
-                                  @"var/lib/apt/lists/partial",
+    // Keep lock files: locks belong to processes, not files, and unlinking an
+    // active lock allows another helper to lock a different inode concurrently.
+    for (NSString *relative in @[@"var/lib/apt/lists/partial",
                                   @"var/cache/apt/archives/partial"]) {
         [manager removeItemAtPath:[root stringByAppendingPathComponent:relative] error:nil];
     }
@@ -461,6 +459,25 @@ static NSString *gScriptBase64;
     status = [status stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if (status.length) {
         [self report:@"runtime: %@", status];
+        if (getenv("KAGURA_JIT_SUMMARY")) {
+            NSString *root = [self runtimeRoot:group];
+            NSString *database = [root stringByAppendingPathComponent:@"var/lib/dpkg/status"];
+            NSString *text = [NSString stringWithContentsOfFile:database
+                encoding:NSUTF8StringEncoding error:nil];
+            NSMutableString *summary = [NSMutableString stringWithFormat:
+                @"root=%@\nresult=%@\ndatabase=%@\nreadable=%d\n", root, status, database, text != nil];
+            for (NSString *stanza in [text componentsSeparatedByString:@"\n\n"]) {
+                if ([stanza hasPrefix:@"Package: hello\n"] ||
+                    [stanza hasPrefix:@"Package: libiosexec1\n"]) {
+                    [summary appendFormat:@"\n%@\n", stanza];
+                }
+            }
+            NSString *legacy = [root stringByAppendingPathComponent:@"Library/dpkg"];
+            NSString *link = [NSFileManager.defaultManager destinationOfSymbolicLinkAtPath:legacy error:nil];
+            [summary appendFormat:@"\nadmindir-link=%@\n", link ?: @"(not a symlink)"];
+            [summary writeToFile:[NSTemporaryDirectory() stringByAppendingPathComponent:@"kagura-jit-summary.txt"]
+                atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        }
         NSString *report = [NSString stringWithContentsOfFile:
             [directory stringByAppendingPathComponent:@"kagura-darwin-jit.txt"]
             encoding:NSUTF8StringEncoding error:nil];

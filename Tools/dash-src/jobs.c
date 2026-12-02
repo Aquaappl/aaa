@@ -856,7 +856,10 @@ static void forkchild(struct job *jp, union node *n, int mode)
 	oldlvl = shlvl;
 	lvforked = vforked;
 
-	if (!lvforked) {
+	/* KAGURA: an emulated fork child shares this process's globals. Resetting
+	 * them here (forkreset, shlvl, jobctl) would leak into the resumed parent,
+	 * which a real copy-on-write fork prevents. */
+	if (!lvforked && !dash_emulated_child) {
 		shlvl++;
 
 		forkreset();

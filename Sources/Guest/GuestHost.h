@@ -58,4 +58,7 @@ uint16_t KGHostURLBridgePort(void);
 BOOL KGGuestHostLaunchCurrentTarget(UIWindowScene *windowScene, NSString *_Nullable *_Nullable errorMessage);
 void KGGuestHostReturnHome(void);
 
+/// Opt-in (KAGURA_LAUNCH_TRACE=1) one-line launch trace in tmp/kagura-launch-trace.log.
+void KGHostTrace(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
+
 NS_ASSUME_NONNULL_END

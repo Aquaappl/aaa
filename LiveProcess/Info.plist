@@ -20,6 +20,12 @@
 	<string>1</string>
 	<key>CADisableMinimumFrameDurationOnPhone</key>
 	<true/>
+	<!-- KAGURA draws the status bar itself (UIStatusBar_Modern hosted in the
+	     guest scene). The system bar must stay hidden here too, or both render. -->
+	<key>UIStatusBarHidden</key>
+	<true/>
+	<key>UIViewControllerBasedStatusBarAppearance</key>
+	<false/>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>

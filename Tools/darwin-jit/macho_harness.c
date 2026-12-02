@@ -125,6 +125,19 @@ static void kg_on_signal(int signal, siginfo_t *info, void *context) {
                           KGCurrentHostCall());
     if (length > 0) write(kg_diag_fd(), line, (size_t)length);
     {
+        // A crash whose pc/lr sit inside a guest image means host code called a
+        // guest address natively (a callback the runtime does not intercept).
+        const char *pcImage = KGGuestImageAt(uc->uc_mcontext->__ss.__pc);
+        const char *lrImage = KGGuestImageAt(uc->uc_mcontext->__ss.__lr);
+        if (pcImage || lrImage) {
+            char imageLine[512];
+            int imageLength = snprintf(imageLine, sizeof(imageLine),
+                                       "crash-guest-image: pc=%s lr=%s\n",
+                                       pcImage ? pcImage : "-", lrImage ? lrImage : "-");
+            if (imageLength > 0) write(kg_diag_fd(), imageLine, (size_t)imageLength);
+        }
+    }
+    {
         vm_address_t region = (vm_address_t)uc->uc_mcontext->__ss.__pc;
         vm_size_t regionSize = 0;
         vm_region_basic_info_data_64_t info;
@@ -233,19 +246,22 @@ int main(int argc, char **argv) {
         fprintf(stderr, "load: %s\n", error);
         return 1;
     }
+    // A host-fork child runs its guest program in a nested call, so the
+    // outermost KGMachORunMachine return in that process is the child's exit.
     int runStatus = KGMachORunMachine(&machine, &cpu);
     if (runStatus < 0) {
         fprintf(stderr, "run failed\n");
         return 1;
     }
     if (KGForkedChild()) {
+        int childStatus = cpu.halted ? KGGuestExitStatus() : 128 + 11;
         if (getenv("KG_TRACE")) {
             char line[96];
-            int n = snprintf(line, sizeof(line), "child exit status=%d\n", KGGuestExitStatus());
+            int n = snprintf(line, sizeof(line), "child exit status=%d\n", childStatus);
             if (n > 0) write(kg_diag_fd(), line, (size_t)n);
         }
         fflush(NULL);
-        _exit(KGGuestExitStatus() & 0xff);
+        _exit(childStatus & 0xff);
     }
     // Keep guest stdout clean for redirected runs.
     fprintf(stderr, "run status=%d halted=%d pc=%llx x0=%llu\n", runStatus, cpu.halted,

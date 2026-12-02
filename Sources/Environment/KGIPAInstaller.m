@@ -6,6 +6,7 @@
 #import "KGInstalledTweaks.h"
 #import "LCMachOUtils.h"
 #import "KGLocalizedText.h"
+#import "KGLocalSigning.h"
 #import <mach-o/loader.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -523,7 +524,8 @@ extern void KGHostRefreshTweakLinks(NSString *directory);
     NSString *p12Path = [[[NSBundle mainBundle] bundlePath] stringByAppendingPathComponent:@"P12/devidentity.p12"];
     NSData *p12 = [NSData dataWithContentsOfFile:p12Path];
     if (!p12.length) return nil;
-    NSString *password = @"7216";
+    NSString *password = KGLocalSigningPassword();
+    if (!password.length) return nil;
     return @{@"p12": p12, @"password": password};
 }
 

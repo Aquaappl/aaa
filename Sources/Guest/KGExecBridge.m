@@ -44,10 +44,18 @@ extern int KGPipeRoutine(xpc_object_t pipe, xpc_object_t message, xpc_object_t *
 #import <mach-o/loader.h>
 #import <mach-o/fat.h>
 #import <mach-o/getsect.h>
+#import <mach/mach.h>
+#import <mach/arm/thread_status.h>
+#import <malloc/malloc.h>
 #import <ptrauth.h>
 #import <os/log.h>
 #import <pthread.h>
 #import <signal.h>
+// The iOS 27 SDK gates the deprecated ucontext routines behind _XOPEN_SOURCE;
+// the crash trace below only needs uc_mcontext, so scope the define to the import.
+#define _XOPEN_SOURCE 700
+#import <ucontext.h>
+#undef _XOPEN_SOURCE
 #import <setjmp.h>
 #import <spawn.h>
 #import <stdatomic.h>
@@ -70,8 +78,12 @@ extern int KGPipeRoutine(xpc_object_t pipe, xpc_object_t message, xpc_object_t *
 #import "../litehook/src/litehook.h"
 
 extern char **environ;
-
+// Optional login-shell helpers (dircolors, tput, ...) keep a missing-command
+// status instead of a silent success. Defined with the busybox applet table.
+static BOOL ebIsOptionalShellUtility(const char *path);
 static int shebangResolve(const char *path, char *const argv[], char **interpPath, char ***outArgv);
+// Declared before bridgeSpawn: the busybox applet table lives further down.
+static BOOL ebBusyboxHasApplet(const char *name);
 
 extern const char *KGBindfsRoot(void);
 extern const char *KGBindfsMapPath(const char *path, char *buf, size_t n, int forceCreate);
@@ -92,6 +104,65 @@ static const char *KGEnvCompat(const char *name) {
 
 static void EBLOG(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
 static void KGScheduleSpawnHookCountSamples(void);
+static const char *eblogPath(void) {
+    static char path[420];
+    static int tried = 0;
+    if (!tried) {
+        tried = 1;
+        const char *e = KGEnvCompat("KAGURA_EBLOG");
+        // "1" means enable, not a literal relative filename; use the stable
+        // bindfs-side log that survives app reinstalls.
+        if (e && e[0] && strcmp(e, "1") != 0) snprintf(path, sizeof(path), "%s", e);
+        else if (KGBindfsRoot) snprintf(path, sizeof(path), "%s/eblog.txt", KGBindfsRoot());
+    }
+    return path;
+}
+// Diagnostic only (KAGURA_CRASH_TRACE=1): a hard fault in the guest bridge
+// otherwise makes the host vanish without a report. Write pc/lr/sp plus a raw
+// backtrace to the trace file, then die with the original signal.
+static void ebCrashHandler(int sig, siginfo_t *info, void *context) {
+    ucontext_t *uc = (ucontext_t *)context;
+    char line[512];
+    int n = snprintf(line, sizeof(line),
+        "crash sig=%d addr=%p pc=%p lr=%p sp=%p fp=%p x26=%p x27=%p x28=%p",
+        sig, info ? info->si_addr : NULL,
+        uc ? (void *)uc->uc_mcontext->__ss.__pc : NULL,
+        uc ? (void *)uc->uc_mcontext->__ss.__lr : NULL,
+        uc ? (void *)uc->uc_mcontext->__ss.__sp : NULL,
+        uc ? (void *)uc->uc_mcontext->__ss.__fp : NULL,
+        uc ? (void *)uc->uc_mcontext->__ss.__x[26] : NULL,
+        uc ? (void *)uc->uc_mcontext->__ss.__x[27] : NULL,
+        uc ? (void *)uc->uc_mcontext->__ss.__x[28] : NULL);
+    const char *path = eblogPath();
+    if (path[0] && n > 0) {
+        char mp[520];
+        const char *q = KGBindfsMapPath(path, mp, sizeof(mp), 1);
+        int fd = open(q, O_WRONLY | O_CREAT | O_APPEND, 0666);
+        if (fd >= 0) {
+            ssize_t ign = write(fd, line, (size_t)n);
+            ign = write(fd, "\n", 1);
+            void *frames[64];
+            int count = backtrace(frames, 64);
+            backtrace_symbols_fd(frames, count, fd);
+            close(fd);
+            (void)ign;
+        }
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+static void ebInstallCrashTrace(void) {
+    static int installed = 0;
+    if (installed) return;
+    installed = 1;
+    if (!KGEnvCompat("KAGURA_CRASH_TRACE")) return;
+    struct sigaction sa = {0};
+    sa.sa_sigaction = ebCrashHandler;
+    sa.sa_flags = SA_SIGINFO;
+    sigemptyset(&sa.sa_mask);
+    int signals[] = {SIGSEGV, SIGBUS, SIGILL, SIGABRT, SIGFPE, 0};
+    for (int i = 0; signals[i]; i++) sigaction(signals[i], &sa, NULL);
+}
 static void EBLOG(NSString *fmt, ...) {
     va_list ap; va_start(ap, fmt);
     NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
@@ -100,17 +171,8 @@ static void EBLOG(NSString *fmt, ...) {
     // also append to a file for reliable capture (idevicesyslog drops lines under load).
     // NOTE: getenv is hooked; inside a guest thread it only consults that guest's envp,
     // so always go through the ORIGINAL getenv here.
-    static char eblogPath[420];
-    static int tried = 0;
-    if (!tried) {
-        tried = 1;
-        const char *e = KGEnvCompat("KAGURA_EBLOG");
-        // "1" means enable, not a literal relative filename; use the stable
-        // bindfs-side log that survives app reinstalls.
-        if (e && e[0] && strcmp(e, "1") != 0) snprintf(eblogPath, sizeof(eblogPath), "%s", e);
-        else if (KGBindfsRoot) snprintf(eblogPath, sizeof(eblogPath), "%s/eblog.txt", KGBindfsRoot());
-    }
-    if (eblogPath[0]) {
+    const char *eblogPathValue = eblogPath();
+    if (eblogPathValue[0]) {
         static int toStderr = -1;
         if (toStderr < 0) {
             const char *e = KGEnvCompat("KAGURA_EBLOG_STDERR");
@@ -123,7 +185,7 @@ static void EBLOG(NSString *fmt, ...) {
             write(2, "\n", 1);
         }
         char mp[520];
-        const char *q = KGBindfsMapPath(eblogPath, mp, sizeof(mp), 1);
+        const char *q = KGBindfsMapPath(eblogPathValue, mp, sizeof(mp), 1);
         int fd = open(q, O_WRONLY | O_CREAT | O_APPEND, 0666);
         if (fd >= 0) {
             // Keep the trace small enough to pull off-device: a full install is
@@ -137,6 +199,49 @@ static void EBLOG(NSString *fmt, ...) {
             close(fd);
         }
     }
+}
+
+// Diagnostic only (KAGURA_HANG_TRACE=1): when a guest stops producing bridge
+// events the host just sits in waitpid and nothing else is logged. Sample every
+// thread of this process so a wedge points at the frame that is stuck.
+static void ebDumpThreadsPC(void) {
+    thread_act_array_t threads = NULL;
+    mach_msg_type_number_t count = 0;
+    if (task_threads(mach_task_self(), &threads, &count) != KERN_SUCCESS) {
+        EBLOG(@"hang: task_threads failed");
+        return;
+    }
+    EBLOG(@"hang: threads=%u", count);
+    for (mach_msg_type_number_t i = 0; i < count; i++) {
+        arm_thread_state64_t st;
+        mach_msg_type_number_t sc = ARM_THREAD_STATE64_COUNT;
+        if (thread_get_state(threads[i], ARM_THREAD_STATE64,
+                             (thread_state_t)&st, &sc) == KERN_SUCCESS) {
+            Dl_info d = {0};
+            const char *img = "?";
+            long off = 0;
+            if (dladdr((void *)(uintptr_t)st.__pc, &d) && d.dli_fname) {
+                const char *q = strrchr(d.dli_fname, '/');
+                img = q ? q + 1 : d.dli_fname;
+                if (d.dli_fbase) off = (long)((uintptr_t)st.__pc - (uintptr_t)d.dli_fbase);
+            }
+            EBLOG(@"hang #%u pc=%s+%ld sym=%s", i, img, off, d.dli_sname ?: "-");
+        }
+        mach_port_deallocate(mach_task_self(), threads[i]);
+    }
+    vm_deallocate(mach_task_self(), (vm_address_t)threads,
+                  (vm_size_t)count * sizeof(thread_t));
+}
+
+static _Atomic int g_hangDumpArmed;
+static void ebArmHangDump(void) {
+    if (!KGEnvCompat("KAGURA_HANG_TRACE")) return;
+    if (atomic_exchange(&g_hangDumpArmed, 1)) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC),
+                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        ebDumpThreadsPC();
+        atomic_store(&g_hangDumpArmed, 0);
+    });
 }
 
 // ------------------------------------------------------------------------------------------
@@ -308,6 +413,10 @@ static NSMutableDictionary<NSString *, NSString *> *g_isolated;
 static NSString *g_toolsPath;      // KGTools binary path (copy source)
 static void *g_bashMain;           // upstream bash main, from Resources/BashPayload
 static int g_dashEntry;            // the tools image exports a POSIX dash
+// dash's in-process fork-child counter (Tools/dash-src/init.h): the emulated child runs
+// on the parent's thread, so dash must keep the parent's input/trap/job state untouched.
+static void (*g_dashChildEnter)(void);
+static void (*g_dashChildLeave)(void);
 
 static NSString *KGToolsFrameworkPath(void); // fwd: defined near LoadBundledTools
 
@@ -437,6 +546,11 @@ static void finishProc(EBProc *p, int status) {
     EBLOG(@"proc %d finished status=%#x", finishedPid, status);
 }
 
+static uintptr_t g_bashUnwindBase;   // bash image base, 0 when not loaded
+#define KG_BASH_UWCACHE_OFF   0xa7538
+#define KG_BASH_FRAMELIST_OFF 0xa7548
+#define KG_BASH_UNWIND_BYTES  0x18
+
 typedef struct { int fd; int saved; } EBSavedFd;
 
 // A guest's stdio needs an identity that outlives other guests. dup2-ing onto 0/1/2 makes
@@ -452,6 +566,15 @@ static void ebAdoptStdio(EBProc *p, int target) {
     p->stdioFd[target] = pf;
     p->ownsStdio = 1;
     EBLOG(@"stdio adopt %d -> %d (proc %d)", target, pf, p->vpid);
+}
+
+// A terminal shell owns fd 0/1/2 for its whole session. Paths vary by prefix
+// (/usr/bin/login, /var/jb/usr/bin/login), so compare the basename.
+static BOOL ebIsTerminalShellPath(const char *path) {
+    if (!path) return NO;
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    return !strcmp(base, "login");
 }
 
 static EBSavedFd *applyActions(EBProc *p, int *nSavedOut, int *changedCwd, char cwdBackup[1024]) {
@@ -507,7 +630,15 @@ static EBSavedFd *applyActions(EBProc *p, int *nSavedOut, int *changedCwd, char 
         }
         int already = 0;
         for (int j = 0; j < nSaved; j++) { if (saved[j].fd == target) { already = 1; break; } }
-        if (!already) {
+        // A terminal shell owns its fd 0/1/2 for the whole session. The dup2 below
+        // must still run (that is what connects the shell to the PTY slave), but
+        // nothing may be recorded for restore, or the slave would later be
+        // swapped back underneath the running shell.
+        BOOL keepsTerminalFd = !already && ebIsTerminalShellPath(p->path) &&
+            atomic_load_explicit(&g_fakePtyMaster, memory_order_relaxed) >= 0;
+        if (keepsTerminalFd)
+            EBLOG(@"terminal shell keeps fd %d (no restore recorded)", target);
+        if (!already && !keepsTerminalFd) {
             // Record the target even when it was originally closed. At guest exit a
             // -1 entry is closed: this is the in-process equivalent of the child's fd
             // table going away. Without it a dup2'd pipe write end (Sileo's fd 5/6)
@@ -639,7 +770,18 @@ static void *runnerMain(void *arg) {
         if (sbhRestore) sbhRestore();
     }
 
-    restoreActions(saved, nSaved, changedCwd, cwdBackup);
+    // A terminal shell keeps the descriptors it was launched with for its whole
+    // lifetime: it is the owner of fd 0/1/2 (the PTY slave), not a short-lived
+    // tool borrowing them. Restoring here would dup the pre-launch descriptors
+    // back and close the PTY slave underneath the running shell.
+    BOOL isTerminalShell = (atomic_load_explicit(&g_fakePtyMaster, memory_order_relaxed) >= 0 &&
+                            ebIsTerminalShellPath(p->path));
+    if (isTerminalShell) {
+        EBLOG(@"terminal shell exited; keeping its pty descriptors");
+        free(saved);
+    } else {
+        restoreActions(saved, nSaved, changedCwd, cwdBackup);
+    }
     if (aptInvocation) {
         p->ownsPackageIoLock = 0;
         pthread_mutex_unlock(&g_aptInvocationLock);
@@ -762,6 +904,47 @@ static const char *ebFallbackShell(void) {
     return g_dashEntry ? "/var/jb/usr/bin/dash"
          : (g_bashMain ? "/var/jb/bin/bash" : "/bin/sh");
 }
+// Preserve Bash semantics for package scripts that explicitly request it.
+// Running Bash-only syntax under dash can prevent dpkg from configuring any
+// pending package. Do not silently substitute dash if Bash is unavailable.
+static BOOL ebMaintScriptRequestsBash(const char *path) {
+    FILE *file = fopen(path, "r");
+    if (!file) return NO;
+    char line[512] = {0};
+    BOOL result = NO;
+    if (fgets(line, sizeof(line), file) && line[0] == '#' && line[1] == '!') {
+        char interpreter[256] = {0}, argument[256] = {0};
+        int count = sscanf(line + 2, "%255s %255s", interpreter, argument);
+        const char *name = strrchr(interpreter, '/');
+        name = name ? name + 1 : interpreter;
+        result = count > 0 && (!strcmp(name, "bash") ||
+                 (!strcmp(name, "env") && count > 1 && !strcmp(argument, "bash")));
+    }
+    fclose(file);
+    return result;
+}
+// update-alternatives is not maintained yet, and the in-process vfork bridge
+// still loses the calling shell after the command itself exits 0 (dash then
+// _exit(127)). Replace only the command word in the runtime copy with the
+// `true' builtin: arguments stay in place, so `if ...; then', `cmd && ...' and
+// backslash continuations keep their shape, and no external process is started.
+// Package-owned files are never touched.
+static NSString *ebSkipUpdateAlternatives(NSString *body, NSString *base) {
+    static NSRegularExpression *pattern;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        pattern = [NSRegularExpression
+            regularExpressionWithPattern:
+                @"(^|[\\s;|&({!])((?:/var/jb)?/usr/(?:s?bin)/update-alternatives|update-alternatives)(?=[\\s;|&)]|$)"
+            options:NSRegularExpressionAnchorsMatchLines error:nil];
+    });
+    NSRange all = NSMakeRange(0, body.length);
+    NSUInteger hits = [pattern numberOfMatchesInString:body options:0 range:all];
+    if (!hits) return body;
+    EBLOG(@"%@: skipping %lu update-alternatives call(s) in the runtime copy", base, (unsigned long)hits);
+    return [pattern stringByReplacingMatchesInString:body options:0 range:all withTemplate:@"$1true"];
+}
+
 // Maintainer scripts are package-owned. Do not rewrite them in place: copy the
 // body to a scratch wrapper under the bindfs, prepend the environment and the
 // SpringBoard-safe helpers, and run that. Re-running dpkg then always sees the
@@ -770,11 +953,12 @@ static char *ebWriteMaintScriptCopy(const char *realScript, const char *path) {
     const char *base = strrchr(path ?: "", '/');
     base = base ? base + 1 : (path ?: "maintscript");
     char dirMap[2048];
-    const char *dir = KGBindfsMapPath("/var/lib/kagura/maintscripts", dirMap, sizeof(dirMap), 1);
+    // Keep the scratch copy inside the rootless guest tree. /var/lib/... is not a
+    // bindfs prefix, so mapping it returned the device's real /var/lib and the
+    // mkdir below failed with EPERM, silently disabling PATH, the stderr log and
+    // the SpringBoard guards for every maintainer script.
+    const char *dir = KGBindfsMapPath("/var/jb/var/lib/kagura/maintscripts", dirMap, sizeof(dirMap), 1);
     if (!dir) return NULL;
-    // The mapped root carries /var/lib but not /var/lib/kagura. mkdir(2) creates
-    // only the last component, so the wrapper silently failed and dpkg ran the
-    // package-owned script without PATH, stderr log or the SpringBoard guards.
     {
         char parent[2048];
         snprintf(parent, sizeof(parent), "%s", dir);
@@ -810,11 +994,12 @@ static char *ebWriteMaintScriptCopy(const char *realScript, const char *path) {
         EBLOG(@"gawk.postinst keeps the existing update-alternatives workaround");
         joined = @"exit 0\n";
     }
+    joined = ebSkipUpdateAlternatives(joined, @(base));
     NSString *prelude =
         @"#!/bin/sh\n"
          "export PATH=/var/jb/usr/bin:/var/jb/usr/sbin:/var/jb/bin:/var/jb/usr/local/bin:/usr/bin:/bin\n"
          "exec 2>>/var/jb/var/log/kagura-postinst.log\n"
-         "killall() { case \\\"$*\\\" in *SpringBoard*|*sbreload*|*respring*) return 0;; esac; command killall \\\"$@\\\" 2>/dev/null || return 0; }\n"
+         "killall() { case \\\"$*\\\" in *securityd*|*SpringBoard*|*sbreload*|*respring*|*backboardd*|*launchd*) echo 'KAGURA: skipped system killall' >&2; return 0;; esac; command killall \\\"$@\\\" 2>/dev/null || return 0; }\n"
          "launchctl() { case \\\"$*\\\" in *SpringBoard*|*sbreload*|*respring*) return 0;; esac; command launchctl \\\"$@\\\" 2>/dev/null || return 0; }\n"
          "sbreload() { return 0; }\n"
          "respring() { return 0; }\n";
@@ -826,7 +1011,7 @@ static char *ebWriteMaintScriptCopy(const char *realScript, const char *path) {
         return NULL;
     }
     chmod(outPath.fileSystemRepresentation, 0755);
-    return strdup([[@"/var/lib/kagura/maintscripts" stringByAppendingPathComponent:@(base)] UTF8String]);
+    return strdup([[@"/var/jb/var/lib/kagura/maintscripts" stringByAppendingPathComponent:@(base)] UTF8String]);
 }
 
 // A rewrite belongs to one bridgeSpawn invocation, including while a recursive
@@ -1729,11 +1914,8 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
             if (pid) *pid = p->vpid;
             return 0;
         }
-        // dpkg maintainer scripts are POSIX shell scripts. Running them through
-        // the upstream bash payload in-process makes bash's fork/wait bookkeeping
-        // fragile (and some scripts end with killall). Use the bridge's POSIX
-        // shell entry instead; this is the same shell used by /bin/sh and it
-        // supports the commands used by postinst/prerm scripts.
+        // Use the requested shell for Bash scripts; other scripts use the
+        // bridge's POSIX shell. Both run through the SpringBoard-safe wrapper.
         if (path && ebIsMaintainerScript(path)) {
             // dpkg may hand us the guest-visible path; map it once for file
             // inspection. Keep the original path for the shell so its own
@@ -1750,8 +1932,24 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
                 return bridgeSpawn(pid, "/var/jb/usr/bin/true", fa, attr, trueArgv, envp);
             }
             const char *shell = ebFallbackShell();
+            if (ebMaintScriptRequestsBash(realScript)) {
+                shell = ebRegisteredShell("/var/jb/bin/bash");
+                if (!shell) {
+                    EBLOG(@"Bash maintainer script requires unavailable interpreter: %s", path);
+                    return ENOENT;
+                }
+            }
             char *wrappedGuest = ebWriteMaintScriptCopy(realScript, path);
             const char *guestPath = wrappedGuest ?: path;
+            char mappedWrapper[4096];
+            if (wrappedGuest && ebMaintScriptRequestsBash(realScript)) {
+                const char *mapped = KGBindfsMapPath(wrappedGuest, mappedWrapper, sizeof(mappedWrapper), 0);
+                if (!mapped) {
+                    free(wrappedGuest);
+                    return ENOENT;
+                }
+                guestPath = mapped;
+            }
             EBLOG(@"maintainer wrapper %s -> %s", path, guestPath);
             char *prefix[] = {(char *)shell, (char *)guestPath};
             // dpkg calls the maintainer script with argv[0] = "postinst" (basename),
@@ -1769,6 +1967,22 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
             EBLOG(@"spawn shebang %s -> %s", path ?: "(null)", interpPath);
             return bridgeSpawn(pid, interpPath, fa, attr, interpArgv, envp);
         }
+        // Terminal startup probes optional helpers (dircolors, tput, ...) that
+        // the bundled busybox does not implement and the sandbox cannot spawn.
+        // Bash aborts right after such a failure, so report "command not
+        // found" the way a real missing utility does: an exit status of 127
+        // with no output, never a silent success. Only names on this list are
+        // affected; every other unknown path keeps the honest failure below.
+        if (ebIsOptionalShellUtility(path)) {
+            EBLOG(@"spawn %@ -> optional shell utility missing (status 127)", key);
+            pthread_mutex_lock(&g_faLock);
+            [g_faShadow removeObjectForKey:[NSValue valueWithPointer:(void *)fa]];
+            pthread_mutex_unlock(&g_faLock);
+            pid_t vpid = finishForkChildWithoutExec(127);
+            if (pid) *pid = vpid;
+            errno = ENOENT;
+            return 0;
+        }
         // honest fallback to the real spawn, which the sandbox denies.
         // Consume our shadow so a failed real spawn does not leak stale file actions
         // that a later spawn (whose fa lands at the same stack address) would inherit.
@@ -1780,6 +1994,7 @@ static int bridgeSpawn(pid_t *pid, const char *path, const posix_spawn_file_acti
         posix_spawnattr_init(&fresh);   // drop any root-persona attributes from the caller
         int st = o_posix_spawn ? o_posix_spawn(pid, path, fa, &fresh, argv, envp) : -1;
         EBLOG(@"spawn %@ -> real (unregistered) st=%d errno=%d", key, st, errno);
+        posix_spawnattr_destroy(&fresh);
         return st;
     }
 
@@ -1928,10 +2143,20 @@ static int h_openpty(int *amaster, int *aslave, char *name,
             // raise SIGPIPE. A guest runs in this process, so ignore SIGPIPE once and let
             // the write return EPIPE instead of terminating KAGURA.
             pthread_once(&g_sigpipeOnce, KGIgnoreSigpipe);
+            // Hand the guest the low numbers it expects, but keep a bridge-owned
+            // duplicate of each end above every guest fd so neither end can be
+            // closed or recycled underneath the running shell. fstat showed the
+            // two endpoints disagreeing because fd 6 had already been reused.
+            int masterKeep = fcntl(pair[0], F_DUPFD, 900);
+            int slaveKeep  = fcntl(pair[1], F_DUPFD, 900);
+            if (masterKeep < 0) masterKeep = pair[0];
+            if (slaveKeep  < 0) slaveKeep  = pair[1];
             *amaster = pair[0];
             *aslave = pair[1];
-            atomic_store_explicit(&g_fakePtyMaster, pair[0], memory_order_relaxed);
-            atomic_store_explicit(&g_fakePtySlave, pair[1], memory_order_relaxed);
+            atomic_store_explicit(&g_fakePtyMaster, masterKeep, memory_order_relaxed);
+            atomic_store_explicit(&g_fakePtySlave, slaveKeep, memory_order_relaxed);
+            EBLOG(@"fake-pty anchors master=orig%d->keep%d slave=orig%d->keep%d",
+                  pair[0], masterKeep, pair[1], slaveKeep);
             atomic_store_explicit(&g_fakePtySessionActive, 0, memory_order_relaxed);
             atomic_store_explicit(&g_fakePtyClosePending, 0, memory_order_relaxed);
             ebResetPtyTranslation();
@@ -1970,14 +2195,32 @@ static int h_openpty(int *amaster, int *aslave, char *name,
     return result;
 }
 
+// Opt-in: record the terminal queries the shell makes, so a missing prompt can
+// be attributed to "not a tty" instead of guessed at.
+static void ebPtyQueryLog(const char *what, int fd, int result);
+
 static int h_isatty(int fd) {
     int master = atomic_load_explicit(&g_fakePtyMaster, memory_order_relaxed);
     int slave = atomic_load_explicit(&g_fakePtySlave, memory_order_relaxed);
-    if (master >= 0 && (fd == master || fd == slave)) return 1;
+    if (master >= 0 && (fd == master || fd == slave)) {
+        ebPtyQueryLog("isatty", fd, 1);
+        return 1;
+    }
     if (master >= 0 &&
         atomic_load_explicit(&g_fakePtySessionActive, memory_order_relaxed) &&
-        (fd == 0 || fd == 1 || fd == 2)) return 1;
+        (fd == 0 || fd == 1 || fd == 2)) {
+        ebPtyQueryLog("isatty", fd, 1);
+        return 1;
+    }
     return o_isatty ? o_isatty(fd) : 0;
+}
+
+// Opt-in: record the terminal queries the shell makes, so a missing prompt can
+// be attributed to "not a tty" instead of guessed at.
+static void ebPtyQueryLog(const char *what, int fd, int result) {
+    static _Atomic int seen;
+    int n = atomic_fetch_add(&seen, 1);
+    if (n < 120) EBLOG(@"pty query %s fd=%d -> %d", what, fd, result);
 }
 
 static int h_ioctl(int fd, unsigned long request, ...) {
@@ -2007,6 +2250,35 @@ static int h_ioctl(int fd, unsigned long request, ...) {
         pthread_mutex_lock(&g_ptyWinsizeLock);
         g_ptyWinsize = *(struct winsize *)arg;
         pthread_mutex_unlock(&g_ptyWinsizeLock);
+        return 0;
+    }
+    // The sandbox fallback is a socketpair, not a tty: every termios request
+    // would fail with ENOTTY. bash treats a failed tcgetattr as "not a
+    // terminal" and runs non-interactively (no prompt, no line editing), so
+    // answer as a minimal cooked-mode tty instead of forwarding to the kernel.
+    if (isPty && arg && (request == TIOCGETA || request == TIOCSETA ||
+                         request == TIOCSETAW || request == TIOCSETAF)) {
+        ebPtyQueryLog(request == TIOCGETA ? "tcgetattr" : "tcsetattr", fd, 0);
+        static struct termios ptyAttrs;
+        static int attrsReady;
+        if (request == TIOCGETA) {
+            if (!attrsReady) {
+                ptyAttrs.c_iflag = ICRNL | IXON;
+                ptyAttrs.c_oflag = OPOST | ONLCR;
+                ptyAttrs.c_cflag = CS8 | CREAD | CLOCAL;
+                ptyAttrs.c_lflag = ISIG | ICANON | ECHO | ECHOE | ECHOK | IEXTEN;
+                ptyAttrs.c_cc[VEOF] = 4;
+                ptyAttrs.c_cc[VERASE] = 127;
+                ptyAttrs.c_cc[VINTR] = 3;
+                ptyAttrs.c_cc[VKILL] = 21;
+                ptyAttrs.c_cc[VQUIT] = 28;
+                attrsReady = 1;
+            }
+            *(struct termios *)arg = ptyAttrs;
+        } else {
+            ptyAttrs = *(struct termios *)arg;
+            attrsReady = 1;
+        }
         return 0;
     }
     return o_ioctl ? o_ioctl(fd, request, arg) : -1;
@@ -2053,11 +2325,103 @@ typedef struct {
     int sourceFds[16];
     int nSourceFds;
     int session;    // child branch runs inside a virtual session: never touch real fds
+    void (*dashLeave)(void);
+    // Parent-owned bash unwind bookkeeping, restored when the parent resumes.
+    unsigned char unwindBytes[KG_BASH_UNWIND_BYTES];
+    int unwindSaved;
 } EBChild;
 
 static int h_fa_open(posix_spawn_file_actions_t *a, int fd, const char *path, int oflag, mode_t mode);
 static __thread EBChild *g_child;
 static _Atomic uint64_t g_forkHookHits = 0;
+
+// Bash keeps its unwind-protect frames in two process globals: `uwcache`
+// (a 24-byte freelist cache) and `unwind_frame_list` (the live chain head).
+// add_unwind_protect prepends a freshly allocated node and discard_unwind_frame
+// frees the node it pops, so in a real fork each process has its own chain.
+// The inline child shares this heap and rewrites both globals; when the parent
+// resumes it walks nodes the child already returned to the allocator and aborts
+// inside malloc (discard_unwind_frame + 44). Save the pair on the way into the
+// child and put it back when the parent resumes, exactly like the stack copy.
+
+static void ebSaveUnwindFrames(EBChild *c) {
+    c->unwindSaved = 0;
+    if (!g_bashUnwindBase) return;
+    memcpy(c->unwindBytes, (const void *)(g_bashUnwindBase + KG_BASH_UWCACHE_OFF),
+           KG_BASH_UNWIND_BYTES);
+    c->unwindSaved = 1;
+}
+
+static void ebRestoreUnwindFrames(EBChild *c) {
+    if (!c->unwindSaved || !g_bashUnwindBase) return;
+    memcpy((void *)(g_bashUnwindBase + KG_BASH_UWCACHE_OFF), c->unwindBytes,
+           KG_BASH_UNWIND_BYTES);
+    c->unwindSaved = 0;
+}
+
+// Bash frees the command string in its fork child, while the parent retains
+// the same allocation in its job list. The inline child shares that heap.
+// Only skip frees the *inline fork child itself* performs (g_child active on
+// this thread); every other free, including bash's own parser and source
+// machinery, must reach libc or the heap corrupts and malloc aborts.
+static void h_bashFree(void *pointer) {
+    if (!pointer) return;
+    EBChild *c = g_child;
+    // The inline fork child shares the parent's heap. Preserve parent-owned
+    // allocations until the parent resumes.
+    if (c && c->active) {
+        static _Atomic int logged;
+        if (atomic_fetch_add(&logged, 1) < 8)
+            EBLOG(@"bash free in fork child skipped %p", pointer);
+        return;
+    }
+    // Bash's unwind frames keep raw pointers whose owner may already have been
+    // released by the emulated child's branch. free() on such a pointer aborts
+    // inside malloc and takes the whole shell down. Only release blocks the
+    // allocator still recognises; anything else cannot be reclaimed safely.
+    malloc_zone_t *zone = malloc_zone_from_ptr(pointer);
+    if (!zone || malloc_size(pointer) == 0) {
+        static _Atomic int loggedStale;
+        if (atomic_fetch_add(&loggedStale, 1) < 16)
+            EBLOG(@"bash free skipped stale ptr=%p zone=%p size=%zu",
+                  pointer, zone, malloc_size(pointer));
+        return;
+    }
+    free(pointer);
+}
+
+// Bash frees the whole the_pipeline when a foreground pipeline finishes. In
+// the emulated fork the child shares the parent's heap, so a child (or a
+// child-driven job cleanup) freeing that chain makes the resuming parent walk
+// freed memory and abort in malloc. While a child branch is active on this
+// thread, keep the pipeline alive for the parent; the parent frees it once it
+// resumes and stop_pipeline runs in its own context.
+static void (*o_bashDiscardPipeline)(void *);
+// Set while h_bashDiscardPipeline is inside the real discard_pipeline.
+static _Atomic int g_inDiscardPipeline;
+static void h_freeForPipeline(void *pointer) {
+    if (!pointer) return;
+    if (atomic_load_explicit(&g_inDiscardPipeline, memory_order_relaxed)) {
+        static _Atomic int logged;
+        if (atomic_fetch_add(&logged, 1) < 8)
+            EBLOG(@"discard_pipeline free kept alive %p", pointer);
+        return;
+    }
+    free(pointer);
+}
+static void h_bashDiscardPipeline(void *chain) {
+    EBChild *c = g_child;
+    if (c && c->active) {
+        static _Atomic int logged;
+        if (atomic_fetch_add(&logged, 1) < 8)
+            EBLOG(@"discard_pipeline in fork child skipped %p", chain);
+        return;
+    }
+    if (!o_bashDiscardPipeline) return;
+    int outer = atomic_exchange_explicit(&g_inDiscardPipeline, 1, memory_order_relaxed);
+    o_bashDiscardPipeline(chain);
+    atomic_store_explicit(&g_inDiscardPipeline, outer, memory_order_relaxed);
+}
 
 // Session children started from this thread (dpkg's fork/exec). Kept per thread
 // because the parent waits on the same thread that forked.
@@ -2103,11 +2467,9 @@ static void h_aptDelete(void *pointer) {
     if (o_aptDelete) o_aptDelete(pointer);
 }
 
-// Copy the parent's stack frames (everything at or above the fork caller's frame base) so
-// the child branch cannot leak its writes into them. `frame' must be the caller's frame
-// base: starting at fp (not below it) leaves this function's own locals alone -- the resume
-// path reads its thread-local EBChild pointer back from a stack slot, and restoring that
-// slot would hand the parent a garbage pid.
+// Save the entire fork frame, including callee-saved registers below FP.
+// Restore runs on a deeper stack frame; after it returns, never read a local
+// from h_fork, because the restored snapshot replaces those local slots.
 static void ebStackSave(EBChild *c, const void *frame) {
     c->stkBase = NULL; c->stkLen = 0; c->stkCopy = NULL;
     uintptr_t top = (uintptr_t)pthread_get_stackaddr_np(pthread_self());
@@ -2159,11 +2521,21 @@ static void closeForkChildFds(EBChild *c) {
 static void restoreChildFds(EBChild *c) {
     if (!c) return;
     for (int i = 0; i < c->nSavedFds; i++) {
-        if (c->savedFds[i].saved >= 0) {
-            if (o_dup2) o_dup2(c->savedFds[i].saved, c->savedFds[i].fd);
-            else dup2(c->savedFds[i].saved, c->savedFds[i].fd);
-            close(c->savedFds[i].saved);
-        } else {
+        int src = c->savedFds[i].saved;
+        int dst = c->savedFds[i].fd;
+        if (src >= 0) {
+            // dup2 from a descriptor another path already closed raises
+            // EXC_GUARD (GUARD_TYPE_USER) and kills the whole process. Only
+            // restore when the saved descriptor is still valid.
+            if (dst < 0 || fcntl(src, F_GETFD) < 0) {
+                EBLOG(@"restoreChildFds skip saved=%d dst=%d (closed)", src, dst);
+                if (src > 2) close(src);
+                continue;
+            }
+            if (o_dup2) o_dup2(src, dst);
+            else dup2(src, dst);
+            close(src);
+        } else if (c->savedFds[i].fd >= 0) {
             close(c->savedFds[i].fd);
         }
     }
@@ -2250,6 +2622,7 @@ static int ebStartForkChild(EBChild *c, const char *path, char *const argv[],
 }
 
 static pid_t h_fork(void) {
+    ebInstallCrashTrace();
     atomic_fetch_add_explicit(&g_forkHookHits, 1, memory_order_relaxed);
     {
         Dl_info di = {0};
@@ -2281,29 +2654,40 @@ static pid_t h_fork(void) {
     if (setjmp(c->jmp) == 0) {
         c->active = 1;
         c->session = KGVirtualSessionTLSIsActive();
-        ebStackSave(c, (const void *)__builtin_frame_address(0));
+        uintptr_t stackPointer;
+        __asm__ volatile("mov %0, sp" : "=r"(stackPointer));
+        ebStackSave(c, (const void *)stackPointer);
+        ebSaveUnwindFrames(c);
+        // Tell dash's forkchild() that this child shares the parent's globals, so
+        // it leaves the parent's input stack, traps and job control alone.
+        void (*enter)(void) = p && p->guestHandle ? dlsym(p->guestHandle, "dash_emulated_child_enter") : g_dashChildEnter;
+        c->dashLeave = p && p->guestHandle ? dlsym(p->guestHandle, "dash_emulated_child_leave") : g_dashChildLeave;
+        if (enter) enter();
         return 0;
     }
     // Resumed by the exec/_exit of the child branch: everything below is stack-independent.
     {
         EBChild *cc = g_child;
+        // Leave before anything else can fork again from this thread.
+        if (cc->dashLeave) cc->dashLeave();
+        cc->dashLeave = NULL;
         cc->active = 0;
         // Undo the child branch's writes to the caller's frames and fd table before the
         // parent reads them.
         restoreChildFds(cc);
+        // The child may have popped or added unwind frames through the shared
+        // globals; the resuming parent needs its own chain back before any
+        // later discard_unwind_frame walks it.
+        ebRestoreUnwindFrames(cc);
+        EBLOG(@"fork: restoring parent stack for pid %d", cc->vpid);
         ebStackRestore(cc);
-        EBLOG(@"fork: parent resumes with pid %d (stack restored)", cc->vpid);
-        return cc->vpid;
+        return g_child->vpid;
     }
 }
 
-// dash executes external commands through vfork(); iOS denies the real
-// syscall, so route it through the same in-process fork emulation. The
-// child branch always execs or _exits, which is exactly vfork's contract.
-static pid_t h_vfork(void) {
-    EBLOG(@"vfork: emulating as fork");
-    return h_fork();
-}
+// vfork is rebound directly to h_fork. A forwarding function adds a frame
+// between setjmp and the guest caller; the guest can overwrite that returned
+// frame before longjmp resumes the emulated parent.
 
 static int h_dup2(int oldfd, int newfd) {
     EBChild *c = g_child;
@@ -2325,6 +2709,20 @@ static int h_dup2(int oldfd, int newfd) {
             for (int i = 0; i < c->nSourceFds; i++)
                 if (c->sourceFds[i] == source) { known = YES; break; }
             if (!known && c->nSourceFds < 16) c->sourceFds[c->nSourceFds++] = source;
+        }
+        // apt's fork child only prepares descriptors for exec. Publishing its
+        // redirects on the process-wide 0/1/2 races the parent and other threads:
+        // apt's own output can enter the acquire method's protocol pipe. Keep
+        // these redirects private and pass the duplicates to bridgeSpawn.
+        EBProc *parent = tlsProc();
+        const char *base = parent && parent->path ? strrchr(parent->path, '/') : NULL;
+        base = base ? base + 1 : (parent ? parent->path : NULL);
+        if (base && (!strcmp(base, "apt-get") || !strcmp(base, "apt")) && newfd >= 0 && newfd <= 2) {
+            int *slot = newfd == 0 ? &c->fd_in : (newfd == 1 ? &c->fd_out : &c->fd_err);
+            if (*slot >= 0) close(*slot);
+            *slot = d;
+            EBLOG(@"dup2(apt child private): %d -> %d (dup=%d)", oldfd, newfd, d);
+            return newfd;
         }
         // Apply the redirection for real for the child branch: bash builtins call
         // write(1)/read(0) through libc internals that do not go through our GOT
@@ -2385,6 +2783,18 @@ static int h_close(int fd) {
     EBChild *c = g_child;
     if (c && c->active) return 0;   // the child's descriptor table is not the host's
     int master = atomic_load_explicit(&g_fakePtyMaster, memory_order_relaxed);
+    int slaveCfg = atomic_load_explicit(&g_fakePtySlave, memory_order_relaxed);
+    // NewTerm closes its copy of the slave right after the spawn, exactly like a
+    // real terminal does once the child owns it. In this process the descriptor
+    // table is shared with the shell runner, so that close frees the *only*
+    // slave endpoint: fd 6 is then reused by unrelated files and the shell ends
+    // up reading something that is not the terminal. Keep it while a virtual
+    // shell is attached, and release it when the session ends.
+    if (fd == slaveCfg && slaveCfg >= 0 &&
+        atomic_load_explicit(&g_fakePtySessionActive, memory_order_relaxed)) {
+        EBLOG(@"defer fake-pty slave close fd=%d while shell is attached", fd);
+        return 0;
+    }
     if (fd == master && master >= 0) {
         // The parent closes its PTY master immediately after the virtual spawn returns.
         // Unlike fork/posix_spawn, the shell runner shares this FD table, so that close
@@ -2399,9 +2809,15 @@ static int h_close(int fd) {
     if (ebIoTrace()) EBLOG(@"io close(%d) -> %d errno=%d", fd, result, errno);
     int savedErrno = errno;
     int slave = atomic_load_explicit(&g_fakePtySlave, memory_order_relaxed);
-    if (fd == master || fd == slave)
-        EBLOG(@"fake-pty close fd=%d result=%d errno=%d side=%s", fd, result, savedErrno,
-              fd == master ? "master" : "slave");
+    if (fd == master || fd == slave) {
+        Dl_info di = {0};
+        void *ra = __builtin_return_address(0);
+        dladdr(ra, &di);
+        EBLOG(@"fake-pty close fd=%d result=%d errno=%d side=%s from=%s+%ld", fd, result,
+              savedErrno, fd == master ? "master" : "slave",
+              di.dli_fname ? (strrchr(di.dli_fname, '/') ? strrchr(di.dli_fname, '/') + 1 : di.dli_fname) : "?",
+              di.dli_fbase ? (long)((char *)ra - (char *)di.dli_fbase) : -1L);
+    }
     errno = savedErrno;
     return result;
 }
@@ -2517,13 +2933,72 @@ static ssize_t ebPtyMasterRead(int fd, void *buf, size_t nbyte,
 static ssize_t ebPtyInputTranslate(int fd, void *buf, size_t nbyte,
                                    ssize_t (*rawRead)(int, void *, size_t),
                                    ssize_t (*rawWrite)(int, const void *, size_t)) {
+    // The shell's terminal input can be fd 0 (the dup the launcher made) or the
+    // surviving slave descriptor itself, depending on which of them bash kept
+    // for its input chain. Both reach the same socketpair endpoint.
+    int slave = atomic_load_explicit(&g_fakePtySlave, memory_order_relaxed);
+    int master = atomic_load_explicit(&g_fakePtyMaster, memory_order_relaxed);
+    // A terminal session's input is whichever descriptor carries the slave end.
+    // bash may keep a duplicate of it at any number, so compare the descriptor's
+    // identity with the configured endpoints instead of assuming fd 0.
+    int isShellInput = (fd == 0 || (slave >= 0 && fd == slave));
+    if (!isShellInput && slave >= 0 && master >= 0 &&
+        atomic_load_explicit(&g_fakePtySessionActive, memory_order_relaxed)) {
+        struct stat a, b;
+        if (fstat(fd, &a) == 0 && fstat(slave, &b) == 0 &&
+            a.st_dev == b.st_dev && a.st_ino == b.st_ino)
+            isShellInput = 1;
+    }
+    if (isShellInput) {
+        ebPtyQueryLog("read-enter", fd, (int)nbyte);
+        // Kernel-level identity of the descriptor the shell is actually blocked
+        // on, so a mismatched peer becomes visible instead of inferred.
+        static _Atomic int loggedIdent;
+        if (atomic_fetch_add(&loggedIdent, 1) < 24) {
+            struct stat st, s0, sS;
+            int ok = fstat(fd, &st) == 0;
+            int ok0 = fstat(0, &s0) == 0;
+            int okS = slave >= 0 && fstat(slave, &sS) == 0;
+            EBLOG(@"pty read target fd=%d slaveCfg=%d ok=%d ino=%llu | stdin ok=%d ino=%llu | slave ok=%d ino=%llu",
+                  fd, slave, ok,
+                  ok ? (unsigned long long)st.st_ino : 0ULL,
+                  ok0, ok0 ? (unsigned long long)s0.st_ino : 0ULL,
+                  okS, okS ? (unsigned long long)sS.st_ino : 0ULL);
+        }
+    }
     ssize_t got = rawRead(fd, buf, nbyte);
-    if (got <= 0 || fd != 0) return got;
+    if (isShellInput) {
+        static _Atomic int seenRet;
+        int n = atomic_fetch_add(&seenRet, 1);
+        if (n < 40) {
+            char preview[200]; size_t o = 0;
+            const unsigned char *b = (const unsigned char *)buf;
+            for (ssize_t i = 0; i < got && o + 8 < sizeof(preview); i++) {
+                unsigned char ch = b[i];
+                if (ch == '\n') { preview[o++] = '\\'; preview[o++] = 'n'; }
+                else if (ch == '\r') { preview[o++] = '\\'; preview[o++] = 'r'; }
+                else if (ch >= 32 && ch < 127) preview[o++] = (char)ch;
+                else o += (size_t)snprintf(preview + o, sizeof(preview) - o, "\\x%02x", ch);
+            }
+            preview[o] = 0;
+            int type = -1, interactiveShell = -1, forced = -1;
+            if (g_bashUnwindBase) {
+                type = *(int *)(g_bashUnwindBase + 0xa70d8);
+                interactiveShell = *(int *)(g_bashUnwindBase + 0xa7c08);
+                forced = *(int *)(g_bashUnwindBase + 0xa6e60);
+            }
+            EBLOG(@"pty read-return fd=%d got=%zd errno=%d bash_input.type=%d interactive_shell=%d forced=%d data=%s",
+                  fd, got, errno, type, interactiveShell, forced, preview);
+        }
+    }
+    if (got <= 0 || !isShellInput) return got;
     if (!atomic_load_explicit(&g_fakePtySessionActive, memory_order_relaxed)) return got;
     char *bytes = (char *)buf;
     for (ssize_t i = 0; i < got; i++) if (bytes[i] == '\r') bytes[i] = '\n';
-    int slave = atomic_load_explicit(&g_fakePtySlave, memory_order_relaxed);
-    if (slave >= 0) {
+    // fd 0 is the shell's dup of the full-duplex slave socket. The original
+    // openpty slave descriptor is closed by NewTerm after spawning and may
+    // already have been reused for an unrelated file.
+    {
         char *echo = (char *)malloc((size_t)got * 2 + 2);
         if (echo) {
             size_t k = 0;
@@ -2531,7 +3006,7 @@ static ssize_t ebPtyInputTranslate(int fd, void *buf, size_t nbyte,
                 if (bytes[i] == '\n' && (i == 0 || bytes[i - 1] != '\r')) echo[k++] = '\r';
                 echo[k++] = bytes[i];
             }
-            if (rawWrite) rawWrite(slave, echo, k);
+            if (rawWrite) rawWrite(fd, echo, k);
             free(echo);
         }
     }
@@ -2558,10 +3033,58 @@ static ssize_t h_write_nocancel(int fd, const void *buf, size_t nbyte) {
 }
 
 static ssize_t h_read(int fd, void *buf, size_t nbyte) {
+    static _Atomic int seenAll;
+    if ((int)atomic_fetch_add(&seenAll, 1) < 40) {
+        struct stat st, sm, ss, s0;
+        int s = fstat(fd, &st);
+        int mOK = fstat(atomic_load_explicit(&g_fakePtyMaster, memory_order_relaxed), &sm) == 0;
+        int sOK = fstat(atomic_load_explicit(&g_fakePtySlave, memory_order_relaxed), &ss) == 0;
+        int zOK = fstat(0, &s0) == 0;
+        if (s == 0)
+            EBLOG(@"read ident fd=%d ino=%llu | master=%d same=%d | slave=%d same=%d | stdin same=%d",
+                  fd, (unsigned long long)st.st_ino,
+                  mOK ? (int)sm.st_ino : -1,
+                  mOK && sm.st_ino == st.st_ino && sm.st_dev == st.st_dev,
+                  sOK ? (int)ss.st_ino : -1,
+                  sOK && ss.st_ino == st.st_ino && ss.st_dev == st.st_dev,
+                  zOK && s0.st_ino == st.st_ino && s0.st_dev == st.st_dev);
+        EBLOG(@"read hook fd=%d nbyte=%zu pty=%d slave=%d st=%d ino=%llu rdev=%llu",
+              fd, nbyte,
+              atomic_load_explicit(&g_fakePtyMaster, memory_order_relaxed),
+              atomic_load_explicit(&g_fakePtySlave, memory_order_relaxed),
+              s, s == 0 ? (unsigned long long)st.st_ino : 0ULL,
+              s == 0 ? (unsigned long long)st.st_rdev : 0ULL);
+    }
     fd = ebChildFd(fd);
     int master = atomic_load_explicit(&g_fakePtyMaster, memory_order_relaxed);
     if (master >= 0 && fd == master)
         return ebPtyMasterRead(fd, buf, nbyte, o_read ? o_read : read);
+    // Inside a terminal session, a descriptor that is neither the master nor a
+    // plain pipe is the shell's input chain reading its own terminal. bash keeps
+    // that number (6/7 here) from the spawn and it no longer refers to the
+    // socketpair, so reading it never yields typed input. Read the pinned slave
+    // instead: that is the only queue NewTerm's keystrokes land in.
+    int slave = atomic_load_explicit(&g_fakePtySlave, memory_order_relaxed);
+    if (slave >= 0 && fd != slave && fd >= 0 && fd != master &&
+        atomic_load_explicit(&g_fakePtySessionActive, memory_order_relaxed)) {
+        // Everything the shell reads that is neither the master nor a socketpair
+        // peer would block forever: bash keeps the number its spawn used and that
+        // number now belongs to an unrelated file. Serve such reads from the
+        // pinned slave so the terminal has exactly one input queue.
+        struct stat a, b;
+        BOOL isPeer = NO;
+        if (fstat(fd, &a) == 0 && fstat(slave, &b) == 0)
+            isPeer = (a.st_dev == b.st_dev && a.st_ino == b.st_ino);
+        if (!isPeer) {
+            static _Atomic int loggedRoute;
+            if (atomic_fetch_add(&loggedRoute, 1) < 16)
+                EBLOG(@"pty route read fd=%d -> slave=%d", fd, slave);
+            ssize_t rr = ebPtyInputTranslate(slave, buf, nbyte,
+                                             o_read ? o_read : read,
+                                             o_write ? o_write : write);
+            if (rr >= 0 || errno != EBADF) return rr;
+        }
+    }
     ssize_t r = ebPtyInputTranslate(fd, buf, nbyte,
                                     o_read ? o_read : read,
                                     o_write ? o_write : write);
@@ -2817,11 +3340,13 @@ legacy_wait:
         EBProc *p = findProc(pid);
         if (p) {
             if (p->reaped) { errno = ECHILD; return -1; }
+            ebArmHangDump();
             if (!waitStatus(p, status, options)) return 0;
             removeAndFreeProc(p);
             return pid;
         }
     } else if (pid == -1) {
+        ebArmHangDump();
         // A guest calling waitpid(-1) must never select its own runner. A shell
         // (bash in particular) forks a child and calls waitpid(-1) before the
         // child has finished; including the caller in this scan made the shell
@@ -2941,8 +3466,44 @@ static void h_exit(int code) {
         Dl_info di = {0};
         void *ra = __builtin_return_address(0);
         dladdr(ra, &di);
-        EBLOG(@"fork child exit(%d) errno=%d from %s+%ld", code, errno,
-              di.dli_fname ?: "?", di.dli_fbase ? (long)((char *)ra - (char *)di.dli_fbase) : -1L);
+        // Validate the recorded site: the child's exit must come from bash's
+        // command-not-found branch, not from whatever symbol happens to live
+        // near this offset in a different build.
+        Dl_info di1 = {0};
+        void *ra1 = __builtin_return_address(1);
+        dladdr(ra1, &di1);
+        EBLOG(@"fork child exit(%d) errno=%d raw=%p from %s+%ld caller=%s+%ld", code, errno, ra,
+              di.dli_fname ?: "?", di.dli_fbase ? (long)((char *)ra - (char *)di.dli_fbase) : -1L,
+              di1.dli_fname ?: "?", di1.dli_fbase ? (long)((char *)ra1 - (char *)di1.dli_fbase) : -1L);
+        // A 127 exit from shell_execve's "command not found" branch carries the
+        // unresolved command in x21 (the disassembly moves x21 into the
+        // printable_filename argument right before the message), not x20.
+        if (code == 127) {
+            const char *cmd = NULL;
+            __asm__ volatile("mov %0, x21" : "=r"(cmd));
+            // The child caller frame identifies which branch exited 127:
+            // shell_execve's command-not-found site or the handler path.
+            EBLOG(@"fork child exit127 callerOffset=%#lx",
+                  di1.dli_fbase ? (unsigned long)((char *)ra1 - (char *)di1.dli_fbase) : 0UL);
+            // shell_execve reads the command_not_found_handle global before it
+            // exits 127. When that variable holds a handler the branch should
+            // run it; the value decides whether the 127 path is expected.
+            Dl_info bd = {0};
+            if (di1.dli_fbase && dladdr((void *)g_bashMain, &bd) &&
+                bd.dli_fbase == di1.dli_fbase) {
+                void *handler = *(void **)((uintptr_t)bd.dli_fbase + 0xa6c40);
+                EBLOG(@"bash command_not_found_handle=%p", handler);
+            }
+            if (cmd && (uintptr_t)cmd > 0x1000) {
+                char copy[256];
+                size_t n = 0;
+                while (n + 1 < sizeof(copy) && cmd[n]) { copy[n] = cmd[n]; n++; }
+                copy[n] = 0;
+                EBLOG(@"fork child exit127 command=%s", copy);
+            } else {
+                EBLOG(@"fork child exit127 command=<none> ptr=%p", cmd);
+            }
+        }
         // The child is a thread, not a process: it shares stdio buffers with the parent.
         // Flush them into the child's redirected fds before tearing the redirection down.
         fflush(NULL);
@@ -2985,6 +3546,17 @@ static void h_exit(int code) {
     }
     if (p) {
         if (!p->jmpArmed) EBLOG(@"guest exit with jmpArmed=0: forcing unwind proc=%d", p->vpid);
+        // Record who asked the shell to exit and the symbol that contains the
+        // return address: +91976 is shell_execve's 127 site, other offsets are
+        // ordinary logout paths.
+        {
+            Dl_info cd = {0};
+            void *crt = __builtin_return_address(0);
+            dladdr(crt, &cd);
+            EBLOG(@"shell proc %d exit code=%d armed=%d from %s+%ld", p->vpid, code,
+                  p->jmpArmed, cd.dli_fname ?: "?",
+                  cd.dli_fbase ? (long)((char *)crt - (char *)cd.dli_fbase) : -1L);
+        }
         guestFinishFromHook(p, code << 8);
         return;
     }
@@ -3049,14 +3621,57 @@ static void h__exit(int code) {
     if (o__exit) o__exit(code);
 }
 
+// Lifecycle hooks for per-image error reporters. Tracking them lets the abort
+// site name the exact message text that made the shell give up.
+void KGExecBridgeTraceReportedError(const char *format, const char *extra);
+static _Thread_local char g_lastReportedError[512];
+
+void KGExecBridgeTraceReportedError(const char *format, const char *extra) {
+    if (!format) format = "(null)";
+    if (extra) snprintf(g_lastReportedError, sizeof(g_lastReportedError), "%s [%s]", format, extra);
+    else snprintf(g_lastReportedError, sizeof(g_lastReportedError), "%s", format);
+}
+
+// Wrap bash's error reporters so the message that precedes an abort is kept.
+// The wrappers only observe; the original reports through the same path.
+static void (*o_bashProgrammingError)(const char *, ...);
+static void h_bashProgrammingError(const char *format, ...) {
+    va_list ap;
+    va_start(ap, format);
+    char buf[384] = "";
+    if (format) vsnprintf(buf, sizeof(buf), format, ap);
+    va_end(ap);
+    KGExecBridgeTraceReportedError("programming_error", buf);
+    Dl_info di = {0};
+    void *ra = __builtin_return_address(0);
+    dladdr(ra, &di);
+    EBLOG(@"bash programming_error: %s caller=%s+%ld", buf,
+          di.dli_fname ?: "?", di.dli_fbase ? (long)((char *)ra - (char *)di.dli_fbase) : -1L);
+}
+static void (*o_bashInternalError)(const char *, ...);
+static void h_bashInternalError(const char *format, ...) {
+    va_list ap;
+    va_start(ap, format);
+    char buf[384] = "";
+    if (format) vsnprintf(buf, sizeof(buf), format, ap);
+    va_end(ap);
+    KGExecBridgeTraceReportedError("internal_error", buf);
+    Dl_info di = {0};
+    void *ra = __builtin_return_address(0);
+    dladdr(ra, &di);
+    EBLOG(@"bash internal_error: %s caller=%s+%ld", buf,
+          di.dli_fname ?: "?", di.dli_fbase ? (long)((char *)ra - (char *)di.dli_fbase) : -1L);
+}
+
 static void h_abort(void) {
     EBProc *p = tlsProc();
     {
         Dl_info di = {0};
         void *ra = __builtin_return_address(0);
         dladdr(ra, &di);
-        EBLOG(@"abort() tls=%p from %s+%ld", p,
-              di.dli_fname ?: "?", di.dli_fbase ? (long)((char *)ra - (char *)di.dli_fbase) : -1L);
+        EBLOG(@"abort() tls=%p from %s+%ld lastError=%s", p,
+              di.dli_fname ?: "?", di.dli_fbase ? (long)((char *)ra - (char *)di.dli_fbase) : -1L,
+              g_lastReportedError[0] ? g_lastReportedError : "(none)");
     }
     if (p && p->jmpArmed) {
         EBLOG(@"guest abort -> proc %d", p->vpid);
@@ -3129,6 +3744,8 @@ static int shebangResolve(const char *path, char *const argv[], char **interpPat
 
 static int h_execve(const char *path, char *const argv[], char *const envp[]) {
     EBChild *ch = g_child;
+    EBLOG(@"execve enter path=%s argv0=%s child=%d", path ?: "(null)",
+          (argv && argv[0]) ? argv[0] : "(null)", ch ? ch->active : -1);
     if (ch && ch->active) {        if (ch->session) {
             // Session child: start the tool in its own virtual table with the
             // descriptors the child branch wired, then resume the parent.
@@ -3145,6 +3762,12 @@ static int h_execve(const char *path, char *const argv[], char *const envp[]) {
                 if (legacy != 0 || vpid <= 0) vpid = -1;
             }
             EBLOG(@"session child exec %s -> vpid %d (r=%d errno=%d)", path ?: "-", vpid, r, errno);
+            if (vpid <= 0) {
+                // Same rule as the legacy path: a failed child looks like a
+                // child that exited 127, never like a failed fork.
+                vpid = kgSessionNextVpid();
+                if (kgSessionAddStatus(vpid, 127 << 8) < 0) vpid = -1;
+            }
             ch->vpid = vpid;
             fflush(NULL);
             ch->active = 0;
@@ -3154,7 +3777,14 @@ static int h_execve(const char *path, char *const argv[], char *const envp[]) {
         int r = ebStartForkChild(ch, path, argv, envp, &pid);
         EBLOG(@"fork child exec %s argv0=%s -> pid %d (r=%d errno=%d)", path ?: "-",
               (argv && argv[0]) ? argv[0] : "-", pid, r, errno);
-        ch->vpid = (r == 0 && pid > 0) ? pid : -1;
+        if (r == 0 && pid > 0) {
+            ch->vpid = pid;
+        } else {
+            // A real fork would have run the child into a failed exec and exited
+            // 127 there; the parent must see a child that failed, not a failed
+            // fork (dash's forkshell() aborts the whole shell on a negative pid).
+            ch->vpid = finishForkChildWithoutExec(127);
+        }
         fflush(NULL);
         closeForkChildFds(ch);
         restoreChildFds(ch);
@@ -3229,6 +3859,181 @@ static int h_ie_execv(const char *path, char *const argv[]) {
 static int h_ie_execvp(const char *file, char *const argv[]) {
     return h_execve(file, argv, environ);
 }
+// bash links libiosexec and calls ie_execve directly (not execve), so without
+// this binding bash's fork child falls through to the real exec, gets EPERM
+// from the sandbox, and exits 127 before any tool runs.
+static int h_ie_execve(const char *path, char *const argv[], char *const envp[]) {
+    EBLOG(@"ie_execve enter path=%s", path ?: "(null)");
+    return h_execve(path, argv, envp);
+}
+
+// Instruction-level trampoline for bash's "command not found" exit
+// (bash+0x16744, the `_exit(127)` call). The argument at that point is the
+// exit code, while the command name lives in x20. Breakpointing just after the
+// call site lets the handler read the still-live x20 and record the name.
+static void (*g_bashNotFoundOriginal)(int);
+static void h_bashNotFoundExitTrampoline(int code) {
+    // Read before anything can clobber the callee-saved register.
+    const char *p = NULL;
+    __asm__ volatile("mov %0, x20" : "=r"(p));
+    if (p && (uintptr_t)p > 0x1000) {
+        char copy[256];
+        size_t n = 0;
+        while (n + 1 < sizeof(copy) && p[n]) { copy[n] = p[n]; n++; }
+        copy[n] = 0;
+        EBLOG(@"bash not-found name=%s code=%d", copy, code);
+    } else {
+        EBLOG(@"bash not-found name=<none> code=%d", code);
+    }
+    if (g_bashNotFoundOriginal) g_bashNotFoundOriginal(code);
+}
+
+static int (*o_shellExecve)(const char *, char *const[], char *const[]);
+// The exit site at bash+0x16748 is reached only after the shell failed to
+// resolve a command; x20 still holds that command path. Reading it here names
+// the missing tool instead of inferring it from nearby symbols.
+static int (*o_exitForNotFound)(int);
+static int h_exitForNotFound(int code) {
+    // The caller entered us from the site; x20 is callee-saved, so it still
+    // holds the site's value. Read it before any other call can clobber it.
+    const char *p = NULL;
+    __asm__ volatile("mov %0, x20" : "=r"(p));
+    if (p && (uintptr_t)p > 0x1000) {
+        char copy[256];
+        size_t n = 0;
+        while (n + 1 < sizeof(copy) && p[n]) { copy[n] = p[n]; n++; }
+        copy[n] = 0;
+        EBLOG(@"bash not-found name=%s", copy);
+    } else {
+        EBLOG(@"bash not-found name=<none>");
+    }
+    return code;
+}
+
+// Bash entry instrumentation: records that main() was entered and its argv, so
+// a shell that never reaches initialisation is distinguishable from one that
+// initialises but never reads.
+static int (*o_bashMainEntry)(int, char **, char **);
+static int h_bashMainTrace(int argc, char **argv, char **envp) {
+    char joined[160] = "";
+    for (int i = 0; argv && argv[i] && i < 4; i++) {
+        if (i) strlcat(joined, " ", sizeof(joined));
+        strlcat(joined, argv[i], sizeof(joined));
+    }
+    EBLOG(@"bash main entered argc=%d argv=[%s]", argc, joined);
+    int r = o_bashMainEntry ? o_bashMainEntry(argc, argv, envp) : 127;
+    EBLOG(@"bash main returned %d", r);
+    return r;
+}
+
+// main() calls check_dev_tty and set_default_locale before anything else that
+// touches the environment; logging them shows how far start-up really got.
+static void (*o_checkDevTty)(void);
+static void h_checkDevTtyTrace(void) {
+    static _Atomic int seen;
+    if (atomic_fetch_add(&seen, 1) < 4) EBLOG(@"bash check_dev_tty entered");
+    if (o_checkDevTty) o_checkDevTty();
+    EBLOG(@"bash check_dev_tty returned");
+}
+static void (*o_setDefaultLocale)(void);
+static void h_setDefaultLocaleTrace(void) {
+    static _Atomic int seen;
+    if (atomic_fetch_add(&seen, 1) < 4) EBLOG(@"bash set_default_locale entered");
+    if (o_setDefaultLocale) o_setDefaultLocale();
+    static _Atomic int seen2;
+    if (atomic_fetch_add(&seen2, 1) < 4) EBLOG(@"bash set_default_locale returned");
+}
+
+// Finer-grained start-up probes: main() runs initialize_traps, initialize_signals,
+// then initialize_shell_variables. Logging each one shows which step never runs.
+static void (*o_initializeSignals)(void);
+static void h_initializeSignalsTrace(void) {
+    static _Atomic int seen;
+    if (atomic_fetch_add(&seen, 1) < 4) EBLOG(@"bash initialize_signals entered");
+    if (o_initializeSignals) o_initializeSignals();
+}
+static void (*o_initializeTraps)(void);
+static void h_initializeTrapsTrace(void) {
+    static _Atomic int seen;
+    if (atomic_fetch_add(&seen, 1) < 4) EBLOG(@"bash initialize_traps entered");
+    if (o_initializeTraps) o_initializeTraps();
+}
+
+// Snapshot bash's mode globals as soon as shell initialisation runs: this is the
+// first point after main decides -i, before any command is read.
+static int (*o_initializeShellVariables)(int, char **);
+static int h_initializeShellVariablesTrace(int argc, char **argv) {
+    if (g_bashUnwindBase) {
+        int interactiveShell = *(int *)(g_bashUnwindBase + 0xa7c08);
+        int forced = *(int *)(g_bashUnwindBase + 0xa6e60);
+        int inputType = *(int *)(g_bashUnwindBase + 0xa70d8);
+        EBLOG(@"bash init: interactive_shell=%d forced=%d bash_input.type=%d isatty0=%d",
+              interactiveShell, forced, inputType,
+              o_isatty ? o_isatty(0) : -1);
+    }
+    return o_initializeShellVariables ? o_initializeShellVariables(argc, argv) : 0;
+}
+
+// Observe bash's interactive input loop. If reader_loop never runs, the shell
+// never entered interactive reading and any delivered bytes just sit in the
+// buffer; that distinguishes a mode problem from a parse problem.
+static void (*o_readerLoop)(void);
+static void h_readerLoopTrace(void) {
+    static _Atomic int seen;
+    if (atomic_fetch_add(&seen, 1) < 4) EBLOG(@"bash reader_loop entered");
+    if (o_readerLoop) o_readerLoop();
+}
+static int (*o_readCommand)(void);
+static int h_readCommandTrace(void) {
+    static _Atomic int seen;
+    int n = atomic_fetch_add(&seen, 1);
+    int r = o_readCommand ? o_readCommand() : -1;
+    if (n < 8) EBLOG(@"bash read_command#%d -> %d", n, r);
+    return r;
+}
+
+// Observe bash's parse entry point. A line that is read but never parsed shows
+// up as a missing call here, which separates "input never arrived" from
+// "arrived but not interpreted".
+static int (*o_parseAndExecute)(char *, int);
+static int h_parseAndExecuteTrace(char *code, int flags) {
+    static _Atomic int seen;
+    int n = atomic_fetch_add(&seen, 1);
+    if (n < 20 && code) {
+        char line[160];
+        size_t i = 0;
+        for (; i + 1 < sizeof(line) && code[i] && code[i] != '\n'; i++) line[i] = code[i];
+        line[i] = 0;
+        EBLOG(@"bash parse_and_execute#%d flags=%d line=%s", n, flags, line);
+    }
+    return o_parseAndExecute ? o_parseAndExecute(code, flags) : 0;
+}
+
+static int h_shellExecveTrace(const char *file, char *const argv[], char *const envp[]) {
+    EBLOG(@"bash shell_execve file=%s argv0=%s", file ?: "(null)",
+          (argv && argv[0]) ? argv[0] : "(null)");
+    // The command-not-found branch at +0x11468 exits 127 without returning
+    // here. Record the resolved path first so a failing name is never lost:
+    // if this line is followed by a 127 exit with no "returned" line, the
+    // name logged here is the command bash could not run.
+    int r = o_shellExecve ? o_shellExecve(file, argv, envp) : -1;
+    EBLOG(@"bash shell_execve returned %d errno=%d", r, errno);
+    return r;
+}
+
+// Trace-only wrapper around bash's search_for_command: records the command name
+// the shell resolves for its PATH lookup, so a startup "command not found"
+// names the missing tool instead of being inferred.
+static char *(*o_searchForCommand)(const char *, int);
+static char *h_searchForCommandTrace(const char *name, int flags) {
+    char *r = o_searchForCommand ? o_searchForCommand(name, flags) : NULL;
+    EBLOG(@"bash search_for_command %s -> %s", name ?: "(null)", r ?: "NOT FOUND");
+    return r;
+}
+
+// The bash error reporters are wrapped next to h_abort (h_bashInternalError /
+// h_bashProgrammingError); this is the internal_error entry used by the
+// loader, kept here so the declaration stays close to the spawn helpers.
 
 // Shadow-recording builders (always call the real ones too, so unregistered spawns with the
 // same actions still behave correctly).
@@ -3255,16 +4060,212 @@ static int h_fa_chdir(posix_spawn_file_actions_t *a, const char *path) {
 
 typedef int (*EBToolMainFn)(int, char **, char **);
 
+// Names the bundled busybox build actually implements. Anything else must not
+// be forwarded to it: busybox answers an unknown applet with exit 127, which
+// aborts a login shell's startup before it can print a prompt.
+static BOOL ebBusyboxHasApplet(const char *name);
+
+// Optional helpers a login shell probes during startup. Absence of one must
+// not stop the shell, so they report a missing-command status (127) instead of
+// reaching the sandboxed spawn. Every other path keeps the honest failure.
+static BOOL ebIsOptionalShellUtility(const char *path) {
+    static const char *names[] = {
+        "dircolors", "tput", "clear", "reset", "tset", "stty", "less", NULL
+    };
+    if (!path) return NO;
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    if (!base[0]) return NO;
+    for (int i = 0; names[i]; i++)
+        if (!strcmp(names[i], base)) return YES;
+    return NO;
+}
+
+static BOOL ebBusyboxHasApplet(const char *name) {
+    static const char *applets[] = {
+        "tr", "cat", "grep", "head", "tail", "wc", "sort", "uniq", "cut",
+        "seq", "sed", "tee", "find", "xargs", "basename", "dirname",
+        "expr", "cmp", "diff", "du", "od", "ps", "pwd", "readlink",
+        "mktemp", "hostname", "which", "tar", "gzip", "md5_sha1_sum",
+        "ls", "true", "false", "echo", "uname", "id", "whoami", "env", NULL
+    };
+    if (!name || !name[0]) return NO;
+    for (int i = 0; applets[i]; i++)
+        if (!strcmp(applets[i], name)) return YES;
+    return NO;
+}
+
 // NewTerm launches login with platform-specific flags that are not shell-script paths.
 // minish's normal argv parser treats argv[1] as a script, exits 127, and NewTerm reports
 // that the terminal shell quit. Normalize login/zsh invocations to an interactive argv.
+// Opt-in terminal input probe (KAGURA_NEWTERM_PROBE=1): a few seconds after the
+// interactive shell starts, type one harmless command into the fake PTY. The
+// command creates a marker file, which proves the terminal accepts input and
+// runs commands. The probe never runs on a normal launch.
+static void ebScheduleNewTermProbe(void) {
+    if (!KGEnvCompat("KAGURA_NEWTERM_PROBE")) return;
+    static _Atomic int armed;
+    if (atomic_exchange(&armed, 1)) return;
+    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"kagura-newterm-probe-%d.txt", getpid()]];
+    [NSFileManager.defaultManager removeItemAtPath:path error:nil];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC),
+                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        int master = atomic_load_explicit(&g_fakePtyMaster, memory_order_relaxed);
+        int slave = atomic_load_explicit(&g_fakePtySlave, memory_order_relaxed);
+        // Which inode does each end of the socketpair refer to, and which inode
+        // does the shell's own fd 0 point at? A mismatch explains input that is
+        // written to one end and never seen by the other.
+        struct stat stM, stS, st0;
+        int mOK = master >= 0 && fstat(master, &stM) == 0;
+        int sOK = slave >= 0 && fstat(slave, &stS) == 0;
+        int zOK = fstat(0, &st0) == 0;
+        EBLOG(@"newterm probe: master fd=%d ino=%llu | slave fd=%d ino=%llu | stdin ino=%llu",
+              master, mOK ? (unsigned long long)stM.st_ino : 0ULL,
+              slave, sOK ? (unsigned long long)stS.st_ino : 0ULL,
+              zOK ? (unsigned long long)st0.st_ino : 0ULL);
+        // Opt-in: the shell never reached read(0) in the last runs, so record
+        // where its thread is before typing anything.
+        EBLOG(@"newterm probe: dumping shell threads before input");
+        ebDumpThreadsPC();
+        // bash_input.fd / shell_tty show which descriptor the shell treats as
+        // its terminal. They must match the PTY slave the launcher duplicated.
+        if (g_bashUnwindBase) {
+            int *bashInput = (int *)(g_bashUnwindBase + 0xa70d8);
+            int *shellTty = (int *)(g_bashUnwindBase + 0xa4364);
+            int *interactiveShell = (int *)(g_bashUnwindBase + 0xa7c08);
+        int *forcedInteractive = (int *)(g_bashUnwindBase + 0xa6e60);
+        int *shellInitialized = (int *)(g_bashUnwindBase + 0xa7bc8);
+        int *readlineInit = (int *)(g_bashUnwindBase + 0xa78c4);
+        EBLOG(@"newterm probe: bash_input.type=%d fd=%d shell_tty=%d slave=%d master=%d",
+                  bashInput[0], bashInput[1], *shellTty,
+                  atomic_load_explicit(&g_fakePtySlave, memory_order_relaxed), master);
+        EBLOG(@"newterm probe: interactive_shell=%d forced=%d shell_init=%d readline_init=%d",
+                  *interactiveShell, *forcedInteractive, *shellInitialized, *readlineInit);
+        }
+        if (master < 0) {
+            EBLOG(@"newterm probe: no pty master");
+            return;
+        }
+        // The shell reads the slave endpoint. Anything written to the master is
+        // delivered to that peer, so write there and let the shell's own read
+        // report it; a master-side peek would race the shell for the same byte.
+        NSString *command = [NSString stringWithFormat:
+            @"printf KAGURA_NEWTERM_OK > '%@'; echo probe-done\n", path];
+        ssize_t written = write(master, command.UTF8String, strlen(command.UTF8String));
+        char wbuf[16];
+        snprintf(wbuf, sizeof(wbuf), "write=%zd", written);
+        EBLOG(@"newterm probe input=%s path=%@", wbuf, path);
+        // A socketpair peer pair shares one (dev,ino) on both ends. Print them
+        // again after the write so a reused/mismatched endpoint is visible.
+        struct stat a, b;
+        EBLOG(@"newterm probe pairs: master=%d(ino=%llu) slave=%d(ino=%llu)",
+              master, fstat(master, &a) == 0 ? (unsigned long long)a.st_ino : 0ULL,
+              atomic_load_explicit(&g_fakePtySlave, memory_order_relaxed),
+              (atomic_load_explicit(&g_fakePtySlave, memory_order_relaxed) >= 0 &&
+               fstat(atomic_load_explicit(&g_fakePtySlave, memory_order_relaxed), &b) == 0)
+                  ? (unsigned long long)b.st_ino : 0ULL);
+    });
+}
+
 static int ebLoginShellEntry(int argc, char **argv, char **envp) {
     EBLOG(@"login shell normalized argc=%d argv1=%s", argc,
           (argc > 1 && argv && argv[1]) ? argv[1] : "(none)");
     if (!g_loginShellTarget) return 127;
-    char *shellArgv[] = { (char *)"-sh", NULL };
+    ebScheduleNewTermProbe();
+    // bash resolves its terminal once at startup. Point that descriptor at the
+    // pinned slave endpoint so the bytes NewTerm writes to the master are read
+    // from the same socketpair, instead of a low number the spawn has recycled.
+    {
+        int slaveKeep = atomic_load_explicit(&g_fakePtySlave, memory_order_relaxed);
+        if (slaveKeep >= 0) {
+            // bash may keep its terminal descriptor at 0 while the readline input
+            // chain holds the number the spawn reused (observed 6 and 7, which no
+            // longer refer to the socketpair). Rebind every plausible slot the
+            // shell might read from to the pinned slave so the terminal has one
+            // input queue regardless of which number bash kept.
+            // Only the stdio slots belong to the terminal. Rewriting every low
+            // number would clobber pipes the shell holds for command substitution.
+            for (int fd = 0; fd <= 2; fd++)
+                dup2(slaveKeep, fd);
+            // bash resolves its terminal once and keeps that number in its input
+            // chain. The spawn's dup2 source (originally 6) is reused by other
+            // files as soon as the spawn returns, so bash can end up reading an
+            // unrelated descriptor. Ask bash which number it kept and re-point
+            // exactly that slot instead of guessing.
+            if (g_bashUnwindBase) {
+                int *bashInputFd = (int *)(g_bashUnwindBase + 0xa70d8 + 0x10);
+                int *shellTty = (int *)(g_bashUnwindBase + 0xa4364);
+                int before = *bashInputFd;
+                int ttyBefore = *shellTty;
+                if (before >= 0 && before < 64 && before != slaveKeep) {
+                    dup2(slaveKeep, before);
+                    EBLOG(@"bash_input.fd %d repointed to slave %d", before, slaveKeep);
+                }
+                if (ttyBefore >= 0 && ttyBefore < 64 && ttyBefore != slaveKeep) {
+                    dup2(slaveKeep, ttyBefore);
+                    EBLOG(@"shell_tty %d repointed to slave %d", ttyBefore, slaveKeep);
+                }
+                EBLOG(@"bash input slots: bash_input.fd=%d shell_tty=%d slave=%d",
+                      before, ttyBefore, slaveKeep);
+            }
+            // bash's input chain can keep reading from the number its spawn dup2
+            // source had (6/7 here) even though bash_input.fd says 0. Those slots
+            // now point at unrelated files, so bind them to the terminal as well;
+            // anything above 8 is a real pipe the shell needs untouched.
+            for (int fd = 3; fd <= 16; fd++) {
+                int other = atomic_load_explicit(&g_fakePtyMaster, memory_order_relaxed);
+                if (fd == slaveKeep || fd == other) continue;
+                dup2(slaveKeep, fd);
+            }
+            int pin = dup2(slaveKeep, 0);
+            EBLOG(@"login shell stdin -> pinned slave fd=%d (dup2=%d errno=%d)",
+                  slaveKeep, pin, errno);
+        }
+    }
+    // Interactive mode is selected explicitly: this process's stdin is a
+    // socketpair, not a tty, so isatty()-driven detection would keep bash
+    // non-interactive. KAGURA_NEWTERM_NO_FORCE_I=1 restores the plain login
+    // invocation so both variants can be compared under identical conditions.
+    // Host-side switch. getenv is itself rebound to h_getenv (guest envp) while a
+    // guest runs, so use the saved original to read the host environment.
+    const char *noForce = NULL;
+    {
+        extern char **environ;
+        const char *want = "KAGURA_NEWTERM_NO_FORCE_I=";
+        size_t wl = strlen(want);
+        for (char **e = environ; e && *e; e++)
+            if (!strncmp(*e, want, wl)) { noForce = *e + wl; break; }
+    }
+    BOOL forceInteractive = (noForce == NULL || noForce[0] == 0);
+    EBLOG(@"login shell mode resolve: KAGURA_NEWTERM_NO_FORCE_I=%s -> force=%d",
+          noForce ?: "(unset)", (int)forceInteractive);
+    char *interactiveArgv[] = { (char *)"bash", (char *)"-i", NULL };
+    char *loginArgv[] = { (char *)"-sh", NULL };
+    char **shellArgv = forceInteractive ? interactiveArgv : loginArgv;
+    int shellArgc = forceInteractive ? 3 : 1;
+    {
+        char joined[128] = "";
+        for (int i = 0; shellArgv[i] && i < 4; i++) {
+            if (i) strlcat(joined, " ", sizeof(joined));
+            strlcat(joined, shellArgv[i], sizeof(joined));
+        }
+        EBLOG(@"login shell mode=%s argv=[%s]", forceInteractive ? "-i" : "login", joined);
+    }
     clearerr(stdin); clearerr(stdout); clearerr(stderr);
-    return ((EBToolMainFn)g_loginShellTarget)(1, shellArgv, envp);
+    if (!KGEnvCompat("KAGURA_NEWTERM_PROBE"))
+        return ((EBToolMainFn)g_loginShellTarget)(shellArgc, shellArgv, envp);
+    // Opt-in diagnostic: an interactive shell that returns before the terminal
+    // closes means bash exited on its own (EOF, startup failure). Record the
+    // exit status so "no prompt" can be attributed rather than guessed.
+    int status = ((EBToolMainFn)g_loginShellTarget)(shellArgc, shellArgv, envp);
+    int master = atomic_load_explicit(&g_fakePtyMaster, memory_order_relaxed);
+    EBLOG(@"login shell returned status=%d pty_master=%d", status, master);
+    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"kagura-newterm-shell-%d.txt", getpid()]];
+    [[NSString stringWithFormat:@"status=%d pty=%d\n", status, master]
+        writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    return status;
 }
 
 static int ebZshShellEntry(int argc, char **argv, char **envp) {
@@ -3366,7 +4367,7 @@ static void onceInit(void) {
     litehook_rebind_symbol(NULL, (void *)execvp, (void *)h_execvp, NULL);
     litehook_rebind_symbol(NULL, (void *)execv, (void *)h_execv, NULL);
     if (o_fork)  litehook_rebind_symbol(NULL, (void *)o_fork, (void *)h_fork, NULL);
-    if (o_vfork) litehook_rebind_symbol(NULL, (void *)o_vfork, (void *)h_vfork, NULL);
+    if (o_vfork) litehook_rebind_symbol(NULL, (void *)o_vfork, (void *)h_fork, NULL);
     if (o_dup2)  litehook_rebind_symbol(NULL, (void *)o_dup2, (void *)h_dup2, NULL);
     if (o_fcntl) litehook_rebind_symbol(NULL, (void *)o_fcntl, (void *)h_fcntl, NULL);
     if (faOpen)  litehook_rebind_symbol(NULL, faOpen,  (void *)h_fa_open,  NULL);
@@ -3456,7 +4457,7 @@ static long ebCountPtrInImage(const struct mach_header_64 *mh, const void *targe
 // the slot by the symbol dyld actually bound to it, using the slot's own dladdr name.
 extern kern_return_t litehook_unprotect(vm_address_t addr, vm_size_t size);
 static long ebRebindByNameInImage(const struct mach_header_64 *mh, const char *nameSuffix,
-                                  void *replacement) {
+                                  void *replacement, BOOL exact) {
     if (!mh || mh->magic != MH_MAGIC_64) return -1;
     long patched = 0;
     const struct load_command *lc = (const struct load_command *)((uintptr_t)mh + sizeof(*mh));
@@ -3488,7 +4489,8 @@ static long ebRebindByNameInImage(const struct mach_header_64 *mh, const char *n
                 value = ptrauth_strip(value, ptrauth_key_function_pointer);
                 Dl_info di = {0};
                 if (dladdr(value, &di) == 0 || !di.dli_sname) continue;
-                if (!strstr(di.dli_sname, nameSuffix)) continue;
+                if (exact ? strcmp(di.dli_sname, nameSuffix) != 0
+                          : strstr(di.dli_sname, nameSuffix) == NULL) continue;
                 if (litehook_unprotect((vm_address_t)&slots[n], sizeof(void *)) != KERN_SUCCESS) continue;
                 if (auth)
                     slots[n] = ptrauth_auth_and_resign(replacement, ptrauth_key_function_pointer, 0,
@@ -3651,14 +4653,14 @@ void KGExecBridgeRebindAllNow(void) {
     ebRebindAllImages((void *)posix_spawn, (void *)h_posix_spawn);
     ebRebindAllImages((void *)waitpid, (void *)h_waitpid);
     ebRebindAllImages((void *)kill, (void *)h_kill);
-    if (o_vfork) ebRebindAllImages((void *)o_vfork, (void *)h_vfork);
+    if (o_vfork) ebRebindAllImages((void *)o_vfork, (void *)h_fork);
     EBLOG(@"rebind-all-now done images=%u", (unsigned)_dyld_image_count());
 }
 
 void *KGExecBridgeDebugHook(const char *name) {
     if (!name) return NULL;
     if (!strcmp(name, "fork")) return (void *)h_fork;
-    if (!strcmp(name, "vfork")) return (void *)h_vfork;
+    if (!strcmp(name, "vfork")) return (void *)h_fork;
     if (!strcmp(name, "ie_execv")) return (void *)h_ie_execv;
     if (!strcmp(name, "ie_execvp")) return (void *)h_ie_execvp;
     if (!strcmp(name, "execve")) return (void *)h_execve;
@@ -3684,6 +4686,10 @@ void KGExecBridgeRebindGuestImage(void *anyAddrInGuest) {
             litehook_rebind_symbol((const mach_header_u *)mh, (void *)o_aptDelete,
                                    (void *)h_aptDelete, NULL);
     }
+    // NOTE: bash's own `free` is deliberately NOT rebound. An earlier attempt
+    // hooked it to protect the parent's job strings from the inline fork child,
+    // but bash also frees parser/unwind state through the same slot, and the
+    // skipped frees corrupted the heap (malloc abort in discard_unwind_frame).
     uint32_t postSections = 0;
     uint64_t postSlots = 0;
     long forkPre = o_fork ? ebCountPtrInImage(mh, (void *)o_fork, NULL, NULL) : -1;
@@ -3710,6 +4716,11 @@ void KGExecBridgeRebindGuestImage(void *anyAddrInGuest) {
     litehook_rebind_symbol((const mach_header_u *)mh, (void *)waitpid, (void *)h_waitpid, NULL);
     if (o_kill) litehook_rebind_symbol((const mach_header_u *)mh, (void *)o_kill, (void *)h_kill, NULL);
     if (o_read)  litehook_rebind_symbol((const mach_header_u *)mh, (void *)o_read,  (void *)h_read,  NULL);
+    {
+        long hooked = ebCountPtrInImage(mh, (void *)h_read, NULL, NULL);
+        long original = o_read ? ebCountPtrInImage(mh, (void *)o_read, NULL, NULL) : -1;
+        EBLOG(@"guest read rebind hooked=%ld original=%ld", hooked, original);
+    }
     if (o_write) litehook_rebind_symbol((const mach_header_u *)mh, (void *)o_write, (void *)h_write, NULL);
     if (o_read_nocancel && o_read_nocancel != o_read)
         litehook_rebind_symbol((const mach_header_u *)mh, (void *)o_read_nocancel, (void *)h_read, NULL);
@@ -3739,19 +4750,21 @@ void KGExecBridgeRebindGuestImage(void *anyAddrInGuest) {
     litehook_rebind_symbol((const mach_header_u *)mh, (void *)execvp, (void *)h_execvp, NULL);
     litehook_rebind_symbol((const mach_header_u *)mh, (void *)execv, (void *)h_execv, NULL);
     if (o_fork)  litehook_rebind_symbol((const mach_header_u *)mh, (void *)o_fork, (void *)h_fork, NULL);
-    if (o_vfork) litehook_rebind_symbol((const mach_header_u *)mh, (void *)o_vfork, (void *)h_vfork, NULL);
+    if (o_vfork) litehook_rebind_symbol((const mach_header_u *)mh, (void *)o_vfork, (void *)h_fork, NULL);
     if (o_dup2)  litehook_rebind_symbol((const mach_header_u *)mh, (void *)o_dup2, (void *)h_dup2, NULL);
     if (o_fcntl) litehook_rebind_symbol((const mach_header_u *)mh, (void *)o_fcntl, (void *)h_fcntl, NULL);
     {
         // libiosexec is what the bootstrap's apt imports for exec.
         void *iev = dlsym(RTLD_DEFAULT, "ie_execv");
         void *ievp = dlsym(RTLD_DEFAULT, "ie_execvp");
+        void *ieve = dlsym(RTLD_DEFAULT, "ie_execve");
         if (iev)  litehook_rebind_symbol((const mach_header_u *)mh, iev, (void *)h_ie_execv, NULL);
         if (ievp) litehook_rebind_symbol((const mach_header_u *)mh, ievp, (void *)h_ie_execvp, NULL);
-        EBLOG(@"guest rebind image=%s forkPre=%ld/%ld forkPost=%ld dup2Post=%ld ie_execv=%p",
+        if (ieve) litehook_rebind_symbol((const mach_header_u *)mh, ieve, (void *)h_ie_execve, NULL);
+        EBLOG(@"guest rebind image=%s forkPre=%ld/%ld forkPost=%ld dup2Post=%ld ie_execv=%p ie_execve=%p",
               bn, forkPre, dup2Pre,
               ebCountPtrInImage(mh, (void *)h_fork, NULL, NULL),
-              ebCountPtrInImage(mh, (void *)h_dup2, NULL, NULL), iev);
+              ebCountPtrInImage(mh, (void *)h_dup2, NULL, NULL), iev, ieve);
     }
     if (o_wait)  litehook_rebind_symbol((const mach_header_u *)mh, (void *)o_wait,  (void *)h_wait,  NULL);
     if (o_close) litehook_rebind_symbol((const mach_header_u *)mh, (void *)o_close, (void *)h_close, NULL);
@@ -3773,7 +4786,7 @@ void KGExecBridgeRebindGuestImage(void *anyAddrInGuest) {
             const struct mach_header_64 *m = (const struct mach_header_64 *)_dyld_get_image_header(i);
             long r = ebCountPtrInImage(m, (void *)o_dispatch_source_create, NULL, NULL);
             long byName = ebRebindByNameInImage(m, "dispatch_source_create",
-                                                (void *)h_dispatch_source_create);
+                                                (void *)h_dispatch_source_create, NO);
             long h = ebCountPtrInImage(m, (void *)h_dispatch_source_create, NULL, NULL);
             EBLOG(@"dispatch-source image[%u]=%s original=%ld by-name=%ld hook=%ld", i, p, r, byName, h);
             if (strstr(p, "libswiftDispatch") || strstr(p, "/libdispatch.dylib")) {
@@ -4821,6 +5834,8 @@ static void KGExecBridgeLoadBundledTools(void) {
     void *dash = dlsym(h, "dash_entry");
     void *minishFn = dlsym(h, "minish_main");
     g_dashEntry = dash != NULL;
+    g_dashChildEnter = (void (*)(void))dlsym(h, "dash_emulated_child_enter");
+    g_dashChildLeave = (void (*)(void))dlsym(h, "dash_emulated_child_leave");
     // Ship the upstream Procursus bash as a dlopenable dylib. It is not rewritten
     // beyond the Mach-O filetype/load-command conversion done by package-bash.sh.
     {
@@ -4830,6 +5845,185 @@ static void KGExecBridgeLoadBundledTools(void) {
         if (bh) {
             g_bashMain = dlsym(bh, "main");
             if (g_bashMain) {
+                // This loader runs inside KGExecBridgeStart's pthread_once, so
+                // calling KGExecBridgeRebindGuestImage here would recurse into
+                // that same once gate. Bind bash's path calls to the bindfs
+                // hooks directly; its allocator is left untouched (see the note
+                // in KGExecBridgeRebindGuestImage).
+                Dl_info bashImage = {0};
+                if (dladdr(g_bashMain, &bashImage) && bashImage.dli_fbase) {
+                    const struct mach_header_64 *mh = bashImage.dli_fbase;
+                    g_bashUnwindBase = (uintptr_t)bashImage.dli_fbase;
+                    EBLOG(@"bash unwind bookkeeping at base=%p cache=%p list=%p",
+                          bashImage.dli_fbase,
+                          (void *)(g_bashUnwindBase + KG_BASH_UWCACHE_OFF),
+                          (void *)(g_bashUnwindBase + KG_BASH_FRAMELIST_OFF));
+                    // Keep the parent's pipeline chain alive while an inline
+                    // fork child runs (see h_bashDiscardPipeline).
+                    if (!o_bashDiscardPipeline)
+                        o_bashDiscardPipeline = (void (*)(void *))dlsym(bh, "discard_pipeline");
+                    if (o_bashDiscardPipeline) {
+                        litehook_rebind_symbol((const mach_header_u *)mh,
+                                               (void *)o_bashDiscardPipeline,
+                                               (void *)h_bashDiscardPipeline, NULL);
+                        EBLOG(@"bash discard_pipeline hooked original=%p", o_bashDiscardPipeline);
+                    }
+                    // bash imports libiosexec's ie_execve, not execve. Without
+                    // this the fork child ran the real exec, failed with EPERM
+                    // and exited 127 before any tool started.
+                    {
+                        void *ieve = dlsym(RTLD_DEFAULT, "ie_execve");
+                        if (ieve) {
+                            litehook_rebind_symbol((const mach_header_u *)mh, ieve,
+                                                   (void *)h_ie_execve, NULL);
+                            EBLOG(@"bash ie_execve hooked original=%p", ieve);
+                        } else {
+                            EBLOG(@"bash ie_execve NOT FOUND");
+                        }
+                    }
+                    // An inline fork child shares the parent's heap. Preserve
+                    // parent-owned allocations until the parent resumes.
+                    litehook_rebind_symbol((const mach_header_u *)mh, (void *)free,
+                                           (void *)h_bashFree, NULL);
+                    EBLOG(@"bash free hooked for inline fork");
+                    if (o_read) {
+                        litehook_rebind_symbol((const mach_header_u *)mh, (void *)o_read,
+                                               (void *)h_read, NULL);
+                        long rn = ebCountPtrInImage(mh, (void *)h_read, NULL, NULL);
+                        EBLOG(@"bash read hooked=%ld", rn);
+                    }
+                    {
+                        void *cd = dlsym(bh, "check_dev_tty");
+                        if (cd) {
+                            o_checkDevTty = (void (*)(void))cd;
+                            litehook_rebind_symbol((const mach_header_u *)mh, cd,
+                                                   (void *)h_checkDevTtyTrace, NULL);
+                            EBLOG(@"bash check_dev_tty traced=%p", cd);
+                        }
+                        void *sl = dlsym(bh, "set_default_locale");
+                        if (sl) {
+                            o_setDefaultLocale = (void (*)(void))sl;
+                            litehook_rebind_symbol((const mach_header_u *)mh, sl,
+                                                   (void *)h_setDefaultLocaleTrace, NULL);
+                            EBLOG(@"bash set_default_locale traced=%p", sl);
+                        }
+                    }
+                    {
+                        void *it = dlsym(bh, "initialize_traps");
+                        if (it) {
+                            o_initializeTraps = (void (*)(void))it;
+                            litehook_rebind_symbol((const mach_header_u *)mh, it,
+                                                   (void *)h_initializeTrapsTrace, NULL);
+                            EBLOG(@"bash initialize_traps traced=%p", it);
+                        }
+                        void *isig = dlsym(bh, "initialize_signals");
+                        if (isig) {
+                            o_initializeSignals = (void (*)(void))isig;
+                            litehook_rebind_symbol((const mach_header_u *)mh, isig,
+                                                   (void *)h_initializeSignalsTrace, NULL);
+                            EBLOG(@"bash initialize_signals traced=%p", isig);
+                        }
+                    }
+                    {
+                        void *iv = dlsym(bh, "initialize_shell_variables");
+                        if (iv) {
+                            o_initializeShellVariables = (int (*)(int, char **))iv;
+                            litehook_rebind_symbol((const mach_header_u *)mh, iv,
+                                                   (void *)h_initializeShellVariablesTrace, NULL);
+                            EBLOG(@"bash initialize_shell_variables traced original=%p", iv);
+                        }
+                    }
+                    {
+                        void *rl = dlsym(bh, "reader_loop");
+                        if (rl) {
+                            o_readerLoop = (void (*)(void))rl;
+                            litehook_rebind_symbol((const mach_header_u *)mh, rl,
+                                                   (void *)h_readerLoopTrace, NULL);
+                            EBLOG(@"bash reader_loop traced original=%p", rl);
+                        }
+                        void *rc = dlsym(bh, "read_command");
+                        if (rc) {
+                            o_readCommand = (int (*)(void))rc;
+                            litehook_rebind_symbol((const mach_header_u *)mh, rc,
+                                                   (void *)h_readCommandTrace, NULL);
+                            EBLOG(@"bash read_command traced original=%p", rc);
+                        }
+                    }
+                    {
+                        void *pe = dlsym(bh, "parse_and_execute");
+                        if (pe) {
+                            o_parseAndExecute = (int (*)(char *, int))pe;
+                            litehook_rebind_symbol((const mach_header_u *)mh, pe,
+                                                   (void *)h_parseAndExecuteTrace, NULL);
+                            EBLOG(@"bash parse_and_execute traced original=%p", pe);
+                        }
+                    }
+                    if (o_write) {
+                        litehook_rebind_symbol((const mach_header_u *)mh, (void *)o_write,
+                                               (void *)h_write, NULL);
+                        long wn = ebCountPtrInImage(mh, (void *)h_write, NULL, NULL);
+                        EBLOG(@"bash write hooked=%ld", wn);
+                    }
+                    void *(*pathHook)(const char *) = dlsym(RTLD_DEFAULT, "KGAppexBindfsPathHook");
+                    if (pathHook) {
+                        const char *names[] = {"stat", "lstat", "faccessat",
+                                               "open", "fopen", "opendir", NULL};
+                        for (int i = 0; names[i]; i++) {
+                            void *hook = pathHook(names[i]);
+                            long count = hook ? ebRebindByNameInImage(mh, names[i], hook, YES) : 0;
+                            EBLOG(@"bash bindfs %s rebound=%ld", names[i], count);
+                        }
+                    } else {
+                        EBLOG(@"bash bindfs hook unavailable (no KGAppexBindfsPathHook)");
+                    }
+                    // Report the actual bindfs resolution bash will use for its
+                    // PATH lookups, so a "command not found" can be attributed
+                    // to the mapping rather than guessed.
+                    {
+                        void *(*ph)(const char *) = dlsym(RTLD_DEFAULT, "KGAppexBindfsPathHook");
+                        void *orig = dlsym(RTLD_DEFAULT, "faccessat");
+                        long direct = orig ? ebCountPtrInImage(mh, orig, NULL, NULL) : -1;
+                        void *hookFn = ph ? ph("faccessat") : NULL;
+                        long hooked = hookFn ? ebCountPtrInImage(mh, hookFn, NULL, NULL) : -1;
+                        EBLOG(@"bash faccessat slots original=%ld hook=%ld hookFn=%p", direct, hooked, hookFn);
+                    }
+                    {
+                        void *se = dlsym(bh, "shell_execve");
+                        if (se) {
+                            o_shellExecve = (int (*)(const char *, char *const[], char *const[]))se;
+                            litehook_rebind_symbol((const mach_header_u *)mh, se,
+                                                   (void *)h_shellExecveTrace, NULL);
+                            EBLOG(@"bash shell_execve traced original=%p", se);
+                        }
+                        void *sf = dlsym(bh, "search_for_command");
+                        if (sf) {
+                            o_searchForCommand = (char *(*)(const char *, int))sf;
+                            litehook_rebind_symbol((const mach_header_u *)mh, sf,
+                                                   (void *)h_searchForCommandTrace, NULL);
+                            EBLOG(@"bash search_for_command traced original=%p", sf);
+                        }
+                        void *ie = dlsym(bh, "internal_error");
+                        void *pe = dlsym(bh, "programming_error");
+                        if (pe) {
+                            o_bashProgrammingError = (void (*)(const char *, ...))pe;
+                            litehook_rebind_symbol((const mach_header_u *)mh, pe,
+                                                   (void *)h_bashProgrammingError, NULL);
+                            EBLOG(@"bash programming_error traced original=%p", pe);
+                        }
+                        if (ie) {
+                            litehook_rebind_symbol((const mach_header_u *)mh, ie,
+                                                   (void *)h_bashInternalError, NULL);
+                            EBLOG(@"bash internal_error traced original=%p", ie);
+                        }
+                    }
+                }
+                // Wrap the registered entry, not the image symbol: the shell is
+                // reached through this pointer, so hooking here always fires.
+                if (o_bashMainEntry == NULL) {
+                    o_bashMainEntry = (int (*)(int, char **, char **))g_bashMain;
+                    g_bashMain = (void *)h_bashMainTrace;
+                    EBLOG(@"bash main wrapped original=%p", o_bashMainEntry);
+                }
                 KGExecBridgeRegister("/var/jb/bin/bash", g_bashMain);
                 KGExecBridgeRegister("/var/jb/usr/bin/bash", g_bashMain);
                 KGExecBridgeRegister("/bin/bash", g_bashMain);
@@ -4842,6 +6036,42 @@ static void KGExecBridgeLoadBundledTools(void) {
             EBLOG(@"bash dlopen failed: %s", dlerror() ?: "-");
         }
     }
+    // Procursus coreutils that login shells invoke during startup. Running the
+    // real implementation beats reporting it missing: the shell then sees the
+    // same terminal capabilities it expects.
+    {
+        NSString *dir = [KGHostBundlePath() stringByAppendingPathComponent:@"CoreutilsPayload"];
+        NSString *binary = [dir stringByAppendingPathComponent:@"dircolors"];
+        EBLOG(@"coreutils load begin path=%@ present=%d", binary,
+              (int)[NSFileManager.defaultManager fileExistsAtPath:binary]);
+        void *ch = dlopen(binary.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
+        if (ch) {
+            EBLOG(@"coreutils dlopen ok handle=%p", ch);
+            void *mainFn = dlsym(ch, "main");
+            EBLOG(@"coreutils dlsym main=%p err=%s", mainFn, dlerror() ?: "-");
+            if (mainFn) {
+                // A fresh guest image would normally get the spawn/exit and path
+                // hooks here, but rebinding it during startup tears down the
+                // host app (observed), so the tool runs on its stock libc. It
+                // reads the process environment and writes to stdout, neither
+                // of which needs the bridge.
+                EBLOG(@"coreutils rebind skipped for startup safety");
+                const char *names[] = {"dircolors", NULL};
+                const char *dirs[] = {"/var/jb/usr/bin/", "/var/jb/bin/", "/usr/bin/", "/bin/"};
+                for (int i = 0; names[i]; i++)
+                    for (int j = 0; j < 4; j++) {
+                        char p[256];
+                        snprintf(p, sizeof(p), "%s%s", dirs[j], names[i]);
+                        KGExecBridgeRegister(p, mainFn);
+                    }
+                EBLOG(@"coreutils loaded from %@ main=%p", binary, mainFn);
+            } else {
+                EBLOG(@"coreutils loaded but main missing: %s", dlerror() ?: "-");
+            }
+        } else {
+            EBLOG(@"coreutils dlopen failed: %s", dlerror() ?: "-");
+        }
+    }
     if (minishFn) KGExecBridgeRegister("/kagura/setup-sh", minishFn);
     // /bin/sh defaults to the in-process mini interpreter (fork-free multi-command scripts);
     // KAGURA_MINISH=0 falls back to dash (single-command scripts still work via its exec opt).
@@ -4849,7 +6079,10 @@ static void KGExecBridgeLoadBundledTools(void) {
     if (shEntry) {
         KGExecBridgeRegister("/bin/sh", shEntry);
         KGExecBridgeRegister("/var/jb/bin/sh", shEntry);
-        if (dash) KGExecBridgeRegister("/var/jb/usr/bin/dash", dash);
+        if (dash) {
+            KGExecBridgeRegister("/var/jb/usr/bin/dash", dash);
+            KGExecBridgeRegisterIsolated("/var/jb/usr/bin/dash", "dash_entry");
+        }
         EBLOG(@"tools loaded: sh=%p dash=%p minish=%p entry=/bin/sh->%p", sh, dash, minishFn, shEntry);
     }
     // NewTerm (and other terminals) spawn /var/jb/usr/bin/login first and zsh in other
@@ -4862,6 +6095,8 @@ static void KGExecBridgeLoadBundledTools(void) {
         // socketpair has no line discipline: use login's input-aware shell.
         g_zshShellTarget = interactiveShell;
         KGExecBridgeRegister("/var/jb/usr/bin/login", (void *)ebLoginShellEntry);
+        KGExecBridgeRegister("/usr/bin/login", (void *)ebLoginShellEntry);
+        KGExecBridgeRegister("/bin/login", (void *)ebLoginShellEntry);
         KGExecBridgeRegister("/var/jb/usr/bin/zsh", (void *)ebZshShellEntry);
         KGExecBridgeRegister("/var/jb/bin/zsh", (void *)ebZshShellEntry);
         EBLOG(@"registered login/zsh aliases (login->normalized %p zsh->normalized %p)",

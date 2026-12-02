@@ -252,6 +252,8 @@ exitreset() {
  * This routine is called when we enter a subshell.
  */
 
+int dash_emulated_child;	/* KAGURA: see init.h */
+
 void
 forkreset() {
 

@@ -87,6 +87,38 @@ static void KGHostLogf(NSString *format, ...) {
     KGHostWriteFileLog(message);
 }
 
+// Opt-in launch-order trace (KAGURA_LAUNCH_TRACE=1): appends one short line per
+// lifecycle event to tmp/kagura-launch-trace.log so a failed launch can be read
+// without pulling the whole kagura.log. Trimmed in place at a small size.
+void KGHostTrace(NSString *format, ...) {
+    if (!KGRGetenv("KAGURA_LAUNCH_TRACE")) return;
+    va_list args;
+    va_start(args, format);
+    NSString *message = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
+    NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:@"tmp"];
+    NSString *path = [dir stringByAppendingPathComponent:@"kagura-launch-trace.log"];
+    [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:path];
+    if (!handle) {
+        [NSFileManager.defaultManager createFileAtPath:path contents:nil attributes:nil];
+        handle = [NSFileHandle fileHandleForWritingAtPath:path];
+    }
+    if (!handle) return;
+    @try {
+        unsigned long long size = [handle seekToEndOfFile];
+        if (size > 64 * 1024) {
+            [handle truncateFileAtOffset:0];
+            [handle seekToFileOffset:0];
+        }
+        NSString *line = [NSString stringWithFormat:@"%@%@\n",
+            [NSDateFormatter localizedStringFromDate:[NSDate date] dateStyle:NSDateFormatterNoStyle
+                                          timeStyle:NSDateFormatterMediumStyle], message];
+        [handle writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+    } @catch (__unused NSException *e) {}
+    [handle closeFile];
+}
+
 // ---------------------------------------------------------------------------------------------
 // Private API surface (declared locally so this file has no dependency on the guest runtime).
 // ---------------------------------------------------------------------------------------------
@@ -209,8 +241,6 @@ static NSString *KGCallerTag(void *address) {
 @property (nonatomic, strong) UIWindow *guestWindow;
 @property (nonatomic, strong) UIViewController *hostContainer;
 @property (nonatomic, strong) KGSystemStatusBar *statusBar;
-@property (nonatomic, strong) UIPanGestureRecognizer *homeBarPan;
-@property (nonatomic, assign) NSTimeInterval homeBarBegan;
 @property (nonatomic, strong) id hostedScene;
 @property (nonatomic, strong) _UISceneHostingController *hostingController;
 @property (nonatomic, strong) NSUUID *requestIdentifier;
@@ -513,14 +543,30 @@ static NSString *KGHostLiveProcessIdentifier(NSError **error) {
 - (BOOL)launchOrResumeSafeInWindowScene:(UIWindowScene *)windowScene error:(NSString **)errorMessage {
     // A thrown NSException here used to abort the whole host (SIGABRT in
     // objc_exception_throw under the startHomeInScene autolaunch block).
+    KGHostTrace(@"launch %@", self.selectedApp ?: @"?");
     @try {
         return [self launchOrResumeInWindowScene:windowScene error:errorMessage];
     } @catch (NSException *exception) {
         KGHostLogf(@"launchOrResume threw %@: %@\n%@", exception.name, exception.reason, exception.callStackSymbols);
+        KGHostTrace(@"throw %@", exception.reason ?: exception.name);
         if (errorMessage) *errorMessage = exception.reason ?: exception.name;
         self.launching = NO;
         return NO;
     }
+}
+
+// The scene is presented before the guest has drawn its first frame, so an
+// extension request that ends (cancel or interrupt) must not tear down the
+// window that is still showing the guest's launch screen. Only a request that
+// ends while nothing has been presented may close the guest.
+- (void)noteExtensionRequestEnded:(NSString *)reason {
+    NSString *app = self.selectedApp ?: @"(none)";
+    if (g_guestScenePresented) {
+        KGHostLogf(@"extension request ended (%@) for %@ while its scene is presented; keeping the window", reason, app);
+        return;
+    }
+    KGHostLogf(@"extension request ended (%@) for %@ before the scene was presented; closing the guest", reason, app);
+    [self terminateGuest];
 }
 
 - (BOOL)launchApp:(NSString *)wantedApp container:(NSString *)wantedContainer name:(NSString *)name scene:(UIWindowScene *)windowScene error:(NSString **)errorMessage {
@@ -692,6 +738,7 @@ static NSString *KGHostLiveProcessIdentifier(NSError **error) {
     userInfo[@"guestReset"] = @(KGRGetenv("KAGURA_GUEST_RESET") != NULL);
     // Opt-in diagnostics for guest-side resource pressure (descriptor counts).
     userInfo[@"guestDiagnostics"] = @(KGRGetenv("KAGURA_GUEST_DIAG") != NULL);
+    userInfo[@"newTermProbe"] = @(KGRGetenv("KAGURA_NEWTERM_PROBE") != NULL);
     userInfo[@"execProbe"] = @(KGRGetenv("KAGURA_APEX_EXEC_PROBE") != NULL);
     userInfo[@"sileoJIT"] = @(KGRGetenv("KAGURA_SILEO_JIT") != NULL);
     userInfo[@"sileoJITProbe"] = @(KGRGetenv("KAGURA_SILEO_JIT_PROBE") != NULL);
@@ -790,18 +837,30 @@ static NSString *KGHostLiveProcessIdentifier(NSError **error) {
 
     [extension setRequestCancellationBlock:^(NSUUID *uuid, NSError *error) {
         KGHostLogf(@"extension request cancelled: %@", error);
+        KGHostTrace(@"cancel %@ presented=%d", weakSelf.selectedApp ?: @"?", (int)g_guestScenePresented);
         dispatch_async(dispatch_get_main_queue(), ^{
             if (weakSelf.generation != generation) return;
             if (weakSelf.launching || weakSelf.launchMonitor) [weakSelf handleLaunchFailure:0];
-            else [weakSelf tearDownGuestWindow];
+            else [weakSelf noteExtensionRequestEnded:@"cancelled"];
         });
     }];
     [extension setRequestInterruptionBlock:^(NSUUID *uuid) {
-        KGHostLogf(@"extension request interrupted");
+        pid_t interruptedPid = weakSelf.guestPid;
+        errno = 0;
+        int processResult = interruptedPid > 0 ? kill(interruptedPid, 0) : -1;
+        int processError = interruptedPid > 0 ? errno : ESRCH;
+        errno = 0;
+        pid_t processGroup = interruptedPid > 0 ? getpgid(interruptedPid) : -1;
+        int processGroupError = interruptedPid > 0 ? errno : ESRCH;
+        KGHostLogf(@"extension request interrupted pid=%d processCheck=%d errno=%d",
+                   interruptedPid, processResult, processError);
+        KGHostTrace(@"interrupt %@ presented=%d pid=%d processCheck=%d errno=%d pgid=%d pgidErrno=%d",
+                    weakSelf.selectedApp ?: @"?", (int)g_guestScenePresented,
+                    interruptedPid, processResult, processError, processGroup, processGroupError);
         dispatch_async(dispatch_get_main_queue(), ^{
             if (weakSelf.generation != generation) return;
             if (weakSelf.launching || weakSelf.launchMonitor) [weakSelf handleLaunchFailure:0];
-            else [weakSelf tearDownGuestWindow];
+            else [weakSelf noteExtensionRequestEnded:@"interrupted"];
         });
     }];
 
@@ -864,16 +923,9 @@ static NSString *KGHostLiveProcessIdentifier(NSError **error) {
     self.hostContainer = container;
     self.guestWindow = window;
 
-    // Home-bar gestures live on the guest window (not on the app's views), so
-    // the hosted app never sees extra recognizers. Only touches that start in
-    // the bottom band are received.
-    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self
-                                                                        action:@selector(handleHomeBarPan:)];
-    pan.cancelsTouchesInView = NO;
-    pan.delaysTouchesBegan = NO;
-    pan.delegate = self;
-    [window addGestureRecognizer:pan];
-    self.homeBarPan = pan;
+    // The home-bar replication that used to live here never received touches on
+    // device. The guest is controlled from a fixed toolbar under its content
+    // instead (see KGHomeButtonInstallBottomBar).
 }
 
 static UIView *g_launchZoomOverlay = nil;
@@ -1222,9 +1274,28 @@ static void KGHideLoadingOverlay(void) {
             if (!g_guestScenePresented) {
                 KGHostLogf(@"watchdog: scene not presented after 12s - dumping threads");
                 dump_threads_pc();
+                KGHostTrace(@"watchdog not-presented");
             } else {
                 KGHostLogf(@"watchdog: scene presented (ok)");
+                KGHostTrace(@"watchdog presented");
             }
+        });
+    }
+    // Opt-in: record whether the hosted guest has drawn anything, and whether
+    // the extension request that carries it is still alive. "presented" alone
+    // only means the hosting controller attached its scene view.
+    if (KGRGetenv("KAGURA_LAUNCH_TRACE")) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            UIWindow *window = self.guestWindow;
+            UIView *surface = self.hostingController.sceneViewController.view;
+            BOOL key = window.isKeyWindow;
+            BOOL hidden = window.hidden;
+            BOOL drawn = surface && !CGRectIsEmpty(surface.bounds) && surface.window != nil;
+            KGHostTrace(@"paint guest=%s key=%d hidden=%d surface=%.0fx%.0f drawn=%d pid=%d alive=%d",
+                        self.selectedApp.UTF8String ?: "?", (int)key, (int)hidden,
+                        surface.bounds.size.width, surface.bounds.size.height, (int)drawn,
+                        self.guestPid, (int)self.guestRunning);
         });
     }
 }
@@ -1328,6 +1399,9 @@ static void KGHideLoadingOverlay(void) {
             settings.level = 1;
             settings.statusBarDisabled = YES;
             settings.persistenceIdentifier = self.selectedContainer ?: @"SileoData";
+            // The scene keeps the full screen; the content view's bottom
+            // constraint is what stays clear of the always-on bar. Shrinking the
+            // scene frame here as well left a black band (double subtraction).
             settings.frame = UIScreen.mainScreen.bounds;
             // The remote app must receive the host scene's safe area; otherwise it
             // lays out under the status bar and home indicator.
@@ -1343,6 +1417,9 @@ static void KGHideLoadingOverlay(void) {
                     top = MAX(47.0, self.guestWindow.windowScene.statusBarManager.statusBarFrame.size.height);
                 safeInsets = UIEdgeInsetsMake(top, 0, 34, 0);
             }
+            // The guest no longer reaches the bottom edge: drop the home-indicator
+            // inset so the toolbar is not counted twice.
+            safeInsets.bottom = 0;
             @try {
                 settings.safeAreaInsetsPortrait = safeInsets;
             } @catch (__unused NSException *e) {}
@@ -1367,11 +1444,13 @@ static void KGHideLoadingOverlay(void) {
     [self.hostContainer addChildViewController:sceneViewController];
     contentView.translatesAutoresizingMaskIntoConstraints = NO;
     [self.hostContainer.view addSubview:contentView];
+    // The guest stops above the toolbar; the toolbar owns the bottom strip.
     [NSLayoutConstraint activateConstraints:@[
         [contentView.leadingAnchor constraintEqualToAnchor:self.hostContainer.view.leadingAnchor],
         [contentView.trailingAnchor constraintEqualToAnchor:self.hostContainer.view.trailingAnchor],
         [contentView.topAnchor constraintEqualToAnchor:self.hostContainer.view.topAnchor],
-        [contentView.bottomAnchor constraintEqualToAnchor:self.hostContainer.view.bottomAnchor],
+        [contentView.bottomAnchor constraintEqualToAnchor:self.hostContainer.view.bottomAnchor
+                                                constant:-KGGuestBottomBarInset],
     ]];
     [sceneViewController didMoveToParentViewController:self.hostContainer];
     [self.hostContainer.view layoutIfNeeded];
@@ -1385,7 +1464,6 @@ static void KGHideLoadingOverlay(void) {
                 NSStringFromCGRect(contentView.frame).UTF8String,
                 NSStringFromCGRect(self.hostContainer.view.bounds).UTF8String,
                 NSStringFromCGRect(self.guestWindow.bounds).UTF8String);
-    [self installHomeOverlay];
     KGGuestLogf("apex presenter after install wantsVisible=%d", (int)self.wantsVisible);
     if (self.wantsVisible) [self showGuestWindow];
     // The guest status bar follows the app's own content, not the window.
@@ -1405,6 +1483,7 @@ static void KGHideLoadingOverlay(void) {
     KGHideLoadingOverlay();
     KGHideLaunchPlaceholder();
     g_guestScenePresented = YES;
+    KGHostTrace(@"presented %@", self.selectedApp ?: @"?");
     if (self.launchTiming) KGHostLogf(@"[launch-timing] scene attached=%.3f (not first paint)", NSProcessInfo.processInfo.systemUptime - self.launchStarted);
     if (self.pendingURL) {
         NSURL *url = self.pendingURL;
@@ -1436,79 +1515,9 @@ static void KGHideLoadingOverlay(void) {
     KGHostLogf(@"home bar switch -> %@ ok=%d error=%@", spec, ok, error ?: @"-");
 }
 
-- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gesture shouldReceiveTouch:(UITouch *)touch {
-    if (gesture != self.homeBarPan) return YES;
-    if (!self.wantsVisible || self.guestWindow.hidden) return NO;
-    CGPoint point = [touch locationInView:self.guestWindow];
-    // Include the very bottom edge: this is the configuration that worked on
-    // device (the deferral build is the one that made iOS take the swipe).
-    return point.y >= self.guestWindow.bounds.size.height - 48.0;
-}
-
-- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gesture
-    shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
-    return gesture == self.homeBarPan || other == self.homeBarPan;
-}
-
-- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gesture {
-    if (gesture != self.homeBarPan) return YES;
-    if (!self.wantsVisible || self.guestWindow.hidden) return NO;
-    // Only the start point matters; by the time a pan is recognised the finger
-    // has already travelled up, so checking the current y rejects every swipe.
-    CGPoint velocity = [(UIPanGestureRecognizer *)gesture velocityInView:self.guestWindow];
-    BOOL horizontal = fabs(velocity.x) > fabs(velocity.y) * 1.2 && fabs(velocity.x) > 200.0;
-    return velocity.y < 0 || horizontal;
-}
-
-- (void)gestureRecognizer:(UIGestureRecognizer *)gesture didFailToRecognizeTouch:(UITouch *)touch { (void)gesture; (void)touch; }
-
-- (void)handleHomeBarPan:(UIPanGestureRecognizer *)pan {
-    if (pan.state == UIGestureRecognizerStateBegan) {
-        self.homeBarBegan = CACurrentMediaTime();
-        KGHostLogf(@"home pan began");
-        return;
-    }
-    if (pan.state != UIGestureRecognizerStateEnded) return;
-    CGPoint translation = [pan translationInView:self.guestWindow];
-    CGPoint velocity = [pan velocityInView:self.guestWindow];
-    NSTimeInterval duration = CACurrentMediaTime() - self.homeBarBegan;
-    KGHostLogf(@"home bar pan delta=%.1f,%.1f velocity=%.1f,%.1f duration=%.2f",
-               translation.x, translation.y, velocity.x, velocity.y, duration);
-    // A horizontal swipe along the bottom switches to the most recent other
-    // app, the same way the real home bar does.
-    if (fabs(translation.x) > 60.0 && fabs(translation.x) > fabs(translation.y) * 1.4) {
-        [self switchToMostRecentOtherApp];
-        return;
-    }
-    if (translation.y > -24.0 && velocity.y > -240.0) return;
-    if (duration > 0.45) {
-        // Swipe up and hold: the app switcher, like the real home bar.
-        extern void KGGuestUIShowAppSwitcherForTest(void);
-        @try { KGGuestUIShowAppSwitcherForTest(); }
-        @catch (NSException *exception) { KGHostLogf(@"switcher failed: %@", exception.reason); }
-    } else {
-        [self returnHome];
-    }
-}
-
-// A home-indicator style overlay sitting on top of the guest so the user can leave the guest and
-// return to the (still running) home without killing the guest process.
-- (void)installHomeOverlay {
-    CGFloat width = 140, height = 6;
-    UIView *homeBar = [[UIView alloc] initWithFrame:CGRectMake((self.hostContainer.view.bounds.size.width - width) / 2.0,
-                                                               self.hostContainer.view.bounds.size.height - 12,
-                                                               width, height)];
-    homeBar.autoresizingMask = UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin;
-    homeBar.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.35];
-    homeBar.layer.cornerRadius = height / 2.0;
-    homeBar.userInteractionEnabled = YES;
-    [homeBar addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleHomeOverlayTap)]];
-    [self.hostContainer.view addSubview:homeBar];
-}
-
-- (void)handleHomeOverlayTap {
-    [self returnHome];
-}
+// The bottom controls live in the host's always-on bar (see
+// KGHomeButtonInstallBottomBar); the guest only reserves space for it.
+static const CGFloat KGGuestBottomBarInset = 62.0;
 
 - (void)returnHomeFromGuest {
     [self returnHome];

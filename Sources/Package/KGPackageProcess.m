@@ -369,6 +369,7 @@ static unsigned gJITWorkerFailures;
         @"packageContainer": @"SileoData",
         @"bindfsRoot": packageRoot.path,
     } mutableCopy];
+    if (getenv("KAGURA_PKG_IO_TRACE")) userInfo[@"packageIOTrace"] = @YES;
     if (gSpawnFDProbeMode) userInfo[@"spawnFDProbe"] = @YES;
     if (useHostBindfs) {
         // Diagnostic: run the package command against the same bindfs tree the

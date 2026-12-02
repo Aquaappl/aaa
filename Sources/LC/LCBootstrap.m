@@ -20,6 +20,7 @@
 #import "Tweaks.h"
 #import "KGGuestSigning.h"
 #import "KGCSigner.h"
+#import "KGLocalSigning.h"
 #include <mach-o/ldsyms.h>
 
 extern char **environ;
@@ -1043,7 +1044,10 @@ static void KGResolveGuestSigning(NSData **p12, NSString **pass) {
     }
     NSData *bundled = [NSData dataWithContentsOfFile:
         [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"P12/devidentity.p12"]];
-    if (bundled) { *p12 = bundled; *pass = @"7216"; }
+    if (bundled) {
+        NSString *password = KGLocalSigningPassword();
+        if (password.length) { *p12 = bundled; *pass = password; }
+    }
 }
 
 // The appex CodeDirectory identifier (.LiveProcess) is not the identifier in

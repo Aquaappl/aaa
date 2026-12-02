@@ -944,7 +944,57 @@ static void KGBuildGuestUIInAppex(void) {
             free(classes);
         }
         if (!delegateClass) {
-            KGGuestLogf("ui-driver: no UIApplicationDelegate class");
+            // Scene-manifest guests (NewTerm 3, and most modern apps) have no
+            // UIApplicationDelegate application class at all: their window is
+            // built by a UISceneDelegate from UIApplicationSceneManifest.
+            NSDictionary *manifest = info[@"UIApplicationSceneManifest"];
+            NSArray *roleApps = manifest[@"UISceneConfigurations"][@"UIWindowSceneSessionRoleApplication"];
+            NSDictionary *config = [roleApps isKindOfClass:NSArray.class] ? roleApps.firstObject : nil;
+            NSString *sceneName = config[@"UISceneDelegateClassName"];
+            Class sceneClass = sceneName.length ? NSClassFromString(sceneName) : Nil;
+            if (!sceneClass && sceneName.length)
+                sceneClass = NSClassFromString(sceneName.lastPathComponent);
+            if (!sceneClass) {
+                KGGuestLogf("ui-driver: no UIApplicationDelegate or scene delegate class (%s)",
+                            sceneName.UTF8String ?: "nil");
+                return;
+            }
+            KGGuestLogf("ui-driver: scene delegate %s (no application delegate)",
+                        class_getName(sceneClass));
+            id sceneDelegate = [[sceneClass alloc] init];
+            id app = [NSClassFromString(@"UIApplication") performSelector:@selector(sharedApplication)];
+            UIWindowScene *windowScene = nil;
+            for (UIScene *scene in [app performSelector:@selector(connectedScenes)])
+                if ([scene isKindOfClass:UIWindowScene.class]) { windowScene = (UIWindowScene *)scene; break; }
+            if (!windowScene) {
+                KGGuestLogf("ui-driver: no window scene for the scene delegate");
+                return;
+            }
+            SEL willConnect = @selector(scene:willConnectToSession:options:);
+            if (![sceneDelegate respondsToSelector:willConnect]) {
+                KGGuestLogf("ui-driver: scene delegate %s has no willConnect",
+                            class_getName(sceneClass));
+                return;
+            }
+            @try {
+                ((void (*)(id, SEL, id, id, id))objc_msgSend)(sceneDelegate, willConnect,
+                                                             windowScene, nil, nil);
+            } @catch (NSException *exception) {
+                KGGuestLogf("ui-driver: scene willConnect threw %s", exception.reason.UTF8String);
+                return;
+            }
+            id sceneWindow = nil;
+            @try { sceneWindow = [sceneDelegate valueForKey:@"window"]; } @catch (__unused NSException *e) {}
+            if (![sceneWindow isKindOfClass:UIWindow.class]) {
+                KGGuestLogf("ui-driver: scene delegate did not create a window");
+                return;
+            }
+            UIWindow *window = sceneWindow;
+            if (!window.windowScene) window.windowScene = windowScene;
+            [window makeKeyAndVisible];
+            KGGuestLogf("ui-driver: scene window=%p root=%s key=%d",
+                        window, window.rootViewController ? class_getName(window.rootViewController.class) : "nil",
+                        (int)window.isKeyWindow);
             return;
         }
         id delegate = [[delegateClass alloc] init];
@@ -2518,6 +2568,7 @@ int LiveProcessMain(int argc, char *argv[]) {
     // iOS 26+ cannot use the dyld lib-validation bypass; the guest runs without a JIT certificate.
     setenv("KAGURA_SKIP_CERT_CHECK", "1", 1);
     if ([appInfo[@"guestDiagnostics"] boolValue]) setenv("KAGURA_GUEST_DIAG", "1", 1);
+    if ([appInfo[@"newTermProbe"] boolValue]) setenv("KAGURA_NEWTERM_PROBE", "1", 1);
     if ([appInfo[@"sileoJIT"] boolValue]) setenv("KAGURA_SILEO_JIT", "1", 1);
 
     NSString *installDeb = appInfo[@"sileoInstallDeb"];
@@ -2780,6 +2831,14 @@ int LiveProcessMain(int argc, char *argv[]) {
         }
     }
     KGImagePathsStart(gAppexGuestPath, KGAppexBindfsMapPath);
+    // The appex path never installed the guest-bridge crash/heartbeat handlers
+    // (only the in-process UI driver did), so a guest that took the whole
+    // extension down left no diag.txt entry. Install them here, before the
+    // guest's main runs.
+    {
+        extern void KGExecBridgeInstallCrashHandlers(void);
+        KGExecBridgeInstallCrashHandlers();
+    }
     KGGuestSupportLoaderStart(gAppexGuestPath);
     [KGGuestSigning reportLaunchStage:@"supportReady" code:0];
     int guestResult = LiveContainerMain(argc, argv);

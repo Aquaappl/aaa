@@ -117,6 +117,7 @@ static NSArray<NSString *> *KGTendiesValidDescriptorNames(NSURL *store) {
 #import "KGAPTPayload.h"
 #import "KGCSigner.h"
 #import "KGElfPackager.h"
+#import "KGLocalSigning.h"
 #import <CommonCrypto/CommonDigest.h>
 
 typedef int (*SBSystemAppMain_t)(int, char**, char**);
@@ -1143,6 +1144,13 @@ static void sblc_bind(UIWindowScene* ws) {
     if (!(sc > 0)) sc = 3.0;
     CGRect cb = ws.coordinateSpace.bounds;
     CGRect f = (cb.size.width > 1 && cb.size.height > 1) ? cb : sb;
+    // Leave the bottom strip to the always-on bar so home content is not
+    // covered by it. SpringBoard lays out inside this frame.
+    {
+        extern CGFloat KGHomeBottomBarVisibleInset(void);
+        CGFloat inset = KGHomeBottomBarVisibleInset();
+        if (inset > 0 && f.size.height > inset * 2) f.size.height -= inset;
+    }
     CLOG("[lc] bind binder=%p rootWindow=%p coordSpace=%p screen=%p scale=%f -> frame=%p", binder, rw, NSStringFromCGRect(cb), NSStringFromCGRect(sb), sc, NSStringFromCGRect(f));
     if (!rw) return;
     ((void(*)(id,SEL,id))objc_msgSend)(rw, sel_registerName("setWindowScene:"), ws);
@@ -3688,6 +3696,15 @@ static void sbh_install_application_icon_lookup(void) {
     g_sbh_original_application_icon = (void *)original;
     CLOG("[icon-api] managed application icon lookup installed");
 }
+
+// KGHostHomeSurface: tweaks that only need the home surface (a gesture on the
+// home view, the icon manager) can attach without the system home controller.
+__attribute__((visibility("default"))) UIView *KGHostHomeSurfaceView(void) {
+    return g_sbh_homeView;
+}
+__attribute__((visibility("default"))) id KGHostHomeSurfaceIconManager(void) {
+    return g_sbh_icon_manager;
+}
 static IMP g_sbh_avoid_first_page_original;
 static IMP g_sbh_original_model_grid;
 static KGGridSize sbh_local_model_grid(id self, SEL command, Class folderClass) {
@@ -3850,7 +3867,9 @@ static void sbh_iic_install(Class c, const char* name, IMP imp) {
     const char *types = imp == (IMP)sbh_iic_a ? "@@:@" : imp == (IMP)sbh_iic_b ? "@@:@Q" : "@@:@@Q";
     IMP original = NULL;
     if (!KGReplaceInstanceMethod(c, s, imp, &original, types)) {
-        CLOG("[icon-image] skipped missing/incompatible cache accessor %s", name);
+        Method existing = class_getInstanceMethod(c, s);
+        CLOG("[icon-image] skipped missing/incompatible cache accessor %s expected=%s actual=%s", name, types,
+             existing ? method_getTypeEncoding(existing) : "missing");
         return;
     }
     g_sbh_iic_sels[g_sbh_iic_n] = s;
@@ -3866,6 +3885,10 @@ static void sbh_install_icon_image_seam(void) {
     sbh_iic_install(c, "imageForIcon:", (IMP)sbh_iic_a);
     sbh_iic_install(c, "cachedImageForIcon:", (IMP)sbh_iic_a);
     sbh_iic_install(c, "imageForIcon:options:", (IMP)sbh_iic_b);
+    // Tweaks (e.g. launchers that draw icons themselves) ask the cache for the
+    // "real" image with an options argument; without this seam they receive
+    // the system placeholder for KAGURA's unregistered guest apps.
+    sbh_iic_install(c, "realImageForIcon:options:", (IMP)sbh_iic_b);
     sbh_iic_install(c, "imageForIcon:compatibleWithTraitCollection:options:", (IMP)sbh_iic_c);
     sbh_iic_install(c, "imageForIcon:imageAppearance:options:", (IMP)sbh_iic_c);
     sbh_iic_install(c, "realImageForIcon:compatibleWithTraitCollection:options:", (IMP)sbh_iic_c);
@@ -4972,8 +4995,28 @@ static void sbh_apply_wallpaper_to_view(UIView *host) {
             if ([layer.name isEqualToString:@"KAGURAGradient"]) layer.hidden = YES;
         UIView *live = KGOwnLiveWallpaperView(host, ownVideo);
         if (live) {
-            [host insertSubview:live atIndex:0];
-            CLOG("[wallpaper] own live wallpaper hosted %s", ownVideo.UTF8String);
+            // AVPlayerLayer must not share a view hierarchy with the home
+            // content: its continuous composition reorders sibling layers, which
+            // showed up as status bar icons overlapping or jumping. Host it in a
+            // dedicated window below everything else instead.
+            static UIWindow *gLiveWallpaperWindow;
+            UIWindowScene *scene = host.window.windowScene;
+            if (!gLiveWallpaperWindow && scene) {
+                gLiveWallpaperWindow = [[UIWindow alloc] initWithWindowScene:scene];
+                gLiveWallpaperWindow.windowLevel = UIWindowLevelNormal - 1;
+                gLiveWallpaperWindow.backgroundColor = UIColor.blackColor;
+                gLiveWallpaperWindow.userInteractionEnabled = NO;
+                gLiveWallpaperWindow.hidden = NO;
+            }
+            if (gLiveWallpaperWindow && gLiveWallpaperWindow.windowScene == scene) {
+                live.frame = gLiveWallpaperWindow.bounds;
+                live.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+                [gLiveWallpaperWindow addSubview:live];
+                CLOG("[wallpaper] own live wallpaper hosted in its own window %s", ownVideo.UTF8String);
+            } else {
+                [host insertSubview:live atIndex:0];
+                CLOG("[wallpaper] own live wallpaper hosted in home view (no scene) %s", ownVideo.UTF8String);
+            }
             return;
         }
     }
@@ -10189,6 +10232,38 @@ static id sbh_make_private_folder(Class folderClass, NSString *uniqueID, NSStrin
         extern void KGHomeButtonInstallInView(UIView* container);
         @try { KGHomeButtonInstallInView(root.view.window ?: root.view); CLOG("[show] floating home button hosted in home window"); }
         @catch (NSException* e) { CLOG("[show] floating home button failed: %s", e.reason.UTF8String); }
+        // Always-on bottom bar (app switcher / home / dismiss keyboard) is
+        // hosted by the floating home button's own window; see
+        // KGHomeButtonInstallBottomBar below.
+        @try {
+            extern void KGHomeButtonInstallBottomBar(UIView* container);
+            KGHomeButtonInstallBottomBar(root.view.window ?: root.view);
+            CLOG("[show] persistent bottom bar installed");
+            // Shrink the home content only after the bar exists: the inset is
+            // zero until then, so doing this earlier silently did nothing.
+            // Shrink the home content so it never sits under the bar. SpringBoard
+            // lays out inside this frame; keeping it at full size puts the Dock
+            // behind the bar.
+            extern CGFloat KGHomeBottomBarVisibleInset(void);
+            CGFloat barInset = KGHomeBottomBarVisibleInset();
+            UIView *homeHost = root.view;
+            if (barInset > 0 && homeHost && homeHost.bounds.size.height > barInset * 2) {
+                CGRect hr = homeHost.frame;
+                hr.size.height = homeHost.bounds.size.height - barInset;
+                homeHost.frame = hr;
+                CLOG("[show] home view inset for bottom bar = %.1f height=%.1f",
+                     barInset, hr.size.height);
+                // SpringBoard caches icon/paging geometry. Without an explicit
+                // relayout the touch areas keep the pre-shrink coordinates, which
+                // is why taps and page swipes only worked intermittently.
+                [homeHost setNeedsLayout];
+                [homeHost layoutIfNeeded];
+                for (UIView *sub in homeHost.subviews) {
+                    [sub setNeedsLayout];
+                    [sub layoutIfNeeded];
+                }
+            }
+        } @catch (NSException* e) { CLOG("[show] persistent bottom bar failed: %s", e.reason.UTF8String); }
         // Native CoverSheet: a downward pull from the top edge opens it, an upward
         // swipe (or the floating home button) closes it. It runs in this process and
         // is deliberately disconnected from the device notification store.
@@ -11331,7 +11406,7 @@ int main(int argc, char** argv, char** envp) {
             }
             NSData *p12 = [NSData dataWithContentsOfFile:[bp stringByAppendingPathComponent:@"P12/devidentity.p12"]];
             NSError *serr = nil;
-            NSDictionary *log = [KGCSigner signFileAt:workPath p12:p12 pass:@"7216" error:&serr];
+            NSDictionary *log = [KGCSigner signFileAt:workPath p12:p12 pass:(KGLocalSigningPassword() ?: @"") error:&serr];
             if (!log) { PLOG("resign sign failed: %@", serr.localizedDescription); return 2; }
             PLOG("resign sign ok: %@", log);
             void *h = dlopen(workPath.UTF8String, RTLD_NOW);
@@ -11415,7 +11490,7 @@ int main(int argc, char** argv, char** envp) {
             if (!elfOff) { PLOG("pack failed: %@", err.localizedDescription); return 1; }
             NSData *p12 = [NSData dataWithContentsOfFile:[bp stringByAppendingPathComponent:@"P12/devidentity.p12"]];
             if (!p12) { PLOG("no P12 resource"); return 1; }
-            NSDictionary *signLog = [KGCSigner signFileAt:workPath p12:p12 pass:@"7216" error:&err];
+            NSDictionary *signLog = [KGCSigner signFileAt:workPath p12:p12 pass:(KGLocalSigningPassword() ?: @"") error:&err];
             if (!signLog) { PLOG("sign failed: %@", err.localizedDescription); return 2; }
             PLOG("sign ok: %@ elfOff=%@", signLog, elfOff);
             // exec via the guest-side stack (no dlopen needed: file-backed exec pages are

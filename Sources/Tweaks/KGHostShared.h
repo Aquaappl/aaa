@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
 
 // Symbols the host entry point (main.m) shares with the files split out of it.
 
@@ -17,6 +18,11 @@ extern int g_tweak_hook_missing;
 // Tweak host (Tweaks/KGTweakHost.m)
 int sbh_load_tweaks(void);
 void sbh_notify_springboard_class(void);
+/// Delivers applicationDidFinishLaunching: again after a tweak loaded late.
+/// The host hook is swapped in as the original for the duration, so the
+/// tweak's own %orig chain does not rebuild the home.
+void sbh_deliver_springboard_launch_to_tweaks(void);
+
 void sbh_notify_front_application(id application);
 void sbh_clear_tweak_pending(void);
 

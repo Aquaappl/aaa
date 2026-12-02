@@ -63,6 +63,21 @@ int dash_entry(int argc, char **argv, char **envp) {
     return dash_main(argc, argv);
 }
 
+/* dash's in-process fork child bookkeeping (Tools/dash-src/init.h). The host
+ * bridge runs the fork child inline, so dash must not reset the shared shell
+ * state that belongs to the parent. */
+extern int dash_emulated_child;
+
+__attribute__((visibility("default")))
+void dash_emulated_child_enter(void) {
+    dash_emulated_child++;
+}
+
+__attribute__((visibility("default")))
+void dash_emulated_child_leave(void) {
+    if (dash_emulated_child > 0) dash_emulated_child--;
+}
+
 /* system() is marked unavailable in the iOS SDK headers; the tool code is compiled with
  * -Dsystem=sbh_system, which routes through the in-process bridge: spawn /var/jb/bin/sh -c
  * (the dash dylib) and wait for it. Return convention: wait-status (like libc system). */
