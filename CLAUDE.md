@@ -233,6 +233,11 @@ Escapist.app（ホスト）
     `EK_ROOTLESS_CONVERTING=1` を付け、二重に変換しない。ログ `rootless: … is now the roothide package`。
   スイッチを切り替えると、ローダーがダウンロード済みの索引を全部変換／印の所だけ元に戻す（更新しなくてよい）。
   build `2872c5e39854` で Sileo から Cylinder（Chariz の rootless 版）が変換されて入り、動いた（実機）。
+- **respring の頼み方**: テーマ管理や tweak の設定は `-[FBSSystemService sendActions:withResult:]` に `SBSRelaunchAction` を
+  渡して iOS の FrontBoard に SpringBoard の再起動を頼む（LumenBoard は SpringBoard 側の tweak から）。これは iOS に行くので
+  何も起きず、LumenBoard の Apply が「Respringing…」で止まった（build `a1613fe16f72`）→ `EKRespring.m` が全ゲスト（自前の
+  SpringBoard も）でこのメソッドを差し替え、Relaunch / RestartRenderServer のアクションなら `sbreload`（カーネルのビルトイン）
+  を起動する。ログ `respring: …`。実機未確認。
 - **プライバシーの説明文**（NS*UsageDescription）は LiveProcess 拡張とアプリ本体の両方の Info.plist に要る（無いと TCC で abort）。
 
 ### 4.4 ホーム画面（`Sources/SpringBoard`）

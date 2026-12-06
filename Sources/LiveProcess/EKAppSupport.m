@@ -339,6 +339,8 @@ void ek_app_install(void)
         ek_back_install();
         ek_badge_install();
     }
+    // also in Escapist's SpringBoard: SpringBoard tweaks respring this way (LumenBoard's Apply)
+    ek_respring_install();
 }
 
 // ---- a door to the kernel for Escapist's own guest programs (the SpringBoard) ----
