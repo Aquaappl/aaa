@@ -16,7 +16,9 @@ app (§4.7), and the current state (§5).
 
 ## Install
 
-1. Download the unsigned `.ipa` from the releases and sideload it with SideStore or AltStore.
+1. Add this source to SideStore or AltStore and install Escapist from it:
+   `https://raw.githubusercontent.com/Aquaappl/aaa/altstore/apps.json`
+   (or download `Escapist.ipa` from the latest [release](https://github.com/Aquaappl/aaa/releases/latest) and sideload it).
 2. Open Escapist, import your signing certificate (.p12) from the loader, then tap Install.
    The bootstrap and packages are downloaded from their usual sources at that point; none of them, and no
    Apple firmware or binaries, are in this repository or in the releases.

@@ -519,8 +519,11 @@ plutil が exit 1 → `-[NSProcessInfo arguments]` がゲストの argv にな�
   `git clone --filter=blob:none --sparse https://github.com/xybp888/iOS-SDKs` で `iPhoneOS27.0.sdk` だけ sparse checkout し、
   `SDK=<そのパス> scripts/check.sh`。
 - `slop` ブランチに push すると、このリポだけで完結する `.github/workflows/build.yml`（macOS ランナー、GITHUB_TOKEN だけ。
-  ほかのリポや secret は使わない）が `scripts/build.sh` で未署名の .ipa / .tipa を作り、このリポの
-  リリース `build-<コミットの12桁>`（prerelease）に置く。失敗すると `build-<12桁>-failed`（prerelease、本文と `errors.txt` にエラー）。
+  ほかのリポや secret は使わない）が `scripts/build.sh` で未署名の .ipa / .tipa を作り（バージョンは `0.1.<run 番号>`、
+  `EK_VERSION`・`EK_BUILD`）、このリポのリリース `build-<コミットの12桁>`（安定版・latest）に置き、AltStore / SideStore の
+  ソース（`altstore` ブランチの `apps.json`、`scripts/altstore_source.py`。権限はビルドした Info.plist のプライバシーの説明文と
+  木の entitlements から。新しい順に 20 個）に足す。ソースの URL は
+  `https://raw.githubusercontent.com/Aquaappl/aaa/altstore/apps.json`。アイコンはまだ無い（`EK_ICON_URL` で足せる）。失敗すると `build-<12桁>-failed`（prerelease、本文と `errors.txt` にエラー）。
   GitHub 側の一時的なエラーで落ちたときは、その run を re-run する。
 - **CI が通ったのを確かめてからユーザーに渡す。**
 - アプリにはビルド ID が出て、ログの先頭にも入る。ログを受け取ったら、まずビルド ID を確かめる（SideStore が古い ipa を

@@ -2,8 +2,11 @@ name: Build Escapist
 
 # Builds in this repository alone: no other repository, no secret beyond the GITHUB_TOKEN that
 # Actions gives every run. A push to slop (or a manual run) builds the unsigned .ipa / .tipa with
-# scripts/build.sh and puts them, with the logs, in this repository's release build-<12 hex>;
-# a failed build becomes the prerelease build-<12 hex>-failed (errors in its notes and errors.txt).
+# scripts/build.sh (version 0.1.<run number>) and puts them, with the logs, in this repository's
+# release build-<12 hex> (a full release, marked latest), then adds the build to the AltStore /
+# SideStore source: apps.json on the altstore branch,
+#   https://raw.githubusercontent.com/<owner>/<repo>/altstore/apps.json
+# A failed build becomes the prerelease build-<12 hex>-failed (errors in its notes and errors.txt).
 
 on:
   push:
@@ -35,6 +38,9 @@ jobs:
       - name: Build (.ipa / .tipa)
         id: build
         continue-on-error: true
+        env:
+          EK_VERSION: 0.1.${{ github.run_number }}
+          EK_BUILD: ${{ github.run_number }}
         run: bash scripts/build.sh
 
       - name: Publish release
@@ -63,9 +69,9 @@ jobs:
           if [ "$BUILD_OUTCOME" = "success" ] && [ -f Escapist.ipa ]; then
             TAG="build-$SHORT"
             recreate "$TAG"; recreate "$TAG-failed"
-            gh release create "$TAG" --repo "$REPO" --prerelease \
-              --title "Escapist build $SHORT" \
-              --notes "Unsigned build of \`${GITHUB_REF_NAME}\` @ ${GITHUB_SHA}. Sideload with SideStore / AltStore. Run: $RUN_URL" \
+            gh release create "$TAG" --repo "$REPO" --latest \
+              --title "Escapist 0.1.${GITHUB_RUN_NUMBER} ($SHORT)" \
+              --notes "Unsigned build of \`${GITHUB_REF_NAME}\` @ ${GITHUB_SHA}. Sideload with SideStore / AltStore, or add the source https://raw.githubusercontent.com/${REPO}/altstore/apps.json. Run: $RUN_URL" \
               --target "$GITHUB_SHA" \
               Escapist.ipa Escapist.tipa "${ASSETS[@]}"
           else
@@ -85,6 +91,26 @@ jobs:
               "${ASSETS[@]}"
           fi
           echo "released $TAG -> ${GITHUB_SERVER_URL}/$REPO/releases/tag/$TAG"
+
+      - name: Update the AltStore / SideStore source
+        if: steps.build.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          SHORT="${GITHUB_SHA:0:12}"
+          URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/build-${SHORT}/Escapist.ipa"
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          rm -rf source && mkdir source && cd source
+          git init -q
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          if git fetch -q --depth 1 origin altstore; then git checkout -q -b altstore FETCH_HEAD; else git checkout -q --orphan altstore; fi
+          python3 ../scripts/altstore_source.py apps.json ../Escapist.ipa "0.1.${GITHUB_RUN_NUMBER}" "${GITHUB_RUN_NUMBER}" "$URL" "$GITHUB_SHA"
+          git add apps.json
+          git commit -q -m "Escapist 0.1.${GITHUB_RUN_NUMBER} (${SHORT})"
+          git push -q origin altstore
+          echo "source: https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/altstore/apps.json"
 
       - name: Fail the job if the build failed
         if: steps.build.outcome != 'success'

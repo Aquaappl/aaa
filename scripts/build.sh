@@ -100,6 +100,15 @@ BUILD_ID="$(git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
   || /usr/libexec/PlistBuddy -c "Set :EKBuildID ${BUILD_ID}" "$APP/Info.plist"
 echo "    build id: ${BUILD_ID}"
 
+# The version AltStore / SideStore compare (EK_VERSION / EK_BUILD from the workflow: 0.1.<run>).
+if [ -n "${EK_VERSION:-}" ]; then
+  for plist in "$APP/Info.plist" "$APP/PlugIns/LiveProcess.appex/Info.plist"; do
+    /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${EK_VERSION}" "$plist"
+    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${EK_BUILD:-1}" "$plist"
+  done
+  echo "    version: ${EK_VERSION} (${EK_BUILD:-1})"
+fi
+
 echo "==> packaging .ipa / .tipa"
 rm -rf payload Escapist.ipa Escapist.tipa
 mkdir -p payload/Payload
