@@ -96,6 +96,7 @@ jobs:
         if: steps.build.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
+          EK_ICON_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/Sources/Escapist/Assets.xcassets/AppIcon.appiconset/AppIcon.png
         run: |
           set -euo pipefail
           SHORT="${GITHUB_SHA:0:12}"

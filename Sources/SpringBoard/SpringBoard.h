@@ -60,7 +60,8 @@ typedef struct {
 @property (nonatomic, copy) NSString *path;
 @property (nonatomic, copy, nullable) NSString *dataPath;   // its data container
 @property (nonatomic) BOOL hidden;
-@property (nonatomic, copy, nullable) id badge;              // number or string, from the app (EK_OP_BADGE)
+@property (nonatomic, copy, nullable) id badge;
+@property (nonatomic, copy, nullable) NSString *iconBundlePath;    // where the icon is when the app has no path (Escapist's loader)              // number or string, from the app (EK_OP_BADGE)
 @property (nonatomic) BOOL badgeChanged;
 @property (nonatomic, readonly, nullable) NSBundle *bundle;
 - (nullable UIImage *)iconImage;

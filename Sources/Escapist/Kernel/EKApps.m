@@ -15,6 +15,7 @@
     NSMutableDictionary *d = [@{ @"id": self.bundleID, @"name": self.name, @"path": self.path ?: @"", @"hidden": @(self.hidden),
                                  @"data": self.dataPath ?: @"" } mutableCopy];
     if (self.badge) d[@"badge"] = self.badge;
+    if ([self.bundleID isEqualToString:@EK_LOADER_BUNDLE_ID]) d[@"iconBundle"] = NSBundle.mainBundle.bundlePath;   // Escapist's own icon
     return d;
 }
 @end

@@ -223,7 +223,9 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: org.aquaappl.escapist
         CODE_SIGN_ENTITLEMENTS: Sources/Escapist/Escapist.entitlements
-        ASSETCATALOG_COMPILER_APPICON_NAME: ""
+        # Apple's iOS app icon template (Apple Design Resources) with circles taken out, given by the
+        # user as the app's icon (2026-12-06; an exception to "no Apple files in the repository")
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         GCC_WARN_INHIBIT_ALL_WARNINGS: "YES"
         USER_HEADER_SEARCH_PATHS:
           - "$(inherited)"

@@ -150,6 +150,14 @@ static Class SBClass(NSString *name)
     return _bundle;
 }
 
+/// The bundle with the icon: the app's own, or for Escapist's loader entry (no path) Escapist's.
+- (NSBundle *)iconBundle
+{
+    NSBundle *b = self.bundle;
+    if (b == nil && self.iconBundlePath.length) b = [NSBundle bundleWithPath:self.iconBundlePath];
+    return b;
+}
+
 static UIImage *SBLoadImageForTraits(NSBundle *b, NSString *name, UITraitCollection *traits)
 {
     if (![name isKindOfClass:NSString.class] || name.length == 0) return nil;
@@ -175,9 +183,9 @@ static UIImage *SBLoadImage(NSBundle *b, NSString *name) { return SBLoadImageFor
     if (style == UIUserInterfaceStyleLight) return base;
     if (_darkIconLoaded) return _darkIcon ?: base;
     _darkIconLoaded = YES;
-    NSDictionary *primary = self.bundle.infoDictionary[@"CFBundleIcons"][@"CFBundlePrimaryIcon"];
+    NSDictionary *primary = self.iconBundle.infoDictionary[@"CFBundleIcons"][@"CFBundlePrimaryIcon"];
     NSString *name = [primary isKindOfClass:NSDictionary.class] ? primary[@"CFBundleIconName"] : nil;
-    UIImage *dark = SBLoadImageForTraits(self.bundle, name, [UITraitCollection traitCollectionWithUserInterfaceStyle:UIUserInterfaceStyleDark]);
+    UIImage *dark = SBLoadImageForTraits(self.iconBundle, name, [UITraitCollection traitCollectionWithUserInterfaceStyle:UIUserInterfaceStyleDark]);
     _darkIcon = dark != base ? dark : nil;
     return _darkIcon ?: base;
 }
@@ -186,7 +194,7 @@ static UIImage *SBLoadImage(NSBundle *b, NSString *name) { return SBLoadImageFor
 {
     if (_iconLoaded) return _icon;
     _iconLoaded = YES;
-    NSBundle *b = self.bundle;
+    NSBundle *b = self.iconBundle;
     if (b == nil) return nil;
     NSDictionary *info = b.infoDictionary;
     NSDictionary *primary = info[@"CFBundleIcons"][@"CFBundlePrimaryIcon"];
@@ -223,8 +231,8 @@ static UIImage *SBLoadImage(NSBundle *b, NSString *name) { return SBLoadImageFor
 // No bundle id or type for the image: SBLeafIcon would hand those to IconServices, which does not
 // know Escapist's apps and draws the blank generic tile (build 03008187960e). Nil makes it ask us.
 - (NSString *)applicationBundleIdentifierForImageForIcon:(id)icon { return nil; }
-/// An app with no icon of its own (Escapist's entry) gets IconServices' generic icon, a plain dark
-/// tile here (the user chose that over a drawn grid, 2026-12-02).
+/// An app with no icon of its own gets IconServices' generic icon, a plain dark tile here.
+/// (Escapist's loader entry has Escapist's icon since 2026-12-06, from iconBundlePath.)
 - (NSString *)iconTypeIdentifierForImageForIcon:(id)icon { return self.iconImage ? nil : @"com.apple.application-bundle"; }
 - (id)iconServicesIconForImageForIcon:(id)icon { return nil; }   // see the comment above SBApplication
 - (NSString *)applicationBundleIdentifierForIcon:(id)icon { return self.bundleIdentifier; }
@@ -351,6 +359,7 @@ static UIImage *SBLoadImage(NSBundle *b, NSString *name) { return SBLoadImageFor
         a.bundleIdentifier = d[@"id"];
         a.displayName = d[@"name"] ?: d[@"id"];
         a.path = d[@"path"] ?: @"";
+        a.iconBundlePath = d[@"iconBundle"];
         a.dataPath = [d[@"data"] length] ? d[@"data"] : nil;
         a.hidden = [d[@"hidden"] boolValue];
         id badge = d[@"badge"];

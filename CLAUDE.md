@@ -37,7 +37,9 @@ Escapist は、**脱獄していない iPhone で、アプリの中に** roothid
 | bootstrap | **手を加えない**。直すのは Escapist の側 |
 | 他のコード | LiveContainer（AGPL-3.0）と Dopamine の UI（MIT、ローダーの見た目。ユーザーの指示）は vendoring して使ってよい。それ以外の既存プロジェクトのコードは持ち込まない（考え方の参考はよい） |
 | 見た目 | iOS 純正（SpringBoardHome・PosterUI・アプリ自身のアセット）。**自前の色計算や見た目だけ似せた偽物は作らない** |
-| 公開 | ソースは public の `Aquaappl/aaa` の `slop` ブランチ（2026-12-06 に、それまでの `Aquaappl/Escapist` の履歴を持ち込まず今の木を 1 コミットにして移した。ユーザーの指示）、成果物はそのリリース。ライセンスは **AGPL-3.0**（LiveContainer を含むため。`LICENSE`、第三者のものは `README.md` の表と各 `VENDOR.md`）。2026-12-06 に公開すると決めた（ユーザー）。秘密（トークン・証明書・個人情報）・Apple や他人の配布物はリポにも履歴にも入れない |
+| 公開 | ソースは public の `Aquaappl/aaa` の `slop` ブランチ（2026-12-06 に、それまでの `Aquaappl/Escapist` の履歴を持ち込まず今の木を 1 コミットにして移した。ユーザーの指示）、成果物はそのリリース。ライセンスは **AGPL-3.0**（LiveContainer を含むため。`LICENSE`、第三者のものは `README.md` の表と各 `VENDOR.md`）。2026-12-06 に公開すると決めた（ユーザー）。秘密（トークン・証明書・個人情報）・Apple や他人の配布物はリポにも履歴にも入れない（例外: アプリのアイコン
+`Sources/Escapist/Assets.xcassets/AppIcon.appiconset/AppIcon.png` は Apple Design Resources の iOS アプリアイコンのテンプレートから
+丸を 1 つ消したもので、ユーザーが用意して使うと決めた。2026-12-06。円は残す・自前で描き直さない） |
 
 ---
 
@@ -210,6 +212,7 @@ Escapist.app（ホスト）
   0/nil を返してログに 1 回（`a tweak called -[SpringBoard X], which only iOS's SpringBoard has`）。respondsToSelector: は NO のまま。
 - SpringBoardHome は `Sources/SpringBoardStubs` の .tbd でリンクする（tweak より先に読み込まれる）。読み込みは LC の
   `bypass_os_variant_has_internal_content` で包む（SpringBoardUI の +load 対策、main.m）。
+- Escapist（ローダー）の項目は path が空なので、アイコンはアプリ一覧の `iconBundle`（Escapist.app）から読む（`SBApplication iconBundle`）。
 - アイコンの配置は `~/Library/SpringBoard/IconState.plist`。アイコン画像はアプリ自身のアセット（ダークの外観があればそれ）。
 - **アプリのアイコン**はアプリ自身の画像（ライト／ダークのアセット）。iOS のカスタマイズ（PosterUI のピッカーの
   ダーク・クリア・色合い）は**放棄した**（2026-12-05、ユーザーの判断）: IconServices に描かせる方式は、Escapist の
@@ -523,7 +526,7 @@ plutil が exit 1 → `-[NSProcessInfo arguments]` がゲストの argv にな�
   `EK_VERSION`・`EK_BUILD`）、このリポのリリース `build-<コミットの12桁>`（安定版・latest）に置き、AltStore / SideStore の
   ソース（`altstore` ブランチの `apps.json`、`scripts/altstore_source.py`。権限はビルドした Info.plist のプライバシーの説明文と
   木の entitlements から。新しい順に 20 個）に足す。ソースの URL は
-  `https://raw.githubusercontent.com/Aquaappl/aaa/altstore/apps.json`。アイコンはまだ無い（`EK_ICON_URL` で足せる）。失敗すると `build-<12桁>-failed`（prerelease、本文と `errors.txt` にエラー）。
+  `https://raw.githubusercontent.com/Aquaappl/aaa/altstore/apps.json`。アイコンは `EK_ICON_URL`（そのコミットのアプリのアイコンの raw URL）。失敗すると `build-<12桁>-failed`（prerelease、本文と `errors.txt` にエラー）。
   GitHub 側の一時的なエラーで落ちたときは、その run を re-run する。
 - **CI が通ったのを確かめてからユーザーに渡す。**
 - アプリにはビルド ID が出て、ログの先頭にも入る。ログを受け取ったら、まずビルド ID を確かめる（SideStore が古い ipa を
