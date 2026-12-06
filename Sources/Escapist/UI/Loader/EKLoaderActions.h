@@ -13,6 +13,10 @@ NS_ASSUME_NONNULL_BEGIN
 @property (readonly, nullable) NSString *bootstrapName;
 @property (readonly) NSString *buildID;
 @property (nonatomic) BOOL tweaksEnabled;
+/// Rootless packages installed like roothide ones: their package indexes list them as roothide ones and
+/// dpkg gets them converted by RootHide Patcher (EKRootlessIndex.c, LiveProcess/EKRootlessDebs.c).
+/// Turning it on or off rewrites the indexes already downloaded, so no refresh is needed.
+@property (nonatomic) BOOL rootlessPackagesEnabled;
 
 /// Import from SideStore or a .p12 file, or remove: an action sheet anchored to `sender`.
 - (void)certificateFrom:(UIViewController *)vc sender:(nullable UIView *)sender;

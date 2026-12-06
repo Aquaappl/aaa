@@ -199,6 +199,17 @@ Escapist.app（ホスト）
   再生中（state 1 か rate > 0）と報告していて Escapist がバックグラウンドの間、Escapist 自身が無音の AVAudioSession
   （playback・mixWithOthers、音量 0 のループ）を鳴らして動き続ける（`EKNowPlaying.m` の `EKBackgroundAudio`、ログ
   `background audio: …`）。now playing を使わないアプリの音は数えない。実機未確認。
+- **rootless パッケージ（ローダーの設定のスイッチ「rootless パッケージ」、既定はオフ）**: roothide の Sileo は rootless
+  （iphoneos-arm64）のパッケージを「roothide 向けでない」と出して RootHide Patcher に手で回させる。スイッチがオン
+  （jbroot の `EK_ROOTLESS_MODE_FLAG` = `/var/lib/escapist/rootless-mode` がある）の間:
+  - apt・Sileo が `var/lib/apt/lists`（`sileolists`）に `…_Packages` を rename で置いたら（EKFiles の rename・renameat・
+    renamex_np・renameatx_np）、同じ索引に roothide 版の無い rootless のパッケージを iphoneos-arm64e として載せ直し、
+    `Pre-Depends: rootless-compat (>= 0.9), com.roothide.patcher` を足し、`X-Escapist-Rootless: yes` の印を付ける
+    （`Sources/Shared/EKRootlessIndex.c`。Procursus のものと ellekit・oldabi は外す。Patcher が断るため）。
+  - dpkg を .deb 付きで起動するとき（`ek_spawn_rpc`、apt の exec もローダーの取り込みも）、`dpkg-deb -f … Architecture` が
+    iphoneos-arm64 なら、その場で Patcher の `patch.sh <deb> <出力> AutoPatches`（Patcher アプリと同じ）で変換し、dpkg には
+    `/var/cache/escapist/rootless/…_iphoneos-arm64e.deb` を渡す（`LiveProcess/EKRootlessDebs.c`、ログ `rootless: …`）。
+  スイッチを切り替えると、ローダーがダウンロード済みの索引を全部変換／印の所だけ元に戻す（更新しなくてよい）。実機未確認。
 - **プライバシーの説明文**（NS*UsageDescription）は LiveProcess 拡張とアプリ本体の両方の Info.plist に要る（無いと TCC で abort）。
 
 ### 4.4 ホーム画面（`Sources/SpringBoard`）
@@ -397,6 +408,7 @@ Escapist.app（ホスト）
 | バックグラウンド再生 | ゲストが再生中で Escapist がバックグラウンドの間、Escapist が無音の audio session を鳴らす | ゲストは Escapist の拡張なので、Escapist が止まると一緒に止まる |
 | アイコンのバッジ | ゲストのバッジ設定をカーネル経由で SpringBoard へ（`EKBadge.m`） | iOS のバッジの経路は iOS の SpringBoard に行く |
 | Delete App | 取り込んだ .ipa だけカーネルが消す。パッケージのアプリは Sileo・Zebra へ | dpkg の記録と食い違わないように |
+| rootless パッケージ | 索引で roothide 版として見せ、dpkg の前に Patcher の patch.sh で変換（スイッチでオン） | 本物の roothide でも Patcher で手で変換する。Sileo は rootless のパッケージを入れさせない |
 | entitlements の保存 | sigdb と xattr の二重 | アップデートでパスが変わると sigdb の記録が失われることがあった |
 
 ### 4.8 ログ（ローダーの Logs）
@@ -417,7 +429,7 @@ Escapist.app（ホスト）
 
 ## 5. 現在の状態（2026-12-05 時点）
 
-最新は `Aquaappl/aaa` の `slop` ブランチ。Patcher が遅い（lumenboard で 37 秒）→ tweak の準備を合うときだけにし、予備のプロセスは止めた（§4.2）。BoldersReborn（依存の ichitaso の IconOrder を入れたら入った）でフォルダを開くと落ちた → `-[SpringBoard addActiveOrientationObserver:]` など（§4.4）。予備のプロセスが使われていなかったのを直した（§4.2）。BoldersReborn の取り込みが失敗した（apt-get exit 100 の理由がログに無く、dpkg -i の後 apt-get -f が外し、apt-get が libdispatch で SIGTRAP）→ apt の出力をログに、依存が無ければ止めて名前を出す、crash info を出す（実機未確認）。起動済みの予備の拡張プロセスで spawn を速くした（§4.2、Patcher が遅い対策。実機未確認）。ステータスバーを前面アプリに従わせ、バッジ・編集モードの×・バックグラウンド再生を足した（実機未確認）。
+最新は `Aquaappl/aaa` の `slop` ブランチ。rootless の tweak を Sileo・Zebra から roothide のように入れられるスイッチをローダーに足した（§4.3、実機未確認）。Patcher が遅い（lumenboard で 37 秒）→ tweak の準備を合うときだけにし、予備のプロセスは止めた（§4.2）。BoldersReborn（依存の ichitaso の IconOrder を入れたら入った）でフォルダを開くと落ちた → `-[SpringBoard addActiveOrientationObserver:]` など（§4.4）。予備のプロセスが使われていなかったのを直した（§4.2）。BoldersReborn の取り込みが失敗した（apt-get exit 100 の理由がログに無く、dpkg -i の後 apt-get -f が外し、apt-get が libdispatch で SIGTRAP）→ apt の出力をログに、依存が無ければ止めて名前を出す、crash info を出す（実機未確認）。起動済みの予備の拡張プロセスで spawn を速くした（§4.2、Patcher が遅い対策。実機未確認）。ステータスバーを前面アプリに従わせ、バッジ・編集モードの×・バックグラウンド再生を足した（実機未確認）。
 壁紙の選択を iOS 純正（PosterBoard のギャラリー）にするのは §2（iOS 本体に触れない）に当たるので保留。TweakSettings の Actions（NSTask、§4.3）と、スタックの編集を純正のカード（§4.5）にした（実機未確認）。スイッチャーを純正に似せて書き直した（§4.6。実機で動いた）。build `77301c903d06` で Patcher で変換した TweakSettings に
 Cylinder が出なかった（`/var/jb` のパスが jbroot に向かない）→ `EKRootless.c`（§4.3）。build `7f2e01ec2dab` で一覧に出たが、効果が 0 個（libroot の代わりの `/var/jb`）
 → Escapist の libroot と、tweak の設定を SpringBoard と共有（§4.3）。build `1adb9d6261ff` で libroot は効いた（TweakSettings で

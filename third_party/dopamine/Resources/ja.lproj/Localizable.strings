@@ -152,3 +152,6 @@
 "Escapist_Phase_Sources" = "パッケージのソースを更新中";
 "Escapist_Phase_Dependencies" = "依存パッケージをインストール中";
 "Escapist_Phase_Finish" = "仕上げ中";
+
+"Escapist_Rootless_Packages" = "rootless パッケージ";
+"Escapist_Rootless_Packages_Footer" = "オンにすると、Sileo や Zebra に rootless（iphoneos-arm64）の tweak が roothide のものとして並び、インストールのときに RootHide Patcher で自動で変換されます。変換しても動かない tweak もあります。";

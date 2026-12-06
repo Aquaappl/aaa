@@ -312,6 +312,9 @@ int ek_spawn_rpc(const char *path, char *const argv[], char *const envp[], const
                  const int *fds, const int *targets, int nfds, pid_t pgroup, bool setsid, bool resetids,
                  bool exec, pid_t *outPid)
 {
+    // rootless .debs for dpkg are converted first (the loader's "Rootless packages" switch)
+    char **converted = ek_rootless_convert_debs(path, argv);
+    if (converted) argv = converted;
     CFMutableDictionaryRef d = ek_dict_new();
     ek_dict_set_string(d, "path", path);
     CFArrayRef a = ek_strv_to_array(argv);
@@ -349,6 +352,7 @@ int ek_spawn_rpc(const char *path, char *const argv[], char *const envp[], const
     if (err == EIO) for (uint32_t i = 0; i < np; i++) mach_port_deallocate(mach_task_self(), ports[i]);
     if (err == 0 && outPid) *outPid = r ? (pid_t)ek_dict_int(r, "pid", 0) : 0;
     if (r) CFRelease(r);
+    if (converted) { for (char **c = converted; *c; c++) free(*c); free(converted); }
     return err;
 }
 

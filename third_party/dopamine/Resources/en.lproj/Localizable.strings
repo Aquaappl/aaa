@@ -152,3 +152,6 @@
 "Escapist_Phase_Sources" = "Updating package sources";
 "Escapist_Phase_Dependencies" = "Installing dependencies";
 "Escapist_Phase_Finish" = "Finishing up";
+
+"Escapist_Rootless_Packages" = "Rootless Packages";
+"Escapist_Rootless_Packages_Footer" = "With Rootless Packages on, Sileo and Zebra list rootless (iphoneos-arm64) tweaks as roothide ones and convert each with RootHide Patcher as it is installed. Not every tweak works after converting.";

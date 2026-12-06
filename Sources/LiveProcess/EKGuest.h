@@ -108,7 +108,12 @@ void ek_crash_install(void);
 void ek_tweaks_prepare(void);       // before the program image is loaded
 void ek_tweaks_load(void);          // after it, before its main
 void ek_app_install(void);
-void ek_badge_install(void);         // apps: icon badges → the kernel → SpringBoard
+void ek_badge_install(void);
+/// The loader's "Rootless packages" switch (EKRootlessDebs.c): the index rewrite after a rename into
+/// apt's lists, and the conversion of rootless .debs handed to dpkg (a new argv to free, or NULL).
+bool ek_rootless_mode(void);
+void ek_rootless_index_written(const char *path);
+char **ek_rootless_convert_debs(const char *path, char *const argv[]);         // apps: icon badges → the kernel → SpringBoard
 void ek_now_playing_install(void);   // apps: MPNowPlayingInfoCenter → SpringBoard's widget
 
 // ---- shared between parts ----

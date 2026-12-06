@@ -607,8 +607,34 @@ static int ek_rmdir(const char *p) { MAP(p, m); return rmdir(m); }
 static int ek_unlink(const char *p) { MAP(p, m); return unlink(m); }
 static int ek_unlinkat(int dfd, const char *p, int flag) { MAPAT(dfd, p, m); return unlinkat(dfd, m, flag); }
 static int ek_remove(const char *p) { MAP(p, m); return remove(m); }
-static int ek_rename(const char *a, const char *b) { MAP(a, ma); MAP(b, mb); return rename(ma, mb); }
-static int ek_renameat(int fa, const char *a, int fb, const char *b) { MAPAT(fa, a, ma); MAPAT(fb, b, mb); return renameat(fa, ma, fb, mb); }
+static int ek_rename(const char *a, const char *b)
+{
+    MAP(a, ma); MAP(b, mb);
+    int r = rename(ma, mb);
+    if (r == 0) { int e = errno; ek_rootless_index_written(mb); errno = e; }
+    return r;
+}
+static int ek_renamex_np(const char *a, const char *b, unsigned int flags)
+{
+    MAP(a, ma); MAP(b, mb);
+    int r = renamex_np(ma, mb, flags);
+    if (r == 0) { int e = errno; ek_rootless_index_written(mb); errno = e; }
+    return r;
+}
+static int ek_renameatx_np(int fa, const char *a, int fb, const char *b, unsigned int flags)
+{
+    MAPAT(fa, a, ma); MAPAT(fb, b, mb);
+    int r = renameatx_np(fa, ma, fb, mb, flags);
+    if (r == 0 && mb[0] == '/') { int e = errno; ek_rootless_index_written(mb); errno = e; }
+    return r;
+}
+static int ek_renameat(int fa, const char *a, int fb, const char *b)
+{
+    MAPAT(fa, a, ma); MAPAT(fb, b, mb);
+    int r = renameat(fa, ma, fb, mb);
+    if (r == 0 && mb[0] == '/') { int e = errno; ek_rootless_index_written(mb); errno = e; }
+    return r;
+}
 static int ek_link(const char *a, const char *b) { MAP(a, ma); MAP(b, mb); return link(ma, mb); }
 static int ek_symlink(const char *target, const char *p) { MAP(p, m); return symlink(target, m); }
 static int ek_symlinkat(const char *target, int dfd, const char *p) { MAPAT(dfd, p, m); return symlinkat(target, dfd, m); }
@@ -781,6 +807,8 @@ void ek_files_install(void)
     ek_rebind((void *)remove, (void *)ek_remove);
     ek_rebind((void *)rename, (void *)ek_rename);
     ek_rebind((void *)renameat, (void *)ek_renameat);
+    ek_rebind((void *)renamex_np, (void *)ek_renamex_np);
+    ek_rebind((void *)renameatx_np, (void *)ek_renameatx_np);
     ek_rebind((void *)link, (void *)ek_link);
     ek_rebind((void *)symlink, (void *)ek_symlink);
     ek_rebind((void *)symlinkat, (void *)ek_symlinkat);

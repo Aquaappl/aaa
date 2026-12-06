@@ -85,6 +85,14 @@
         [tweakInjectionSpecifier setProperty:@YES forKey:@"default"];
         [specifiers addObject:tweakInjectionSpecifier];
 
+        // Escapist: rootless packages installed like roothide ones (EKLoaderActions rootlessPackagesEnabled)
+        PSSpecifier *rootlessSpecifier = [PSSpecifier preferenceSpecifierNamed:DOLocalizedString(@"Escapist_Rootless_Packages") target:self set:@selector(setRootlessPackagesEnabled:specifier:) get:@selector(readRootlessPackagesEnabled:) detail:nil cell:PSSwitchCell edit:nil];
+        [rootlessSpecifier setProperty:@YES forKey:@"enabled"];
+        [rootlessSpecifier setProperty:@"rootlessPackagesEnabled" forKey:@"key"];
+        [rootlessSpecifier setProperty:@NO forKey:@"default"];
+        [settingsGroupSpecifier setProperty:DOLocalizedString(@"Escapist_Rootless_Packages_Footer") forKey:@"footerText"];
+        [specifiers addObject:rootlessSpecifier];
+
         if (!envManager.isJailbroken) {
             PSSpecifier *verboseLogSpecifier = [PSSpecifier preferenceSpecifierNamed:DOLocalizedString(@"Settings_Verbose_Logs") target:self set:defSetter get:defGetter detail:nil cell:PSSwitchCell edit:nil];
             [verboseLogSpecifier setProperty:@YES forKey:@"enabled"];
@@ -143,6 +151,16 @@
         return [specifier propertyForKey:@"default"];
     }
     return value;
+}
+
+- (id)readRootlessPackagesEnabled:(PSSpecifier *)specifier
+{
+    return @([EKLoaderActions shared].rootlessPackagesEnabled);
+}
+
+- (void)setRootlessPackagesEnabled:(id)value specifier:(PSSpecifier *)specifier
+{
+    [EKLoaderActions shared].rootlessPackagesEnabled = ((NSNumber *)value).boolValue;
 }
 
 - (id)readTweakInjectionEnabled:(PSSpecifier *)specifier

@@ -37,3 +37,7 @@ Dopamine logo. Dopamine's backend classes the UI talks to are Escapist's stand-i
 - DOPSListItemsController makeHeader / DOHeaderCell / DOCreditsCell: labels are width-bounded and shrink.
 - DOLicenseViewController: bottom inset for the license text.
 - Localizable.strings: Escapist_Phase_* (the install's phase headlines).
+
+- `UI/Settings/DOSettingsController.m`: a "Rootless Packages" switch under Tweak Injection (Escapist's
+  `EKLoaderActions rootlessPackagesEnabled`), with a footer; strings `Escapist_Rootless_Packages(_Footer)`
+  added to `Resources/{en,ja}.lproj/Localizable.strings`.
