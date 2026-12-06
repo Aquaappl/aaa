@@ -6,7 +6,9 @@
 // - when dpkg is started on a .deb that is still rootless (iphoneos-arm64), the .deb is first
 //   converted with RootHide Patcher's own script (patch.sh … AutoPatches, as the Patcher app does)
 //   and dpkg gets the converted one. The conversion runs in the process that starts dpkg (apt, or the
-//   loader's import), as root like dpkg itself.
+//   loader's import), as root like dpkg itself;
+// - when a package manager app (Sileo) looks into a downloaded rootless .deb with dpkg-deb, the file
+//   is converted in place first (roothide Sileo checks the .deb's own Architecture and refuses it).
 #include "EKGuest.h"
 #include "../Shared/EKRootlessIndex.h"
 #include <errno.h>
@@ -17,6 +19,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include <crt_externs.h>
 
 bool ek_rootless_mode(void)
 {
@@ -64,8 +67,18 @@ static int ek_run(const char *program, char *const argv[], char *out, size_t siz
     snprintf(path, sizeof(path), "%s%s", ek_proc.jbroot, program);
     int fds[2];
     if (pipe(fds) != 0) return -1;
+    // the programs started here (dpkg-deb, patch.sh and its dpkg-deb) are not converted again
+    char **env = *_NSGetEnviron();
+    int envc = 0;
+    while (env[envc]) envc++;
+    char **envp = calloc(envc + 2, sizeof(char *));
+    memcpy(envp, env, envc * sizeof(char *));
+    envp[envc] = "EK_ROOTLESS_CONVERTING=1";
     pid_t pid = 0;
-    int r = ek_task_spawn(&pid, path, argv, NULL, NULL, -1, fds[1], fds[1]);
+    // patch.sh needs root: from a package manager app (mobile) it is started as root like apt
+    int r = ek_id.uid == 0 ? ek_task_spawn(&pid, path, argv, envp, NULL, -1, fds[1], fds[1])
+                          : ek_task_spawn_root(&pid, path, argv, envp, -1, fds[1], fds[1]);
+    free(envp);
     close(fds[1]);
     size_t n = 0;
     if (out && size) out[0] = 0;
@@ -103,69 +116,145 @@ static void ek_log_tail(const char *what, const char *text)
     for (char *line = strtok(copy, "\n"); line; line = strtok(NULL, "\n")) ek_log("rootless: %s | %s", what, line);
 }
 
+// Converts one .deb if it is rootless (iphoneos-arm64): 1 converted into outReal, 0 not rootless (or
+// Patcher missing), -1 the conversion failed.
+static int ek_rootless_convert_one(const char *real, const char *outReal)
+{
+    char ns[PATH_MAX], outNs[PATH_MAX];
+    ek_ns_path(real, ns, sizeof(ns));
+    ek_ns_path(outReal, outNs, sizeof(outNs));
+    const char *name = strrchr(real, '/');
+    name = name ? name + 1 : real;
+
+    char arch[256];
+    char *const query[] = { "dpkg-deb", "-f", ns, "Architecture", NULL };
+    if (ek_run("/usr/bin/dpkg-deb", query, arch, sizeof(arch)) != 0) return 0;
+    arch[strcspn(arch, "\r\n")] = 0;
+    if (strcmp(arch, "iphoneos-arm64") != 0) return 0;
+
+    char patcher[PATH_MAX];
+    snprintf(patcher, sizeof(patcher), "%s/Applications/Patcher.app/patch.sh", ek_proc.jbroot);
+    if (access(patcher, R_OK) != 0) {
+        ek_log("rootless: %s is a rootless package, but RootHide Patcher is not installed", name);
+        return 0;
+    }
+    unlink(outReal);
+    ek_log("rootless: converting %s with RootHide Patcher (AutoPatches)", name);
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    static char log[16384];
+    char *const conv[] = { "bash", "-p", "/Applications/Patcher.app/patch.sh", ns, outNs, "AutoPatches", NULL };
+    int rc = ek_run("/bin/bash", conv, log, sizeof(log));
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double secs = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
+    struct stat st;
+    if (rc != 0 || stat(outReal, &st) != 0) {
+        ek_log("rootless: converting %s failed (exit %d, %.0f s)", name, rc, secs);
+        ek_log_tail("patch.sh", log);
+        return -1;
+    }
+    ek_log("rootless: %s converted in %.0f s", name, secs);
+    return 1;
+}
+
+static void ek_rootless_cache_dir(char *out, size_t size)
+{
+    char var[PATH_MAX];
+    snprintf(var, sizeof(var), "%s/var/cache/escapist", ek_proc.jbroot);
+    mkdir(var, 0755);
+    snprintf(out, size, "%s/rootless", var);
+    mkdir(out, 0755);
+}
+
+// A package manager (Sileo) looks into a downloaded .deb with dpkg-deb before installing it, and
+// roothide Sileo refuses one whose control says iphoneos-arm64 ("Not Updated … convert it via
+// roothide Patcher"). With the switch on, the downloaded file is converted in place first, so the
+// package manager sees — and later installs — the roothide one.
+static void ek_rootless_convert_in_place(char *const argv[], int argc)
+{
+    static const char *actions[] = { "-R", "--raw-extract", "-e", "--control", "-x", "--extract", "-X", "--vextract",
+                                     "-f", "--field", "-I", "--info", "-c", "--contents", "--ctrl-tarfile",
+                                     "--fsys-tarfile", NULL };
+    int at = -1;
+    for (int i = 1; i < argc && at < 0; i++)
+        for (const char **a = actions; *a; a++) if (strcmp(argv[i], *a) == 0) { at = i; break; }
+    if (at < 0 || at + 1 >= argc) return;
+    const char *arg = argv[at + 1];
+    char real[PATH_MAX];
+    ek_real_path(arg, real, sizeof(real));
+    struct stat st;
+    if (stat(real, &st) != 0 || !S_ISREG(st.st_mode)) return;
+    FILE *f = fopen(real, "rb");
+    if (f == NULL) return;
+    char magic[8] = {0};
+    size_t got = fread(magic, 1, 8, f);
+    fclose(f);
+    if (got != 8 || memcmp(magic, "!<arch>\n", 8) != 0) return;   // not a .deb
+
+    char dir[PATH_MAX], outReal[PATH_MAX];
+    ek_rootless_cache_dir(dir, sizeof(dir));
+    snprintf(outReal, sizeof(outReal), "%s/in-place-%d.deb", dir, getpid());
+    // patch.sh removes its input, so it gets a copy
+    char copyReal[PATH_MAX];
+    snprintf(copyReal, sizeof(copyReal), "%s/input-%d.deb", dir, getpid());
+    unlink(copyReal);
+    if (link(real, copyReal) != 0) {
+        FILE *in = fopen(real, "rb"), *out = fopen(copyReal, "wb");
+        char buf[65536];
+        size_t n;
+        bool ok = in && out;
+        while (ok && (n = fread(buf, 1, sizeof(buf), in)) > 0) ok = fwrite(buf, 1, n, out) == n;
+        if (in) fclose(in);
+        if (out) fclose(out);
+        if (!ok) { unlink(copyReal); return; }
+    }
+    int r = ek_rootless_convert_one(copyReal, outReal);
+    unlink(copyReal);
+    if (r != 1) return;
+    if (rename(outReal, real) != 0) {
+        ek_log("rootless: could not put the converted package in place of %s (errno %d)", arg, errno);
+        unlink(outReal);
+        return;
+    }
+    ek_log("rootless: %s is now the roothide package", arg);
+}
+
 char **ek_rootless_convert_debs(const char *path, char *const argv[])
 {
     if (path == NULL || argv == NULL || ek_proc.jbrootLen == 0) return NULL;
+    if (getenv("EK_ROOTLESS_CONVERTING")) return NULL;
     const char *base = strrchr(path, '/');
     base = base ? base + 1 : path;
-    if (strcmp(base, "dpkg") != 0 || !ek_rootless_mode()) return NULL;
+    bool dpkg = strcmp(base, "dpkg") == 0;
+    bool dpkgDeb = strcmp(base, "dpkg-deb") == 0 && ek_proc.bundleID[0] != 0;   // from a package manager app
+    if ((!dpkg && !dpkgDeb) || !ek_rootless_mode()) return NULL;
 
     int argc = 0;
-    bool anyDeb = false;
-    for (; argv[argc]; argc++) {
-        size_t n = strlen(argv[argc]);
-        if (argc > 0 && n > 4 && strcmp(argv[argc] + n - 4, ".deb") == 0) anyDeb = true;
+    while (argv[argc]) argc++;
+    if (dpkgDeb) {
+        ek_rootless_convert_in_place(argv, argc);
+        return NULL;
     }
-    if (!anyDeb) return NULL;
 
     char **out = NULL;
     for (int i = 1; i < argc; i++) {
         size_t n = strlen(argv[i]);
         if (n <= 4 || strcmp(argv[i] + n - 4, ".deb") != 0) continue;
-        char real[PATH_MAX], ns[PATH_MAX];
+        char real[PATH_MAX];
         ek_real_path(argv[i], real, sizeof(real));
         struct stat st;
         if (stat(real, &st) != 0 || !S_ISREG(st.st_mode)) continue;
-        ek_ns_path(real, ns, sizeof(ns));
-
-        char arch[256];
-        char *const query[] = { "dpkg-deb", "-f", ns, "Architecture", NULL };
-        if (ek_run("/usr/bin/dpkg-deb", query, arch, sizeof(arch)) != 0) continue;
-        arch[strcspn(arch, "\r\n")] = 0;
-        if (strcmp(arch, "iphoneos-arm64") != 0) continue;
 
         const char *name = strrchr(real, '/') + 1;
-        char patcher[PATH_MAX];
-        snprintf(patcher, sizeof(patcher), "%s/Applications/Patcher.app/patch.sh", ek_proc.jbroot);
-        if (access(patcher, R_OK) != 0) {
-            ek_log("rootless: %s is a rootless package, but RootHide Patcher is not installed; dpkg will refuse it", name);
-            continue;
-        }
         char dirReal[PATH_MAX], outName[PATH_MAX], outReal[PATH_MAX], outNs[PATH_MAX];
-        snprintf(dirReal, sizeof(dirReal), "%s/var/cache/escapist/rootless", ek_proc.jbroot);
-        mkdir(dirReal, 0755);
+        ek_rootless_cache_dir(dirReal, sizeof(dirReal));
         strlcpy(outName, name, sizeof(outName));
         char *suffix = strstr(outName, "iphoneos-arm64.deb");
         if (suffix) strlcpy(suffix, "iphoneos-arm64e.deb", sizeof(outName) - (suffix - outName));
         else strlcat(outName, ".roothide.deb", sizeof(outName));
         snprintf(outReal, sizeof(outReal), "%s/%s", dirReal, outName);
+        if (ek_rootless_convert_one(real, outReal) != 1) continue;
         ek_ns_path(outReal, outNs, sizeof(outNs));
-        unlink(outReal);
-
-        ek_log("rootless: converting %s with RootHide Patcher (AutoPatches)", name);
-        struct timespec t0, t1;
-        clock_gettime(CLOCK_MONOTONIC, &t0);
-        static char log[16384];
-        char *const conv[] = { "bash", "-p", "/Applications/Patcher.app/patch.sh", ns, outNs, "AutoPatches", NULL };
-        int rc = ek_run("/bin/bash", conv, log, sizeof(log));
-        clock_gettime(CLOCK_MONOTONIC, &t1);
-        double secs = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
-        if (rc != 0 || stat(outReal, &st) != 0) {
-            ek_log("rootless: converting %s failed (exit %d, %.0f s); dpkg gets it as it is", name, rc, secs);
-            ek_log_tail("patch.sh", log);
-            continue;
-        }
-        ek_log("rootless: %s converted in %.0f s → %s", name, secs, outName);
         if (out == NULL) {
             out = calloc(argc + 1, sizeof(char *));
             for (int k = 0; k < argc; k++) out[k] = strdup(argv[k]);

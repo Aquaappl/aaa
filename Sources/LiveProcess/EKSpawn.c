@@ -755,6 +755,26 @@ int ek_task_spawn(pid_t *pid, const char *path, char *const argv[], char *const 
     return r;
 }
 
+// The same as root, the way Sileo starts apt (persona uid 0; the kernel allows it for root or a
+// program with the persona-mgmt entitlement).
+int ek_task_spawn_root(pid_t *pid, const char *path, char *const argv[], char *const envp[], int in, int out, int errfd)
+{
+    posix_spawn_file_actions_t fa;
+    ek_fa_init(&fa);
+    if (in >= 0) ek_fa_adddup2(&fa, in, 0);
+    if (out >= 0) ek_fa_adddup2(&fa, out, 1);
+    if (errfd >= 0) ek_fa_adddup2(&fa, errfd, 2);
+    posix_spawnattr_t attr;
+    ek_attr_init(&attr);
+    ek_attr_set_persona(&attr, 99, 1);
+    ek_attr_set_persona_uid(&attr, 0);
+    ek_attr_set_persona_gid(&attr, 0);
+    int r = ek_posix_spawn(pid, path, &fa, &attr, argv, envp);
+    ek_attr_destroy(&attr);
+    ek_fa_destroy(&fa);
+    return r;
+}
+
 void ek_spawn_install(void)
 {
     ek_rebind((void *)posix_spawn_file_actions_init, (void *)ek_fa_init);

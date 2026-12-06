@@ -131,6 +131,7 @@ bool ek_find_executable(const char *path, char *out, size_t size);
 /// The guest's current descriptors that a new process inherits (not close-on-exec).
 int ek_inheritable_fds(int *fds, int max);
 /// NSTask support (EKTask.m): spawn with stdio and directory, wait, kill — as the guest's own calls.
+int ek_task_spawn_root(pid_t *pid, const char *path, char *const argv[], char *const envp[], int in, int out, int errfd);
 int ek_task_spawn(pid_t *pid, const char *path, char *const argv[], char *const envp[], const char *cwd,
                   int in, int out, int errfd);
 pid_t ek_task_wait(pid_t pid, int *status, int options);
