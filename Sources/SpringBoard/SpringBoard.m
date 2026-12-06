@@ -139,7 +139,7 @@ static Class SBClass(NSString *name)
 @implementation SBApplication {
     NSBundle *_bundle;
     UIImage *_icon, *_darkIcon;
-    BOOL _iconLoaded, _darkIconLoaded;
+    BOOL _iconLoaded, _darkIconLoaded, _themed;
 }
 
 + (NSArray<NSString *> *)answeredProtocols { return @[ @"SBLeafIconDataSource", @"SBIconDataSource" ]; }
@@ -173,6 +173,50 @@ static UIImage *SBLoadImageForTraits(NSBundle *b, NSString *name, UITraitCollect
 
 static UIImage *SBLoadImage(NSBundle *b, NSString *name) { return SBLoadImageForTraits(b, name, nil); }
 
+// Theme icons. Icon theme tweaks hook IconServices, which Escapist's SpringBoard does not draw with
+// (see above), so a theme applied with LumenBoard left every icon as it was (build a1613fe16f72).
+// LumenBoard writes the icon it chose for each app into IconMap.plist (lowercased bundle id →
+// Light / Dark / Tinted image, jailbreak paths); the icons come from there when it has one.
+static NSDictionary *SBThemeIconMap(void)
+{
+    static NSDictionary *map;
+    static NSDate *stamp;
+    static CFAbsoluteTime checked;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (map && now - checked < 2) return map;
+    checked = now;
+    NSString *jb = [NSClassFromString(@"EKGuestKernel") performSelector:@selector(jbroot)];
+    if (jb.length == 0) return nil;
+    NSString *path = [jb stringByAppendingPathComponent:@"var/mobile/Library/LumenBoard/IconMap.plist"];
+    NSDate *m = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil].fileModificationDate;
+    if (m == nil) { map = nil; stamp = nil; return nil; }
+    if (map && [m isEqualToDate:stamp]) return map;
+    NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:path];
+    NSDictionary *icons = [d[@"Icons"] isKindOfClass:NSDictionary.class] ? d[@"Icons"] : nil;
+    map = icons ?: @{};
+    stamp = m;
+    static BOOL logged;
+    if (!logged) { logged = YES; SBLog(@"theme icons: LumenBoard's IconMap.plist has %lu app(s)", (unsigned long)map.count); }
+    return map;
+}
+
+static UIImage *SBThemeIcon(NSString *bundleID, BOOL dark)
+{
+    if (bundleID.length == 0) return nil;
+    NSDictionary *entry = SBThemeIconMap()[bundleID.lowercaseString];
+    if (![entry isKindOfClass:NSDictionary.class]) return nil;
+    NSString *file = dark && [entry[@"Dark"] isKindOfClass:NSString.class] ? entry[@"Dark"] : entry[@"Light"];
+    if (![file isKindOfClass:NSString.class] || file.length == 0) return nil;
+    NSString *real = file;
+    if ([file hasPrefix:@"/rootfs/"]) real = [file substringFromIndex:7];
+    else {
+        NSString *jb = [NSClassFromString(@"EKGuestKernel") performSelector:@selector(jbroot)];
+        if (jb.length && ![file hasPrefix:jb]) real = [jb stringByAppendingString:file];
+    }
+    UIImage *img = [UIImage imageWithContentsOfFile:real];
+    return img;
+}
+
 /// The app's own icon for these traits: the asset catalog's variant for the light / dark appearance
 /// (an app that has a dark icon gets it), as the app ships it.
 - (UIImage *)iconImageForTraits:(UITraitCollection *)traits
@@ -183,6 +227,10 @@ static UIImage *SBLoadImage(NSBundle *b, NSString *name) { return SBLoadImageFor
     if (style == UIUserInterfaceStyleLight) return base;
     if (_darkIconLoaded) return _darkIcon ?: base;
     _darkIconLoaded = YES;
+    if (_themed) {   // the theme's dark icon, or its light one
+        _darkIcon = SBThemeIcon(self.bundleIdentifier, YES);
+        return _darkIcon ?: base;
+    }
     NSDictionary *primary = self.iconBundle.infoDictionary[@"CFBundleIcons"][@"CFBundlePrimaryIcon"];
     NSString *name = [primary isKindOfClass:NSDictionary.class] ? primary[@"CFBundleIconName"] : nil;
     UIImage *dark = SBLoadImageForTraits(self.iconBundle, name, [UITraitCollection traitCollectionWithUserInterfaceStyle:UIUserInterfaceStyleDark]);
@@ -194,6 +242,9 @@ static UIImage *SBLoadImage(NSBundle *b, NSString *name) { return SBLoadImageFor
 {
     if (_iconLoaded) return _icon;
     _iconLoaded = YES;
+    _icon = SBThemeIcon(self.bundleIdentifier, NO);
+    _themed = _icon != nil;
+    if (_icon) return _icon;
     NSBundle *b = self.iconBundle;
     if (b == nil) return nil;
     NSDictionary *info = b.infoDictionary;

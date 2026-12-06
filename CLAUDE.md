@@ -258,6 +258,10 @@ Escapist.app（ホスト）
   アプリについては空白のプレースホルダーしか返さず（外観付きのアイコンは iOS のアイコンエージェントが作るもので、
   Escapist のアプリを読めない）、build `164cc20d9d30`（ISIcon を SpringBoardHome に渡す）・`4cbeee7134d1`・`d467d14477fb`
   （データソースで描く）の全部でアイコンが空白になった。`ISImageBagIcon` は SpringBoard が落ちた。自前の色計算はしない。
+- **テーマのアイコン**: アイコンのテーマ tweak は IconServices をフックするが、自前の SpringBoard はアプリ自身の画像で描くので
+  効かない（LumenBoard で Felicity Pro を適用しても変わらなかった。build `a1613fe16f72`）→ LumenBoard が書く
+  `var/mobile/Library/LumenBoard/IconMap.plist`（小文字の bundle id → Light / Dark / Tinted の画像、jailbreak パス）に
+  そのアプリがあればその画像を使う（`SBThemeIcon`、ダークは Dark か Light）。ログ `theme icons: …`。実機未確認。
 - **編集 › カスタマイズ**は、SpringBoardHome の編集メニュー（`-[SBRootFolderView editMenu]`）の "customize" の項目だけを
   UIKit のメニューに置き換える（`SBAppearanceMenu.m`）: 自動／ライト／ダーク（SpringBoard の窓の
   `overrideUserInterfaceStyle`、`EKSBAppearance`）、大きいアイコン、壁紙を暗くする（ピッカーの左右のボタンと同じ delegate）。
@@ -400,6 +404,8 @@ Escapist.app（ホスト）
   こと（パッケージマネージャ経由はプログラムの起動時・dlopen 時に署名）と、`usr/lib/TweakInject` が変わったら
   SpringBoard を再起動すること（Sileo が respring を勧めるのと同じ）。Dopamine の裏方（脱獄・環境）は `Sources/Escapist/UI/Loader` の同名の代わりが Escapist から
   答える（「脱獄済み」＝ bootstrap がインストール済み）。Dopamine が exit/reboot する所は UI を作り直す（`DOSceneDelegate relaunch`）。
+  Dopamine は SpringBoard 再起動・Userspace 再起動の前に UI を黒くフェードする（自分が殺される前提）ので、Escapist では
+  その後に UI を作り直す（`DOEnvironmentManager`。以前はローダーを開き直すと真っ黒だった）。
   ログ（`EKLogViewController`）も Dopamine のパネル（ヘッダ・戻る・下に「共有」だけ。コピーは無し）で、設定から push する。
   iOS 26 以降の UIKit に合わせた Dopamine の直し（`VENDOR.md`）: パネルの位置は子を入れている view の bounds から
   中央に決め、カスタム遷移とレイアウトのたびに付け直す（`self.view.frame` 基準だと設定画面が中央からずれた）。

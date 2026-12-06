@@ -1,6 +1,7 @@
 // Escapist — see DOEnvironmentManager.h.
 #import "DOEnvironmentManager.h"
 #import "EKLoaderActions.h"
+#import "DOSceneDelegate.h"
 
 @implementation DOEnvironmentManager
 
@@ -27,8 +28,16 @@
     return [NSString stringWithFormat:@"iOS %@ • %@", UIDevice.currentDevice.systemVersion, EKLoaderActions.shared.buildID];
 }
 
-- (void)respring { [EKLoaderActions.shared respring]; }
-- (void)rebootUserspace { [EKLoaderActions.shared restartAll]; }
+// Dopamine fades its UI to black before these (it expects to be killed). Escapist's loader stays,
+// so its UI is built again once the home screen is in front; it was black when opened again.
+static void DORebuildLoaderSoon(void)
+{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [DOSceneDelegate relaunch];
+    });
+}
+- (void)respring { [EKLoaderActions.shared respring]; DORebuildLoaderSoon(); }
+- (void)rebootUserspace { [EKLoaderActions.shared restartAll]; DORebuildLoaderSoon(); }
 - (BOOL)isTweakInjectionEnabled { return EKLoaderActions.shared.tweaksEnabled; }
 - (void)setTweakInjectionEnabled:(BOOL)enabled { EKLoaderActions.shared.tweaksEnabled = enabled; }
 
