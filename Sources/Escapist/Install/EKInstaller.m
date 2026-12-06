@@ -1,0 +1,473 @@
+// Escapist — installing the jailbreak userland, as a jailbreak app does on a device, but into
+// Escapist's own container:
+//
+//   1. download OwnGoal Stripe's roothide bootstrap and unpack it into a new .jbroot-<RAND>
+//   2. put Escapist's roothideinit.dylib in place of the bootstrap's (it names this jbroot)
+//   3. sign every program and library with the user's certificate
+//   4. run the bootstrap's first-run script (users, shells, postinsts)
+//   5. add the package sources, apt-get update
+//   6. install the package managers (Zebra, Sileo) and the tweak loader (ellekit, PreferenceLoader)
+//
+// Nothing of the bootstrap or the packages is part of Escapist: everything is downloaded from
+// its publishers at install time.
+#import "EKInstaller.h"
+#import "EKTar.h"
+#import "../Kernel/EKKernel.h"
+#import "../Kernel/EKPaths.h"
+#import "../Kernel/EKSigner.h"
+#import "../Kernel/EKLog.h"
+#import "../Kernel/EKApps.h"
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static NSString *const kBootstrapURL = @"https://stripe.owngoal.dev/bootstraps/1900/bootstrap-iphoneos-arm64e.tar.zst";
+// Zebra, Sileo and libkrw0-dummy for roothide are files in the roothide Bootstrap app's repository
+// (MIT), not in any apt repository; taken at a fixed commit.
+static NSString *const kRoothideFiles = @"https://raw.githubusercontent.com/roothide/Bootstrap/053072440b88c9533c43df8cdcceb693d7a78ba4/";
+static NSString *const kOwnGoalRepo = @"https://apt.owngoal.dev/";
+
+static NSString *const kSources =
+    @"Types: deb\nURIs: https://apt.owngoal.dev/\nSuites: ./\nComponents:\nTrusted: yes\n\n"
+     "Types: deb\nURIs: https://roothide.github.io/\nSuites: ./\nComponents:\nTrusted: yes\n";
+static NSString *const kZebraSources =
+    @"deb https://getzbra.com/repo/ ./\n"
+     "deb https://stripe.owngoal.dev/ 1900 main\n"
+     "deb https://apt.owngoal.dev/ ./\n"
+     "deb https://roothide.github.io/ ./\n";
+
+@implementation EKInstaller
+
++ (NSString *)markerPath { return [EKPaths.state stringByAppendingPathComponent:@"install.plist"]; }
++ (NSString *)installLogPath { return [EKPaths.logs stringByAppendingPathComponent:@"install.log"]; }
++ (NSString *)downloads
+{
+    NSString *d = [EKPaths.base stringByAppendingPathComponent:@"Downloads"];
+    [NSFileManager.defaultManager createDirectoryAtPath:d withIntermediateDirectories:YES attributes:nil error:nil];
+    return d;
+}
+
++ (BOOL)isInstalled
+{
+    return EKPaths.jbroot != nil && [NSFileManager.defaultManager fileExistsAtPath:self.markerPath];
+}
+
++ (NSDictionary *)installInfo
+{
+    return [NSDictionary dictionaryWithContentsOfFile:self.markerPath];
+}
+
+#pragma mark Helpers
+
+static NSString *EKDownload(NSString *url, NSString *dest, void (^say)(NSString *))
+{
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block NSString *err = nil;
+    NSURLSessionConfiguration *cfg = NSURLSessionConfiguration.ephemeralSessionConfiguration;
+    cfg.timeoutIntervalForRequest = 60;
+    cfg.timeoutIntervalForResource = 1800;
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg];
+    NSURLSessionDownloadTask *task = [session downloadTaskWithURL:[NSURL URLWithString:url] completionHandler:^(NSURL *loc, NSURLResponse *resp, NSError *error) {
+        NSInteger code = [resp isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
+        if (error) err = error.localizedDescription;
+        else if (code != 200) err = [NSString stringWithFormat:@"HTTP %ld", (long)code];
+        else {
+            [NSFileManager.defaultManager removeItemAtPath:dest error:nil];
+            NSError *e = nil;
+            if (![NSFileManager.defaultManager moveItemAtURL:loc toURL:[NSURL fileURLWithPath:dest] error:&e]) err = e.localizedDescription;
+        }
+        dispatch_semaphore_signal(sem);
+    }];
+    [task resume];
+    dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+    [session finishTasksAndInvalidate];
+    if (err && say) say([NSString stringWithFormat:@"download %@: %@", url.lastPathComponent, err]);
+    return err;
+}
+
+// The .deb URL of `pkg` in a flat repository's package list (apt.owngoal.dev gives some packages
+// an absolute Filename, which apt cannot fetch, so the host downloads those itself).
+static NSString *EKDebURL(NSString *list, NSString *base, NSString *pkg)
+{
+    for (NSString *stanza in [list componentsSeparatedByString:@"\n\n"]) {
+        NSString *name = nil, *file = nil, *arch = nil;
+        for (NSString *line in [stanza componentsSeparatedByString:@"\n"]) {
+            if ([line hasPrefix:@"Package: "]) name = [line substringFromIndex:9];
+            else if ([line hasPrefix:@"Filename: "]) file = [line substringFromIndex:10];
+            else if ([line hasPrefix:@"Architecture: "]) arch = [line substringFromIndex:14];
+        }
+        if (![name isEqualToString:pkg] || file.length == 0) continue;
+        if (![arch isEqualToString:@"iphoneos-arm64e"] && ![arch isEqualToString:@"all"]) continue;
+        if ([file hasPrefix:@"https://"] || [file hasPrefix:@"http://"]) return file;
+        while ([file hasPrefix:@"./"]) file = [file substringFromIndex:2];
+        return [base stringByAppendingString:file];
+    }
+    return nil;
+}
+
+static void EKMkdir(NSString *path, mode_t mode)
+{
+    [NSFileManager.defaultManager createDirectoryAtPath:path withIntermediateDirectories:YES attributes:nil error:nil];
+    chmod(path.fileSystemRepresentation, mode);
+}
+
+static NSString *EKRun(NSArray *argv, NSTimeInterval timeout)
+{
+    return [EKKernel.shared runCommand:argv timeout:timeout];
+}
+
+// exit 126/127 from the runtime itself: the program could not be loaded at all
+static BOOL EKCouldNotRun(NSString *output)
+{
+    return [output containsString:@"[exit 126]"] || [output containsString:@"[exit 127]"];
+}
+
+#pragma mark Install
+
++ (void)installWithProgress:(void (^)(NSString *))progress completion:(void (^)(BOOL, NSString *))completion
+{
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSMutableString *log = [NSMutableString string];
+        NSString *logPath = self.installLogPath;
+        void (^say)(NSString *) = ^(NSString *line) {
+            [log appendFormat:@"%@\n", line];
+            [log writeToFile:logPath atomically:NO encoding:NSUTF8StringEncoding error:nil];
+            EKLog(@"install: %@", [line componentsSeparatedByString:@"\n"].firstObject);
+            if (progress) dispatch_async(dispatch_get_main_queue(), ^{ progress(line); });
+        };
+        BOOL ok = [self runInstall:say];
+        dispatch_async(dispatch_get_main_queue(), ^{ if (completion) completion(ok, ok ? @"Installed" : @"Install failed (see the log)"); });
+    });
+}
+
++ (BOOL)runInstall:(void (^)(NSString *))say
+{
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSDate *t0 = NSDate.date;
+    NSMutableArray<NSString *> *problems = [NSMutableArray array];
+    if (!EKSigner.shared.hasCertificate) { say(@"No certificate: import one first."); return NO; }
+    if (EKPaths.jbroot) { say(@"A bootstrap is already installed. Uninstall first to install again."); return NO; }
+    say([NSString stringWithFormat:@"Escapist %@ — installing OwnGoal Stripe", [NSBundle.mainBundle objectForInfoDictionaryKey:@"EKBuildID"] ?: @"dev"]);
+
+    // 1. bootstrap
+    NSString *zst = [self.downloads stringByAppendingPathComponent:@"bootstrap-iphoneos-arm64e.tar.zst"];
+    struct stat st;
+    if (stat(zst.fileSystemRepresentation, &st) != 0 || st.st_size < 1024 * 1024) {
+        say(@"Downloading the bootstrap…");
+        if (EKDownload(kBootstrapURL, zst, say)) return NO;
+    } else {
+        say(@"Using the bootstrap downloaded before.");
+    }
+    NSString *jb = [EKPaths makeNewJBRoot];
+    EKMkdir(jb, 0755);
+    say([NSString stringWithFormat:@"Unpacking into %@…", jb.lastPathComponent]);
+    NSUInteger entries = 0;
+    NSString *err = EKExtractTarFile(zst, jb, YES, jb, &entries, ^(NSUInteger n) {
+        if (n % 5000 == 0) say([NSString stringWithFormat:@"  %lu entries", (unsigned long)n]);
+    });
+    if (err) {
+        say([NSString stringWithFormat:@"Unpacking failed: %@", err]);
+        [fm removeItemAtPath:jb error:nil];
+        [fm removeItemAtPath:zst error:nil];
+        return NO;
+    }
+    say([NSString stringWithFormat:@"Unpacked %lu entries.", (unsigned long)entries]);
+    NSUInteger links = [EKPaths repairAbsoluteLinks];
+    if (links) say([NSString stringWithFormat:@"Made %lu absolute links relative.", (unsigned long)links]);
+
+    // 2. roothideinit
+    NSString *ours = [NSBundle.mainBundle pathForResource:@"roothideinit" ofType:@"dylib"];
+    NSString *theirs = [jb stringByAppendingPathComponent:@"usr/lib/roothideinit.dylib"];
+    if (ours == nil) { say(@"roothideinit.dylib is missing from the app"); return NO; }
+    [fm removeItemAtPath:theirs error:nil];
+    [fm createDirectoryAtPath:theirs.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+    if (![fm copyItemAtPath:ours toPath:theirs error:nil]) { say(@"cannot place roothideinit.dylib"); return NO; }
+
+    // folders the bootstrap expects and the sandbox lacks
+    for (NSString *d in @[ @"var/root", @"var/mobile", @"var/mobile/Library/Preferences", @"var/tmp", @"tmp", @"var/run", @"var/log", @"var/cache/escapist" ]) {
+        EKMkdir([jb stringByAppendingPathComponent:d], [d hasSuffix:@"tmp"] ? 01777 : 0755);
+    }
+    for (NSString *d in @[ @"var/mobile", @"var/root", @"var/tmp", @"var/run", @"var/log" ]) {
+        EKMkdir([EKPaths.rootfs stringByAppendingPathComponent:d], [d hasSuffix:@"tmp"] ? 01777 : 0755);
+    }
+
+    // 3. signing
+    say(@"Signing programs and libraries (the first time takes a few minutes)…");
+    NSMutableArray *errors = [NSMutableArray array];
+    __block NSUInteger lastPct = 0;
+    NSUInteger signedCount = [EKSigner.shared prepareTree:jb errors:errors progress:^(NSUInteger done, NSUInteger total) {
+        NSUInteger pct = total ? done * 100 / total : 100;
+        if (pct >= lastPct + 10) { lastPct = pct; say([NSString stringWithFormat:@"  %lu%% (%lu/%lu)", (unsigned long)pct, (unsigned long)done, (unsigned long)total]); }
+    }];
+    [EKSigner.shared flush];
+    say([NSString stringWithFormat:@"Signed %lu files%@.", (unsigned long)signedCount,
+         errors.count ? [NSString stringWithFormat:@", %lu failed (first: %@)", (unsigned long)errors.count, errors.firstObject] : @""]);
+
+    // 4. first-run script
+    say(@"Running the bootstrap's setup…");
+    NSString *prep = EKRun(@[ @"/bin/sh", @"-c", @"export NO_PASSWORD_PROMPT=1 RELAXIN_DEFAULT_PASSWORD=alpine; [ -f /prep_bootstrap.sh ] && /bin/sh /prep_bootstrap.sh 2>&1; echo prep:$?" ], 600);
+    say(prep);
+    if (EKCouldNotRun(prep) && ![prep containsString:@"prep:"]) {
+        say(@"Stopped: the bootstrap's shell could not be started, so nothing else would work (guest.log in Logs says why). The unpacked bootstrap was removed; the download is kept for the next try.");
+        [fm removeItemAtPath:jb error:nil];
+        return NO;
+    }
+    [@"" writeToFile:[jb stringByAppendingPathComponent:@".procursus_strapped"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+
+    // 5. sources
+    say(@"Adding package sources…");
+    [fm createDirectoryAtPath:[jb stringByAppendingPathComponent:@"etc/apt/sources.list.d"] withIntermediateDirectories:YES attributes:nil error:nil];
+    [kSources writeToFile:[jb stringByAppendingPathComponent:@"etc/apt/sources.list.d/escapist.sources"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    // Zebra keeps its own list. Where depends on how it resolves its folder (jbroot, /var/mobile, or
+    // its container), and with none there it writes its built-in defaults (roothide's procursus 5000,
+    // which 404s, build 66985f23a146): put ours in all three, replacing any defaults left from before.
+    NSString *zebraSub = @"Library/Application Support/xyz.willy.Zebra";
+    for (NSString *home in @[ [jb stringByAppendingPathComponent:@"var/mobile"],
+                              [EKPaths.rootfs stringByAppendingPathComponent:@"var/mobile"],
+                              [EKPaths dataContainerForBundleID:@"xyz.willy.Zebra"] ]) {
+        NSString *zebraDir = [home stringByAppendingPathComponent:zebraSub];
+        [fm createDirectoryAtPath:zebraDir withIntermediateDirectories:YES attributes:nil error:nil];
+        [kZebraSources writeToFile:[zebraDir stringByAppendingPathComponent:@"sources.list"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    }
+    say(@"apt-get update…");
+    say(EKRun(@[ @"/bin/sh", @"-c", @"apt-get update 2>&1; echo update:$?" ], 900));
+
+    // 6. packages
+    NSMutableArray<NSArray<NSString *> *> *wanted = [NSMutableArray array];
+    for (NSString *n in @[ @"libkrw0-dummy.deb", @"zebra.deb", @"sileo.deb" ]) [wanted addObject:@[ n, [kRoothideFiles stringByAppendingString:n] ]];
+    NSString *listPath = [jb stringByAppendingPathComponent:@"var/lib/apt/lists/apt.owngoal.dev_._Packages"];
+    NSString *list = [NSString stringWithContentsOfFile:listPath encoding:NSUTF8StringEncoding error:nil];
+    if (list == nil) {
+        NSString *pk = [self.downloads stringByAppendingPathComponent:@"owngoal-Packages"];
+        if (!EKDownload([kOwnGoalRepo stringByAppendingString:@"Packages"], pk, say)) list = [NSString stringWithContentsOfFile:pk encoding:NSUTF8StringEncoding error:nil];
+    }
+    for (NSString *pkg in @[ @"ellekit", @"preferenceloader" ]) {
+        NSString *url = list ? EKDebURL(list, kOwnGoalRepo, pkg) : nil;
+        if (url) [wanted addObject:@[ [pkg stringByAppendingString:@".deb"], url ]];
+        else say([NSString stringWithFormat:@"%@ is not in apt.owngoal.dev's list", pkg]);
+    }
+    NSString *cache = [jb stringByAppendingPathComponent:@"var/cache/escapist"];
+    NSMutableArray<NSString *> *debs = [NSMutableArray array];
+    for (NSArray<NSString *> *w in wanted) {
+        say([NSString stringWithFormat:@"Downloading %@…", w[0]]);
+        NSString *dest = [cache stringByAppendingPathComponent:w[0]];
+        if (EKDownload(w[1], dest, say) == nil) [debs addObject:[@"/var/cache/escapist" stringByAppendingPathComponent:w[0]]];
+    }
+    if (debs.count) {
+        say([NSString stringWithFormat:@"dpkg -i %@", [debs componentsJoinedByString:@" "]]);
+        NSMutableArray *argv = [@[ @"/usr/bin/dpkg", @"-i" ] mutableCopy];
+        [argv addObjectsFromArray:debs];
+        NSString *dpkg = EKRun(argv, 900);
+        say(dpkg);
+        if (![dpkg containsString:@"[exit 0]"]) [problems addObject:@"dpkg -i did not finish"];
+        NSString *fix = EKRun(@[ @"/bin/sh", @"-c", @"apt-get install -f -y 2>&1 | tail -20; echo fix:$?" ], 900);
+        say(fix);
+        if ([fix containsString:@"\nE: "]) [problems addObject:@"apt-get install -f reported errors"];
+    }
+    say(@"Signing what was installed…");
+    NSUInteger more = [EKSigner.shared prepareTree:jb errors:nil progress:nil];
+    [EKSigner.shared flush];
+    say([NSString stringWithFormat:@"Signed %lu more files.", (unsigned long)more]);
+    [EKApps.shared rescan];
+
+    [@{ @"bootstrap": @"OwnGoal Stripe 1900", @"jbroot": jb.lastPathComponent, @"date": NSDate.date,
+        @"build": [NSBundle.mainBundle objectForInfoDictionaryKey:@"EKBuildID"] ?: @"dev" } writeToFile:self.markerPath atomically:YES];
+    if (problems.count)
+        say([NSString stringWithFormat:@"Installed with problems (%@) — the bootstrap works; send the Logs.", [problems componentsJoinedByString:@"; "]]);
+    say([NSString stringWithFormat:@"Done in %.0f s. Terminal password for mobile: alpine (change it with passwd).", -t0.timeIntervalSinceNow]);
+    return YES;
+}
+
+#pragma mark Uninstall
+
++ (void)uninstallWithCompletion:(void (^)(void))completion
+{
+    for (EKProcess *p in EKKernel.shared.allProcesses) if (p.pid > 1) [EKKernel.shared kill:p.pid signal:SIGKILL];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSFileManager *fm = NSFileManager.defaultManager;
+        [EKPaths forgetJBRoot];
+        for (NSString *d in @[ @"var/root", @"var/tmp", @"var/run", @"var/log", @"var/mobile/Containers" ]) {
+            [fm removeItemAtPath:[EKPaths.rootfs stringByAppendingPathComponent:d] error:nil];
+        }
+        [fm removeItemAtPath:self.markerPath error:nil];
+        [fm removeItemAtPath:[EKPaths.state stringByAppendingPathComponent:@"sigdb.plist"] error:nil];
+        EKLog(@"install: uninstalled");
+        [EKApps.shared rescan];
+        dispatch_async(dispatch_get_main_queue(), ^{ if (completion) completion(); });
+    });
+}
+
+#pragma mark SpringBoard
+
++ (BOOL)ensureSpringBoard
+{
+    NSString *tar = [NSBundle.mainBundle pathForResource:@"SpringBoard" ofType:@"tar"];
+    if (tar == nil) { EKLog(@"springboard: not bundled"); return [NSFileManager.defaultManager fileExistsAtPath:EKPaths.springBoardBundle]; }
+    NSString *build = [NSBundle.mainBundle objectForInfoDictionaryKey:@"EKBuildID"] ?: @"dev";
+    NSString *stamp = [EKPaths.state stringByAppendingPathComponent:@"springboard.build"];
+    NSString *have = [NSString stringWithContentsOfFile:stamp encoding:NSUTF8StringEncoding error:nil];
+    if ([have isEqualToString:build] && [NSFileManager.defaultManager fileExistsAtPath:EKPaths.springBoardBundle]) return YES;
+    NSString *dir = EKPaths.springBoardBundle.stringByDeletingLastPathComponent;
+    [NSFileManager.defaultManager removeItemAtPath:EKPaths.springBoardBundle error:nil];
+    NSString *err = EKExtractTarFile(tar, dir, NO, nil, NULL, nil);
+    if (err) { EKLog(@"springboard: %@", err); return NO; }
+    [build writeToFile:stamp atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    EKLog(@"springboard: installed (%@)", build);
+    return YES;
+}
+
+#pragma mark Packages and apps from Files
+
+typedef struct archive archive_t;
+typedef struct archive_entry archive_entry_t;
+
+static NSString *EKUnzip(NSString *zip, NSString *dest)
+{
+    void *h = dlopen("/usr/lib/libarchive.2.dylib", RTLD_NOW);
+    if (h == NULL) return @"libarchive is not available";
+    archive_t *(*read_new)(void) = dlsym(h, "archive_read_new");
+    int (*support_zip)(archive_t *) = dlsym(h, "archive_read_support_format_zip");
+    int (*open_file)(archive_t *, const char *, size_t) = dlsym(h, "archive_read_open_filename");
+    int (*next)(archive_t *, archive_entry_t **) = dlsym(h, "archive_read_next_header");
+    int (*data_block)(archive_t *, const void **, size_t *, int64_t *) = dlsym(h, "archive_read_data_block");
+    int (*rfree)(archive_t *) = dlsym(h, "archive_read_free");
+    const char *(*pathname)(archive_entry_t *) = dlsym(h, "archive_entry_pathname");
+    unsigned (*filetype)(archive_entry_t *) = dlsym(h, "archive_entry_filetype");
+    unsigned (*perm)(archive_entry_t *) = dlsym(h, "archive_entry_perm");
+    const char *(*symlinkTarget)(archive_entry_t *) = dlsym(h, "archive_entry_symlink");
+    const char *(*errstr)(archive_t *) = dlsym(h, "archive_error_string");
+    if (!read_new || !support_zip || !open_file || !next || !data_block || !rfree || !pathname || !filetype) return @"libarchive lacks what is needed";
+    archive_t *a = read_new();
+    support_zip(a);
+    if (open_file(a, zip.fileSystemRepresentation, 1 << 16) != 0) { NSString *e = @(errstr ? errstr(a) ?: "open failed" : "open failed"); rfree(a); return e; }
+    NSFileManager *fm = NSFileManager.defaultManager;
+    archive_entry_t *e = NULL;
+    NSString *err = nil;
+    while (next(a, &e) == 0) {
+        NSString *rel = @(pathname(e) ?: "");
+        if (rel.length == 0 || [rel.pathComponents containsObject:@".."] || rel.isAbsolutePath) continue;
+        NSString *path = [dest stringByAppendingPathComponent:rel];
+        unsigned type = filetype(e);
+        if (type == 0040000) { [fm createDirectoryAtPath:path withIntermediateDirectories:YES attributes:nil error:nil]; continue; }
+        [fm createDirectoryAtPath:path.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+        if (type == 0120000 && symlinkTarget) { symlink(symlinkTarget(e), path.fileSystemRepresentation); continue; }
+        int fd = open(path.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (fd < 0) { err = [NSString stringWithFormat:@"cannot write %@", rel]; break; }
+        const void *buf;
+        size_t size;
+        int64_t off;
+        while (data_block(a, &buf, &size, &off) == 0) {
+            if (pwrite(fd, buf, size, off) != (ssize_t)size) break;
+        }
+        if (perm) fchmod(fd, (perm(e) & 0777) | 0600);
+        close(fd);
+    }
+    rfree(a);
+    return err;
+}
+
+static BOOL gImportNeedsRespring;
+
++ (BOOL)takeImportNeedsRespring
+{
+    BOOL r = gImportNeedsRespring;
+    gImportNeedsRespring = NO;
+    return r;
+}
+
+// Names, sizes and dates of a folder's files: whether anything in it changed.
+static NSString *EKTreeStamp(NSString *dir)
+{
+    NSMutableString *stamp = [NSMutableString string];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    for (NSString *n in [[fm contentsOfDirectoryAtPath:dir error:nil] sortedArrayUsingSelector:@selector(compare:)]) {
+        NSDictionary *a = [fm attributesOfItemAtPath:[dir stringByAppendingPathComponent:n] error:nil];
+        [stamp appendFormat:@"%@ %llu %f\n", n, a.fileSize, a.fileModificationDate.timeIntervalSince1970];
+    }
+    return stamp;
+}
+
++ (void)importFile:(NSURL *)url progress:(void (^)(NSString *))progress completion:(void (^)(BOOL, NSString *))completion
+{
+    // one at a time: imports share the jbroot, dpkg's lock and the signer
+    static dispatch_queue_t queue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ queue = dispatch_queue_create("org.aquaappl.escapist.import", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0)); });
+    dispatch_async(queue, ^{
+        void (^say)(NSString *) = ^(NSString *l) {
+            EKLog(@"import: %@", [l componentsSeparatedByString:@"\n"].firstObject);
+            if (progress) dispatch_async(dispatch_get_main_queue(), ^{ progress(l); });
+        };
+        BOOL access = [url startAccessingSecurityScopedResource];
+        BOOL ok = [self importPath:url.path say:say];
+        if (access) [url stopAccessingSecurityScopedResource];
+        dispatch_async(dispatch_get_main_queue(), ^{ if (completion) completion(ok, ok ? @"Done" : @"Failed (see the log)"); });
+    });
+}
+
++ (BOOL)importPath:(NSString *)src say:(void (^)(NSString *))say
+{
+    NSString *jb = EKPaths.jbroot;
+    if (jb == nil) { say(@"Install the bootstrap first."); return NO; }
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *ext = src.pathExtension.lowercaseString;
+    if ([ext isEqualToString:@"deb"]) {
+        NSString *dest = [jb stringByAppendingPathComponent:[@"var/cache/escapist" stringByAppendingPathComponent:src.lastPathComponent]];
+        [fm createDirectoryAtPath:dest.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+        [fm removeItemAtPath:dest error:nil];
+        if (![fm copyItemAtPath:src toPath:dest error:nil]) { say(@"cannot copy the package"); return NO; }
+        NSString *virtualPath = [@"/var/cache/escapist" stringByAppendingPathComponent:src.lastPathComponent];
+        NSString *tweaks = [jb stringByAppendingPathComponent:@"usr/lib/TweakInject"];
+        NSString *tweaksBefore = EKTreeStamp(tweaks);
+        // apt, as Sileo and Zebra do: the dependencies are resolved before anything is unpacked
+        // (dpkg -i followed by apt-get -f could take the package out again when a dependency
+        // cannot be had). dpkg -i stays as the way when apt refuses the file itself.
+        // an earlier install that was cut off (Escapist closed, a hang) leaves dpkg "interrupted",
+        // and apt refuses everything until it is finished
+        EKRun(@[ @"/usr/bin/dpkg", @"--configure", @"-a" ], 300);
+        NSString *out = EKRun(@[ @"/usr/bin/apt-get", @"install", @"-y", @"--allow-downgrades", @"--reinstall", virtualPath ], 600);
+        say(out);
+        BOOL ok = [out containsString:@"[exit 0]"];
+        if (!ok) {
+            say(@"apt-get could not install it; dpkg -i instead");
+            say(EKRun(@[ @"/usr/bin/dpkg", @"-i", virtualPath ], 600));
+            say(EKRun(@[ @"/bin/sh", @"-c", @"apt-get install -f -y 2>&1 | tail -20" ], 600));
+        }
+        [EKSigner.shared prepareTree:jb errors:nil progress:nil];
+        [EKSigner.shared flush];
+        [EKApps.shared rescan];
+        // a tweak came, went or changed: the processes it is for need to start again (Sileo
+        // offers a respring for the same reason)
+        if (![EKTreeStamp(tweaks) isEqualToString:tweaksBefore]) { say(@"tweaks changed: respring"); gImportNeedsRespring = YES; }
+        return YES;
+    }
+    if ([ext isEqualToString:@"ipa"]) {
+        // each import unpacks in a folder of its own (several picked at once ran together and
+        // emptied each other's folder: YouTube's widget extension came out cut short, build 7a2ff058b10f)
+        NSString *tmp = [EKPaths.base stringByAppendingPathComponent:[@"Downloads/ipa-" stringByAppendingString:NSUUID.UUID.UUIDString]];
+        [fm removeItemAtPath:tmp error:nil];
+        [fm createDirectoryAtPath:tmp withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString *err = EKUnzip(src, tmp);
+        if (err) { [fm removeItemAtPath:tmp error:nil]; say(err); return NO; }
+        NSString *payload = [tmp stringByAppendingPathComponent:@"Payload"];
+        NSString *app = nil;
+        for (NSString *n in [fm contentsOfDirectoryAtPath:payload error:nil]) if ([n.pathExtension isEqualToString:@"app"]) app = n;
+        if (app == nil) { [fm removeItemAtPath:tmp error:nil]; say(@"no app in the .ipa"); return NO; }
+        NSString *dest = [jb stringByAppendingPathComponent:[@"Applications" stringByAppendingPathComponent:app]];
+        [fm removeItemAtPath:dest error:nil];
+        if (![fm moveItemAtPath:[payload stringByAppendingPathComponent:app] toPath:dest error:nil]) { [fm removeItemAtPath:tmp error:nil]; say(@"cannot move the app"); return NO; }
+        [fm removeItemAtPath:tmp error:nil];
+        NSMutableArray *errors = [NSMutableArray array];
+        NSUInteger n = [EKSigner.shared prepareTree:dest errors:errors progress:nil];
+        [EKSigner.shared flush];
+        say([NSString stringWithFormat:@"%@: signed %lu files%@", app, (unsigned long)n, errors.count ? [NSString stringWithFormat:@" (%@)", errors.firstObject] : @""]);
+        [EKApps.shared rescan];
+        return errors.count == 0 || n > 0;
+    }
+    say(@"Choose a .deb or an .ipa.");
+    return NO;
+}
+
+@end

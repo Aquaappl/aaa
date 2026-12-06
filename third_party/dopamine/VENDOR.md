@@ -1,0 +1,39 @@
+# Dopamine's UI (the loader's look)
+
+From [opa334/Dopamine](https://github.com/opa334/Dopamine) at commit 5b1d2c1c3bf5, MIT (LICENSE.md;
+the UI is by tomt000 and others, see Credits.plist). Taken from `Application/Dopamine`:
+
+- `UI/`: DOGlobalAppearance, DOHeaderView, DOJailbreakButton, DOMainViewController, DONavigationController,
+  DOUIManager, ActionMenu/, Log/, Themes/, Transition/, Settings/ (settings, credits, licenses, cells,
+  DOPSListController, DOPSListItemsController), and from elsewhere UIImage+Blur and DOPreferenceManager.
+- `Preferences.framework/`: Dopamine's headers and link stub for iOS's private Preferences framework.
+- `Resources/`: the theme backgrounds, Loading and alpha-gradient images, en/ja Localizable.strings.
+  LICENSE_*.md are the licenses the licenses screen shows (copies of Dopamine's, LiveContainer's, zstd's).
+
+Not taken: exploits, the jailbreak itself, updates, package manager picker, boot logo, app icons, the
+Dopamine logo. Dopamine's backend classes the UI talks to are Escapist's stand-ins in
+`Sources/Escapist/UI/Loader` (DOEnvironmentManager, DOJailbreaker, DOSceneDelegate), answered from Escapist.
+
+## Changes (each also marked "Escapist:" in the code)
+
+- DOMainViewController: the header shows "Escapist" (EKLoaderTitleImage) and Escapist's credits line; the
+  button imports the certificate first, then installs ("jailbreak" = install OwnGoal Stripe), then shows
+  Installed; `refreshJailbreakButton`; no contiguous mapping workaround, no update button, no simulator;
+  fadeToBlack once per screen (not per process); errors close with a relaunch instead of reboot/exit.
+- DOJailbreakButton: no package manager picker; the title while running is Escapist_Status_Installing.
+- DOUIManager: no GitHub update check, no package manager list; the log lines come from EKInstaller.
+- DOActionMenuView: `reloadEnabledStates`.
+- DOLogCrashViewController: rebuilds the loader instead of exit(0) (Escapist runs every program).
+- DOSettingsController: Escapist's settings (tweaks, verbose logs) and actions (certificate, .deb/.ipa,
+  wallpaper, logs, uninstall) in place of Dopamine's; theme as before (no alternate app icons).
+- DOCreditsViewController / Credits.plist: Escapist's title and credits (Dopamine's UI people kept).
+- DOLicenseViewController: the licenses Escapist ships.
+- DOPreferenceManager: Library/Preferences/org.aquaappl.escapist.loader.plist.
+- Localizable.strings: Escapist_* strings appended.
+- DONavigationController: the panel frame is centred in the bounds of the view that holds the child and
+  re-applied after layout (`ek_frameForViewController:inBounds:`); on iOS 26+ the settings were off-centre.
+- DOModalTransitionPush / DOModalTransitionScale: set the incoming view's frame from the above.
+- DOActionMenuButton: titles shrink to fit (`layoutSubviews`) instead of being clipped.
+- DOPSListItemsController makeHeader / DOHeaderCell / DOCreditsCell: labels are width-bounded and shrink.
+- DOLicenseViewController: bottom inset for the license text.
+- Localizable.strings: Escapist_Phase_* (the install's phase headlines).

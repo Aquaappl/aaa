@@ -1,0 +1,12 @@
+--- !tapi-tbd
+# Link stub for iOS's private SpringBoardHome framework (no SDK stub exists). It only names the
+# install path and the classes Escapist's SpringBoard refers to at link time; the real framework is
+# the one in the device's dyld shared cache. Nothing from Apple is copied here.
+tbd-version:     4
+targets:         [ arm64-ios, arm64e-ios ]
+install-name:    '/System/Library/PrivateFrameworks/SpringBoardHome.framework/SpringBoardHome'
+current-version: 1
+exports:
+  - targets:         [ arm64-ios, arm64e-ios ]
+    objc-classes:    [ SBIcon, SBLeafIcon ]
+...

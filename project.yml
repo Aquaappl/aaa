@@ -1,0 +1,249 @@
+name: Escapist
+options:
+  bundleIdPrefix: org.aquaappl
+  deploymentTarget:
+    iOS: "18.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    ARCHS: arm64
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGNING_REQUIRED: "NO"
+    CODE_SIGNING_ALLOWED: "NO"
+    CODE_SIGN_IDENTITY: ""
+    ENABLE_BITCODE: "NO"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    CLANG_ENABLE_OBJC_ARC: "YES"
+    CLANG_ENABLE_MODULES: "YES"
+    GCC_C_LANGUAGE_STANDARD: gnu17
+    CLANG_CXX_LANGUAGE_STANDARD: gnu++17
+    ENABLE_USER_SCRIPT_SANDBOXING: "NO"
+    DEAD_CODE_STRIPPING: "NO"
+    GCC_TREAT_WARNINGS_AS_ERRORS: "NO"
+    CLANG_WARN_STRICT_PROTOTYPES: "NO"
+
+targets:
+  # One guest process. Runs the guest runtime (Sources/LiveProcess) and the guest program.
+  LiveProcess:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Sources/LiveProcess
+        excludes:
+          - "Info.plist"
+          - "*.entitlements"
+      - path: Sources/Shared
+      - path: third_party/livecontainer/LiveContainer/utils.m
+      - path: third_party/livecontainer/LiveContainer/LCMachOUtils.m
+      - path: third_party/livecontainer/LiveContainer/dyld_bypass_validation.m
+      - path: third_party/livecontainer/LiveContainer/LCBootstrapHelpers.m
+      - path: third_party/livecontainer/LiveContainer/Tweaks/Dyld.m
+      - path: third_party/livecontainer/LiveContainer/Tweaks/NSUserDefaults.m
+      - path: third_party/livecontainer/LiveContainer/Tweaks/NSBundle+FixCydiaSubstrate.m
+      - path: third_party/livecontainer/LiveContainer/Tweaks/mach_excServer.c
+      - path: third_party/livecontainer/litehook/src/litehook.c
+    settings:
+      base:
+        PRODUCT_NAME: LiveProcess
+        PRODUCT_BUNDLE_IDENTIFIER: org.aquaappl.escapist.LiveProcess
+        INFOPLIST_FILE: Sources/LiveProcess/Info.plist
+        GENERATE_INFOPLIST_FILE: "NO"
+        CODE_SIGN_ENTITLEMENTS: Sources/LiveProcess/LiveProcess.entitlements
+        APPLICATION_EXTENSION_API_ONLY: "YES"
+        GCC_NO_COMMON_BLOCKS: "NO"
+        GCC_WARN_INHIBIT_ALL_WARNINGS: "YES"
+        USER_HEADER_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(SRCROOT)/third_party/livecontainer/LiveContainer"
+          - "$(SRCROOT)/third_party/livecontainer/litehook/src"
+          - "$(SRCROOT)/third_party/livecontainer/litehook/external/include"
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-Wl,-e,_NSExtensionMain"
+          - "-framework"
+          - "UIKit"
+
+  # usr/lib/roothideinit.dylib for the bootstrap (copied into the app as a resource by build.sh).
+  roothideinit:
+    type: library.dynamic
+    platform: iOS
+    sources:
+      - path: Sources/RootHideInit
+    settings:
+      base:
+        PRODUCT_NAME: roothideinit
+        EXECUTABLE_PREFIX: ""
+        EXECUTABLE_EXTENSION: dylib
+        LD_DYLIB_INSTALL_NAME: "@loader_path/.jbroot/usr/lib/roothideinit.dylib"
+        CLANG_ENABLE_OBJC_ARC: "NO"
+        CLANG_ENABLE_MODULES: "NO"
+
+  # Escapist's own SpringBoard (a guest app; packed into the app as SpringBoard.tar by build.sh).
+  SpringBoard:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources/SpringBoard
+        excludes:
+          - "Info.plist"
+      - path: Sources/WidgetCommon
+    settings:
+      base:
+        PRODUCT_NAME: SpringBoard
+        PRODUCT_BUNDLE_IDENTIFIER: com.apple.springboard
+        INFOPLIST_FILE: Sources/SpringBoard/Info.plist
+        GENERATE_INFOPLIST_FILE: "NO"
+        ASSETCATALOG_COMPILER_APPICON_NAME: ""
+        # SpringBoardHome (private): linked through a hand-written .tbd so it loads with the program,
+        # before tweaks, and SBApplicationIcon can subclass SBLeafIcon.
+        FRAMEWORK_SEARCH_PATHS: "$(SRCROOT)/Sources/SpringBoardStubs"
+        OTHER_LDFLAGS: "-framework SpringBoardHome -framework CoreImage"
+
+  # The widget host (one process per app widget extension, started by the SpringBoard). Built as an
+  # app only to get an iOS executable: build.sh puts the executable into SpringBoard.app/WidgetHost/,
+  # where the kernel starts it as a plain process (not an app).
+  WidgetHost:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources/WidgetHost
+        excludes:
+          - "Info.plist"
+          - "*.s"
+      # assembly (Swift async trampolines): XcodeGen would take a .s for a resource
+      - path: Sources/WidgetHost/WGAsync.s
+        buildPhase: sources
+      - path: Sources/WidgetCommon
+    settings:
+      base:
+        PRODUCT_NAME: EscapistWidgetHost
+        PRODUCT_BUNDLE_IDENTIFIER: org.aquaappl.escapist.widgethost
+        INFOPLIST_FILE: Sources/WidgetHost/Info.plist
+        GENERATE_INFOPLIST_FILE: "NO"
+        ASSETCATALOG_COMPILER_APPICON_NAME: ""
+        OTHER_LDFLAGS:
+          - "-framework"
+          - "UIKit"
+          - "-framework"
+          - "QuartzCore"
+
+  Escapist:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources/Escapist
+        excludes:
+          - "*.entitlements"
+      - path: Sources/Shared
+      - path: third_party/livecontainer/ZSign
+      - path: third_party/livecontainer/LiveContainer/LCMachOUtils.m
+      - path: third_party/livecontainer/litehook/src/litehook.c
+      - path: third_party/zstd/zstddeclib.c
+      # the loader's look: Dopamine's UI (MIT), see third_party/dopamine/VENDOR.md
+      - path: third_party/dopamine/UI
+      - path: third_party/dopamine/Resources
+    info:
+      path: Sources/Escapist/Info.generated.plist
+      properties:
+        CFBundleDisplayName: Escapist
+        CFBundleShortVersionString: "0.1.0"
+        UILaunchScreen: {}
+        UIStatusBarStyle: UIStatusBarStyleLightContent
+        UIViewControllerBasedStatusBarAppearance: true
+        UIRequiresFullScreen: true
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+          UISceneConfigurations:
+            UIWindowSceneSessionRoleApplication:
+              - UISceneConfigurationName: Escapist
+                UISceneDelegateClassName: EKSceneDelegate
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        CFBundleURLTypes:
+          - CFBundleURLName: org.aquaappl.escapist
+            CFBundleURLSchemes:
+              - escapist
+        LSApplicationQueriesSchemes:
+          - sidestore
+          - altstore
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: false
+        NSPhotoLibraryUsageDescription: "Choose a wallpaper for Escapist's home screen."
+        NSCameraUsageDescription: "An app running inside Escapist wants to use the camera."
+        NSMicrophoneUsageDescription: "An app running inside Escapist wants to use the microphone."
+        NSLocalNetworkUsageDescription: "An app running inside Escapist wants to find devices on your local network."
+        NSAppleMusicUsageDescription: "An app running inside Escapist wants to use your media library."
+        NSBluetoothAlwaysUsageDescription: "An app running inside Escapist wants to use Bluetooth."
+        NSBluetoothPeripheralUsageDescription: "An app running inside Escapist wants to use Bluetooth."
+        NSCalendarsFullAccessUsageDescription: "An app running inside Escapist wants to use your calendars."
+        NSCalendarsUsageDescription: "An app running inside Escapist wants to use your calendars."
+        NSCalendarsWriteOnlyAccessUsageDescription: "An app running inside Escapist wants to add events to your calendars."
+        NSCameraReactionEffectsUsageDescription: "An app running inside Escapist wants to use camera reactions."
+        NSContactsUsageDescription: "An app running inside Escapist wants to access your contacts."
+        NSFaceIDUsageDescription: "An app running inside Escapist wants to use Face ID."
+        NSFocusStatusUsageDescription: "An app running inside Escapist wants to see your Focus status."
+        NSHomeKitUsageDescription: "An app running inside Escapist wants to use your Home data."
+        NSLocationAlwaysAndWhenInUseUsageDescription: "An app running inside Escapist wants to use your location."
+        NSLocationAlwaysUsageDescription: "An app running inside Escapist wants to use your location."
+        NSLocationWhenInUseUsageDescription: "An app running inside Escapist wants to use your location."
+        NSMotionUsageDescription: "An app running inside Escapist wants to use motion and fitness data."
+        NSNearbyInteractionUsageDescription: "An app running inside Escapist wants to find nearby devices."
+        NSPhotoLibraryAddUsageDescription: "An app running inside Escapist wants to save to your photos."
+        NSRemindersFullAccessUsageDescription: "An app running inside Escapist wants to use your reminders."
+        NSRemindersUsageDescription: "An app running inside Escapist wants to use your reminders."
+        NSSiriUsageDescription: "An app running inside Escapist wants to use Siri."
+        NSSpeechRecognitionUsageDescription: "An app running inside Escapist wants to use speech recognition."
+        NSUserTrackingUsageDescription: "An app running inside Escapist wants to track you across apps."
+        NSBonjourServices:
+          - "_http._tcp"
+          - "_ssh._tcp"
+        UIBackgroundModes:
+          - audio
+        UIApplicationShortcutItems:
+          - UIApplicationShortcutItemType: org.aquaappl.escapist.loader
+            UIApplicationShortcutItemTitle: Loader
+            UIApplicationShortcutItemIconSymbolName: slider.horizontal.3
+    dependencies:
+      - target: LiveProcess
+      - target: roothideinit
+        embed: false
+        link: false
+      - target: SpringBoard
+        embed: false
+        link: false
+      - target: WidgetHost
+        embed: false
+        link: false
+      - framework: third_party/OpenSSL.xcframework
+        embed: true
+        codeSign: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.aquaappl.escapist
+        CODE_SIGN_ENTITLEMENTS: Sources/Escapist/Escapist.entitlements
+        ASSETCATALOG_COMPILER_APPICON_NAME: ""
+        GCC_WARN_INHIBIT_ALL_WARNINGS: "YES"
+        USER_HEADER_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(SRCROOT)/third_party/livecontainer/LiveContainer"
+          - "$(SRCROOT)/third_party/livecontainer/MultitaskSupport"
+          - "$(SRCROOT)/third_party/livecontainer/litehook/src"
+          - "$(SRCROOT)/third_party/livecontainer/litehook/external/include"
+          - "$(SRCROOT)/third_party/livecontainer/ZSign"
+          - "$(SRCROOT)/third_party/livecontainer/ZSign/common"
+        FRAMEWORK_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(SRCROOT)/third_party/OpenSSL.xcframework/ios-arm64"
+          # Preferences.framework (private): Dopamine's headers and link stub, for its settings screens
+          - "$(SRCROOT)/third_party/dopamine"
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/Frameworks"
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-ObjC"
+          - "-lc++"
+          - "-framework"
+          - "Preferences"

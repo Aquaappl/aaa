@@ -1,0 +1,620 @@
+// Escapist — the shell: Escapist's one window, standing in for iOS's own screen while Escapist
+// is open. The guest SpringBoard's scene is the bottom layer and covers the whole screen, as iOS's
+// home screen does; the app in front is above it and ends above a navigation bar along the bottom
+// edge, which goes back a screen in the app in front (◀), goes home with the app left running (●)
+// or shows the running apps (▢), as Android's three buttons do. Over the home screen the bar has no
+// background of its own (the wallpaper shows through, and SpringBoard keeps its dock above it).
+// Escapist's loader is shown like an app (it is one on the home screen).
+#import "EKShellViewController.h"
+#import "EKSceneViewController.h"
+#import "EKSwitcherView.h"
+#import "../Kernel/EKApps.h"
+#import "Loader/EKLoaderViewController.h"
+#import <PhotosUI/PhotosUI.h>
+#import "../Kernel/EKKernel.h"
+#import "../Kernel/EKLog.h"
+#import "../Kernel/EKPaths.h"
+#import "../Kernel/EKSigner.h"
+#import "../Install/EKInstaller.h"
+#include "../../Shared/EKProtocol.h"
+#include <signal.h>
+#include <notify.h>
+
+static const CGFloat kNavBarHeight = EK_NAV_BAR_HEIGHT;
+
+@interface EKShellViewController () <PHPickerViewControllerDelegate, EKSwitcherViewDelegate>
+@property (nonatomic, strong) UIView *homeLayer;
+@property (nonatomic, strong) UIView *appLayer;
+@property (nonatomic, strong) UIView *navBar;
+@property (nonatomic, strong, nullable) EKSwitcherView *switcher;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, UIView *> *snapshots;   // the last look of apps not in front
+@property (nonatomic, copy, nullable) NSString *switcherReturnTo;                      // the app the switcher was opened over
+@property (nonatomic) BOOL skipFrontAnimation;
+@property (nonatomic, strong) UILabel *homeMessage;
+@property (nonatomic, strong, nullable) EKSceneViewController *home;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, UIViewController *> *apps;   // bundle id → scene / loader
+@property (nonatomic, strong) NSMutableArray<NSString *> *recent;                           // most recent first
+@property (nonatomic, copy, nullable) NSString *front;
+@property (nonatomic, strong) EKLoaderViewController *loader;
+@property (nonatomic) NSUInteger springBoardCrashes;
+@property (nonatomic) BOOL respringing;
+@property (nonatomic) BOOL homeStatusBarHidden;   // SpringBoard asks for it while editing, as iOS does
+@end
+
+@implementation EKShellViewController {
+    NSUInteger _backAttempt;
+    int _backToken;
+}
+
++ (instancetype)shared
+{
+    static EKShellViewController *s;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ s = [EKShellViewController new]; });
+    return s;
+}
+
+- (instancetype)initWithNibName:(NSString *)n bundle:(NSBundle *)b
+{
+    if ((self = [super initWithNibName:n bundle:b])) {
+        _apps = [NSMutableDictionary dictionary];
+        _recent = [NSMutableArray array];
+        _snapshots = [NSMutableDictionary dictionary];
+        __weak EKShellViewController *weakSelf = self;
+        [NSNotificationCenter.defaultCenter addObserverForName:EKSceneStatusBarDidChange object:nil queue:NSOperationQueue.mainQueue
+                                                    usingBlock:^(NSNotification *n) {
+            EKShellViewController *s = weakSelf;
+            if (s && n.object == s.frontScene) [UIView animateWithDuration:0.2 animations:^{ [s setNeedsStatusBarAppearanceUpdate]; }];
+        }];
+    }
+    return self;
+}
+
+// The app in front decides, as on iOS (its scene's client settings); the home screen and the loader
+// keep light text over the wallpaper / dark backgrounds.
+- (nullable EKSceneViewController *)frontScene
+{
+    UIViewController *vc = self.front ? self.apps[self.front] : nil;
+    return [vc isKindOfClass:EKSceneViewController.class] ? (EKSceneViewController *)vc : nil;
+}
+- (UIStatusBarStyle)preferredStatusBarStyle
+{
+    EKSceneViewController *s = self.frontScene;
+    return s ? s.appStatusBarStyle : UIStatusBarStyleLightContent;
+}
+- (BOOL)prefersStatusBarHidden
+{
+    if (self.front == nil) return self.homeStatusBarHidden;
+    return self.frontScene.appStatusBarHidden;
+}
+- (UIStatusBarAnimation)preferredStatusBarUpdateAnimation { return UIStatusBarAnimationFade; }
+- (BOOL)prefersHomeIndicatorAutoHidden { return YES; }
+- (UIRectEdge)preferredScreenEdgesDeferringSystemGestures { return UIRectEdgeBottom; }
+
+#pragma mark Views
+
+- (void)loadView
+{
+    UIView *root = [UIView new];
+    root.backgroundColor = UIColor.blackColor;
+    self.view = root;
+    _homeLayer = [UIView new];
+    _homeLayer.backgroundColor = [UIColor colorWithRed:0.06 green:0.06 blue:0.09 alpha:1];
+    [root addSubview:_homeLayer];
+    _homeMessage = [UILabel new];
+    _homeMessage.textColor = [UIColor colorWithWhite:1 alpha:0.6];
+    _homeMessage.font = [UIFont systemFontOfSize:15 weight:UIFontWeightMedium];
+    _homeMessage.numberOfLines = 0;
+    _homeMessage.textAlignment = NSTextAlignmentCenter;
+    _homeMessage.text = @"Starting…";
+    [_homeLayer addSubview:_homeMessage];
+    _appLayer = [UIView new];
+    _appLayer.backgroundColor = UIColor.clearColor;
+    _appLayer.hidden = YES;
+    [root addSubview:_appLayer];
+    _navBar = [self makeNavBar];
+    [root addSubview:_navBar];
+    _loader = [EKLoaderViewController new];
+}
+
+- (UIButton *)navButton:(NSString *)symbol action:(SEL)action label:(NSString *)label
+{
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:19 weight:UIImageSymbolWeightSemibold];
+    [b setImage:[UIImage systemImageNamed:symbol withConfiguration:cfg] forState:UIControlStateNormal];
+    b.tintColor = UIColor.whiteColor;
+    // readable on a light wallpaper too, when the bar has no background over the home screen
+    b.layer.shadowColor = UIColor.blackColor.CGColor;
+    b.layer.shadowOpacity = 0.35;
+    b.layer.shadowRadius = 3;
+    b.layer.shadowOffset = CGSizeZero;
+    b.accessibilityLabel = label;
+    [b addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    return b;
+}
+
+- (UIView *)makeNavBar
+{
+    UIView *bar = [UIView new];
+    bar.backgroundColor = UIColor.blackColor;
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[
+        [self navButton:@"arrowtriangle.backward.fill" action:@selector(backTapped) label:@"Back"],
+        [self navButton:@"circle.fill" action:@selector(homeTapped) label:@"Home"],
+        [self navButton:@"square" action:@selector(switcherTapped) label:@"Switcher"],
+    ]];
+    stack.axis = UILayoutConstraintAxisHorizontal;
+    stack.distribution = UIStackViewDistributionFillEqually;
+    stack.tag = 1;
+    [bar addSubview:stack];
+    return bar;
+}
+
+/// Black under an app or the switcher; nothing over the home screen, whose wallpaper goes on under
+/// the bar (SpringBoard's dock ends above it).
+- (void)updateNavBarBackground
+{
+    BOOL overHome = self.front == nil && _switcher == nil && self.home != nil;
+    _navBar.backgroundColor = overHome ? UIColor.clearColor : UIColor.blackColor;
+}
+
+- (void)viewDidLayoutSubviews
+{
+    [super viewDidLayoutSubviews];
+    CGRect b = self.view.bounds;
+    _navBar.frame = CGRectMake(0, b.size.height - kNavBarHeight, b.size.width, kNavBarHeight);
+    [_navBar viewWithTag:1].frame = _navBar.bounds;
+    CGRect content = CGRectMake(0, 0, b.size.width, b.size.height - kNavBarHeight);
+    _homeLayer.frame = b;   // the home screen goes under the bar, as on iOS (see the top)
+    _appLayer.frame = content;
+    _homeMessage.frame = CGRectInset(content, 30, 0);
+    for (UIView *v in _homeLayer.subviews) if (v != _homeMessage) v.frame = _homeLayer.bounds;
+    [self updateNavBarBackground];
+    for (UIView *v in _appLayer.subviews) v.frame = _appLayer.bounds;
+    _switcher.frame = content;
+}
+
+#pragma mark Start
+
+- (void)viewDidAppear:(BOOL)animated
+{
+    [super viewDidAppear:animated];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ [self start]; });
+}
+
+- (void)start
+{
+    EKKernel *k = EKKernel.shared;
+    __weak EKShellViewController *weakSelf = self;
+    k.appLaunchHandler = ^(EKProcess *p) { [weakSelf processLaunched:p]; };
+    k.appExitHandler = ^(EKProcess *p) { [weakSelf processExited:p]; };
+    k.shellActionHandler = ^(NSString *action, NSDictionary *req) { [weakSelf shellAction:action request:req]; };
+    [self startHome];
+    if (!EKSigner.shared.hasCertificate || !EKInstaller.isInstalled) [self showLoader];
+}
+
+- (void)startHome
+{
+    self.homeStatusBarHidden = NO;   // a SpringBoard that died while editing does not get it back
+    [self setNeedsStatusBarAppearanceUpdate];
+    if (!EKSigner.shared.hasCertificate) {
+        _homeMessage.text = @"Import a signing certificate to start.";
+        return;
+    }
+    if (self.home) return;
+    _homeMessage.text = @"Starting SpringBoard…";
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        BOOL ok = [EKInstaller ensureSpringBoard];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!ok) { self.homeMessage.text = @"The SpringBoard could not be installed. See Logs."; return; }
+            [EKKernel.shared openApplication:@EK_SPRINGBOARD_ID url:nil];
+        });
+    });
+}
+
+- (void)certificateChanged
+{
+    [self.loader refresh];
+    [self startHome];
+}
+
+#pragma mark Processes
+
+- (void)processLaunched:(EKProcess *)p
+{
+    if ([p.bundleID isEqualToString:@EK_SPRINGBOARD_ID]) {
+        if (self.home && self.home.process == p) return;
+        [self.home invalidate];
+        [self.home.view removeFromSuperview];
+        [self.home removeFromParentViewController];
+        EKSceneViewController *vc = [[EKSceneViewController alloc] initWithProcess:p];
+        vc.bottomInset = 0;
+        vc.sceneForeground = YES;
+        [self addChildViewController:vc];
+        vc.view.frame = _homeLayer.bounds;
+        [_homeLayer addSubview:vc.view];
+        [vc didMoveToParentViewController:self];
+        self.home = vc;
+        _homeMessage.hidden = YES;
+        self.respringing = NO;
+        [self updateNavBarBackground];
+        return;
+    }
+    if (p.bundleID == nil) return;
+    EKSceneViewController *existing = (EKSceneViewController *)self.apps[p.bundleID];
+    if ([existing isKindOfClass:EKSceneViewController.class] && existing.process == p) {
+        [self bringToFront:p.bundleID];
+        return;
+    }
+    if (existing) [self removeApp:p.bundleID];
+    EKSceneViewController *vc = [[EKSceneViewController alloc] initWithProcess:p];
+    vc.sceneForeground = YES;
+    self.apps[p.bundleID] = vc;
+    [self addChildViewController:vc];
+    vc.view.frame = _appLayer.bounds;
+    [_appLayer addSubview:vc.view];
+    [vc didMoveToParentViewController:self];
+    [self bringToFront:p.bundleID];
+}
+
+- (void)processExited:(EKProcess *)p
+{
+    if ([p.bundleID isEqualToString:@EK_SPRINGBOARD_ID]) {
+        if (self.home.process != p) return;
+        [self.home invalidate];
+        [self.home.view removeFromSuperview];
+        [self.home removeFromParentViewController];
+        self.home = nil;
+        _homeMessage.hidden = NO;
+        [self updateNavBarBackground];
+        if (self.respringing) {
+            _homeMessage.text = @"Respring…";
+            [self startHome];
+            return;
+        }
+        self.springBoardCrashes += 1;
+        if (self.springBoardCrashes >= 3) {
+            _homeMessage.text = @"The SpringBoard keeps stopping. Open Logs from the loader.";
+            [self showLoader];
+            return;
+        }
+        _homeMessage.text = @"SpringBoard stopped; starting it again…";
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [self startHome]; });
+        return;
+    }
+    EKSceneViewController *vc = (EKSceneViewController *)self.apps[p.bundleID];
+    if ([vc isKindOfClass:EKSceneViewController.class] && vc.process == p) [self removeApp:p.bundleID];
+}
+
+- (void)removeApp:(NSString *)bundleID
+{
+    UIViewController *vc = self.apps[bundleID];
+    if (vc == nil) return;
+    if ([vc isKindOfClass:EKSceneViewController.class]) [(EKSceneViewController *)vc invalidate];
+    [vc willMoveToParentViewController:nil];
+    [vc.view removeFromSuperview];
+    [vc removeFromParentViewController];
+    [self.apps removeObjectForKey:bundleID];
+    [self.recent removeObject:bundleID];
+    [self.snapshots removeObjectForKey:bundleID];
+    if ([self.switcherReturnTo isEqualToString:bundleID]) self.switcherReturnTo = nil;
+    [_switcher removeItem:bundleID];
+    if ([self.front isEqualToString:bundleID]) {
+        self.front = nil;
+        [self showHomeAnimated:YES];
+    }
+}
+
+- (void)bringToFront:(NSString *)bundleID
+{
+    UIViewController *vc = self.apps[bundleID];
+    if (vc == nil) return;
+    [self hideSwitcher];
+    if (self.front && ![self.front isEqualToString:bundleID]) [self keepSnapshotOf:self.front];
+    for (NSString *other in self.apps) {
+        if ([other isEqualToString:bundleID]) continue;
+        UIViewController *o = self.apps[other];
+        o.view.hidden = YES;
+        if ([o isKindOfClass:EKSceneViewController.class]) ((EKSceneViewController *)o).sceneForeground = NO;
+    }
+    vc.view.hidden = NO;
+    [_appLayer bringSubviewToFront:vc.view];
+    if ([vc isKindOfClass:EKSceneViewController.class]) ((EKSceneViewController *)vc).sceneForeground = YES;
+    [self.recent removeObject:bundleID];
+    [self.recent insertObject:bundleID atIndex:0];
+    self.front = bundleID;
+    [self setNeedsStatusBarAppearanceUpdate];
+    [self updateNavBarBackground];
+    BOOL wasHidden = _appLayer.hidden;
+    _appLayer.hidden = NO;
+    if (self.skipFrontAnimation) {
+        // the switcher's card has already grown into the app
+        self.skipFrontAnimation = NO;
+        _appLayer.transform = CGAffineTransformIdentity;
+        _appLayer.alpha = 1;
+    } else if (wasHidden) {
+        _appLayer.transform = CGAffineTransformMakeScale(0.85, 0.85);
+        _appLayer.alpha = 0;
+        [UIView animateWithDuration:0.25 delay:0 usingSpringWithDamping:0.9 initialSpringVelocity:0 options:0 animations:^{
+            self.appLayer.transform = CGAffineTransformIdentity;
+            self.appLayer.alpha = 1;
+        } completion:nil];
+    }
+}
+
+- (void)showHomeAnimated:(BOOL)animated
+{
+    [self hideSwitcher];
+    NSString *front = self.front;
+    if (front) [self keepSnapshotOf:front];
+    UIViewController *vc = front ? self.apps[front] : nil;
+    if ([vc isKindOfClass:EKSceneViewController.class]) ((EKSceneViewController *)vc).sceneForeground = NO;
+    self.front = nil;
+    [self setNeedsStatusBarAppearanceUpdate];
+    [self updateNavBarBackground];
+    if (!animated || _appLayer.hidden) { _appLayer.hidden = YES; return; }
+    [UIView animateWithDuration:0.22 animations:^{
+        self.appLayer.transform = CGAffineTransformMakeScale(0.85, 0.85);
+        self.appLayer.alpha = 0;
+    } completion:^(BOOL f) {
+        self.appLayer.hidden = YES;
+        self.appLayer.transform = CGAffineTransformIdentity;
+        self.appLayer.alpha = 1;
+    }];
+}
+
+#pragma mark Loader
+
+- (void)showLoader
+{
+    NSString *bid = @EK_LOADER_BUNDLE_ID;
+    if (self.apps[bid] == nil) {
+        self.apps[bid] = self.loader;
+        [self addChildViewController:self.loader];
+        self.loader.view.frame = _appLayer.bounds;
+        [_appLayer addSubview:self.loader.view];
+        [self.loader didMoveToParentViewController:self];
+    }
+    [self.loader refresh];
+    [self bringToFront:bid];
+}
+
+#pragma mark Navigation bar
+
+// ◀: the app in front goes back a screen (it is asked; EKAppSupport answers when it did). With
+// nothing to go back from, or no answer, it goes to the background and the home screen shows.
+- (void)backTapped
+{
+    if (_switcher) { [self leaveSwitcherBack]; return; }
+    NSString *front = self.front;
+    if (front == nil) return;
+    if ([front isEqualToString:@EK_LOADER_BUNDLE_ID]) {
+        [self showHomeAnimated:YES];
+        return;
+    }
+    NSUInteger attempt = ++_backAttempt;
+    NSString *handled = [@EK_NOTE_BACK_HANDLED stringByAppendingString:front];
+    if (_backToken) notify_cancel(_backToken);
+    _backToken = 0;
+    __weak EKShellViewController *weakSelf = self;
+    int token = 0;
+    if (notify_register_dispatch(handled.UTF8String, &token, dispatch_get_main_queue(), ^(int t) {
+            EKShellViewController *s = weakSelf;
+            if (s && attempt == s->_backAttempt) s->_backAttempt++; // answered: no going home
+        }) == NOTIFY_STATUS_OK)
+        _backToken = token;
+    notify_post([@EK_NOTE_BACK stringByAppendingString:front].UTF8String);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        EKShellViewController *s = weakSelf;
+        if (!s || attempt != s->_backAttempt) return;
+        if ([s.front isEqualToString:front]) [s showHomeAnimated:YES];
+    });
+}
+
+// ●: home; the app keeps running in the background.
+- (void)homeTapped
+{
+    if (_switcher) [self hideSwitcher];
+    if (self.front) [self showHomeAnimated:YES];
+}
+
+- (void)closeApp:(NSString *)bundleID
+{
+    if ([bundleID isEqualToString:@EK_LOADER_BUNDLE_ID]) {
+        [self removeApp:bundleID];
+        return;
+    }
+    EKSceneViewController *vc = (EKSceneViewController *)self.apps[bundleID];
+    if (![vc isKindOfClass:EKSceneViewController.class]) return;
+    pid_t pid = vc.process.pid;
+    [EKKernel.shared kill:pid signal:SIGTERM];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (self.apps[bundleID] == vc) [EKKernel.shared kill:pid signal:SIGKILL];
+    });
+    if ([self.front isEqualToString:bundleID]) [self showHomeAnimated:YES];
+}
+
+- (void)switcherTapped
+{
+    if (_switcher) { [self leaveSwitcherBack]; return; }
+    [self showSwitcher];
+}
+
+/// The app's screen as it is now, kept for its card in the switcher (an app that is not in front is
+/// hidden, and a hidden view gives no picture).
+- (void)keepSnapshotOf:(NSString *)bundleID
+{
+    UIViewController *vc = self.apps[bundleID];
+    if (vc == nil || vc.view.hidden || _appLayer.hidden) return;
+    UIView *snap = [vc isKindOfClass:EKSceneViewController.class] ? [(EKSceneViewController *)vc snapshot] : [vc.view snapshotViewAfterScreenUpdates:NO];
+    if (snap) self.snapshots[bundleID] = snap;
+}
+
+/// The app's own icon, from its bundle (Escapist's for the loader).
+static UIImage *EKAppIcon(NSString *bundleID)
+{
+    NSBundle *bundle = nil;
+    if ([bundleID isEqualToString:@EK_LOADER_BUNDLE_ID]) bundle = NSBundle.mainBundle;
+    else {
+        EKApp *app = [EKApps.shared appWithID:bundleID];
+        if (app.path) bundle = [NSBundle bundleWithPath:app.path];
+    }
+    if (bundle == nil) return nil;
+    NSDictionary *info = bundle.infoDictionary;
+    NSDictionary *primary = info[@"CFBundleIcons"][@"CFBundlePrimaryIcon"];
+    NSMutableArray *names = [NSMutableArray array];
+    if ([primary isKindOfClass:NSDictionary.class]) {
+        if ([primary[@"CFBundleIconName"] isKindOfClass:NSString.class]) [names addObject:primary[@"CFBundleIconName"]];
+        for (id n in [primary[@"CFBundleIconFiles"] reverseObjectEnumerator]) if ([n isKindOfClass:NSString.class]) [names addObject:n];
+    }
+    for (id n in [info[@"CFBundleIconFiles"] reverseObjectEnumerator]) if ([n isKindOfClass:NSString.class]) [names addObject:n];
+    [names addObjectsFromArray:@[ @"AppIcon60x60", @"AppIcon", @"Icon" ]];
+    for (NSString *n in names) {
+        UIImage *i = [UIImage imageNamed:n inBundle:bundle compatibleWithTraitCollection:nil];
+        if (i) return i;
+    }
+    return nil;
+}
+
+- (void)showSwitcher
+{
+    if (_switcher) return;
+    NSString *front = self.front;
+    if (front) [self keepSnapshotOf:front];
+    NSMutableArray<EKSwitcherItem *> *items = [NSMutableArray array];
+    for (NSString *bid in self.recent) {
+        UIViewController *vc = self.apps[bid];
+        if (vc == nil) continue;
+        EKSwitcherItem *item = [EKSwitcherItem new];
+        item.bundleID = bid;
+        if ([bid isEqualToString:@EK_LOADER_BUNDLE_ID]) item.title = @"Escapist";
+        else item.title = [EKApps.shared appWithID:bid].name ?: ([vc isKindOfClass:EKSceneViewController.class] ? ((EKSceneViewController *)vc).process.name : bid);
+        item.icon = EKAppIcon(bid);
+        item.snapshot = self.snapshots[bid];
+        [items addObject:item];
+    }
+    // in the switcher no app is in front (as on iOS); ◀ goes back to the one it was opened over
+    self.switcherReturnTo = front;
+    if (front) {
+        UIViewController *vc = self.apps[front];
+        if ([vc isKindOfClass:EKSceneViewController.class]) ((EKSceneViewController *)vc).sceneForeground = NO;
+        self.front = nil;
+        _appLayer.hidden = YES;
+        _appLayer.transform = CGAffineTransformIdentity;
+        _appLayer.alpha = 1;
+    }
+    CGRect content = CGRectMake(0, 0, self.view.bounds.size.width, self.view.bounds.size.height - kNavBarHeight);
+    EKSwitcherView *sw = [[EKSwitcherView alloc] initWithFrame:content appSize:content.size items:items];
+    sw.delegate = self;
+    [self.view insertSubview:sw belowSubview:_navBar];
+    _switcher = sw;
+    [self setNeedsStatusBarAppearanceUpdate];
+    [self updateNavBarBackground];
+    if (items.count == 0) {
+        UILabel *l = [[UILabel alloc] initWithFrame:sw.bounds];
+        l.text = @"No apps open";
+        l.textColor = [UIColor colorWithWhite:1 alpha:0.7];
+        l.textAlignment = NSTextAlignmentCenter;
+        l.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        [sw addSubview:l];
+    }
+    [sw presentFromApp:front != nil];
+}
+
+- (void)hideSwitcher
+{
+    EKSwitcherView *sw = _switcher;
+    if (sw == nil) return;
+    _switcher = nil;
+    self.switcherReturnTo = nil;
+    [self updateNavBarBackground];
+    [sw dismissWithCompletion:nil];
+}
+
+/// ◀ or ▢ in the switcher: back to the app it was opened over, or home.
+- (void)leaveSwitcherBack
+{
+    NSString *back = self.switcherReturnTo;
+    if (back && self.apps[back]) [self bringToFront:back];
+    else [self showHomeAnimated:YES];
+}
+
+- (void)switcher:(EKSwitcherView *)switcher openApp:(NSString *)bundleID
+{
+    if (_switcher == switcher) _switcher = nil;
+    self.switcherReturnTo = nil;
+    self.skipFrontAnimation = YES;
+    [self bringToFront:bundleID];
+    self.skipFrontAnimation = NO;
+}
+
+- (void)switcher:(EKSwitcherView *)switcher closeApp:(NSString *)bundleID
+{
+    [self.snapshots removeObjectForKey:bundleID];
+    if ([self.switcherReturnTo isEqualToString:bundleID]) self.switcherReturnTo = nil;
+    [self closeApp:bundleID];
+}
+
+- (void)switcherWantsDismiss:(EKSwitcherView *)switcher
+{
+    [self showHomeAnimated:YES];
+}
+
+#pragma mark Kernel requests
+
+- (void)shellAction:(NSString *)action request:(NSDictionary *)request
+{
+    if ([action isEqualToString:@"loader"]) [self showLoader];
+    else if ([action isEqualToString:@"home"]) [self showHomeAnimated:YES];
+    else if ([action isEqualToString:@"switcher"]) [self showSwitcher];
+    else if ([action isEqualToString:@"respring"]) [self respring];
+    else if ([action isEqualToString:@"wallpaper"]) [self pickWallpaper];
+    else if ([action isEqualToString:@"statusbar"]) {
+        self.homeStatusBarHidden = [request[@"hidden"] boolValue];
+        [UIView animateWithDuration:0.25 animations:^{ [self setNeedsStatusBarAppearanceUpdate]; }];
+    }
+}
+
+#pragma mark Wallpaper
+
+- (void)pickWallpaper
+{
+    if (self.presentedViewController) return;
+    PHPickerConfiguration *cfg = [PHPickerConfiguration new];
+    cfg.filter = [PHPickerFilter imagesFilter];
+    cfg.selectionLimit = 1;
+    PHPickerViewController *p = [[PHPickerViewController alloc] initWithConfiguration:cfg];
+    p.delegate = self;
+    [self presentViewController:p animated:YES completion:nil];
+}
+
+- (void)picker:(PHPickerViewController *)picker didFinishPicking:(NSArray<PHPickerResult *> *)results
+{
+    [picker dismissViewControllerAnimated:YES completion:nil];
+    NSItemProvider *item = results.firstObject.itemProvider;
+    if (![item canLoadObjectOfClass:UIImage.class]) return;
+    [item loadObjectOfClass:UIImage.class completionHandler:^(id<NSItemProviderReading> obj, NSError *error) {
+        UIImage *img = (UIImage *)obj;
+        NSData *jpeg = [img isKindOfClass:UIImage.class] ? UIImageJPEGRepresentation(img, 0.9) : nil;
+        if (jpeg == nil) { EKLog(@"wallpaper: the picture could not be read: %@", error); return; }
+        NSString *dir = [EKPaths.rootfs stringByAppendingPathComponent:@"var/mobile/Library/SpringBoard"];
+        [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+        BOOL ok = [jpeg writeToFile:[dir stringByAppendingPathComponent:@"Wallpaper.jpg"] atomically:YES];
+        EKLog(@"wallpaper: %@ (%lu bytes)", ok ? @"saved" : @"NOT saved", (unsigned long)jpeg.length);
+        // the SpringBoard reloads its wallpaper when told (no respring)
+        if (ok) notify_post(EK_NOTE_WALLPAPER);
+    }];
+}
+
+- (void)respring
+{
+    EKProcess *sb = self.home.process;
+    self.springBoardCrashes = 0;
+    self.homeStatusBarHidden = NO;
+    [self setNeedsStatusBarAppearanceUpdate];
+    if (sb == nil) { [self startHome]; return; }
+    self.respringing = YES;
+    [EKKernel.shared kill:sb.pid signal:SIGKILL];
+}
+
+@end

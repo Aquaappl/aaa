@@ -1,0 +1,93 @@
+name: Build Escapist
+
+# Builds in this repository alone: no other repository, no secret beyond the GITHUB_TOKEN that
+# Actions gives every run. A push to slop (or a manual run) builds the unsigned .ipa / .tipa with
+# scripts/build.sh and puts them, with the logs, in this repository's release build-<12 hex>;
+# a failed build becomes the prerelease build-<12 hex>-failed (errors in its notes and errors.txt).
+
+on:
+  push:
+    branches: [slop]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select newest Xcode
+        run: |
+          NEWEST="$(ls -d /Applications/Xcode_*.app | grep -v -i beta | sort -V | tail -1)"
+          echo "selecting $NEWEST"
+          sudo xcode-select -s "$NEWEST"
+          xcodebuild -version
+
+      - name: Build (.ipa / .tipa)
+        id: build
+        continue-on-error: true
+        run: bash scripts/build.sh
+
+      - name: Publish release
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+        run: |
+          set -euo pipefail
+          SHORT="${GITHUB_SHA:0:12}"
+          REPO="${GITHUB_REPOSITORY}"
+          mkdir -p build-logs
+          [ -f build-logs/errors.txt ] || echo "build-logs/errors.txt missing (build.sh did not start?)" > build-logs/errors.txt
+          ASSETS=()
+          [ -f build-logs/build.log ] && cp build-logs/build.log build-log.txt && ASSETS+=(build-log.txt)
+          cp build-logs/errors.txt errors.txt && ASSETS+=(errors.txt)
+          if [ -f build-logs/xcodebuild.log ]; then
+            (cd build-logs && zip -q -9 ../xcodebuild-log.zip xcodebuild.log) && ASSETS+=(xcodebuild-log.zip)
+          fi
+          recreate() {
+            if gh release view "$1" --repo "$REPO" >/dev/null 2>&1; then
+              gh release delete "$1" --repo "$REPO" --yes --cleanup-tag || true
+            fi
+          }
+          RUN_URL="${GITHUB_SERVER_URL}/${REPO}/actions/runs/${GITHUB_RUN_ID}"
+          if [ "$BUILD_OUTCOME" = "success" ] && [ -f Escapist.ipa ]; then
+            TAG="build-$SHORT"
+            recreate "$TAG"; recreate "$TAG-failed"
+            gh release create "$TAG" --repo "$REPO" --prerelease \
+              --title "Escapist build $SHORT" \
+              --notes "Unsigned build of \`${GITHUB_REF_NAME}\` @ ${GITHUB_SHA}. Sideload with SideStore / AltStore. Run: $RUN_URL" \
+              --target "$GITHUB_SHA" \
+              Escapist.ipa Escapist.tipa "${ASSETS[@]}"
+          else
+            TAG="build-$SHORT-failed"
+            recreate "$TAG"
+            {
+              echo "**Build FAILED** (\`${GITHUB_REF_NAME}\` @ ${GITHUB_SHA}). Run: $RUN_URL"
+              echo
+              echo '```'
+              head -c 60000 errors.txt
+              echo '```'
+            } > notes.md
+            gh release create "$TAG" --repo "$REPO" --prerelease \
+              --title "Escapist build $SHORT — FAILED" \
+              --notes-file notes.md \
+              --target "$GITHUB_SHA" \
+              "${ASSETS[@]}"
+          fi
+          echo "released $TAG -> ${GITHUB_SERVER_URL}/$REPO/releases/tag/$TAG"
+
+      - name: Fail the job if the build failed
+        if: steps.build.outcome != 'success'
+        run: |
+          echo "::error::build failed — see the build-${GITHUB_SHA:0:12}-failed release"
+          exit 1

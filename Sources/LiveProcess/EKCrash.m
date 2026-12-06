@@ -1,0 +1,234 @@
+// Escapist — what a guest says and how it ends, into Escapist's logs.
+//
+// A guest's os_log / NSLog / syslog messages normally go to iOS's unified log, which Escapist
+// cannot read; copies go to Logs/guest.log. A crash (fatal signal or uncaught Objective-C
+// exception) is written there too, with a backtrace, before the process dies as it would have.
+#include <mach/mach.h>
+#include <sys/ucontext.h>
+#import <Foundation/Foundation.h>
+#include "EKGuest.h"
+#include <dlfcn.h>
+#include <execinfo.h>
+#include <os/log.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+#include <syslog.h>
+#include <unistd.h>
+
+extern int ek_log_fd;
+
+// ---- os_log ----
+// _os_log_impl(dso, log, type, format, buf, size): buf = [summary][count] then per argument
+// [descriptor][size][data]. Enough of it is decoded to print the message: numbers, C strings and
+// objects (a pointer, valid in this process).
+
+static void ek_oslog_render(const char *fmt, const uint8_t *buf, uint32_t size, char *out, size_t outsz)
+{
+    size_t o = 0;
+    uint32_t pos = 2;
+    uint8_t count = size >= 2 ? buf[1] : 0;
+    uint8_t used = 0;
+    for (const char *f = fmt; *f && o + 1 < outsz; f++) {
+        if (*f != '%') { out[o++] = *f; continue; }
+        if (f[1] == '%') { out[o++] = '%'; f++; continue; }
+        // skip flags / privacy annotations / length modifiers to the conversion
+        const char *c = f + 1;
+        if (*c == '{') { while (*c && *c != '}') c++; if (*c) c++; }
+        while (*c && strchr("0123456789.-+ #*lhqjztL", *c)) c++;
+        char conv = *c;
+        f = c;
+        if (used >= count || pos + 2 > size) { out[o++] = '?'; continue; }
+        uint8_t isize = buf[pos + 1];
+        const uint8_t *data = buf + pos + 2;
+        pos += 2 + isize;
+        used++;
+        if (pos > size) break;
+        char tmp[512];
+        tmp[0] = '\0';
+        if (conv == 's' && isize == 8) {
+            const char *s = *(const char *const *)data;
+            snprintf(tmp, sizeof(tmp), "%s", s ? s : "(null)");
+        } else if (conv == '@' && isize == 8) {
+            void *raw = NULL;
+            memcpy(&raw, data, sizeof(raw));
+            id obj = (__bridge id)raw;
+            NSString *d = nil;
+            @try { d = [obj description]; } @catch (__unused NSException *e) {}
+            snprintf(tmp, sizeof(tmp), "%s", d ? d.UTF8String : "(null)");
+        } else if (strchr("diouxXc", conv) && (isize == 4 || isize == 8 || isize == 2 || isize == 1)) {
+            int64_t v = 0;
+            if (isize == 8) memcpy(&v, data, 8);
+            else if (isize == 4) { int32_t x; memcpy(&x, data, 4); v = x; }
+            else if (isize == 2) { int16_t x; memcpy(&x, data, 2); v = x; }
+            else v = (int8_t)data[0];
+            if (conv == 'x') snprintf(tmp, sizeof(tmp), "%llx", (unsigned long long)v);
+            else if (conv == 'X') snprintf(tmp, sizeof(tmp), "%llX", (unsigned long long)v);
+            else if (conv == 'u') snprintf(tmp, sizeof(tmp), "%llu", (unsigned long long)v);
+            else if (conv == 'c') snprintf(tmp, sizeof(tmp), "%c", (char)v);
+            else snprintf(tmp, sizeof(tmp), "%lld", (long long)v);
+        } else if ((conv == 'f' || conv == 'g' || conv == 'e') && isize == 8) {
+            double d;
+            memcpy(&d, data, 8);
+            snprintf(tmp, sizeof(tmp), "%g", d);
+        } else if (conv == 'p' && isize == 8) {
+            void *p;
+            memcpy(&p, data, 8);
+            snprintf(tmp, sizeof(tmp), "%p", p);
+        } else {
+            snprintf(tmp, sizeof(tmp), "<%c>", conv ? conv : '?');
+        }
+        for (const char *t = tmp; *t && o + 1 < outsz; t++) out[o++] = *t;
+    }
+    out[o] = '\0';
+}
+
+static void ek_os_log_impl(void *dso, os_log_t log, os_log_type_t type, const char *format, uint8_t *buf, uint32_t size)
+{
+    if (format) {
+        char msg[2048];
+        ek_oslog_render(format, buf, size, msg, sizeof(msg));
+        const char *t = type == OS_LOG_TYPE_ERROR ? "error" : type == OS_LOG_TYPE_FAULT ? "fault" : type == OS_LOG_TYPE_DEBUG ? "debug" : "log";
+        char kind[16];
+        snprintf(kind, sizeof(kind), "os_log[%s]", t);
+        ek_log_message(kind, msg);
+    }
+    _os_log_impl(dso, log, type, format, buf, size);
+}
+
+static void ek_os_log_error_impl(void *dso, os_log_t log, os_log_type_t type, const char *format, uint8_t *buf, uint32_t size)
+{
+    ek_os_log_impl(dso, log, type, format, buf, size);
+}
+
+// ---- syslog / NSLog ----
+
+static void ek_vsyslog(int pri, const char *fmt, va_list ap)
+{
+    char msg[2048];
+    va_list cp;
+    va_copy(cp, ap);
+    vsnprintf(msg, sizeof(msg), fmt, cp);
+    va_end(cp);
+    char kind[16];
+    snprintf(kind, sizeof(kind), "syslog[%d]", LOG_PRI(pri));
+    ek_log_message(kind, msg);
+    vsyslog(pri, fmt, ap);
+}
+
+static void ek_syslog(int pri, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    ek_vsyslog(pri, fmt, ap);
+    va_end(ap);
+}
+
+static void ek_NSLogv(NSString *format, va_list ap)
+{
+    va_list cp;
+    va_copy(cp, ap);
+    NSString *s = [[NSString alloc] initWithFormat:format arguments:cp];
+    va_end(cp);
+    ek_log_message("NSLog", s.UTF8String ?: "");
+    NSLogv(format, ap);
+}
+
+static void ek_NSLog(NSString *format, ...)
+{
+    va_list ap;
+    va_start(ap, format);
+    ek_NSLogv(format, ap);
+    va_end(ap);
+}
+
+// ---- crashes ----
+
+static void ek_write_str(const char *s)
+{
+    if (ek_log_fd >= 0) write(ek_log_fd, s, strlen(s));
+}
+
+// Text a register points to (an abort's reason: TCC's abort_with_payload names the missing
+// privacy string there), read without faulting.
+static void ek_crash_strings(void *uctx)
+{
+    if (uctx == NULL) return;
+    ucontext_t *uc = uctx;
+    if (uc->uc_mcontext == NULL) return;
+    for (int r = 0; r < 29; r++) {
+        uint64_t p = uc->uc_mcontext->__ss.__x[r] & 0x0000007fffffffffULL;
+        if (p < 0x100000000ULL) continue;
+        char buf[240];
+        vm_size_t got = 0;
+        if (vm_read_overwrite(mach_task_self(), (vm_address_t)p, sizeof(buf) - 1, (vm_address_t)buf, &got) != KERN_SUCCESS) continue;
+        buf[got] = 0;
+        size_t len = 0;
+        while (len < got && buf[len] && ((unsigned char)buf[len] >= 0x20 || buf[len] == '\n')) len++;
+        if (len < 12 || buf[len] != 0) continue;
+        char line[320];
+        snprintf(line, sizeof(line), "    x%d: \"%s\"\n", r, buf);
+        ek_write_str(line);
+    }
+}
+
+static void ek_crash_signal(int sig, siginfo_t *info, void *uctx)
+{
+    char line[256];
+    const char *name = strrchr(ek_proc.path, '/');
+    snprintf(line, sizeof(line), "\n*** [%d %s] crashed: signal %d (%s), address %p\n", ek_id.pid, name ? name + 1 : ek_proc.path,
+             sig, strsignal(sig), info ? info->si_addr : NULL);
+    ek_write_str(line);
+    if (sig == SIGABRT) ek_crash_strings(uctx);
+    void *frames[64];
+    int n = backtrace(frames, 64);
+    if (ek_log_fd >= 0) backtrace_symbols_fd(frames, n, ek_log_fd);
+    // die the way it would have
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static NSUncaughtExceptionHandler *gGuestHandler;
+
+static void ek_exception(NSException *e)
+{
+    NSString *s = [NSString stringWithFormat:@"\n*** [%d] uncaught exception %@: %@\n%@\n", ek_id.pid, e.name, e.reason,
+                   [e.callStackSymbols componentsJoinedByString:@"\n"]];
+    ek_write_str(s.UTF8String ?: "");
+    if (gGuestHandler) gGuestHandler(e);
+}
+
+static void ek_set_uncaught_handler(NSUncaughtExceptionHandler *h)
+{
+    gGuestHandler = h;
+}
+
+static NSUncaughtExceptionHandler *ek_get_uncaught_handler(void)
+{
+    return gGuestHandler;
+}
+
+void ek_crash_install(void)
+{
+    static uint8_t altstack[64 * 1024];
+    stack_t ss = { .ss_sp = altstack, .ss_size = sizeof(altstack), .ss_flags = 0 };
+    sigaltstack(&ss, NULL);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = ek_crash_signal;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESETHAND;
+    int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTRAP, SIGSYS };
+    for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) sigaction(sigs[i], &sa, NULL);
+    NSSetUncaughtExceptionHandler(ek_exception);
+    ek_rebind((void *)NSSetUncaughtExceptionHandler, (void *)ek_set_uncaught_handler);
+    ek_rebind((void *)NSGetUncaughtExceptionHandler, (void *)ek_get_uncaught_handler);
+    ek_rebind((void *)_os_log_impl, (void *)ek_os_log_impl);
+    ek_rebind_named("_os_log_error_impl", (void *)ek_os_log_error_impl);
+    ek_rebind_named("_os_log_fault_impl", (void *)ek_os_log_error_impl);
+    ek_rebind_named("_os_log_debug_impl", (void *)ek_os_log_error_impl);
+    ek_rebind((void *)syslog, (void *)ek_syslog);
+    ek_rebind((void *)vsyslog, (void *)ek_vsyslog);
+    ek_rebind((void *)NSLog, (void *)ek_NSLog);
+    ek_rebind((void *)NSLogv, (void *)ek_NSLogv);
+}

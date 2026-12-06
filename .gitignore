@@ -1,0 +1,15 @@
+# build outputs
+/build/
+/payload/
+/DerivedData/
+*.ipa
+*.tipa
+Info.generated.plist
+*.xcodeproj
+build-logs/
+# downloaded at build time
+/third_party/OpenSSL.xcframework/
+# firmware / signed blobs — never commit
+*.ipsw
+# macOS
+.DS_Store
