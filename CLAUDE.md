@@ -466,11 +466,13 @@ Escapist.app（ホスト）
   Applications・ゲストのアプリのデータコンテナを大きい順に）。iOS の設定の「書類とデータ」が大きいとき（1.77 GB）の調べ用。
 - **掃除**: ログは起動時に 1 ファイル 4MB を超えたら最後の 512KB に縮める（`EKTrimLogs`）。カーネルは起動時に、apt が落とした
   .deb（`var/cache/apt/archives`）・ローダーの取り込みと rootless の変換の .deb（`var/cache/escapist`・`…/rootless`。消して
-  いなかった）・途中で止まった Patcher の作業フォルダ（`var/mobile/RootHidePatcher/*.deb.old.*`・`.new.*`）を消す
+  いなかった）・途中で止まった Patcher の作業フォルダ（`var/mobile/RootHidePatcher/*.deb.old.*`・`.new.*`）・インストール済みなら
+  インストーラの `Library/Escapist/Downloads` を消す
   （`EKCleanCaches`、ログ `kernel: removed N leftover package file(s)`）。拡張のコンテナの `tmp/ek-exec` のコードの clone は
   書き換え・再署名のたびに新しくでき、古いものが元のデータを抱えたまま残っていた → カーネルの起動ごとに最初のゲストが、
   その起動より前に作られた clone を消す（`ek_dyld_prune_clones`、`EK_INFO_BOOT`、印は `.boot`。この起動で作った clone は
-  消さないので同時に起動したゲストでも安全）。ログ `dyld: removed N code clone(s)…`。
+  消さないので同時に起動したゲストでも安全）。ログ `dyld: removed N code clone(s)…`。build `f24d2d231fb0` の実機: パッケージ 15 個 128.7 MB と clone 139 個を消し、
+  1.77 GB → 1.39 GB。残りの大半は取り込んだアプリ（YouTube 355 MB・Spotify 270 MB など、jbroot/Applications 計 841 MB）。
 - ログを足すときは「1 回の確認で原因まで分かる」ことを優先する: 状態（数・有無）を 1 行で、繰り返す処理は 1 回だけ。
 
 ---

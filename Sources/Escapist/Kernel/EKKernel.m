@@ -44,6 +44,11 @@ static void EKCleanCaches(void)
     NSString *patcher = [jb stringByAppendingPathComponent:@"var/mobile/RootHidePatcher"];
     for (NSString *n in [fm contentsOfDirectoryAtPath:patcher error:nil])
         if ([n containsString:@".deb.old."] || [n containsString:@".deb.new."]) drop([patcher stringByAppendingPathComponent:n]);
+    // the installer's downloads (the bootstrap archive, unpacked .ipa folders) once the install is done
+    if ([fm fileExistsAtPath:[EKPaths.state stringByAppendingPathComponent:@"install.plist"]]) {
+        NSString *downloads = [EKPaths.base stringByAppendingPathComponent:@"Downloads"];
+        for (NSString *n in [fm contentsOfDirectoryAtPath:downloads error:nil]) drop([downloads stringByAppendingPathComponent:n]);
+    }
     if (files) EKLog(@"kernel: removed %d leftover package file(s) (%.1f MB)", files, bytes / 1048576.0);
 }
 #include <signal.h>
