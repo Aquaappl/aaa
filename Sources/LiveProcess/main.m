@@ -365,7 +365,7 @@ static void ek_log_address_space(void)
 
 // Where a launch spends its time, in the start line (a short command costs about 0.15 s; patch.sh
 // runs a couple of hundred): ms since the process began, at each step.
-static double gTimeRequest, gTimeCheckIn, gTimeHooks;
+static double gTimeRequest, gTimeCheckIn, gTimeHooks, gTimeLoaded, gTimeTweaks;
 static double ek_ms_since_start(void)
 {
     static double start;
@@ -519,6 +519,7 @@ static int ek_guest_main(void)
         ek_log("dyld: %d segment(s) mapped from clones, %d failure(s)", mapped, failed);
         ek_fatal(msg);
     }
+    gTimeLoaded = ek_ms_since_start();
     gGuestHandle = handle;
     appExecutableHandle = handle;
     gGuestHeader = ek_find_image(exe, appMainImageIndex);
@@ -532,6 +533,7 @@ static int ek_guest_main(void)
         [bundle loadAndReturnError:nil];
     }
     ek_tweaks_load();
+    gTimeTweaks = ek_ms_since_start();
 
     char *apple[] = { NULL, NULL };
     char ep[PATH_MAX + 32];
@@ -539,9 +541,11 @@ static int ek_guest_main(void)
     apple[0] = ep;
     if (ek_proc.isApp || !ek_log_quiet()) {
         const char *inj = ek_tweaks_injector ? strrchr(ek_tweaks_injector, '/') : NULL;
-        ek_log("start: %s (pid %d, real %d, uid %d/%d%s%s; ms: request %.0f, check-in %.0f, hooks %.0f, main %.0f)", argv[0], ek_id.pid,
+        int mapFailed = 0, mapped = ek_dyld_map_stats(&mapFailed);
+        ek_log("start: %s (pid %d, real %d, uid %d/%d%s%s; ms: request %.0f, check-in %.0f, hooks %.0f, loaded %.0f, tweaks %.0f, main %.0f; "
+               "%u images, %d segments from clones)", argv[0], ek_id.pid,
                getpid(), ek_id.uid, ek_id.euid, inj ? ", tweaks " : "", inj ? inj + 1 : "",
-               gTimeRequest, gTimeCheckIn, gTimeHooks, ek_ms_since_start());
+               gTimeRequest, gTimeCheckIn, gTimeHooks, gTimeLoaded, gTimeTweaks, ek_ms_since_start(), _dyld_image_count(), mapped);
     }
     int ret = entry(argc, argv, *_NSGetEnviron(), apple);
     ek_main_returned(ret);

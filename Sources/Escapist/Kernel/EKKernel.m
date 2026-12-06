@@ -482,10 +482,14 @@ static char kEKKernelQueueKey;
 // Spares. Starting an extension process is most of what a short command costs (roothide's patch.sh
 // runs a couple of hundred of them, at about 0.14 s each: build a7029b94e8c1). The kernel keeps a
 // started one or two waiting at their check-in; a new process takes one and is told who it is at once.
+// Off: on the device every spare died some 50 ms after the next extension request began (builds
+// fb93f5aad9f5, 091036d0615d: "a spare process went away" at each spawn, 0-2 of 100 launches from a
+// spare), so each spawn started two extra processes for nothing. And launch → check-in is only
+// 15-30 ms; a short command's ~150 ms is mostly after the check-in (the start line's ms). Kept for
+// when the cause is known.
 - (NSUInteger)spareTarget
 {
-    if (!_booted || EKPaths.jbroot == nil) return 0;
-    return NSDate.date.timeIntervalSince1970 - _lastSpawnAt < 30 ? 2 : 1;
+    return 0;
 }
 
 - (void)topUpSpares
@@ -509,7 +513,8 @@ static char kEKKernelQueueKey;
     [_spares removeObject:spare];
     if (spare.token) [_byToken removeObjectForKey:spare.token];
     EKLaunchSlot *slot = spare.launchSlot;
-    EKLog(@"kernel: a spare process went away (real pid %d)", slot.realPid);
+    EKLog(@"kernel: a spare process went away (real pid %d, %.0f ms after it started, %@)", slot.realPid,
+          (NSDate.date.timeIntervalSince1970 - slot.startedAt) * 1000, slot.checkInMessage ? @"checked in" : @"not checked in");
 }
 
 /// A spare that has checked in becomes `p` (kernel queue). NO if none is ready.

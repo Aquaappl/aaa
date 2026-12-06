@@ -125,7 +125,13 @@ Escapist.app（ホスト）
   待たずに来る）: dpkg-deb の展開（1 つ目の子が .deb のメンバーをパイプに書き、2 つ目の子が展開する）で 2 つ目の子を
   後回しにしたら、Cylinder の展開で dpkg-deb が止まった（build `19da834fb32e`、子は exit 0 で終わったのに親が wait から
   戻らず。原因は未解明 → 戻ったときの行 `fork: the parked child N is over` を足した）。
-- **予備のプロセス（spare）**: 短いコマンド 1 つの費用の大半は拡張プロセスの起動（roothide Patcher の patch.sh は約 200 個の
+- **短いコマンドの起動の費用**: build `091036d0615d` の実機（346 個の平均）で、プロセスの開始からチェックインまで約 15 ms、
+  hooks の終わりまで約 21 ms、main までが約 169 ms（＝プログラムの読み込みと tweak の準備に約 150 ms）。ellekit・substrate など
+  5 つのライブラリ・injector・2 回目の GOT 書き換えを全部のプロセスでしていた → TweakInject のどれかのフィルタがこのプロセスに
+  合うときだけ読み込む（`ek_any_tweak_matches`。injector も同じフィルタなので、合わなければ何も読まなかった）。`start:` 行の
+  ms は request・check-in・hooks・loaded（プログラム）・tweaks・main と、イメージ数・clone から map した segment 数。実機未確認。
+- **予備のプロセス（spare）**（今は止めている。`spareTarget` が 0）: 実機では次の拡張の request が始まるたび約 50 ms で予備が
+  消え（build `fb93f5aad9f5`・`091036d0615d`）、spawn のたびに無駄な起動が 2 つ増えただけだった。原因は未解明。以下は仕組みの説明。 短いコマンド 1 つの費用の大半は拡張プロセスの起動（roothide Patcher の patch.sh は約 200 個の
   コマンドを 1 つ 0.14 秒ほどで動かし、小さな tweak でも 29 秒かかった。build `a7029b94e8c1`）。カーネルは起動済みの拡張を
   1 つ（30 秒以内に spawn があれば 2 つ）チェックインで待たせておき（返事をしないまま）、新しいプロセス（exec も）はそれを
   引き取ってすぐ返事をもらう（`EKKernel.m` の `adoptSpareFor:`）。拡張プロセスは `EKLaunchSlot` で表し、FrontBoard の
@@ -408,7 +414,7 @@ Escapist.app（ホスト）
 
 ## 5. 現在の状態（2026-12-05 時点）
 
-最新は `Aquaappl/aaa` の `slop` ブランチ。BoldersReborn（依存の ichitaso の IconOrder を入れたら入った）でフォルダを開くと落ちた → `-[SpringBoard addActiveOrientationObserver:]` など（§4.4）。予備のプロセスが使われていなかったのを直した（§4.2）。BoldersReborn の取り込みが失敗した（apt-get exit 100 の理由がログに無く、dpkg -i の後 apt-get -f が外し、apt-get が libdispatch で SIGTRAP）→ apt の出力をログに、依存が無ければ止めて名前を出す、crash info を出す（実機未確認）。起動済みの予備の拡張プロセスで spawn を速くした（§4.2、Patcher が遅い対策。実機未確認）。ステータスバーを前面アプリに従わせ、バッジ・編集モードの×・バックグラウンド再生を足した（実機未確認）。
+最新は `Aquaappl/aaa` の `slop` ブランチ。Patcher が遅い（lumenboard で 37 秒）→ tweak の準備を合うときだけにし、予備のプロセスは止めた（§4.2）。BoldersReborn（依存の ichitaso の IconOrder を入れたら入った）でフォルダを開くと落ちた → `-[SpringBoard addActiveOrientationObserver:]` など（§4.4）。予備のプロセスが使われていなかったのを直した（§4.2）。BoldersReborn の取り込みが失敗した（apt-get exit 100 の理由がログに無く、dpkg -i の後 apt-get -f が外し、apt-get が libdispatch で SIGTRAP）→ apt の出力をログに、依存が無ければ止めて名前を出す、crash info を出す（実機未確認）。起動済みの予備の拡張プロセスで spawn を速くした（§4.2、Patcher が遅い対策。実機未確認）。ステータスバーを前面アプリに従わせ、バッジ・編集モードの×・バックグラウンド再生を足した（実機未確認）。
 壁紙の選択を iOS 純正（PosterBoard のギャラリー）にするのは §2（iOS 本体に触れない）に当たるので保留。TweakSettings の Actions（NSTask、§4.3）と、スタックの編集を純正のカード（§4.5）にした（実機未確認）。スイッチャーを純正に似せて書き直した（§4.6。実機で動いた）。build `77301c903d06` で Patcher で変換した TweakSettings に
 Cylinder が出なかった（`/var/jb` のパスが jbroot に向かない）→ `EKRootless.c`（§4.3）。build `7f2e01ec2dab` で一覧に出たが、効果が 0 個（libroot の代わりの `/var/jb`）
 → Escapist の libroot と、tweak の設定を SpringBoard と共有（§4.3）。build `1adb9d6261ff` で libroot は効いた（TweakSettings で

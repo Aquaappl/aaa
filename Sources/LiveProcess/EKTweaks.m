@@ -69,9 +69,8 @@ static void ek_register_substrate(void *handle)
     if ((f = dlsym(handle, "MSHookFunctionEx"))) ek_rebind(f, (void *)ek_MSHookFunctionEx);
 }
 
-void ek_tweaks_prepare(void)
+static void ek_tweaks_prepare_libs(void)
 {
-    if (!ek_proc.tweaks) return;
     static const char *libs[] = {
         "/usr/lib/libellekit.dylib",
         "/usr/lib/libsubstrate.dylib",
@@ -93,6 +92,37 @@ void ek_tweaks_prepare(void)
 }
 
 const char *ek_tweaks_injector;
+
+void ek_tweaks_prepare(void) {}   // the hooking libraries now load with the injector (ek_tweaks_load)
+
+static bool ek_filter_matches(CFDictionaryRef filter);
+
+// Whether any tweak in TweakInject has a filter that takes this process. When none does, neither
+// the hooking libraries nor the injector are loaded: that was five libraries, an injector and a
+// second GOT rewrite in every short command (patch.sh runs a couple of hundred; each took ~130 ms
+// between its hooks and its main, build 091036d0615d), for nothing. The injector applies the same
+// filters, so it would have loaded nothing either.
+static bool ek_any_tweak_matches(int *count)
+{
+    *count = 0;
+    char dir[PATH_MAX];
+    if (!ek_jb_path("/usr/lib/TweakInject", dir, sizeof(dir))) return false;
+    DIR *d = opendir(dir);
+    if (d == NULL) return false;
+    bool any = false;
+    struct dirent *e;
+    while (!any && (e = readdir(d))) {
+        size_t n = strlen(e->d_name);
+        if (n < 7 || strcmp(e->d_name + n - 6, ".plist") != 0) continue;
+        *count += 1;
+        char plist[PATH_MAX];
+        snprintf(plist, sizeof(plist), "%s/%s", dir, e->d_name);
+        NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:@(plist)];
+        if ([info isKindOfClass:NSDictionary.class] && ek_filter_matches((__bridge CFDictionaryRef)info[@"Filter"])) any = true;
+    }
+    closedir(d);
+    return any;
+}
 
 // ellekit's injector decides by the tweak's filter plist and dlopens it. If it left out a tweak whose
 // filter matches this process (it looks for its directory through paths of the jailbreak it was built
@@ -219,6 +249,12 @@ static void ek_tweaks_report(void)
 void ek_tweaks_load(void)
 {
     if (!ek_proc.tweaks) return;
+    int count = 0;
+    if (!ek_any_tweak_matches(&count)) {
+        if (count && ek_proc.isApp) ek_tweaks_report();   // (a line per command was noise)
+        return;
+    }
+    ek_tweaks_prepare_libs();
     static const char *injectors[] = {
         "/usr/lib/ellekit/libinjector.dylib",
         "/usr/lib/TweakLoader.dylib",
