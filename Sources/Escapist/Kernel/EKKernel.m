@@ -176,6 +176,7 @@ static char kEKKernelQueueKey;
     EKProcess *_init;
     NSString *_liveProcessID;
     BOOL _booted;
+    NSMutableDictionary<NSUUID *, EKLaunchSlot *> *_slotsByRequest;   // whose request an NSExtension callback is about
     NSMutableArray<EKProcess *> *_spares;     // started (or starting) extension processes, waiting for a process
     double _lastSpawnAt;
     NSUInteger _launches, _fromSpares;
@@ -202,6 +203,7 @@ static char kEKKernelQueueKey;
         _exitBlocks = [NSMutableDictionary dictionary];
         _observers = [NSMutableArray array];
         _spares = [NSMutableArray array];
+        _slotsByRequest = [NSMutableDictionary dictionary];
         _nextPid = 100;
         _init = [EKProcess new];
         _init.pid = 1; _init.ppid = 0; _init.pgid = 1; _init.sid = 1;
@@ -574,6 +576,22 @@ static char kEKKernelQueueKey;
 }
 
 // Starts an extension process for `p` (a process, or a spare). Completion on the kernel queue.
+- (void)requestGone:(NSUUID *)uuid
+{
+    if (uuid == nil) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), _queue, ^{
+        EKLaunchSlot *slot = self->_slotsByRequest[uuid];
+        if (slot == nil) return;
+        [self->_slotsByRequest removeObjectForKey:uuid];
+        EKProcess *owner = slot.owner;   // a spare's slot may have gone to another process since
+        if (owner == nil) return;
+        if (owner.spare) { [self spareDied:owner]; return; }
+        if (owner.generation != slot.generation || owner.state == EKProcZombie) return;
+        int sig = owner.lastSignal ?: SIGKILL;
+        [self process:owner exitedWithStatus:W_EXITCODE(0, sig)];
+    });
+}
+
 - (void)startExtensionFor:(EKProcess *)p completion:(void (^)(int error))completion
 {
     p.generation += 1;
@@ -600,21 +618,13 @@ static char kEKKernelQueueKey;
         ext.preferredLanguages = @[];
         NSExtensionItem *item = [NSExtensionItem new];
         item.userInfo = userInfo;
+        // NSExtension hands out one object per extension identifier, so these blocks are the same
+        // object's for every process: the last launch's block got every request's end, and each
+        // command that ended took a spare with it (build fb93f5aad9f5: no spare was ever used). The
+        // request's UUID says whose it is.
         __weak EKKernel *weakSelf = self;
-        void (^gone)(void) = ^{
-            EKKernel *k = weakSelf;
-            if (k == nil) return;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), k->_queue, ^{
-                EKProcess *owner = slot.owner;   // a spare's slot may have gone to another process since
-                if (owner == nil) return;
-                if (owner.spare) { [k spareDied:owner]; return; }
-                if (owner.generation != slot.generation || owner.state == EKProcZombie) return;
-                int sig = owner.lastSignal ?: SIGKILL;
-                [k process:owner exitedWithStatus:W_EXITCODE(0, sig)];
-            });
-        };
-        [ext setRequestInterruptionBlock:^(NSUUID *uuid) { gone(); }];
-        [ext setRequestCancellationBlock:^(NSUUID *uuid, NSError *err) { gone(); }];
+        [ext setRequestInterruptionBlock:^(NSUUID *uuid) { [weakSelf requestGone:uuid]; }];
+        [ext setRequestCancellationBlock:^(NSUUID *uuid, NSError *err) { [weakSelf requestGone:uuid]; }];
         [ext beginExtensionRequestWithInputItems:@[ item ] completion:^(NSUUID *rid) {
           dispatch_async(dispatch_get_main_queue(), ^{   // FrontBoard wants the main thread
             pid_t real = rid ? [ext pidForRequestIdentifier:rid] : 0;
@@ -629,6 +639,7 @@ static char kEKKernelQueueKey;
                 slot.extension = ext;
                 slot.requestID = rid;
                 slot.fbProcess = fbProcess;
+                self->_slotsByRequest[rid] = slot;
                 if (slot.realPid == 0) slot.realPid = real;
                 if (p.spare) { completion(0); return; }   // it joins the process table when adopted
                 p.extension = ext;
@@ -1224,6 +1235,7 @@ static BOOL EKEnvHas(NSArray<NSString *> *env, NSString *entry)
     p.waitStatus = status;
     if (p.realPid && _byReal[@(p.realPid)] == p) [_byReal removeObjectForKey:@(p.realPid)];
     if (p.token && _byToken[p.token] == p) [_byToken removeObjectForKey:p.token];
+    if (p.requestID) [_slotsByRequest removeObjectForKey:p.requestID];
     for (NSNumber *fd in p.fds) close(fd.intValue);
     p.fds = nil;
     p.extension = nil;

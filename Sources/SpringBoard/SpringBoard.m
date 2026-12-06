@@ -1450,12 +1450,67 @@ static const unsigned long long SBLayoutOptionLargeIcons = 0x08 | 0x10;
 
 #pragma mark - SpringBoard
 
-@implementation SpringBoard
+@implementation SpringBoard {
+    NSHashTable *_orientationObservers;
+}
 
 - (instancetype)init
 {
-    if ((self = [super init])) self.delegate = self;
+    if ((self = [super init])) {
+        self.delegate = self;
+        _orientationObservers = [NSHashTable weakObjectsHashTable];
+    }
     return self;
+}
+
+#pragma mark What tweaks ask of iOS's SpringBoard
+
+// SpringBoard tweaks call -[SpringBoard …] methods that only iOS's SpringBoard has, without asking
+// whether they exist: BoldersReborn adds an orientation observer when a folder opens, and the
+// unrecognized selector took SpringBoard down into safe mode (build fb93f5aad9f5). The home screen
+// is portrait-only here, so the orientation never changes and the observers are only kept.
+- (void)addActiveOrientationObserver:(id)observer { if (observer) [_orientationObservers addObject:observer]; }
+- (void)removeActiveOrientationObserver:(id)observer { if (observer) [_orientationObservers removeObject:observer]; }
+- (long long)activeInterfaceOrientation { return UIInterfaceOrientationPortrait; }
+- (long long)_frontMostAppOrientation { return UIInterfaceOrientationPortrait; }
+- (long long)homeScreenRotationStyle { return 0; }
+- (BOOL)homeScreenSupportsRotation { return NO; }
+- (BOOL)isLocked { return NO; }
+- (BOOL)isShowingHomescreen { return YES; }
+- (id)_accessibilityFrontMostApplication { return nil; }
+
+// Anything else of iOS's SpringBoard that a tweak calls is answered with zero / nil and logged once
+// (as EKSBAnswering does for SpringBoardHome's delegate messages). UIKit asks respondsToSelector:
+// first, which still says NO, so this only meets calls made without asking.
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)sel
+{
+    NSMethodSignature *s = [super methodSignatureForSelector:sel];
+    if (s) return s;
+    NSUInteger args = 0;
+    for (const char *c = sel_getName(sel); *c; c++) if (*c == ':') args++;
+    NSMutableString *types = [NSMutableString stringWithString:@"@@:"];
+    for (NSUInteger i = 0; i < args; i++) [types appendString:@"@"];
+    return [NSMethodSignature signatureWithObjCTypes:types.UTF8String];
+}
+
+- (void)forwardInvocation:(NSInvocation *)inv
+{
+    static NSMutableSet *seen;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ seen = [NSMutableSet set]; });
+    NSString *name = NSStringFromSelector(inv.selector);
+    @synchronized(seen) {
+        if (![seen containsObject:name]) {
+            [seen addObject:name];
+            SBLog(@"a tweak called -[SpringBoard %@], which only iOS's SpringBoard has: answered with zero", name);
+        }
+    }
+    NSUInteger len = inv.methodSignature.methodReturnLength;
+    if (len) {
+        void *zero = calloc(1, len);
+        [inv setReturnValue:zero];
+        free(zero);
+    }
 }
 
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions

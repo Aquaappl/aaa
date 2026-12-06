@@ -12,6 +12,7 @@
 #include "EKGuest.h"
 #include <crt_externs.h>
 #include <dlfcn.h>
+#include <sys/sysctl.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
@@ -362,13 +363,32 @@ static void ek_log_address_space(void)
     ek_log("address space: largest reservation %zu GiB; extended-virtual-addressing %s", best, ent ? "granted" : "not granted (the certificate or SideStore left it out)");
 }
 
+// Where a launch spends its time, in the start line (a short command costs about 0.15 s; patch.sh
+// runs a couple of hundred): ms since the process began, at each step.
+static double gTimeRequest, gTimeCheckIn, gTimeHooks;
+static double ek_ms_since_start(void)
+{
+    static double start;
+    if (start == 0) {
+        struct kinfo_proc kp;
+        size_t len = sizeof(kp);
+        int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid() };
+        if (sysctl(mib, 4, &kp, &len, NULL, 0) == 0 && len > 0)
+            start = kp.kp_proc.p_starttime.tv_sec * 1000.0 + kp.kp_proc.p_starttime.tv_usec / 1000.0;
+        if (start == 0) return 0;
+    }
+    return clock_gettime_nsec_np(CLOCK_REALTIME) / 1e6 - start;
+}
+
 static int ek_guest_main(void)
 {
     CFRunLoopRun();   // until LiveProcessHandler has the request
+    gTimeRequest = ek_ms_since_start();
     gHostDefaults = NSUserDefaults.standardUserDefaults;
     gHostBundle = NSBundle.mainBundle;
 
     NSDictionary *info = ek_check_in();
+    gTimeCheckIn = ek_ms_since_start();
     ek_setup_identity(info);
     // before the guest's environment replaces HOME: the extension's own container is the only
     // place iOS lets it map code from (see EKDyldMap.c)
@@ -447,6 +467,7 @@ static int ek_guest_main(void)
     if (ek_proc.isApp) ek_app_install();
     if (ek_proc.isApp) ek_log_address_space();
     ek_rebind_commit();
+    gTimeHooks = ek_ms_since_start();
     ek_rootless_install();
     ek_tweaks_prepare();
 
@@ -518,8 +539,9 @@ static int ek_guest_main(void)
     apple[0] = ep;
     if (ek_proc.isApp || !ek_log_quiet()) {
         const char *inj = ek_tweaks_injector ? strrchr(ek_tweaks_injector, '/') : NULL;
-        ek_log("start: %s (pid %d, real %d, uid %d/%d%s%s)", argv[0], ek_id.pid, getpid(), ek_id.uid, ek_id.euid,
-               inj ? ", tweaks " : "", inj ? inj + 1 : "");
+        ek_log("start: %s (pid %d, real %d, uid %d/%d%s%s; ms: request %.0f, check-in %.0f, hooks %.0f, main %.0f)", argv[0], ek_id.pid,
+               getpid(), ek_id.uid, ek_id.euid, inj ? ", tweaks " : "", inj ? inj + 1 : "",
+               gTimeRequest, gTimeCheckIn, gTimeHooks, ek_ms_since_start());
     }
     int ret = entry(argc, argv, *_NSGetEnviron(), apple);
     ek_main_returned(ret);

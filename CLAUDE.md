@@ -129,7 +129,11 @@ Escapist.app（ホスト）
   コマンドを 1 つ 0.14 秒ほどで動かし、小さな tweak でも 29 秒かかった。build `a7029b94e8c1`）。カーネルは起動済みの拡張を
   1 つ（30 秒以内に spawn があれば 2 つ）チェックインで待たせておき（返事をしないまま）、新しいプロセス（exec も）はそれを
   引き取ってすぐ返事をもらう（`EKKernel.m` の `adoptSpareFor:`）。拡張プロセスは `EKLaunchSlot` で表し、FrontBoard の
-  終了の observer・中断のブロックは slot の今の持ち主を見る。100 回ごとにログ `kernel: last 100 launches: N from spares, M cold
+  終了の observer・中断のブロックは slot の今の持ち主を見る。NSExtension は同じ識別子に同じオブジェクトを返すので、
+  中断・取り消しのブロックは全プロセスで共通 → request の UUID から slot を引く（`_slotsByRequest`、`requestGone:`）。以前は最後に
+  起動したものの block が全部の終わりを受け、コマンドが終わるたびに予備が消えていた（build `fb93f5aad9f5`: 予備が 1 回も使われず、
+  `a spare process went away` が並んだ。そのビルドで起動からチェックインまでは平均 21〜36 ms と短く、残りはチェックインの後）。
+  ゲストの `start:` 行に、プロセスの開始からの ms（request・check-in・hooks・main）を出す。100 回ごとにログ `kernel: last 100 launches: N from spares, M cold
   (check-in after X ms on average)`。実機未確認。
 - **root で動かす**: Sileo・Zebra は apt/dpkg を `posix_spawnattr_set_persona_uid_np(0)` で起動する。ゲストが persona の設定を
   控えて spawn に載せ、カーネルは呼び出し元が root か、保存した entitlements に `com.apple.private.persona-mgmt` があれば
@@ -194,6 +198,10 @@ Escapist.app（ホスト）
   そのまま動かす。自前なのは SpringBoard.framework 側の役だけで、名前も iOS と同じ: `SpringBoard`・
   `SBApplicationController`/`SBApplication`（アイコンのデータソース）・`SBApplicationIcon : SBLeafIcon`・`SBIconController`
   （SBHIconManager の持ち主・delegate）・`SBHomeScreenViewController`。SpringBoard 向け tweak が本物のクラスに効く。
+- **iOS の SpringBoard にしか無い `-[SpringBoard …]`**: tweak は確かめずに呼ぶ（BoldersReborn がフォルダを開くと
+  `addActiveOrientationObserver:` を呼び、unrecognized selector で SpringBoard が落ちてセーフモード。build `fb93f5aad9f5`）。
+  向きの observer（add/remove、`activeInterfaceOrientation` は縦）などよく呼ばれるものは実装し、それ以外は `forwardInvocation:` で
+  0/nil を返してログに 1 回（`a tweak called -[SpringBoard X], which only iOS's SpringBoard has`）。respondsToSelector: は NO のまま。
 - SpringBoardHome は `Sources/SpringBoardStubs` の .tbd でリンクする（tweak より先に読み込まれる）。読み込みは LC の
   `bypass_os_variant_has_internal_content` で包む（SpringBoardUI の +load 対策、main.m）。
 - アイコンの配置は `~/Library/SpringBoard/IconState.plist`。アイコン画像はアプリ自身のアセット（ダークの外観があればそれ）。
@@ -371,7 +379,7 @@ Escapist.app（ホスト）
 | ホーム画面とナビゲーションバー | ホーム画面は画面全体、バーは下端に重ね、SpringBoardHome のレイアウトでドックを上げてページの上下の余白を減らす（`SBHomeLayout.m`） | 画面の下端は Escapist のバーが使う。縮小表示はフォルダ・App ライブラリに余白が出た |
 | ウィジェットのタップ | アクセシビリティ → 合成タッチの順 | ウィジェットにタッチを届ける iOS の経路（chronod）は使えない |
 | Intents 拡張の既定値・選択肢 | ウィジェットのホストに読み込んで聞く。クラスを多く共有する拡張には聞かない（`WGSharedClasses`） | 別プロセスで聞く仕組みが未実装。同じプロセスだと静的リンクした型がぶつかって落ちる |
-| 実装していない SpringBoard の delegate メッセージ | 0/nil で答えてログに 1 回（`EKSBAnswering`） | SpringBoardHome は本物の SpringBoard にしか無いメソッドを呼ぶ |
+| 実装していない SpringBoard の delegate メッセージ・tweak が呼ぶ `-[SpringBoard …]` | 0/nil で答えてログに 1 回（`EKSBAnswering`・`SpringBoard forwardInvocation:`） | SpringBoardHome は本物の SpringBoard にしか無いメソッドを呼ぶ |
 | App ライブラリで落ちたとき | 次回の起動では App ライブラリを外す | 落ち続けてホーム画面が出なくなるのを防ぐ |
 | 戻るボタン | 0.4 秒答えがなければホームへ | アプリが戻る操作を持たないことがある |
 | アプリスイッチャー | 純正に似せた自前のカードの山（`EKSwitcherView`、ユーザーの指示） | iOS のスイッチャーは SpringBoard.framework の中にあり、本物の SpringBoard でしか動かない |
@@ -400,7 +408,7 @@ Escapist.app（ホスト）
 
 ## 5. 現在の状態（2026-12-05 時点）
 
-最新は `Aquaappl/aaa` の `slop` ブランチ。BoldersReborn の取り込みが失敗した（apt-get exit 100 の理由がログに無く、dpkg -i の後 apt-get -f が外し、apt-get が libdispatch で SIGTRAP）→ apt の出力をログに、依存が無ければ止めて名前を出す、crash info を出す（実機未確認）。起動済みの予備の拡張プロセスで spawn を速くした（§4.2、Patcher が遅い対策。実機未確認）。ステータスバーを前面アプリに従わせ、バッジ・編集モードの×・バックグラウンド再生を足した（実機未確認）。
+最新は `Aquaappl/aaa` の `slop` ブランチ。BoldersReborn（依存の ichitaso の IconOrder を入れたら入った）でフォルダを開くと落ちた → `-[SpringBoard addActiveOrientationObserver:]` など（§4.4）。予備のプロセスが使われていなかったのを直した（§4.2）。BoldersReborn の取り込みが失敗した（apt-get exit 100 の理由がログに無く、dpkg -i の後 apt-get -f が外し、apt-get が libdispatch で SIGTRAP）→ apt の出力をログに、依存が無ければ止めて名前を出す、crash info を出す（実機未確認）。起動済みの予備の拡張プロセスで spawn を速くした（§4.2、Patcher が遅い対策。実機未確認）。ステータスバーを前面アプリに従わせ、バッジ・編集モードの×・バックグラウンド再生を足した（実機未確認）。
 壁紙の選択を iOS 純正（PosterBoard のギャラリー）にするのは §2（iOS 本体に触れない）に当たるので保留。TweakSettings の Actions（NSTask、§4.3）と、スタックの編集を純正のカード（§4.5）にした（実機未確認）。スイッチャーを純正に似せて書き直した（§4.6。実機で動いた）。build `77301c903d06` で Patcher で変換した TweakSettings に
 Cylinder が出なかった（`/var/jb` のパスが jbroot に向かない）→ `EKRootless.c`（§4.3）。build `7f2e01ec2dab` で一覧に出たが、効果が 0 個（libroot の代わりの `/var/jb`）
 → Escapist の libroot と、tweak の設定を SpringBoard と共有（§4.3）。build `1adb9d6261ff` で libroot は効いた（TweakSettings で
