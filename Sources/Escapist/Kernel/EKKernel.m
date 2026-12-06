@@ -1,4 +1,5 @@
 // Escapist — the kernel (see EKKernel.h).
+#import "../../Shared/EKRootlessIndex.h"
 #import "EKKernelInternal.h"
 #import "EKPrivate.h"
 #import "EKPaths.h"
@@ -247,6 +248,13 @@ static char kEKKernelQueueKey;
     // (roothide Patcher's "Please install awk": /usr/bin/awk → alternatives → the old container)
     NSUInteger moved = [EKPaths repairMovedContainerLinks];
     if (moved) EKLog(@"kernel: %lu links in the jbroot pointed into the previous data container; repointed", (unsigned long)moved);
+    // the loader's "Rootless packages" switch: indexes converted by an older rule get the rest
+    NSString *jb = EKPaths.jbroot;
+    if (jb && access([jb stringByAppendingString:@EK_ROOTLESS_MODE_FLAG].fileSystemRepresentation, F_OK) == 0) {
+        int files = 0;
+        int n = ek_rootless_index_rewrite_all(jb.fileSystemRepresentation, true, &files);
+        if (n) EKLog(@"rootless packages: %d more package(s) in %d index(es) offered as roothide ones", n, files);
+    }
 
     // RPC port
     mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &_port);

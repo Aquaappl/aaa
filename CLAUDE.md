@@ -206,6 +206,14 @@ Escapist.app（ホスト）
     renamex_np・renameatx_np）、同じ索引に roothide 版の無い rootless のパッケージを iphoneos-arm64e として載せ直し、
     `Pre-Depends: rootless-compat (>= 0.9), com.roothide.patcher` を足し、`X-Escapist-Rootless: yes` の印を付ける
     （`Sources/Shared/EKRootlessIndex.c`。Procursus のものと ellekit・oldabi は外す。Patcher が断るため）。
+    「roothide 版がある」と見るのは同じ索引に iphoneos-arm64e か all の項目があるときだけ。以前は rootful（iphoneos-arm）の
+    項目も数えていたので、Havoc・Chariz のように rootful と rootless の両方を載せる tweak（Cylinder・Felicity Pro）が
+    変換されず、Sileo が「Not Updated」を出した（build `a8bfdd74c783`）。roothide の Sileo は「入手」の時点で
+    `checkRootHide`（Package の Architecture が iphoneos-arm64e、または all でリポの preferredArch が合う）を見て、
+    違えば `supports::roothide` のタグがあるときだけ .deb を落として `checkRootlessV2` に回し、無ければその場で
+    「Not Updated」を出す（.deb は見ない）。スイッチがオンなら起動時にカーネルが索引を変換し直す
+    （`ek_rootless_index_rewrite_all`、ログ `rootless packages: N more package(s)…`）。Sileo は起動時に索引を読むので、
+    変わったら Sileo を開き直す。
   - dpkg を .deb 付きで起動するとき（`ek_spawn_rpc`、apt の exec もローダーの取り込みも）、`dpkg-deb -f … Architecture` が
     iphoneos-arm64 なら、その場で Patcher の `patch.sh <deb> <出力> AutoPatches`（Patcher アプリと同じ）で変換し、dpkg には
     `/var/cache/escapist/rootless/…_iphoneos-arm64e.deb` を渡す（`LiveProcess/EKRootlessDebs.c`、ログ `rootless: …`）。

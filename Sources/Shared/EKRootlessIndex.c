@@ -4,6 +4,7 @@
 // RootHide Patcher by hand. With the mode on, the package indexes list rootless packages as roothide
 // ones, so Sileo / Zebra / apt install them like any other; the .deb that arrives is still rootless,
 // and the guest converts it with Patcher's patch.sh just before dpkg unpacks it (EKSpawn.c).
+#include <dirent.h>
 #include "EKRootlessIndex.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -52,7 +53,10 @@ static bool field(line_t l, const char *name, const char **value, size_t *vn)
 
 static bool is(const char *v, size_t vn, const char *s) { return vn == strlen(s) && strncmp(v, s, vn) == 0; }
 
-// Names of packages that have a native (non-rootless) entry in the index: "\nname\n" joined.
+// Names of packages that already have an entry this device can install (iphoneos-arm64e or all) in
+// the index: "\nname\n" joined. A rootful entry (iphoneos-arm) does not count: Havoc and Chariz list
+// most tweaks for both rootful and rootless, and counting the rootful one left those out (Cylinder,
+// Felicity Pro: Sileo still said "Not Updated").
 static bool has_native(const char *natives, const char *name, size_t n)
 {
     char key[512];
@@ -94,17 +98,17 @@ int ek_rootless_index_rewrite(const char *path, bool convert)
     buf_t natives = { 0 };
     puts_(&natives, "\n");
     if (convert) {
-        const char *pkg = NULL; size_t pn = 0; bool rootless = false;
+        const char *pkg = NULL; size_t pn = 0; bool native = false;
         for (size_t i = 0; i <= nl; i++) {
             if (i == nl || lines[i].n == 0) {
-                if (pkg && !rootless) { put(&natives, pkg, pn); puts_(&natives, "\n"); }
-                pkg = NULL; rootless = false;
+                if (pkg && native) { put(&natives, pkg, pn); puts_(&natives, "\n"); }
+                pkg = NULL; native = false;
                 continue;
             }
             const char *v; size_t vn;
             if (field(lines[i], "Package", &v, &vn)) { pkg = v; pn = vn; }
-            else if (field(lines[i], "Architecture", &v, &vn)) rootless = is(v, vn, "iphoneos-arm64");
-            else if (is(lines[i].s, lines[i].n, MARK)) rootless = true;
+            else if (field(lines[i], "Architecture", &v, &vn)) native = is(v, vn, "iphoneos-arm64e") || is(v, vn, "all");
+            else if (is(lines[i].s, lines[i].n, MARK)) native = false;   // converted by us: not a real native entry
         }
     }
 
@@ -181,4 +185,27 @@ int ek_rootless_index_rewrite(const char *path, bool convert)
     free(lines);
     free(text);
     return result;
+}
+
+int ek_rootless_index_rewrite_all(const char *jbroot, bool convert, int *files)
+{
+    static const char *dirs[] = { "/var/lib/apt/lists", "/var/lib/apt/sileolists" };
+    int packages = 0, nfiles = 0;
+    for (int d = 0; d < 2; d++) {
+        char dir[1024];
+        snprintf(dir, sizeof(dir), "%s%s", jbroot, dirs[d]);
+        DIR *dp = opendir(dir);
+        if (dp == NULL) continue;
+        struct dirent *e;
+        while ((e = readdir(dp)) != NULL) {
+            char path[2048];
+            snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
+            if (!ek_rootless_is_index(path)) continue;
+            int c = ek_rootless_index_rewrite(path, convert);
+            if (c > 0) { nfiles++; packages += c; }
+        }
+        closedir(dp);
+    }
+    if (files) *files = nfiles;
+    return packages;
 }

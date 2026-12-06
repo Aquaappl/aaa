@@ -70,16 +70,8 @@ typedef NS_ENUM(NSInteger, EKPickPurpose) { EKPickCertificate, EKPickPackage };
     // the indexes already downloaded follow the switch at once
     NSString *jb = EKPaths.jbroot;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        int files = 0, packages = 0;
-        for (NSString *dir in @[ @"var/lib/apt/lists", @"var/lib/apt/sileolists" ]) {
-            NSString *full = [jb stringByAppendingPathComponent:dir];
-            for (NSString *n in [fm contentsOfDirectoryAtPath:full error:nil]) {
-                NSString *path = [full stringByAppendingPathComponent:n];
-                if (!ek_rootless_is_index(path.fileSystemRepresentation)) continue;
-                int c = ek_rootless_index_rewrite(path.fileSystemRepresentation, on);
-                if (c > 0) { files++; packages += c; }
-            }
-        }
+        int files = 0;
+        int packages = ek_rootless_index_rewrite_all(jb.fileSystemRepresentation, on, &files);
         EKLog(@"rootless packages: %@; %d package(s) in %d index(es) %@", on ? @"on" : @"off", packages, files,
               on ? @"offered as roothide ones" : @"back to rootless");
     });
