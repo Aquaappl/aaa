@@ -231,6 +231,9 @@ Escapist.app（ホスト）
     Patcher で変換して元のファイルと置き換える（Sileo は mobile なので patch.sh は persona uid 0 で起動、
     `ek_task_spawn_root`）。Sileo には roothide 版に見え、そのまま入る。変換で起動するプログラムには環境変数
     `EK_ROOTLESS_CONVERTING=1` を付け、二重に変換しない。ログ `rootless: … is now the roothide package`。
+  - スイッチがオフのとき、Sileo・Zebra の「roothide Patcher で変換して」の警告（`UIAlertController` の message に
+    roothide と Patcher）に「ローダーの 設定 › rootless パッケージ をオンにすると自動で変換（動かないものもある）」を足す
+    （`EKPatchHint.m`、アプリの `presentViewController:animated:completion:` を差し替え。日本語／英語は端末の言語）。
   スイッチを切り替えると、ローダーがダウンロード済みの索引を全部変換／印の所だけ元に戻す（更新しなくてよい）。
   build `2872c5e39854` で Sileo から Cylinder（Chariz の rootless 版）が変換されて入り、動いた（実機）。
 - **respring はアプリも終わらせる**（iOS と同じ。ローダーは残す）。頼んだアプリ（LumenBoard）は終わらされる前提で
@@ -396,7 +399,9 @@ Escapist.app（ホスト）
   インストール中 / 仕上げ中。`DOJailbreaker.m` の `EKInstallPhaseFor` が EKInstaller の行の先頭で決める。
   EKInstaller の文言を変えたらここも直す）、EKInstaller の全行は詳細ログ（デバッグ表示）と共有ログへ。失敗したら
   最後の行と要約を歌詞風にも出す。終わるとフェードして respring・ホームへ。失敗は Dopamine のエラー画面（共有できるログ）。
-  設定（Dopamine の PSListController の画面）: Tweak Injection・詳細ログ、署名用の証明書・.deb / .ipa・壁紙・ログ・
+  トップのメニューは 設定 / SpringBoard を再起動 / Userspace を再起動 / .deb / .ipa をインストール / クレジット
+  （インストールはクレジットの上。2026-12-06 に設定から移した。ユーザーの指示）。
+  設定（Dopamine の PSListController の画面）: Tweak Injection・rootless パッケージ・詳細ログ、署名用の証明書・壁紙・ログ・
   アンインストール、テーマ。
   .deb の取り込み（`EKInstaller importPath:`）は Sileo・Zebra と同じく apt で入れる（`apt-get install -y --allow-downgrades
   --reinstall /var/cache/escapist/<名前>.deb`、root。依存を先に解決する）。apt の出力が「Depends: X but it is not installable」など

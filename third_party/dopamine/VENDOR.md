@@ -41,3 +41,5 @@ Dopamine logo. Dopamine's backend classes the UI talks to are Escapist's stand-i
 - `UI/Settings/DOSettingsController.m`: a "Rootless Packages" switch under Tweak Injection (Escapist's
   `EKLoaderActions rootlessPackagesEnabled`), with a footer; strings `Escapist_Rootless_Packages(_Footer)`
   added to `Resources/{en,ja}.lproj/Localizable.strings`.
+- `UI/DOMainViewController.m`: an "Install a .deb or .ipa" action above Credits in the front page's menu
+  (`EKLoaderActions importPackagesFrom:`), enabled once installed; the same button is gone from Settings.

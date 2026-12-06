@@ -109,7 +109,6 @@
 
         [specifiers addObject:[self buttonSpecifier:@"Escapist_Button_Certificate_Settings" image:@"person.badge.key" action:@"certificatePressed"]];
         if (envManager.isJailbroken) {
-            [specifiers addObject:[self buttonSpecifier:@"Escapist_Button_Import" image:@"square.and.arrow.down" action:@"importPressed"]];
             [specifiers addObject:[self buttonSpecifier:@"Escapist_Button_Wallpaper" image:@"photo" action:@"wallpaperPressed"]];
         }
         [specifiers addObject:[self buttonSpecifier:@"Escapist_Button_Logs" image:@"doc.text.magnifyingglass" action:@"logsPressed"]];

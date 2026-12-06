@@ -338,6 +338,7 @@ void ek_app_install(void)
         ek_open_url_install();
         ek_back_install();
         ek_badge_install();
+        ek_patch_hint_install();
     }
     // also in Escapist's SpringBoard: SpringBoard tweaks respring this way (LumenBoard's Apply)
     ek_respring_install();

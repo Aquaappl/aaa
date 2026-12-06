@@ -130,10 +130,10 @@ Open the loader from the **Escapist** icon on the home screen. It is based on Do
 |---|---|
 | Restart SpringBoard | Restarts Escapist's home screen (a respring). Apps are closed, as on iOS. |
 | Restart userspace | Restarts every guest program. |
+| Install a .deb or .ipa | Installs a package with apt, or imports an app. |
 | Settings › Tweak Injection | Turns tweak loading on or off for all programs. |
 | Settings › Rootless packages | Offers rootless packages in Sileo and Zebra and converts them on install (see below). |
 | Settings › Signing certificate | Replaces the certificate used for signing. |
-| Settings › Install .deb / .ipa | Installs a package with apt, or imports an app. |
 | Settings › Wallpaper | Picks a home screen wallpaper from your photos. |
 | Settings › Logs | Collects every log into one report that you can share. |
 | Settings › Uninstall | Removes the bootstrap, all packages and their data. |
@@ -154,13 +154,14 @@ With **Settings › Rootless packages** turned on:
 - when such a package is installed, from Sileo, Zebra, apt or the loader, it is first converted with
   [roothide Patcher](https://github.com/roothide/Patcher) (`AutoPatches` mode), exactly as the Patcher app would do.
 
-Patcher itself must be installed (`com.roothide.patcher`). Conversion adds a few seconds to a minute per package.
+While the switch is off, the package managers' "convert it via roothide Patcher" alert points to it. Patcher itself
+must be installed (`com.roothide.patcher`). Conversion adds a few seconds to a minute per package.
 Converted packages are not guaranteed to work. Escapist redirects `/var/jb` paths in data, but it cannot rewrite code at
 run time.
 
 ### Your own apps
 
-Import a decrypted `.ipa` with **Settings › Install .deb / .ipa**. The app appears on the home screen. To delete an imported app, use **Delete App** in edit mode. Apps installed by a package
+Import a decrypted `.ipa` with **Install a .deb or .ipa** on the loader's front page. The app appears on the home screen. To delete an imported app, use **Delete App** in edit mode. Apps installed by a package
 manager are removed with that package manager instead.
 
 ### The navigation bar

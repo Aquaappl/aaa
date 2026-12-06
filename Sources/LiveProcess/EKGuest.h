@@ -113,6 +113,8 @@ void ek_app_install(void);
 void ek_badge_install(void);
 /// apps and the SpringBoard: FrontBoard relaunch requests (SBSRelaunchAction) → Escapist's SpringBoard restarts (EKRespring.m).
 void ek_respring_install(void);
+/// apps: the Rootless Packages hint in "convert it via roothide Patcher" alerts (EKPatchHint.m).
+void ek_patch_hint_install(void);
 /// The loader's "Rootless packages" switch (EKRootlessDebs.c): the index rewrite after a rename into
 /// apt's lists, and the conversion of rootless .debs handed to dpkg (a new argv to free, or NULL).
 bool ek_rootless_mode(void);

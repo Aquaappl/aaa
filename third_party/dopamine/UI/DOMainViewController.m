@@ -104,6 +104,17 @@
                 [[DOEnvironmentManager sharedManager] rebootUserspace];
             }];
         }],
+        // Escapist: installing a .deb or an .ipa sits on the front page (it was in Settings)
+        [UIAction actionWithTitle:DOLocalizedString(@"Escapist_Button_Import") image:[UIImage systemImageNamed:@"square.and.arrow.down" withConfiguration:[DOGlobalAppearance smallIconImageConfiguration]] identifier:@"import" handler:^(__kindof UIAction * _Nonnull action) {
+            __weak DOMainViewController *weakSelf = self;
+            NSMutableArray<NSString *> *results = [NSMutableArray array];
+            [[EKLoaderActions shared] importPackagesFrom:self progress:^(NSString *line) {
+                if ([line containsString:@": "]) [results addObject:line];
+            } done:^{
+                DOMainViewController *s = weakSelf;
+                if (s && results.count) [[EKLoaderActions shared] alertFrom:s title:DOLocalizedString(@"Escapist_Button_Import") message:[results componentsJoinedByString:@"\n"]];
+            }];
+        }],
         [UIAction actionWithTitle:DOLocalizedString(@"Menu_Credits_Title") image:[UIImage systemImageNamed:@"info.circle" withConfiguration:[DOGlobalAppearance smallIconImageConfiguration]] identifier:@"credits" handler:^(__kindof UIAction * _Nonnull action) {
             [self.navigationController pushViewController:[[DOCreditsViewController alloc] init] animated:YES];
         }]
@@ -285,7 +296,7 @@
 
 - (BOOL)actionMenuActionIsEnabled:(UIAction *)action
 {
-    if ([action.identifier isEqualToString:@"respring"] || [action.identifier isEqualToString:@"reboot-userspace"]) {
+    if ([action.identifier isEqualToString:@"respring"] || [action.identifier isEqualToString:@"reboot-userspace"] || [action.identifier isEqualToString:@"import"]) {
         return [[DOEnvironmentManager sharedManager] isJailbroken];
     }
     return YES;
