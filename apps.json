@@ -54,6 +54,15 @@
       },
       "versions": [
         {
+          "version": "0.1.26",
+          "buildVersion": "26",
+          "date": "2026-12-06T12:35:58Z",
+          "localizedDescription": "Build 7fe3a9c63239 of the slop branch.",
+          "downloadURL": "https://github.com/Aquaappl/aaa/releases/download/build-7fe3a9c63239/Escapist.ipa",
+          "size": 4589681,
+          "minOSVersion": "18.0"
+        },
+        {
           "version": "0.1.25",
           "buildVersion": "25",
           "date": "2026-12-06T12:26:27Z",
@@ -189,14 +198,14 @@
           "minOSVersion": "18.0"
         }
       ],
-      "version": "0.1.25",
-      "date": "2026-12-06T12:26:27Z",
-      "downloadURL": "https://github.com/Aquaappl/aaa/releases/download/build-41547222c09f/Escapist.ipa",
-      "size": 4590664,
-      "versionDescription": "Build 41547222c09f of the slop branch.",
-      "iconURL": "https://raw.githubusercontent.com/Aquaappl/aaa/41547222c09f6e177e0a19154d760dce1437519f/Sources/Escapist/Assets.xcassets/AppIcon.appiconset/AppIcon.png"
+      "version": "0.1.26",
+      "date": "2026-12-06T12:35:58Z",
+      "downloadURL": "https://github.com/Aquaappl/aaa/releases/download/build-7fe3a9c63239/Escapist.ipa",
+      "size": 4589681,
+      "versionDescription": "Build 7fe3a9c63239 of the slop branch.",
+      "iconURL": "https://raw.githubusercontent.com/Aquaappl/aaa/7fe3a9c632399340dde1474cf73dee7de850104b/Sources/Escapist/Assets.xcassets/AppIcon.appiconset/AppIcon.png"
     }
   ],
   "news": [],
-  "iconURL": "https://raw.githubusercontent.com/Aquaappl/aaa/41547222c09f6e177e0a19154d760dce1437519f/Sources/Escapist/Assets.xcassets/AppIcon.appiconset/AppIcon.png"
+  "iconURL": "https://raw.githubusercontent.com/Aquaappl/aaa/7fe3a9c632399340dde1474cf73dee7de850104b/Sources/Escapist/Assets.xcassets/AppIcon.appiconset/AppIcon.png"
 }
