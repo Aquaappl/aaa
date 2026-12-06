@@ -55,6 +55,14 @@ _ek_raw_write:
     neg x0, x0
 1:  ret
 
+    .globl _ek_raw_read
+_ek_raw_read:
+    mov x16, #3          // SYS_read
+    svc #0x80
+    b.cc 1f
+    neg x0, x0
+1:  ret
+
     .globl _ek_raw_close
 _ek_raw_close:
     mov x16, #6          // SYS_close

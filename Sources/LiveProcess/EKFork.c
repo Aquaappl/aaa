@@ -92,9 +92,33 @@ static ek_pump_t *gPump;            // EK_TAG_SPOOL memory
 static thread_act_t gPumpThread;
 extern long ek_raw_write(int fd, const void *buf, size_t len);
 extern long ek_raw_close(int fd);
+extern long ek_raw_read(int fd, void *buf, size_t len);
 extern kern_return_t ek_raw_semaphore_wait(semaphore_t sem);
 
 struct ek_parked;
+
+// ---- the pipe relay: a parked child's pipe keeps flowing ----
+// A parked child does not read the pipe it waits on, so the program writing it (tar in dpkg-deb -b)
+// stops when the pipe is full, and the parent, which feeds that program, stops too: the parent
+// never gets to wait, and the child never runs (Felicity Pro's conversion hung, build e12f17bbb74d).
+// While the child is parked the relay thread reads that pipe into memory; when the child is
+// resumed it reads a new pipe that the relay fills with what it kept, then with the rest.
+#define EK_RELAY_CAP   (768ULL * 1024 * 1024)   // reserved, touched only as data comes
+#define EK_RELAY_STACK (64 * 1024)
+typedef struct {
+    semaphore_t sem;
+    volatile int state;     // 0 idle, 1 relaying, 2 done
+    int in;                 // the parked child's copy of the pipe's read end
+    volatile int out;       // the resumed child's new pipe (write end), -1 until then
+    volatile int eof;
+    volatile size_t len, sent;
+    volatile size_t total;
+    uint8_t *buf;
+    size_t cap;
+} ek_relay_t;
+static ek_relay_t *gRelay;          // EK_TAG_SPOOL memory
+static thread_act_t gRelayThread;
+static bool ek_helper_thread(thread_act_t t) { return t == gPumpThread || t == gRelayThread; }
 
 typedef struct ek_level {
     struct ek_level *prev;
@@ -137,6 +161,7 @@ typedef struct ek_parked {
     ek_ctx_t ctx;
     int nfds;
     ek_fdsave_t fds[EK_MAX_FDS];   // fd, its duplicate (held while parked), descriptor flags
+    int relayed;                   // index in fds[] of the pipe the relay keeps flowing, or -1
     int cwdfd;
     mode_t umask;
     sigset_t mask;
@@ -276,7 +301,7 @@ static void ek_suspend_threads(ek_level_t *L)
     if (task_threads(mach_task_self(), &list, &count) != KERN_SUCCESS) return;
     thread_act_t self = mach_thread_self();
     for (mach_msg_type_number_t i = 0; i < count; i++) {
-        if (list[i] == self || list[i] == gPumpThread || L->nthreads >= EK_MAX_THREADS) {
+        if (list[i] == self || ek_helper_thread(list[i]) || L->nthreads >= EK_MAX_THREADS) {
             mach_port_deallocate(mach_task_self(), list[i]);
             continue;
         }
@@ -295,7 +320,7 @@ static void ek_resume_threads(ek_level_t *L)
     thread_act_t self = mach_thread_self();
     if (task_threads(mach_task_self(), &list, &count) == KERN_SUCCESS) {
         for (mach_msg_type_number_t i = 0; i < count; i++) {
-            bool known = list[i] == self || list[i] == gPumpThread;
+            bool known = list[i] == self || ek_helper_thread(list[i]);
             for (mach_msg_type_number_t k = 0; !known && k < L->nthreads; k++) known = L->threads[k] == list[i];
             if (!known) thread_terminate(list[i]);
             mach_port_deallocate(mach_task_self(), list[i]);
@@ -411,7 +436,7 @@ static void ek_back_to_parent(ek_level_t *L)
     thread_act_t self = mach_thread_self();
     if (task_threads(mach_task_self(), &list, &count) == KERN_SUCCESS) {
         for (mach_msg_type_number_t i = 0; i < count; i++) {
-            bool known = list[i] == self || list[i] == gPumpThread;
+            bool known = list[i] == self || ek_helper_thread(list[i]);
             for (mach_msg_type_number_t k = 0; !known && k < L->nthreads; k++) known = L->threads[k] == list[i];
             if (!known) thread_suspend(list[i]);
             mach_port_deallocate(mach_task_self(), list[i]);
@@ -478,6 +503,86 @@ static bool ek_pump_start(void)
     return true;
 }
 
+static void ek_relay_main(ek_relay_t *R)
+{
+    // no libc here (see the pump)
+    for (;;) {
+        while (__atomic_load_n(&R->state, __ATOMIC_ACQUIRE) != 1) ek_raw_semaphore_wait(R->sem);
+        for (;;) {
+            int out = __atomic_load_n(&R->out, __ATOMIC_ACQUIRE);
+            if (out >= 0 && R->sent < R->len) {
+                long n = ek_raw_write(out, R->buf + R->sent, R->len - R->sent);
+                if (n == -EINTR) continue;
+                if (n <= 0) break;   // the child went away
+                R->sent += (size_t)n;
+                continue;
+            }
+            if (out >= 0 && R->sent == R->len) { R->len = 0; R->sent = 0; }
+            if (R->eof) {
+                if (out >= 0) break;
+                ek_raw_semaphore_wait(R->sem);
+                continue;
+            }
+            if (R->len >= R->cap) { ek_raw_semaphore_wait(R->sem); continue; }   // full: the writer waits
+            size_t room = R->cap - R->len;
+            if (room > 65536) room = 65536;
+            long n = ek_raw_read(R->in, R->buf + R->len, room);
+            if (n == -EINTR) continue;
+            if (n <= 0) { R->eof = 1; continue; }
+            R->len += (size_t)n;
+            R->total += (size_t)n;
+        }
+        int out = __atomic_load_n(&R->out, __ATOMIC_ACQUIRE);
+        if (out >= 0) ek_raw_close(out);
+        ek_raw_close(R->in);
+        __atomic_store_n(&R->state, 2, __ATOMIC_RELEASE);
+    }
+}
+
+static bool ek_relay_start(void)
+{
+    if (gRelay) return true;
+    vm_address_t mem = 0, buf = 0;
+    vm_size_t size = round_page(sizeof(ek_relay_t)) + EK_RELAY_STACK;
+    if (vm_allocate(mach_task_self(), &mem, size, VM_FLAGS_ANYWHERE | EK_TAG_SPOOL) != KERN_SUCCESS) return false;
+    if (vm_allocate(mach_task_self(), &buf, EK_RELAY_CAP, VM_FLAGS_ANYWHERE | EK_TAG_SPOOL) != KERN_SUCCESS) {
+        vm_deallocate(mach_task_self(), mem, size);
+        return false;
+    }
+    ek_relay_t *R = (ek_relay_t *)mem;
+    R->buf = (uint8_t *)buf;
+    R->cap = EK_RELAY_CAP;
+    R->in = R->out = -1;
+    if (semaphore_create(mach_task_self(), &R->sem, SYNC_POLICY_FIFO, 0) != KERN_SUCCESS) {
+        vm_deallocate(mach_task_self(), buf, EK_RELAY_CAP);
+        vm_deallocate(mach_task_self(), mem, size);
+        return false;
+    }
+    arm_thread_state64_t ts;
+    memset(&ts, 0, sizeof(ts));
+    uint64_t top = (mem + size - 64) & ~15ULL;
+    __darwin_arm_thread_state64_set_sp(ts, top);
+    __darwin_arm_thread_state64_set_pc_fptr(ts, (void *)ek_relay_main);
+    ts.__x[0] = (uint64_t)R;
+    sigset_t pipe, old;
+    sigemptyset(&pipe);
+    sigaddset(&pipe, SIGPIPE);
+    pthread_sigmask(SIG_BLOCK, &pipe, &old);
+    thread_act_t t = MACH_PORT_NULL;
+    kern_return_t kr = thread_create_running(mach_task_self(), ARM_THREAD_STATE64, (thread_state_t)&ts, ARM_THREAD_STATE64_COUNT, &t);
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+    if (kr != KERN_SUCCESS) {
+        semaphore_destroy(mach_task_self(), R->sem);
+        vm_deallocate(mach_task_self(), buf, EK_RELAY_CAP);
+        vm_deallocate(mach_task_self(), mem, size);
+        ek_log("fork: the pipe relay could not start: %d", kr);
+        return false;
+    }
+    gRelayThread = t;
+    gRelay = R;
+    return true;
+}
+
 // Frees the buffers of jobs the pump has finished.
 static void ek_pump_reclaim(void)
 {
@@ -494,6 +599,7 @@ static void ek_pump_reclaim(void)
 
 static bool ek_pump_holds(int fd)
 {
+    if (gRelay && __atomic_load_n(&gRelay->state, __ATOMIC_ACQUIRE) == 1 && fd >= 0 && (fd == gRelay->in || fd == gRelay->out)) return true;
     if (gPump == NULL) return false;
     for (int i = 0; i < EK_PUMP_JOBS; i++) {
         ek_job_t *j = &gPump->jobs[i];
@@ -747,7 +853,7 @@ static void ek_park(int fd)
 {
     ek_level_t *L = gTop;
     if (L == NULL || L->prev || L->resumed || gReg == NULL) return;
-    int expected = 1 + (gPumpThread != MACH_PORT_NULL ? 1 : 0) + (int)L->nthreads;
+    int expected = 1 + (gPumpThread != MACH_PORT_NULL ? 1 : 0) + (gRelayThread != MACH_PORT_NULL ? 1 : 0) + (int)L->nthreads;
     if (ek_thread_count() != expected) return;   // the child started threads: it just waits
 
     vm_address_t mem = 0;
@@ -757,6 +863,7 @@ static void ek_park(int fd)
     P->size = size;
     P->pid = L->child;
     P->cwdfd = -1;
+    P->relayed = -1;
     ek_log("fork: child %d waits for an empty pipe (fd %d); the parent goes on and the child runs when the parent waits", (int)L->child, fd);
 
     ek_parked_t *volatile saved = P;
@@ -803,6 +910,27 @@ static void ek_park(int fd)
     umask(P->umask);
     pthread_sigmask(SIG_SETMASK, NULL, &P->mask);
     for (int sig = 1; sig < NSIG; sig++) sigaction(sig, NULL, &P->sa[sig]);
+    // the pipe it waits on keeps flowing while it is parked
+    ek_relay_t *R = gRelay;
+    int rs = R ? __atomic_load_n(&R->state, __ATOMIC_ACQUIRE) : -1;
+    if (rs == 0 || rs == 2) {
+        for (int i = 0; i < P->nfds; i++) {
+            if (P->fds[i].fd != fd) continue;
+            if (rs == 2) {   // give back the memory the last one used
+                vm_address_t b = (vm_address_t)R->buf;
+                vm_deallocate(mach_task_self(), b, R->cap);
+                if (vm_allocate(mach_task_self(), &b, R->cap, VM_FLAGS_FIXED | EK_TAG_SPOOL) != KERN_SUCCESS) break;
+            }
+            R->in = P->fds[i].backup;
+            R->out = -1;
+            R->eof = 0;
+            R->len = R->sent = R->total = 0;
+            P->relayed = i;
+            __atomic_store_n(&R->state, 1, __ATOMIC_RELEASE);
+            semaphore_signal(R->sem);
+            break;
+        }
+    }
     P->next = gReg->head;
     gReg->head = P;
     // the parent goes on from fork(), as when the child is over (the child is not reported)
@@ -837,11 +965,21 @@ static void ek_run_parked(ek_parked_t *P)
         vm_allocate(mach_task_self(), &stack, EK_ALT_STACK, VM_FLAGS_ANYWHERE | EK_TAG_STACK) != KERN_SUCCESS) {
         if (meta) vm_deallocate(mach_task_self(), meta, metaSize);
         ek_log("fork: the parked child %d cannot be resumed (no memory)", (int)P->pid);
+        if (P->relayed >= 0 && gRelay) {   // the relay drops the rest and lets go of the pipe
+            int dn = open("/dev/null", O_WRONLY | O_CLOEXEC);
+            P->fds[P->relayed].backup = -1;
+            __atomic_store_n(&gRelay->out, dn, __ATOMIC_RELEASE);
+            semaphore_signal(gRelay->sem);
+        }
         ek_parked_unlink(P);
         ek_parked_free(P);
         return;
     }
-    ek_log("fork: resuming the parked child %d", (int)P->pid);
+    if (P->relayed >= 0 && gRelay)
+        ek_log("fork: resuming the parked child %d (%zu KB of its pipe kept meanwhile%s)", (int)P->pid,
+               (size_t)(gRelay->total / 1024), gRelay->eof ? ", all of it" : "");
+    else
+        ek_log("fork: resuming the parked child %d", (int)P->pid);
     ek_level_t *L = (ek_level_t *)meta;
     L->prev = NULL;
     L->child = P->pid;
@@ -891,6 +1029,21 @@ static void ek_run_parked(ek_parked_t *P)
         close(f);
     }
     for (int i = 0; i < P->nfds; i++) {
+        if (i == P->relayed && gRelay) {
+            // the relay has the pipe: the child reads a new one that the relay fills
+            int p[2];
+            if (pipe(p) == 0) {
+                int w = fcntl(p[1], F_DUPFD_CLOEXEC, gBackupBase);
+                if (w >= 0) { close(p[1]); p[1] = w; }
+                dup2(p[0], P->fds[i].fd);
+                if (p[0] != P->fds[i].fd) close(p[0]);
+                fcntl(P->fds[i].fd, F_SETFD, P->fds[i].flags);
+                __atomic_store_n(&gRelay->out, p[1], __ATOMIC_RELEASE);
+                semaphore_signal(gRelay->sem);
+                P->fds[i].backup = -1;   // the relay closes it
+                continue;
+            }
+        }
         dup2(P->fds[i].backup, P->fds[i].fd);
         fcntl(P->fds[i].fd, F_SETFD, P->fds[i].flags);
         close(P->fds[i].backup);
@@ -966,6 +1119,7 @@ void ek_fork_install(void)
         gBackupBase = rl.rlim_cur > 4096 ? 3072 : (int)(rl.rlim_cur * 3 / 4);
     }
     ek_pump_start();   // before any fork, so the pump and its globals are the same in every child
+    ek_relay_start();
     if (gReg == NULL) {
         vm_address_t r = 0;
         if (vm_allocate(mach_task_self(), &r, vm_page_size, VM_FLAGS_ANYWHERE | EK_TAG_META) == KERN_SUCCESS) gReg = (ek_registry_t *)r;
