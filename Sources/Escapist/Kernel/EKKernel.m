@@ -12,6 +12,40 @@
 #include "../../Shared/EKMeta.h"
 #include <objc/message.h>
 #include <spawn.h>
+
+// When this kernel started: guests drop the code clones older than that (EKDyldMap.c).
+static double gKernelBoot;
+double EKKernelBootTime(void)
+{
+    if (gKernelBoot == 0) gKernelBoot = floor(NSDate.date.timeIntervalSince1970);
+    return gKernelBoot;
+}
+
+// Files nothing needs after an install: packages apt downloaded, .debs the loader imported or
+// rootless packages converted for dpkg (they stayed forever), and what a stopped Patcher run left.
+static void EKCleanCaches(void)
+{
+    NSString *jb = EKPaths.jbroot;
+    if (jb == nil) return;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    __block unsigned long long bytes = 0;
+    __block int files = 0;
+    void (^drop)(NSString *) = ^(NSString *path) {
+        NSDirectoryEnumerator *e = [fm enumeratorAtPath:path];
+        unsigned long long size = [[fm attributesOfItemAtPath:path error:nil] fileSize];
+        for (NSString *rel in e) size += e.fileAttributes.fileSize;
+        if ([fm removeItemAtPath:path error:nil]) { bytes += size; files++; }
+    };
+    for (NSString *dir in @[ @"var/cache/apt/archives", @"var/cache/escapist", @"var/cache/escapist/rootless" ]) {
+        NSString *full = [jb stringByAppendingPathComponent:dir];
+        for (NSString *n in [fm contentsOfDirectoryAtPath:full error:nil])
+            if ([n.pathExtension isEqualToString:@"deb"]) drop([full stringByAppendingPathComponent:n]);
+    }
+    NSString *patcher = [jb stringByAppendingPathComponent:@"var/mobile/RootHidePatcher"];
+    for (NSString *n in [fm contentsOfDirectoryAtPath:patcher error:nil])
+        if ([n containsString:@".deb.old."] || [n containsString:@".deb.new."]) drop([patcher stringByAppendingPathComponent:n]);
+    if (files) EKLog(@"kernel: removed %d leftover package file(s) (%.1f MB)", files, bytes / 1048576.0);
+}
 #include <signal.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -43,6 +77,7 @@
         @EK_INFO_TWEAKS: @(self.tweaks), @EK_INFO_UMASK: @(self.umask), @EK_INFO_LINKEDIT: @(self.linkeditBypass),
     } mutableCopy];
     if (EKPaths.jbroot) d[@EK_INFO_JBROOT] = EKPaths.jbroot;
+    d[@EK_INFO_BOOT] = @(EKKernelBootTime());
     if (self.bundleID) d[@EK_INFO_BUNDLE_ID] = self.bundleID;
     if (self.bundlePath) d[@EK_INFO_BUNDLE_PATH] = self.bundlePath;
     if (self.home) d[@EK_INFO_HOME] = self.home;
@@ -248,6 +283,8 @@ static char kEKKernelQueueKey;
     // (roothide Patcher's "Please install awk": /usr/bin/awk → alternatives → the old container)
     NSUInteger moved = [EKPaths repairMovedContainerLinks];
     if (moved) EKLog(@"kernel: %lu links in the jbroot pointed into the previous data container; repointed", (unsigned long)moved);
+    EKKernelBootTime();
+    EKCleanCaches();
     // the loader's "Rootless packages" switch: indexes converted by an older rule get the rest
     NSString *jb = EKPaths.jbroot;
     if (jb && access([jb stringByAppendingString:@EK_ROOTLESS_MODE_FLAG].fileSystemRepresentation, F_OK) == 0) {

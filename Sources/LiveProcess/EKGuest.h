@@ -91,6 +91,8 @@ bool ek_in_shared_cache(const void *address);
 // ---- the parts' installers ----
 void ek_proc_install(void);
 void ek_dyld_map_install(const char *home);
+/// Once per kernel boot: removes the code clones made before it (EKDyldMap.c).
+void ek_dyld_prune_clones(double bootTime);
 int ek_dyld_map_stats(int *failed);
 void ek_fork_install(void);
 void ek_spawn_install(void);

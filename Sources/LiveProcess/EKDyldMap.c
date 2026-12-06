@@ -26,6 +26,8 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <dirent.h>
+#include <sys/file.h>
 #include <libkern/OSByteOrder.h>
 
 // LiveContainer (dyld_bypass_validation.m, Tweaks/Dyld.m)
@@ -113,6 +115,45 @@ static bool ek_copy_data(int from, int to)
         }
         at += n;
     }
+}
+
+// Clones of files that were rewritten since (each dpkg install and each re-signing makes new ones)
+// were never removed, and each kept its old data. Once per kernel boot, the first guest removes the
+// clones made before that boot; the ones in use stay mapped, and any program loads again from a new
+// clone. Clones made during this boot are never touched, so guests starting at the same time are safe.
+void ek_dyld_prune_clones(double bootTime)
+{
+    if (gCache[0] == 0 || bootTime <= 0) return;
+    char marker[PATH_MAX], seen[64] = "";
+    snprintf(marker, sizeof(marker), "%s/.boot", gCache);
+    int fd = open(marker, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) { close(fd); return; }   // another guest is at it
+    ssize_t n = pread(fd, seen, sizeof(seen) - 1, 0);
+    seen[n > 0 ? n : 0] = 0;
+    char now[64];
+    snprintf(now, sizeof(now), "%.0f", bootTime);
+    if (strcmp(seen, now) == 0) { close(fd); return; }
+    DIR *d = opendir(gCache);
+    int removed = 0;
+    unsigned long long bytes = 0;
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL) {
+            if (e->d_name[0] == '.' && strncmp(e->d_name, ".new-", 5) != 0) continue;
+            char p[PATH_MAX];
+            snprintf(p, sizeof(p), "%s/%s", gCache, e->d_name);
+            struct stat st;
+            if (lstat(p, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+            if (st.st_birthtimespec.tv_sec >= (time_t)bootTime) continue;
+            if (unlink(p) == 0) { removed++; bytes += (unsigned long long)st.st_size; }
+        }
+        closedir(d);
+    }
+    ftruncate(fd, 0);
+    pwrite(fd, now, strlen(now), 0);
+    close(fd);
+    if (removed) ek_log("dyld: removed %d code clone(s) from earlier runs (%.1f MB of files)", removed, bytes / 1048576.0);
 }
 
 // An open descriptor for the clone of `fd`'s file in the extension's container.

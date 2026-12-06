@@ -50,6 +50,7 @@
 #define EK_INFO_LOGDIR      "logdir"      // where guests append their logs
 #define EK_INFO_TWEAKS      "tweaks"      // bool: load ellekit's injector
 #define EK_INFO_UMASK       "umask"
+#define EK_INFO_BOOT        "boot"        // double: when the kernel started (seconds since 1970)
 #define EK_INFO_LINKEDIT    "linkeditBypass" // bool: LiveContainer's iOS 27 linkedit check bypass
 
 // Every request may carry EK_REQ_AS: while a guest emulates a fork() child, its requests act for

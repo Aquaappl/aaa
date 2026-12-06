@@ -242,12 +242,72 @@ static NSString *EKShortPaths(NSString *text)
     return [EKKernel.shared runCommand:@[ @"/bin/sh", @"-c", script ] timeout:45];
 }
 
+// Disk use in Escapist's container ("Documents & Data" in iOS's storage settings), largest first:
+// the container's folders, then the jbroot's, var's and the guest apps' data containers.
+static unsigned long long EKAllocated(NSURL *url)
+{
+    unsigned long long total = 0;
+    NSNumber *v = nil;
+    if ([url getResourceValue:&v forKey:NSURLTotalFileAllocatedSizeKey error:nil] && v) total += v.unsignedLongLongValue;
+    NSNumber *isDir = nil;
+    [url getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:nil];
+    if (!isDir.boolValue) return total;
+    NSDirectoryEnumerator *e = [NSFileManager.defaultManager enumeratorAtURL:url includingPropertiesForKeys:@[ NSURLTotalFileAllocatedSizeKey ]
+                                                                     options:0 errorHandler:nil];
+    for (NSURL *u in e) {
+        if ([u getResourceValue:&v forKey:NSURLTotalFileAllocatedSizeKey error:nil] && v) total += v.unsignedLongLongValue;
+    }
+    return total;
+}
+
+static void EKSizesOf(NSMutableString *out, NSString *title, NSString *dir, NSUInteger max)
+{
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSMutableArray<NSArray *> *rows = [NSMutableArray array];
+    unsigned long long total = 0;
+    for (NSString *n in [fm contentsOfDirectoryAtPath:dir error:nil]) {
+        NSString *p = [dir stringByAppendingPathComponent:n];
+        NSDictionary *a = [fm attributesOfItemAtPath:p error:nil];
+        if ([a.fileType isEqualToString:NSFileTypeSymbolicLink]) continue;
+        unsigned long long size = EKAllocated([NSURL fileURLWithPath:p]);
+        total += size;
+        NSString *name = n;
+        NSDictionary *meta = [NSDictionary dictionaryWithContentsOfFile:[p stringByAppendingPathComponent:@".com.apple.mobile_container_manager.metadata.plist"]];
+        if ([meta[@"MCMMetadataIdentifier"] isKindOfClass:NSString.class]) name = meta[@"MCMMetadataIdentifier"];
+        [rows addObject:@[ @(size), name ]];
+    }
+    [rows sortUsingComparator:^NSComparisonResult(NSArray *a, NSArray *b) { return [b[0] compare:a[0]]; }];
+    [out appendFormat:@"%@: %.1f MB\n", title, total / 1048576.0];
+    NSUInteger shown = 0;
+    for (NSArray *r in rows) {
+        if (shown++ >= max || [r[0] unsignedLongLongValue] < 1024 * 1024) break;
+        [out appendFormat:@"  %8.1f MB  %@\n", [r[0] unsignedLongLongValue] / 1048576.0, r[1]];
+    }
+}
+
++ (NSString *)storage
+{
+    NSMutableString *out = [NSMutableString string];
+    EKSizesOf(out, @"Library/Escapist", EKPaths.base, 10);
+    NSString *jb = EKPaths.jbroot;
+    if (jb) {
+        EKSizesOf(out, @"jbroot", jb, 10);
+        EKSizesOf(out, @"jbroot/var", [jb stringByAppendingPathComponent:@"var"], 8);
+        EKSizesOf(out, @"jbroot/var/mobile/Library", [jb stringByAppendingPathComponent:@"var/mobile/Library"], 8);
+        EKSizesOf(out, @"jbroot/Library", [jb stringByAppendingPathComponent:@"Library"], 8);
+        EKSizesOf(out, @"jbroot/Applications", [jb stringByAppendingPathComponent:@"Applications"], 12);
+    }
+    EKSizesOf(out, @"apps' data", [EKPaths.rootfs stringByAppendingPathComponent:@"var/mobile/Containers/Data/Application"], 12);
+    return out;
+}
+
 + (NSString *)collect
 {
     NSMutableString *body = [NSMutableString string];
     EKSection(body, @"certificate", EKSigner.shared.hasCertificate ? EKSigner.shared.certificateSummary : @"not imported");
     NSDictionary *info = EKInstaller.installInfo;
     EKSection(body, @"bootstrap", info ? info.description : (EKPaths.jbroot ? [@"jbroot without install record: " stringByAppendingString:EKPaths.jbroot] : @"not installed"));
+    EKSection(body, @"storage", [self storage]);
     EKSection(body, @"processes", EKKernel.shared.processTable);
     EKSection(body, @"launchd", EKLaunchd.shared.status);
     EKSection(body, @"terminals", EKTTYs.shared.status);

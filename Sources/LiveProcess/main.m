@@ -393,6 +393,7 @@ static int ek_guest_main(void)
     // before the guest's environment replaces HOME: the extension's own container is the only
     // place iOS lets it map code from (see EKDyldMap.c)
     ek_dyld_map_install(NSHomeDirectory().fileSystemRepresentation);
+    ek_dyld_prune_clones([info[@EK_INFO_BOOT] doubleValue]);
 
     NSArray<NSString *> *argvList = info[@EK_INFO_ARGV];
     if (argvList.count == 0) argvList = @[ @(ek_proc.path) ];
