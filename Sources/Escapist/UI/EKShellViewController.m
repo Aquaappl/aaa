@@ -612,6 +612,13 @@ static UIImage *EKAppIcon(NSString *bundleID)
     self.springBoardCrashes = 0;
     self.homeStatusBarHidden = NO;
     [self setNeedsStatusBarAppearanceUpdate];
+    // as on iOS, where restarting SpringBoard ends the apps too: an app that asked for the respring
+    // waits to be ended (LumenBoard's "Applying theme — Respringing…" stayed up after the respring)
+    for (UIViewController *vc in self.apps.allValues) {
+        if (![vc isKindOfClass:EKSceneViewController.class]) continue;   // the loader stays
+        EKProcess *p = ((EKSceneViewController *)vc).process;
+        if (p) [EKKernel.shared kill:p.pid signal:SIGKILL];
+    }
     if (sb == nil) { [self startHome]; return; }
     self.respringing = YES;
     [EKKernel.shared kill:sb.pid signal:SIGKILL];

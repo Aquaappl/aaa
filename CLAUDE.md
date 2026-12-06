@@ -233,6 +233,11 @@ Escapist.app（ホスト）
     `EK_ROOTLESS_CONVERTING=1` を付け、二重に変換しない。ログ `rootless: … is now the roothide package`。
   スイッチを切り替えると、ローダーがダウンロード済みの索引を全部変換／印の所だけ元に戻す（更新しなくてよい）。
   build `2872c5e39854` で Sileo から Cylinder（Chariz の rootless 版）が変換されて入り、動いた（実機）。
+- **respring はアプリも終わらせる**（iOS と同じ。ローダーは残す）。頼んだアプリ（LumenBoard）は終わらされる前提で
+  「Respringing…」のまま待つため（SpringBoard は再起動していたのに止まって見えた。build `9d48b6e44697`）。
+- **署名で set-id が消えていた**: ZSign が書き直すとファイルの xattr（`EKMeta` の所有者・set-id）が消えるので、署名の前に
+  読んで後で戻す（`EKSigner signFile:`）。postinst の `chmod +s` の後、初回起動時の署名で setuid が消え、
+  tweaksettings-utility が mobile のまま動いて respring を断った（exit 77「the more you get, the less you are.」）。
 - **respring の頼み方**: テーマ管理や tweak の設定は `-[FBSSystemService sendActions:withResult:]` に `SBSRelaunchAction` を
   渡して iOS の FrontBoard に SpringBoard の再起動を頼む（LumenBoard は SpringBoard 側の tweak から）。これは iOS に行くので
   何も起きず、LumenBoard の Apply が「Respringing…」で止まった（build `a1613fe16f72`）→ `EKRespring.m` が全ゲスト（自前の

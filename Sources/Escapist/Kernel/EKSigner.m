@@ -1,6 +1,7 @@
 // Escapist — signing guest code (see EKSigner.h). Signing itself is LiveContainer's ZSign.
 #import "EKSigner.h"
 #include <sys/xattr.h>
+#include "../../Shared/EKMeta.h"
 #import "EKPaths.h"
 #import "EKLog.h"
 #import "EKMachOBridge.h"
@@ -368,6 +369,11 @@ static void EKRefreshFile(NSString *path)
     NSDictionary *ents = (ours ? nil : read) ?: old[@"e"] ?: EKReadEntsXattr(path);
 
     mode_t mode = st.st_mode & 07777;
+    // the virtual owner and set-id bits (EKMeta) live in an xattr that ZSign's rewrite drops: a
+    // setuid-root program lost them when it was signed at its first run (tweaksettings-utility,
+    // made setuid by its postinst, ran as mobile and refused to respring: exit 77)
+    char meta[64];
+    ssize_t metaLen = getxattr(path.fileSystemRepresentation, EK_META_XATTR, meta, sizeof(meta), 0, XATTR_NOFOLLOW);
     // Work on a fresh copy: a file that already ran (its vnode carries the signature the kernel
     // checked) may not be written through a mapping — Escapist was killed for CODESIGNING
     // "Invalid Page" in ZSign's memmove when SpringBoard.app was signed again after the bootstrap
@@ -398,6 +404,7 @@ static void EKRefreshFile(NSString *path)
     // ZSign and the refresh copy write new files: put the permission bits back (dpkg and the shells
     // look for execute bits; build 0b1252d41dd6 lost them on every signed program)
     chmod(path.fileSystemRepresentation, mode & 0777);
+    if (metaLen > 0) setxattr(path.fileSystemRepresentation, EK_META_XATTR, meta, (size_t)metaLen, 0, XATTR_NOFOLLOW);
     EKWriteEntsXattr(path, ents);
     NSString *key = EKFileKey(path);
     NSMutableDictionary *rec = [NSMutableDictionary dictionary];
