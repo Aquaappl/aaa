@@ -154,5 +154,5 @@
 "Escapist_Phase_Finish" = "仕上げ中";
 
 "Escapist_Rootless_Packages" = "rootless パッケージ";
-"Escapist_Rootless_Packages_Footer" = "オンにすると、Sileo や Zebra に rootless（iphoneos-arm64）の tweak が roothide のものとして並び、インストールのときに RootHide Patcher で自動で変換されます。変換しても動かない tweak もあります。";
+"Escapist_Rootless_Packages_Footer" = "オンにすると、Sileo や Zebra に rootless（iphoneos-arm64）の tweak が roothide のものとして並び、インストールのときに RootHide Patcher で自動で変換されます。変換しても動かない tweak もあります。切り替えた後は、アプリ（Sileo・Zebra）の再起動が必要です。";
 "Escapist_Rootless_Packages_Restart" = "Sileo や Zebra を開いている場合は、スイッチャーで一度閉じてから開き直してください。パッケージの一覧が切り替わります。";

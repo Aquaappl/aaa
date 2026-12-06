@@ -154,5 +154,5 @@
 "Escapist_Phase_Finish" = "Finishing up";
 
 "Escapist_Rootless_Packages" = "Rootless Packages";
-"Escapist_Rootless_Packages_Footer" = "With Rootless Packages on, Sileo and Zebra list rootless (iphoneos-arm64) tweaks as roothide ones and convert each with RootHide Patcher as it is installed. Not every tweak works after converting.";
+"Escapist_Rootless_Packages_Footer" = "With Rootless Packages on, Sileo and Zebra list rootless (iphoneos-arm64) tweaks as roothide ones and convert each with RootHide Patcher as it is installed. Not every tweak works after converting. Reopen Sileo and Zebra after switching.";
 "Escapist_Rootless_Packages_Restart" = "Close Sileo and Zebra in the app switcher and open them again, so they show the new package lists.";

@@ -154,8 +154,8 @@ With **Settings › Rootless packages** turned on:
 - when such a package is installed, from Sileo, Zebra, apt or the loader, it is first converted with
   [roothide Patcher](https://github.com/roothide/Patcher) (`AutoPatches` mode), exactly as the Patcher app would do.
 
-While the switch is off, the package managers' "convert it via roothide Patcher" alert points to it. Patcher itself
-must be installed (`com.roothide.patcher`). Conversion adds a few seconds to a minute per package.
+After switching it, reopen Sileo and Zebra, which read the package lists when they start. Patcher
+(`com.roothide.patcher`) is installed along with the first converted package. Conversion adds a few seconds to a minute per package.
 Converted packages are not guaranteed to work. Escapist redirects `/var/jb` paths in data, but it cannot rewrite code at
 run time.
 
