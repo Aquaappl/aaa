@@ -370,6 +370,30 @@ static NSString *EKUnzip(NSString *zip, NSString *dest)
 
 static BOOL gImportNeedsRespring;
 
+/// A command's output into kernel.log, a line at a time (the last 40), for the Logs.
+static void EKLogOutput(NSString *what, NSString *out)
+{
+    NSArray *lines = [out componentsSeparatedByString:@"\n"];
+    if (lines.count > 40) lines = [lines subarrayWithRange:NSMakeRange(lines.count - 40, 40)];
+    for (NSString *l in lines) if (l.length) EKLog(@"import: %@ | %@", what, l);
+}
+
+/// The packages apt says it cannot get ("Depends: X but it is not installable").
+static NSArray<NSString *> *EKMissingDependencies(NSString *out)
+{
+    NSMutableOrderedSet *names = [NSMutableOrderedSet orderedSet];
+    NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"(?:Pre-)?Depends: ([^ ]+)(?: \\([^)]*\\))? but it is not (?:installable|available|going to be installed)"
+                                                                        options:0 error:nil];
+    for (NSTextCheckingResult *m in [re matchesInString:out options:0 range:NSMakeRange(0, out.length)]) {
+        [names addObject:[out substringWithRange:[m rangeAtIndex:1]]];
+    }
+    NSRegularExpression *re2 = [NSRegularExpression regularExpressionWithPattern:@"Package '?([^ ']+)'? has no installation candidate" options:0 error:nil];
+    for (NSTextCheckingResult *m in [re2 matchesInString:out options:0 range:NSMakeRange(0, out.length)]) {
+        [names addObject:[out substringWithRange:[m rangeAtIndex:1]]];
+    }
+    return names.array;
+}
+
 + (BOOL)takeImportNeedsRespring
 {
     BOOL r = gImportNeedsRespring;
@@ -430,10 +454,25 @@ static NSString *EKTreeStamp(NSString *dir)
         NSString *out = EKRun(@[ @"/usr/bin/apt-get", @"install", @"-y", @"--allow-downgrades", @"--reinstall", virtualPath ], 600);
         say(out);
         BOOL ok = [out containsString:@"[exit 0]"];
+        // apt's own words go to the log too (only the command line did, and the reason was lost:
+        // BoldersReborn, build a7029b94e8c1)
+        if (!ok) EKLogOutput(@"apt-get", out);
+        NSArray<NSString *> *missing = ok ? @[] : EKMissingDependencies(out);
+        if (missing.count) {
+            // dpkg -i would unpack it and apt-get -f would take it out again for the same reason
+            say([NSString stringWithFormat:@"%@ needs %@, which apt cannot install from the package sources (no source has it, or it needs something no source has). Add a source that has %@ in Sileo or Zebra, then import it again.",
+                 src.lastPathComponent, [missing componentsJoinedByString:@", "], missing.count == 1 ? @"it" : @"them"]);
+            [fm removeItemAtPath:dest error:nil];
+            return NO;
+        }
         if (!ok) {
             say(@"apt-get could not install it; dpkg -i instead");
-            say(EKRun(@[ @"/usr/bin/dpkg", @"-i", virtualPath ], 600));
-            say(EKRun(@[ @"/bin/sh", @"-c", @"apt-get install -f -y 2>&1 | tail -20" ], 600));
+            NSString *dpkgOut = EKRun(@[ @"/usr/bin/dpkg", @"-i", virtualPath ], 600);
+            say(dpkgOut);
+            if (![dpkgOut containsString:@"[exit 0]"]) EKLogOutput(@"dpkg -i", dpkgOut);
+            NSString *fixOut = EKRun(@[ @"/bin/sh", @"-c", @"apt-get install -f -y 2>&1 | tail -20" ], 600);
+            say(fixOut);
+            EKLogOutput(@"apt-get -f", fixOut);
         }
         [EKSigner.shared prepareTree:jb errors:nil progress:nil];
         [EKSigner.shared flush];

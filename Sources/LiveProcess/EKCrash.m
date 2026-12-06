@@ -4,6 +4,8 @@
 // cannot read; copies go to Logs/guest.log. A crash (fatal signal or uncaught Objective-C
 // exception) is written there too, with a backtrace, before the process dies as it would have.
 #include <mach/mach.h>
+#include <mach-o/dyld.h>
+#include <mach-o/getsect.h>
 #include <sys/ucontext.h>
 #import <Foundation/Foundation.h>
 #include "EKGuest.h"
@@ -173,6 +175,44 @@ static void ek_crash_strings(void *uctx)
     }
 }
 
+// The message a library leaves for the crash reporter before it traps (libdispatch's "BUG IN
+// CLIENT OF LIBDISPATCH: …", Swift's fatal errors, malloc): each image's __crash_info section.
+// apt-get stopped in libdispatch with SIGTRAP and the log could not say why (build a7029b94e8c1).
+struct ek_crash_annotations { uint64_t version, message, signature, backtrace, message2; };
+
+static void ek_crash_read_string(uint64_t addr, char *out, size_t size)
+{
+    out[0] = 0;
+    if (addr < 0x100000000ULL) return;
+    vm_size_t got = 0;
+    if (vm_read_overwrite(mach_task_self(), (vm_address_t)addr, size - 1, (vm_address_t)out, &got) != KERN_SUCCESS) { out[0] = 0; return; }
+    out[got] = 0;
+}
+
+static void ek_crash_info(void)
+{
+    uint32_t n = _dyld_image_count();
+    for (uint32_t i = 0; i < n; i++) {
+        const struct mach_header_64 *mh = (const void *)_dyld_get_image_header(i);
+        if (mh == NULL) continue;
+        for (int s = 0; s < 2; s++) {
+            unsigned long size = 0;
+            const struct ek_crash_annotations *a = (const void *)getsectiondata(mh, s ? "__DATA_DIRTY" : "__DATA", "__crash_info", &size);
+            if (a == NULL || size < sizeof(*a)) continue;
+            uint64_t ptrs[2] = { a->message, a->message2 };
+            for (int k = 0; k < 2; k++) {
+                char msg[400];
+                ek_crash_read_string(ptrs[k], msg, sizeof(msg));
+                if (msg[0] == 0) continue;
+                const char *name = strrchr(_dyld_get_image_name(i) ?: "", '/');
+                char line[520];
+                snprintf(line, sizeof(line), "    crash info (%s): %s\n", name ? name + 1 : "?", msg);
+                ek_write_str(line);
+            }
+        }
+    }
+}
+
 static void ek_crash_signal(int sig, siginfo_t *info, void *uctx)
 {
     char line[256];
@@ -180,7 +220,10 @@ static void ek_crash_signal(int sig, siginfo_t *info, void *uctx)
     snprintf(line, sizeof(line), "\n*** [%d %s] crashed: signal %d (%s), address %p\n", ek_id.pid, name ? name + 1 : ek_proc.path,
              sig, strsignal(sig), info ? info->si_addr : NULL);
     ek_write_str(line);
-    if (sig == SIGABRT) ek_crash_strings(uctx);
+    if (sig == SIGABRT || sig == SIGTRAP || sig == SIGILL) {
+        ek_crash_info();
+        ek_crash_strings(uctx);
+    }
     void *frames[64];
     int n = backtrace(frames, 64);
     if (ek_log_fd >= 0) backtrace_symbols_fd(frames, n, ek_log_fd);

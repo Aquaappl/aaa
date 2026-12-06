@@ -334,8 +334,10 @@ Escapist.app（ホスト）
   設定（Dopamine の PSListController の画面）: Tweak Injection・詳細ログ、署名用の証明書・.deb / .ipa・壁紙・ログ・
   アンインストール、テーマ。
   .deb の取り込み（`EKInstaller importPath:`）は Sileo・Zebra と同じく apt で入れる（`apt-get install -y --allow-downgrades
-  --reinstall /var/cache/escapist/<名前>.deb`、root。依存を先に解決する）。apt が受け付けないときだけ `dpkg -i` +
-  `apt-get install -f`（以前はこれだけで、依存が足りないと入れたパッケージを apt が外すことがあった）。その前に `dpkg --configure -a`
+  --reinstall /var/cache/escapist/<名前>.deb`、root。依存を先に解決する）。apt の出力が「Depends: X but it is not installable」など
+  依存が手に入らないと言うときは、そこで止めて X の名前と「Sileo・Zebra でそれを持つソースを足して」を出す（`EKMissingDependencies`。
+  以前は `dpkg -i` + `apt-get -f` に進み、入れたものを apt がすぐ外していた: BoldersReborn、build `a7029b94e8c1`）。それ以外で apt が
+  受け付けないときだけ `dpkg -i` + `apt-get install -f`。失敗した apt・dpkg の出力は kernel.log にも残す（`import: apt-get | …`、最後の 40 行）。その前に `dpkg --configure -a`
   （途中で切れたインストールがあると apt が全部断るため）。取り込みは 1 つずつ順番なので、1 つが止まると後のものは
   入らない（build `19da834fb32e` で Cylinder が止まり、TweakSettings が入らなかった）。dpkg・メンテナの
   スクリプト・uicache などのビルトインはパッケージマネージャから入れたときと同じ。違いは、jbroot 全体をその場で署名する
@@ -390,13 +392,15 @@ Escapist.app（ホスト）
 - 書き方: プロセスの起動・終了はカーネルが 1 行ずつ（`spawn ← 親: argv`、`exit N (秒)`／`killed by signal N (名前) after 秒`）。
   チェックインは 1.5 秒を超えたときだけ。ゲストの `start:` 行に tweak の injector も書く。os_log/NSLog は 1 行・480 バイトまで
   （改行は ` | `）。`EK_LOG_QUIET=1` の環境のプロセス（Logs 自身のチェック）は普段の行を出さない（失敗とシグナルは出す）。
+- ゲストが SIGABRT・SIGTRAP・SIGILL で落ちたときは、全イメージの `__crash_info`（libdispatch の「BUG IN CLIENT OF LIBDISPATCH」、
+  Swift の fatal error など）を `crash info (<イメージ>): …` で出す（EKCrash.m。apt-get が libdispatch で SIGTRAP、理由が出なかった）。
 - ログを足すときは「1 回の確認で原因まで分かる」ことを優先する: 状態（数・有無）を 1 行で、繰り返す処理は 1 回だけ。
 
 ---
 
 ## 5. 現在の状態（2026-12-05 時点）
 
-最新は `Aquaappl/aaa` の `slop` ブランチ。起動済みの予備の拡張プロセスで spawn を速くした（§4.2、Patcher が遅い対策。実機未確認）。ステータスバーを前面アプリに従わせ、バッジ・編集モードの×・バックグラウンド再生を足した（実機未確認）。
+最新は `Aquaappl/aaa` の `slop` ブランチ。BoldersReborn の取り込みが失敗した（apt-get exit 100 の理由がログに無く、dpkg -i の後 apt-get -f が外し、apt-get が libdispatch で SIGTRAP）→ apt の出力をログに、依存が無ければ止めて名前を出す、crash info を出す（実機未確認）。起動済みの予備の拡張プロセスで spawn を速くした（§4.2、Patcher が遅い対策。実機未確認）。ステータスバーを前面アプリに従わせ、バッジ・編集モードの×・バックグラウンド再生を足した（実機未確認）。
 壁紙の選択を iOS 純正（PosterBoard のギャラリー）にするのは §2（iOS 本体に触れない）に当たるので保留。TweakSettings の Actions（NSTask、§4.3）と、スタックの編集を純正のカード（§4.5）にした（実機未確認）。スイッチャーを純正に似せて書き直した（§4.6。実機で動いた）。build `77301c903d06` で Patcher で変換した TweakSettings に
 Cylinder が出なかった（`/var/jb` のパスが jbroot に向かない）→ `EKRootless.c`（§4.3）。build `7f2e01ec2dab` で一覧に出たが、効果が 0 個（libroot の代わりの `/var/jb`）
 → Escapist の libroot と、tweak の設定を SpringBoard と共有（§4.3）。build `1adb9d6261ff` で libroot は効いた（TweakSettings で
