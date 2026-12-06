@@ -1,0 +1,74 @@
+{
+  "name": "Escapist",
+  "identifier": "org.aquaappl.escapist.source",
+  "subtitle": "A roothide userland and home screen inside an app.",
+  "description": "Escapist runs a roothide userland (OwnGoal Stripe) and a home screen built on iOS's SpringBoardHome inside an app, on an iPhone that is not jailbroken. Nothing outside the app is changed.",
+  "website": "https://github.com/Aquaappl/aaa/tree/slop",
+  "tintColor": "#8E8E93",
+  "apps": [
+    {
+      "name": "Escapist",
+      "bundleIdentifier": "org.aquaappl.escapist",
+      "developerName": "Aquaappl",
+      "subtitle": "roothide and SpringBoard, inside an app.",
+      "localizedDescription": "Escapist runs a roothide userland (OwnGoal Stripe) and a home screen built on iOS's SpringBoardHome inside an app, on an iPhone that is not jailbroken. Nothing outside the app is changed.\n\nLicensed under AGPL-3.0. Source: https://github.com/Aquaappl/aaa/tree/slop",
+      "category": "utilities",
+      "tintColor": "#8E8E93",
+      "appPermissions": {
+        "entitlements": [
+          "com.apple.developer.kernel.extended-virtual-addressing",
+          "com.apple.developer.kernel.increased-memory-limit",
+          "com.apple.private.security.no-sandbox",
+          "com.apple.security.cs.allow-unsigned-executable-memory",
+          "com.apple.security.cs.debugger",
+          "get-task-allow"
+        ],
+        "privacy": {
+          "NSAppleMusicUsageDescription": "An app running inside Escapist wants to use your media library.",
+          "NSBluetoothAlwaysUsageDescription": "An app running inside Escapist wants to use Bluetooth.",
+          "NSBluetoothPeripheralUsageDescription": "An app running inside Escapist wants to use Bluetooth.",
+          "NSCalendarsFullAccessUsageDescription": "An app running inside Escapist wants to use your calendars.",
+          "NSCalendarsUsageDescription": "An app running inside Escapist wants to use your calendars.",
+          "NSCalendarsWriteOnlyAccessUsageDescription": "An app running inside Escapist wants to add events to your calendars.",
+          "NSCameraReactionEffectsUsageDescription": "An app running inside Escapist wants to use camera reactions.",
+          "NSCameraUsageDescription": "An app running inside Escapist wants to use the camera.",
+          "NSContactsUsageDescription": "An app running inside Escapist wants to access your contacts.",
+          "NSFaceIDUsageDescription": "An app running inside Escapist wants to use Face ID.",
+          "NSFocusStatusUsageDescription": "An app running inside Escapist wants to see your Focus status.",
+          "NSHomeKitUsageDescription": "An app running inside Escapist wants to use your Home data.",
+          "NSLocalNetworkUsageDescription": "An app running inside Escapist wants to find devices on your local network.",
+          "NSLocationAlwaysAndWhenInUseUsageDescription": "An app running inside Escapist wants to use your location.",
+          "NSLocationAlwaysUsageDescription": "An app running inside Escapist wants to use your location.",
+          "NSLocationWhenInUseUsageDescription": "An app running inside Escapist wants to use your location.",
+          "NSMicrophoneUsageDescription": "An app running inside Escapist wants to use the microphone.",
+          "NSMotionUsageDescription": "An app running inside Escapist wants to use motion and fitness data.",
+          "NSNearbyInteractionUsageDescription": "An app running inside Escapist wants to find nearby devices.",
+          "NSPhotoLibraryAddUsageDescription": "An app running inside Escapist wants to save to your photos.",
+          "NSPhotoLibraryUsageDescription": "Choose a wallpaper for Escapist's home screen.",
+          "NSRemindersFullAccessUsageDescription": "An app running inside Escapist wants to use your reminders.",
+          "NSRemindersUsageDescription": "An app running inside Escapist wants to use your reminders.",
+          "NSSiriUsageDescription": "An app running inside Escapist wants to use Siri.",
+          "NSSpeechRecognitionUsageDescription": "An app running inside Escapist wants to use speech recognition.",
+          "NSUserTrackingUsageDescription": "An app running inside Escapist wants to track you across apps."
+        }
+      },
+      "versions": [
+        {
+          "version": "0.1.10",
+          "buildVersion": "10",
+          "date": "2026-12-06T07:47:49Z",
+          "localizedDescription": "Build afc06bdad593 of the slop branch.",
+          "downloadURL": "https://github.com/Aquaappl/aaa/releases/download/build-afc06bdad593/Escapist.ipa",
+          "size": 4374968,
+          "minOSVersion": "18.0"
+        }
+      ],
+      "version": "0.1.10",
+      "date": "2026-12-06T07:47:49Z",
+      "downloadURL": "https://github.com/Aquaappl/aaa/releases/download/build-afc06bdad593/Escapist.ipa",
+      "size": 4374968,
+      "versionDescription": "Build afc06bdad593 of the slop branch."
+    }
+  ],
+  "news": []
+}
