@@ -43,3 +43,5 @@ Dopamine logo. Dopamine's backend classes the UI talks to are Escapist's stand-i
   added to `Resources/{en,ja}.lproj/Localizable.strings`.
 - `UI/DOMainViewController.m`: an "Install a .deb or .ipa" action above Credits in the front page's menu
   (`EKLoaderActions importPackagesFrom:`), enabled once installed; the same button is gone from Settings.
+- `UI/Settings/DOSettingsController.m`: switching Rootless Packages shows an alert to reopen Sileo / Zebra
+  (string `Escapist_Rootless_Packages_Restart`).

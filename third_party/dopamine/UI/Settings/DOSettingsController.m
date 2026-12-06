@@ -160,6 +160,9 @@
 - (void)setRootlessPackagesEnabled:(id)value specifier:(PSSpecifier *)specifier
 {
     [EKLoaderActions shared].rootlessPackagesEnabled = ((NSNumber *)value).boolValue;
+    // Sileo and Zebra read the package lists when they start: an open one shows the old lists
+    [[EKLoaderActions shared] alertFrom:self title:DOLocalizedString(@"Escapist_Rootless_Packages")
+                                message:DOLocalizedString(@"Escapist_Rootless_Packages_Restart")];
 }
 
 - (id)readTweakInjectionEnabled:(PSSpecifier *)specifier

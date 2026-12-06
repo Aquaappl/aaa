@@ -237,6 +237,7 @@ Escapist.app（ホスト）
   - スイッチがオフのとき、Sileo・Zebra の「roothide Patcher で変換して」の警告（`UIAlertController` の message に
     roothide と Patcher）に「ローダーの 設定 › rootless パッケージ をオンにすると自動で変換（動かないものもある）」を足す
     （`EKPatchHint.m`、アプリの `presentViewController:animated:completion:` を差し替え。日本語／英語は端末の言語）。
+  スイッチを切り替えたら「Sileo・Zebra をスイッチャーで閉じて開き直して」と出す（索引は起動時に読むため）。
   スイッチを切り替えると、ローダーがダウンロード済みの索引を全部変換／印の所だけ元に戻す（更新しなくてよい）。
   build `2872c5e39854` で Sileo から Cylinder（Chariz の rootless 版）が変換されて入り、動いた（実機）。
 - **respring はアプリも終わらせる**（iOS と同じ。ローダーは残す）。頼んだアプリ（LumenBoard）は終わらされる前提で
