@@ -8,8 +8,14 @@
 #include <mach-o/dyld.h>
 #include "EKGuest.h"
 
+// The badge as last set or read: apps read applicationIconBadgeNumber often (some on every
+// refresh), and each read was a call to the kernel.
+static NSInteger gBadge = -1;
+
 static void ek_badge_send(NSInteger value)
 {
+    if (value < 0) value = 0;
+    gBadge = value;
     CFMutableDictionaryRef req = ek_dict_new();
     if (value > 0) {
         CFNumberRef n = CFNumberCreate(NULL, kCFNumberNSIntegerType, &value);
@@ -24,6 +30,7 @@ static void ek_badge_send(NSInteger value)
 
 static NSInteger ek_badge_get(void)
 {
+    if (gBadge >= 0) return gBadge;
     CFMutableDictionaryRef req = ek_dict_new();
     CFDictionarySetValue(req, CFSTR("get"), kCFBooleanTrue);
     CFDictionaryRef r = NULL;
@@ -34,6 +41,7 @@ static NSInteger ek_badge_get(void)
     }
     if (r) CFRelease(r);
     CFRelease(req);
+    gBadge = v;
     return v;
 }
 

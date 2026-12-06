@@ -127,7 +127,9 @@ static BOOL ek_task_launch(NSTask_t task, NSError **error)
     s->pid = pid;
     s->cond = [NSCondition new];
     objc_setAssociatedObject(task, kStateKey, s, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    __weak NSTask_t weakTask = task;
+    // NSTask keeps itself alive while its process runs: a caller may launch it, set a
+    // terminationHandler and let go of it. The waiting thread holds it until the process ends.
+    NSTask_t strongTask = task;
     [NSThread detachNewThreadWithBlock:^{
         int st = 0;
         pid_t got;
@@ -138,8 +140,7 @@ static BOOL ek_task_launch(NSTask_t task, NSError **error)
         s->done = YES;
         [s->cond broadcast];
         [s->cond unlock];
-        NSTask_t t = weakTask;
-        if (t == nil) return;
+        NSTask_t t = strongTask;
         void (^handler)(id) = t.terminationHandler;
         if (handler) handler(t);
         dispatch_async(dispatch_get_main_queue(), ^{
