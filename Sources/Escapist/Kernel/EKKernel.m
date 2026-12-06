@@ -93,11 +93,32 @@
 
 @end
 
+#pragma mark - Launch slots
+
+// One extension process. A slot belongs to one incarnation of a process (owner + its generation);
+// a spare's slot is handed to the next process that needs one (see -adoptSpareFor:).
+@interface EKLaunchSlot : NSObject
+@property (weak) EKProcess *owner;
+@property NSInteger generation;
+@property (strong) id extension;
+@property (strong) NSUUID *requestID;
+@property (strong) id fbProcess;
+@property pid_t realPid;
+@property (strong) xpc_object_t checkInMessage;   // a spare's check-in, answered when it is adopted
+@property (strong) xpc_connection_t checkInPeer;
+@property double startedAt;
+@end
+@implementation EKLaunchSlot
+@end
+
+@interface EKKernel ()
+- (void)spareDied:(EKProcess *)spare;
+@end
+
 #pragma mark - FrontBoard exit observer
 
 @interface EKExitObserver : NSObject
-@property (weak) EKProcess *process;
-@property NSInteger generation;
+@property (strong) EKLaunchSlot *slot;
 @property (weak) EKKernel *kernel;
 @end
 
@@ -112,18 +133,21 @@
     } @catch (__unused NSException *e) {
         code = W_EXITCODE(0, SIGKILL);
     }
-    EKProcess *p = self.process;
-    NSInteger gen = self.generation;
+    EKLaunchSlot *slot = self.slot;
     EKKernel *k = self.kernel;
-    if (p == nil || k == nil) return;
+    if (slot == nil || k == nil) return;
     dispatch_async(k.queue, ^{
-        if (p.generation != gen) return;   // an exec() replaced this incarnation
+        EKProcess *p = slot.owner;
+        if (p == nil) return;
+        if (p.spare) { [k spareDied:p]; return; }
+        if (p.generation != slot.generation) return;   // an exec() replaced this incarnation
         [k process:p exitedWithStatus:code];
     });
 }
 @end
 
 #pragma mark - Kernel
+
 
 @interface EKWait : NSObject
 @property (strong) EKRequest *request;
@@ -152,6 +176,10 @@ static char kEKKernelQueueKey;
     EKProcess *_init;
     NSString *_liveProcessID;
     BOOL _booted;
+    NSMutableArray<EKProcess *> *_spares;     // started (or starting) extension processes, waiting for a process
+    double _lastSpawnAt;
+    NSUInteger _launches, _fromSpares;
+    double _coldCheckIn, _spareStart;         // sums for the periodic timing line
 }
 
 + (EKKernel *)shared
@@ -173,6 +201,7 @@ static char kEKKernelQueueKey;
         _waits = [NSMutableDictionary dictionary];
         _exitBlocks = [NSMutableDictionary dictionary];
         _observers = [NSMutableArray array];
+        _spares = [NSMutableArray array];
         _nextPid = 100;
         _init = [EKProcess new];
         _init.pid = 1; _init.ppid = 0; _init.pgid = 1; _init.sid = 1;
@@ -383,10 +412,20 @@ static char kEKKernelQueueKey;
     NSString *tok = @(token);
     __block EKProcess *p = nil;
     __block NSArray<NSNumber *> *fds = nil;
+    __block BOOL parked = NO;
     dispatch_sync(_queue, ^{
         p = self->_byToken[tok];
         if (p == nil) return;
         [self->_byToken removeObjectForKey:tok];
+        if (p.spare) {
+            // a spare: it waits here (its check-in unanswered) until a process needs it
+            EKLaunchSlot *slot = p.launchSlot;
+            if (slot.realPid == 0) slot.realPid = peerPid;
+            slot.checkInMessage = msg;
+            slot.checkInPeer = peer;
+            parked = YES;
+            return;
+        }
         if (p.realPid == 0) p.realPid = peerPid;
         if (p.realPid != peerPid) { p = nil; return; }
         self->_byReal[@(peerPid)] = p;
@@ -394,11 +433,23 @@ static char kEKKernelQueueKey;
         p.fds = nil;
         p.state = EKProcRunning;
     });
+    if (parked) return;
     if (p == nil) {
         xpc_dictionary_set_string(reply, EK_XPC_KEY_ERROR, "unknown token");
         xpc_connection_send_message(peer, reply);
         return;
     }
+    [self answerCheckIn:reply peer:peer process:p fds:fds];
+    double took = p.launchTime > 0 ? NSDate.date.timeIntervalSince1970 - p.launchTime : 0;
+    dispatch_async(_queue, ^{ self->_coldCheckIn += took; });
+    // Every process used to log its check-in: a third of kernel.log said only that. A slow one
+    // still shows (the time from spawn to check-in is where a launch hangs).
+    if (took > 1.5) EKLog(@"[%d %@] checked in after %.1f s (real pid %d)", p.pid, p.name, took, peerPid);
+}
+
+// The check-in answer: who the process is, its descriptors, sandbox extensions, the kernel port.
+- (void)answerCheckIn:(xpc_object_t)reply peer:(xpc_connection_t)peer process:(EKProcess *)p fds:(NSArray<NSNumber *> *)fds
+{
     NSData *info = [NSPropertyListSerialization dataWithPropertyList:[p infoDictionary] format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
     xpc_dictionary_set_data(reply, EK_XPC_KEY_INFO, info.bytes, info.length);
     xpc_object_t fdArray = xpc_array_create(NULL, 0);
@@ -421,22 +472,120 @@ static char kEKKernelQueueKey;
     xpc_dictionary_set_value(reply, EK_XPC_KEY_SANDBOX, tokens);
     xpc_dictionary_set_mach_send(reply, EK_XPC_KEY_PORT, _port);
     xpc_connection_send_message(peer, reply);
-    // Every process used to log its check-in: a third of kernel.log said only that. A slow one
-    // still shows (the time from spawn to check-in is where a launch hangs).
-    double took = p.launchTime > 0 ? NSDate.date.timeIntervalSince1970 - p.launchTime : 0;
-    if (took > 1.5) EKLog(@"[%d %@] checked in after %.1f s (real pid %d)", p.pid, p.name, took, peerPid);
 }
 
 #pragma mark Launching extension processes
 
 // Starts the extension process for `p` (whose fields are filled). Completion on the kernel queue.
+// Spares. Starting an extension process is most of what a short command costs (roothide's patch.sh
+// runs a couple of hundred of them, at about 0.14 s each: build a7029b94e8c1). The kernel keeps a
+// started one or two waiting at their check-in; a new process takes one and is told who it is at once.
+- (NSUInteger)spareTarget
+{
+    if (!_booted || EKPaths.jbroot == nil) return 0;
+    return NSDate.date.timeIntervalSince1970 - _lastSpawnAt < 30 ? 2 : 1;
+}
+
+- (void)topUpSpares
+{
+    while (_spares.count < [self spareTarget]) {
+        EKProcess *s = [EKProcess new];
+        s.spare = YES;
+        s.pid = -1;
+        s.path = @"(spare)";
+        s.argv = @[ @"(spare)" ];
+        [_spares addObject:s];
+        [self startExtensionFor:s completion:^(int error) {
+            if (error) [self->_spares removeObject:s];
+        }];
+    }
+}
+
+- (void)spareDied:(EKProcess *)spare
+{
+    if (![_spares containsObject:spare]) return;
+    [_spares removeObject:spare];
+    if (spare.token) [_byToken removeObjectForKey:spare.token];
+    EKLaunchSlot *slot = spare.launchSlot;
+    EKLog(@"kernel: a spare process went away (real pid %d)", slot.realPid);
+}
+
+/// A spare that has checked in becomes `p` (kernel queue). NO if none is ready.
+- (BOOL)adoptSpareFor:(EKProcess *)p
+{
+    EKProcess *s = nil;
+    for (EKProcess *c in _spares) {
+        EKLaunchSlot *slot = c.launchSlot;
+        if (slot.checkInMessage && slot.extension && slot.realPid > 0) { s = c; break; }
+    }
+    if (s == nil) return NO;
+    [_spares removeObject:s];
+    EKLaunchSlot *slot = s.launchSlot;
+    p.generation += 1;
+    slot.owner = p;
+    slot.generation = p.generation;
+    p.launchSlot = slot;
+    p.extension = slot.extension;
+    p.requestID = slot.requestID;
+    p.fbProcess = slot.fbProcess;
+    p.realPid = slot.realPid;
+    p.token = nil;
+    _byReal[@(slot.realPid)] = p;
+    NSArray *fds = p.fds;
+    p.fds = nil;
+    p.state = EKProcRunning;
+    xpc_object_t reply = xpc_dictionary_create_reply(slot.checkInMessage);
+    xpc_connection_t peer = slot.checkInPeer;
+    _spareStart += NSDate.date.timeIntervalSince1970 - slot.startedAt;
+    slot.checkInMessage = nil;
+    slot.checkInPeer = nil;
+    if (reply) [self answerCheckIn:reply peer:peer process:p fds:fds];
+    return YES;
+}
+
+- (void)noteLaunch:(BOOL)spare
+{
+    _launches += 1;
+    if (spare) _fromSpares += 1;
+    if (_launches % 100 == 0) {
+        NSUInteger cold = 100 - _fromSpares;
+        EKLog(@"kernel: last 100 launches: %lu from spares, %lu cold (check-in after %.0f ms on average)",
+              (unsigned long)_fromSpares, (unsigned long)cold, cold ? _coldCheckIn * 1000 / cold : 0.0);
+        _fromSpares = 0;
+        _coldCheckIn = 0;
+        _spareStart = 0;
+    }
+}
+
 - (void)launch:(EKProcess *)p completion:(void (^)(int error))completion
+{
+    _lastSpawnAt = NSDate.date.timeIntervalSince1970;
+    BOOL spare = [self adoptSpareFor:p];
+    [self noteLaunch:spare];
+    if (spare) {
+        completion(0);
+        [self topUpSpares];
+        return;
+    }
+    [self startExtensionFor:p completion:^(int error) {
+        completion(error);
+        [self topUpSpares];
+    }];
+}
+
+// Starts an extension process for `p` (a process, or a spare). Completion on the kernel queue.
+- (void)startExtensionFor:(EKProcess *)p completion:(void (^)(int error))completion
 {
     p.generation += 1;
     NSInteger gen = p.generation;
     p.token = [NSUUID UUID].UUIDString;
     p.realPid = 0;
     p.state = EKProcStarting;
+    EKLaunchSlot *slot = [EKLaunchSlot new];
+    slot.owner = p;
+    slot.generation = gen;
+    slot.startedAt = NSDate.date.timeIntervalSince1970;
+    p.launchSlot = slot;
     _byToken[p.token] = p;
     NSDictionary *userInfo = @{ @EK_USERINFO_ENDPOINT: _endpoint, @EK_USERINFO_TOKEN: p.token };
     NSString *extID = self.liveProcessID;
@@ -456,9 +605,12 @@ static char kEKKernelQueueKey;
             EKKernel *k = weakSelf;
             if (k == nil) return;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), k->_queue, ^{
-                if (p.generation != gen || p.state == EKProcZombie) return;
-                int sig = p.lastSignal ?: SIGKILL;
-                [k process:p exitedWithStatus:W_EXITCODE(0, sig)];
+                EKProcess *owner = slot.owner;   // a spare's slot may have gone to another process since
+                if (owner == nil) return;
+                if (owner.spare) { [k spareDied:owner]; return; }
+                if (owner.generation != slot.generation || owner.state == EKProcZombie) return;
+                int sig = owner.lastSignal ?: SIGKILL;
+                [k process:owner exitedWithStatus:W_EXITCODE(0, sig)];
             });
         };
         [ext setRequestInterruptionBlock:^(NSUUID *uuid) { gone(); }];
@@ -467,13 +619,18 @@ static char kEKKernelQueueKey;
           dispatch_async(dispatch_get_main_queue(), ^{   // FrontBoard wants the main thread
             pid_t real = rid ? [ext pidForRequestIdentifier:rid] : 0;
             id fbProcess = nil;
-            if (real > 0) fbProcess = [self registerFrontBoardProcess:real observer:p generation:gen];
+            if (real > 0) fbProcess = [self registerFrontBoardProcess:real slot:slot];
             dispatch_async(self->_queue, ^{
                 if (real <= 0) {
                     [self->_byToken removeObjectForKey:p.token];
                     completion(EAGAIN);
                     return;
                 }
+                slot.extension = ext;
+                slot.requestID = rid;
+                slot.fbProcess = fbProcess;
+                if (slot.realPid == 0) slot.realPid = real;
+                if (p.spare) { completion(0); return; }   // it joins the process table when adopted
                 p.extension = ext;
                 p.requestID = rid;
                 p.fbProcess = fbProcess;
@@ -486,7 +643,7 @@ static char kEKKernelQueueKey;
     });
 }
 
-- (id)registerFrontBoardProcess:(pid_t)real observer:(EKProcess *)p generation:(NSInteger)gen
+- (id)registerFrontBoardProcess:(pid_t)real slot:(EKLaunchSlot *)slot
 {
     @try {
         id predicate = [NSClassFromString(@"RBSProcessPredicate") predicateMatchingIdentifier:@(real)];
@@ -497,8 +654,7 @@ static char kEKKernelQueueKey;
         id fb = ((id (*)(id, SEL, audit_token_t))objc_msgSend)(manager, @selector(registerProcessForAuditToken:), token);
         if (fb && [fb respondsToSelector:@selector(addObserver:)]) {
             EKExitObserver *o = [EKExitObserver new];
-            o.process = p;
-            o.generation = gen;
+            o.slot = slot;
             o.kernel = self;
             @synchronized (_observers) { [_observers addObject:o]; }
             ((void (*)(id, SEL, id))objc_msgSend)(fb, @selector(addObserver:), o);
