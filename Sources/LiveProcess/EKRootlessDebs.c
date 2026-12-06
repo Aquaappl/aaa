@@ -60,8 +60,8 @@ static void ek_ns_path(const char *real, char *out, size_t size)
     else snprintf(out, size, "/rootfs%s", real);
 }
 
-// Runs a jbroot program and waits; its output (stdout + stderr) in out. The exit status, or -1.
-static int ek_run(const char *program, char *const argv[], char *out, size_t size)
+// Runs a jbroot program and waits; its output (stdout, and stderr if asked) in out. The exit status, or -1.
+static int ek_run(const char *program, char *const argv[], char *out, size_t size, bool withStderr)
 {
     char path[PATH_MAX];
     snprintf(path, sizeof(path), "%s%s", ek_proc.jbroot, program);
@@ -76,8 +76,9 @@ static int ek_run(const char *program, char *const argv[], char *out, size_t siz
     envp[envc] = "EK_ROOTLESS_CONVERTING=1";
     pid_t pid = 0;
     // patch.sh needs root: from a package manager app (mobile) it is started as root like apt
-    int r = ek_id.uid == 0 ? ek_task_spawn(&pid, path, argv, envp, NULL, -1, fds[1], fds[1])
-                          : ek_task_spawn_root(&pid, path, argv, envp, -1, fds[1], fds[1]);
+    int errfd = withStderr ? fds[1] : -1;
+    int r = ek_id.uid == 0 ? ek_task_spawn(&pid, path, argv, envp, NULL, -1, fds[1], errfd)
+                          : ek_task_spawn_root(&pid, path, argv, envp, -1, fds[1], errfd);
     free(envp);
     close(fds[1]);
     size_t n = 0;
@@ -128,9 +129,14 @@ static int ek_rootless_convert_one(const char *real, const char *outReal)
 
     char arch[256];
     char *const query[] = { "dpkg-deb", "-f", ns, "Architecture", NULL };
-    if (ek_run("/usr/bin/dpkg-deb", query, arch, sizeof(arch)) != 0) return 0;
-    arch[strcspn(arch, "\r\n")] = 0;
-    if (strcmp(arch, "iphoneos-arm64") != 0) return 0;
+    // stdout only: dpkg-deb warns about the control file on stderr (Felicity Pro's "Replaces" field), and
+    // reading the warning as the architecture let the rootless .deb through to dpkg unconverted
+    int qr = ek_run("/usr/bin/dpkg-deb", query, arch, sizeof(arch), false);
+    bool rootless = false;
+    for (char *line = strtok(arch, "\r\n"); line; line = strtok(NULL, "\r\n"))
+        if (strcmp(line, "iphoneos-arm64") == 0) rootless = true;
+    if (qr != 0) ek_log("rootless: %s: dpkg-deb -f Architecture failed (exit %d)", name, qr);
+    if (!rootless) return 0;
 
     char patcher[PATH_MAX];
     snprintf(patcher, sizeof(patcher), "%s/Applications/Patcher.app/patch.sh", ek_proc.jbroot);
@@ -144,7 +150,7 @@ static int ek_rootless_convert_one(const char *real, const char *outReal)
     clock_gettime(CLOCK_MONOTONIC, &t0);
     static char log[16384];
     char *const conv[] = { "bash", "-p", "/Applications/Patcher.app/patch.sh", ns, outNs, "AutoPatches", NULL };
-    int rc = ek_run("/bin/bash", conv, log, sizeof(log));
+    int rc = ek_run("/bin/bash", conv, log, sizeof(log), true);
     clock_gettime(CLOCK_MONOTONIC, &t1);
     double secs = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
     struct stat st;

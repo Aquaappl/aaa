@@ -217,6 +217,8 @@ Escapist.app（ホスト）
   - dpkg を .deb 付きで起動するとき（`ek_spawn_rpc`、apt の exec もローダーの取り込みも）、`dpkg-deb -f … Architecture` が
     iphoneos-arm64 なら、その場で Patcher の `patch.sh <deb> <出力> AutoPatches`（Patcher アプリと同じ）で変換し、dpkg には
     `/var/cache/escapist/rootless/…_iphoneos-arm64e.deb` を渡す（`LiveProcess/EKRootlessDebs.c`、ログ `rootless: …`）。
+    Architecture は dpkg-deb の stdout だけから読む（stderr も混ぜていたので、control に警告が出る Felicity Pro では警告の行を
+    Architecture と読み、変換せずに dpkg へ渡して「package architecture (iphoneos-arm64) does not match」になった。build `2872c5e39854`）。
   - roothide の Sileo は索引だけでなく、ダウンロードした .deb 自身も `DownloadManager.checkRootlessV2` で調べる
     （`dpkg-deb -R` で展開して `DEBIAN/control` の `Architecture:` を読む。iphoneos-arm64 なら「Not Updated … Convert」）。
     索引を変えただけではこれが出た（build `a667e1f494b2`、felicitypro）→ アプリ（bundle id のあるゲスト）が dpkg-deb を
@@ -224,8 +226,8 @@ Escapist.app（ホスト）
     Patcher で変換して元のファイルと置き換える（Sileo は mobile なので patch.sh は persona uid 0 で起動、
     `ek_task_spawn_root`）。Sileo には roothide 版に見え、そのまま入る。変換で起動するプログラムには環境変数
     `EK_ROOTLESS_CONVERTING=1` を付け、二重に変換しない。ログ `rootless: … is now the roothide package`。
-  スイッチを切り替えると、ローダーがダウンロード済みの索引を全部変換／印の所だけ元に戻す（更新しなくてよい）。索引は効いた
-  （build `a667e1f494b2`、389 個）。.deb の変換は実機未確認。
+  スイッチを切り替えると、ローダーがダウンロード済みの索引を全部変換／印の所だけ元に戻す（更新しなくてよい）。
+  build `2872c5e39854` で Sileo から Cylinder（Chariz の rootless 版）が変換されて入り、動いた（実機）。
 - **プライバシーの説明文**（NS*UsageDescription）は LiveProcess 拡張とアプリ本体の両方の Info.plist に要る（無いと TCC で abort）。
 
 ### 4.4 ホーム画面（`Sources/SpringBoard`）
