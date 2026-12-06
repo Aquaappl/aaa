@@ -145,6 +145,14 @@ static int ek_rootless_convert_one(const char *real, const char *outReal)
         return 0;
     }
     unlink(outReal);
+    // patch.sh works in /var/mobile/RootHidePatcher, which the Patcher app makes when it is first
+    // opened: right after Patcher was installed (as the converted package's pre-dependency, in the
+    // same apt run) it was missing and mktemp failed ("No such file or directory")
+    char work[PATH_MAX];
+    snprintf(work, sizeof(work), "%s/var/mobile/RootHidePatcher", ek_proc.jbroot);
+    mkdir(work, 0755);
+    snprintf(work, sizeof(work), "%s/var/tmp/com.roothide.patcher-Inbox", ek_proc.jbroot);
+    mkdir(work, 0777);
     ek_log("rootless: converting %s with RootHide Patcher (AutoPatches)", name);
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);

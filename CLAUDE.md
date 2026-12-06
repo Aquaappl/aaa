@@ -222,6 +222,9 @@ Escapist.app（ホスト）
   - dpkg を .deb 付きで起動するとき（`ek_spawn_rpc`、apt の exec もローダーの取り込みも）、`dpkg-deb -f … Architecture` が
     iphoneos-arm64 なら、その場で Patcher の `patch.sh <deb> <出力> AutoPatches`（Patcher アプリと同じ）で変換し、dpkg には
     `/var/cache/escapist/rootless/…_iphoneos-arm64e.deb` を渡す（`LiveProcess/EKRootlessDebs.c`、ログ `rootless: …`）。
+    patch.sh の作業場所 `/var/mobile/RootHidePatcher`（と `/var/tmp/com.roothide.patcher-Inbox`）は Patcher アプリが初回起動で
+    作るので、変換の前に作る（Patcher を入れたことのない環境では、Pre-Depends で同じ apt の実行の中で Patcher が入った直後に
+    mktemp が「No such file or directory」で失敗した。build `ca8783e1b1b7`、ntfy）。
     Architecture は dpkg-deb の stdout だけから読む（stderr も混ぜていたので、control に警告が出る Felicity Pro では警告の行を
     Architecture と読み、変換せずに dpkg へ渡して「package architecture (iphoneos-arm64) does not match」になった。build `2872c5e39854`）。
   - roothide の Sileo は索引だけでなく、ダウンロードした .deb 自身も `DownloadManager.checkRootlessV2` で調べる
