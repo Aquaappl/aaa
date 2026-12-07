@@ -115,8 +115,7 @@ bool ZFile::WriteFile(const char* szFile, const char* szData, size_t sLen)
 				written += ret;
 			}
 		}
-		fclose(fp);
-		return (written == to_write);
+		return fclose(fp) == 0 && written == to_write;
 	} else {
 		ZLog::ErrorV("WriteFile: Failed in fopen! %s, %s\n", szFile, strerror(errno));
 	}
@@ -187,8 +186,7 @@ bool ZFile::AppendFile(const char* szFile, const char* szData, size_t sLen)
 			towrite -= nwrite;
 		}
 
-		fclose(fp);
-		return (towrite > 0) ? false : true;
+		return fclose(fp) == 0 && towrite == 0;
 	} else {
 		ZLog::ErrorV("AppendFile: Failed in fopen! %s, %s\n", szFile, strerror(errno));
 	}

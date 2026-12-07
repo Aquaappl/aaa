@@ -746,40 +746,47 @@ static void WGAfterHostsListed(void (^then)(void)) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), once);
 }
 
-static void hook_presentWidgetSheet1(id self, SEL _cmd, UIViewController *from) {
-    static BOOL waited;
-    if (!waited) {
-        waited = YES;
-        WGAfterHostsListed(^{ hook_presentWidgetSheet1(self, _cmd, from); waited = NO; });
-        return;
-    }
-    @try {
-        ((void (*)(id, SEL, id))orig_presentWidgetSheet1)(self, _cmd, from);
-    } @catch (NSException *e) {
-        WGSheetFallback(self, from, e.reason ?: e.name);
-        return;
-    }
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if (!WGSheetShown(self)) WGSheetFallback(self, from, @"nothing was presented");
+static NSObject *gSheetRequest;
+static BOOL gPresentingSheet;
+static IMP orig_sheetWillAppear;
+
+static void hook_sheetWillAppear(id self, SEL cmd, BOOL animated) {
+    gSheetRequest = nil;
+    ((void (*)(id, SEL, BOOL))orig_sheetWillAppear)(self, cmd, animated);
+}
+
+static void WGPresentSheet(id folder, UIViewController *from, void (^present)(void)) {
+    // SpringBoardHome can call the second selector from inside the first.
+    if (gPresentingSheet) { present(); return; }
+    if (gSheetRequest || WGSheetShown(folder)) return;
+    NSObject *request = [NSObject new];
+    gSheetRequest = request;
+    BOOL editing = WGIsEditing();
+    WGAfterHostsListed(^{
+        if (gSheetRequest != request) return;
+        if (editing && !WGIsEditing()) { gSheetRequest = nil; return; }
+        gPresentingSheet = YES;
+        @try { present(); }
+        @catch (NSException *e) {
+            if (gSheetRequest == request && !WGSheetShown(folder)) WGSheetFallback(folder, from, e.reason ?: e.name);
+            gSheetRequest = nil;
+            return;
+        }
+        @finally { gPresentingSheet = NO; }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (gSheetRequest != request) return;
+            gSheetRequest = nil;
+            if ((!editing || WGIsEditing()) && !WGSheetShown(folder)) WGSheetFallback(folder, from, @"nothing was presented");
+        });
     });
 }
 
-static void hook_presentWidgetSheet3(id self, SEL _cmd, UIViewController *from, id sizes, BOOL nonStackable) {
-    static BOOL waited;
-    if (!waited) {
-        waited = YES;
-        WGAfterHostsListed(^{ hook_presentWidgetSheet3(self, _cmd, from, sizes, nonStackable); waited = NO; });
-        return;
-    }
-    @try {
-        ((void (*)(id, SEL, id, id, BOOL))orig_presentWidgetSheet3)(self, _cmd, from, sizes, nonStackable);
-    } @catch (NSException *e) {
-        WGSheetFallback(self, from, e.reason ?: e.name);
-        return;
-    }
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if (!WGSheetShown(self)) WGSheetFallback(self, from, @"nothing was presented");
-    });
+static void hook_presentWidgetSheet1(id self, SEL cmd, UIViewController *from) {
+    WGPresentSheet(self, from, ^{ ((void (*)(id, SEL, id))orig_presentWidgetSheet1)(self, cmd, from); });
+}
+
+static void hook_presentWidgetSheet3(id self, SEL cmd, UIViewController *from, id sizes, BOOL nonStackable) {
+    WGPresentSheet(self, from, ^{ ((void (*)(id, SEL, id, id, BOOL))orig_presentWidgetSheet3)(self, cmd, from, sizes, nonStackable); });
 }
 
 // A widget added from the sheet (tap or Add Widget): SpringBoardHome inserts it; it is saved as the
@@ -851,6 +858,7 @@ void WGHomeInstall(void) {
     WGAppearanceInstall();
     [WGExtensions all];
 
+    WGHook(@"SBHAddWidgetSheetViewController", @"viewWillAppear:", (IMP)hook_sheetWillAppear, &orig_sheetWillAppear);
     WGHook(@"SBRootFolderController", @"presentWidgetEditingViewControllerFromViewController:", (IMP)hook_presentWidgetSheet1, &orig_presentWidgetSheet1);
     WGHook(@"SBRootFolderController", @"presentWidgetEditingViewControllerFromViewController:withAllowedSizeClasses:allowingNonStackableItems:",
            (IMP)hook_presentWidgetSheet3, &orig_presentWidgetSheet3);

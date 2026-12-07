@@ -257,6 +257,7 @@ static NSString *EKExtract(EKByteSource *src, NSString *dest, BOOL ownership, NS
                 fd = open(cpath, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
                 if (fd < 0) { unlink(cpath); fd = open(cpath, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600); }
             }
+            if (path && fd < 0) { err = [NSString stringWithFormat:@"open %@: %s", rel, strerror(errno)]; break; }
             uint64_t left = padded, written = 0;
             BOOL ok = YES;
             while (left > 0) {
@@ -273,7 +274,7 @@ static NSString *EKExtract(EKByteSource *src, NSString *dest, BOOL ownership, NS
                 fchmod(fd, mode & 0777);
                 struct timeval tv[2] = { { mtime, 0 }, { mtime, 0 } };
                 futimes(fd, tv);
-                close(fd);
+                if (close(fd) != 0 && !err) err = [NSString stringWithFormat:@"close %@: %s", rel, strerror(errno)];
             }
             if (!ok) { err = src.error ?: @"tar: truncated archive"; break; }
             if (err) break;
@@ -289,7 +290,14 @@ static NSString *EKExtract(EKByteSource *src, NSString *dest, BOOL ownership, NS
             if (!ok) { err = src.error ?: @"tar: truncated archive"; break; }
             if (path == nil) continue;
             if (type == '5') {
-                mkdir(cpath, 0755);
+                if (mkdir(cpath, 0755) != 0) {
+                    int reason = errno;
+                    struct stat st;
+                    if (reason != EEXIST || stat(cpath, &st) != 0 || !S_ISDIR(st.st_mode)) {
+                        err = [NSString stringWithFormat:@"mkdir %@: %s", rel, strerror(reason)];
+                        break;
+                    }
+                }
                 [dirModes addObject:@[ path, @(mode & 07777) ]];
             } else if (type == '2') {
                 [fm removeItemAtPath:path error:nil];
@@ -299,7 +307,10 @@ static NSString *EKExtract(EKByteSource *src, NSString *dest, BOOL ownership, NS
                 if (lrel) {
                     NSString *target = [dest stringByAppendingPathComponent:lrel];
                     [fm removeItemAtPath:path error:nil];
-                    if (link(target.fileSystemRepresentation, cpath) != 0) [fm copyItemAtPath:target toPath:path error:nil];
+                    if (link(target.fileSystemRepresentation, cpath) != 0) {
+                        NSError *failure = nil;
+                        if (![fm copyItemAtPath:target toPath:path error:&failure]) { err = failure.localizedDescription; break; }
+                    }
                 }
             } else {
                 continue;   // devices, fifos: not in a sandbox

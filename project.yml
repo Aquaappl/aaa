@@ -216,6 +216,7 @@ targets:
       - target: WidgetHost
         embed: false
         link: false
+      - sdk: Security.framework
       - framework: third_party/OpenSSL.xcframework
         embed: true
         codeSign: true

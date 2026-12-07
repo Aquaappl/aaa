@@ -295,7 +295,8 @@ static char kEKKernelQueueKey;
     if (jb && access([jb stringByAppendingString:@EK_ROOTLESS_MODE_FLAG].fileSystemRepresentation, F_OK) == 0) {
         int files = 0;
         int n = ek_rootless_index_rewrite_all(jb.fileSystemRepresentation, true, &files);
-        if (n) EKLog(@"rootless packages: %d more package(s) in %d index(es) offered as roothide ones", n, files);
+        if (n < 0) EKLog(@"rootless packages: index rewrite failed (%d updated)", files);
+        else if (n) EKLog(@"rootless packages: %d more package(s) in %d index(es) offered as roothide ones", n, files);
     }
 
     // RPC port
@@ -1601,9 +1602,17 @@ static BOOL EKEnvHas(NSArray<NSString *> *env, NSString *entry)
         NSFileManager *fm = NSFileManager.defaultManager;
         NSError *err = nil;
         BOOL ok = [fm removeItemAtPath:app.path error:&err];
-        if (ok && app.dataPath.length) [fm removeItemAtPath:app.dataPath error:nil];
-        EKLog(@"uninstall: %@ %@", bid, ok ? @"deleted (the app and its data)" : err.localizedDescription);
-        [EKApps.shared setBadge:nil forBundleID:bid];
+        if (ok) {
+            [EKApps.shared setBadge:nil forBundleID:bid];
+            if (app.dataPath.length && ![fm removeItemAtPath:app.dataPath error:&err] &&
+                !([err.domain isEqual:NSCocoaErrorDomain] && err.code == NSFileNoSuchFileError)) {
+                ok = NO;
+                err = [NSError errorWithDomain:NSCocoaErrorDomain code:err.code userInfo:@{
+                    NSLocalizedDescriptionKey: [NSString stringWithFormat:@"App removed, but its data could not be deleted: %@", err.localizedDescription]
+                }];
+            }
+        }
+        EKLog(@"uninstall: %@ %@", bid, ok ? @"deleted" : err.localizedDescription);
         [EKApps.shared rescan];
         dispatch_async(self.queue, ^{
             if (ok) [req reply:nil];

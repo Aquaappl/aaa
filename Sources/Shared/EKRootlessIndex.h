@@ -17,5 +17,5 @@ int ek_rootless_index_rewrite(const char *path, bool convert);
 
 /// Whether a path is an apt Packages index (…/var/lib/apt/lists|sileolists/…_Packages).
 bool ek_rootless_is_index(const char *path);
-/// Every downloaded index in the jbroot (lists and sileolists): the packages changed; *files the indexes.
+/// Every downloaded index in the jbroot (lists and sileolists): returns packages changed or -1 on rewrite failure. *files counts successful rewrites.
 int ek_rootless_index_rewrite_all(const char *jbroot, bool convert, int *files);

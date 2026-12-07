@@ -137,21 +137,27 @@ void ek_dyld_prune_clones(double bootTime)
     DIR *d = opendir(gCache);
     int removed = 0;
     unsigned long long bytes = 0;
+    int failures = d ? 0 : 1;
     if (d) {
         struct dirent *e;
-        while ((e = readdir(d)) != NULL) {
+        for (;;) {
+            errno = 0;
+            e = readdir(d);
+            if (!e) { if (errno) failures++; break; }
             if (e->d_name[0] == '.' && strncmp(e->d_name, ".new-", 5) != 0) continue;
             char p[PATH_MAX];
             snprintf(p, sizeof(p), "%s/%s", gCache, e->d_name);
             struct stat st;
-            if (lstat(p, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+            if (lstat(p, &st) != 0) { if (errno != ENOENT) failures++; continue; }
+            if (!S_ISREG(st.st_mode)) continue;
             if (st.st_birthtimespec.tv_sec >= (time_t)bootTime) continue;
             if (unlink(p) == 0) { removed++; bytes += (unsigned long long)st.st_size; }
+            else if (errno != ENOENT) failures++;
         }
         closedir(d);
     }
-    ftruncate(fd, 0);
-    pwrite(fd, now, strlen(now), 0);
+    if (!failures && (ftruncate(fd, 0) || pwrite(fd, now, strlen(now), 0) != (ssize_t)strlen(now))) failures++;
+    if (failures) ek_log("dyld: cache cleanup incomplete (%d errors)", failures);
     close(fd);
     if (removed) ek_log("dyld: removed %d code clone(s) from earlier runs (%.1f MB of files)", removed, bytes / 1048576.0);
 }

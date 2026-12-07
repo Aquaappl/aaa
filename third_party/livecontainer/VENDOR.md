@@ -47,3 +47,5 @@ running another app inside an app extension that Escapist does not reimplement:
   `initGuestSDKVersionInfo` returns false where it asserted (release builds drop asserts and would loop
   or read through NULL). Escapist reports a guest app's own SDK so UIKit gives it the design it was
   built for (Sileo and Zebra read `_badge` from tab bar buttons, which iOS 26's `_UITabButton` lacks).
+
+ZSign file writes and appends report buffered errors from fclose.

@@ -93,28 +93,30 @@ NSData *WGEncodeMessage(NSDictionary *message) {
 
 @implementation WGLineReader {
     NSMutableData *_pending;
+    BOOL _discarding;
 }
 
 - (void)appendBytes:(const void *)bytes length:(size_t)length handler:(void (NS_NOESCAPE ^)(NSDictionary *))handler {
     if (!_pending) _pending = [NSMutableData data];
-    [_pending appendBytes:bytes length:length];
-    // A runaway line (no newline in 4 MB) is dropped rather than kept growing.
-    if (_pending.length > 4 * 1024 * 1024 && !memchr(_pending.bytes, '\n', _pending.length)) _pending.length = 0;
-    size_t start = 0;
-    const uint8_t *p = _pending.bytes;
-    size_t total = _pending.length;
-    while (start < total) {
-        const uint8_t *nl = memchr(p + start, '\n', total - start);
-        if (!nl) break;
-        size_t len = (size_t)(nl - (p + start));
-        if (len) {
-            NSData *line = [NSData dataWithBytesNoCopy:(void *)(p + start) length:len freeWhenDone:NO];
-            id m = [NSJSONSerialization JSONObjectWithData:line options:0 error:nil];
-            if ([m isKindOfClass:[NSDictionary class]]) handler(m);
+    const uint8_t *p = bytes;
+    while (length) {
+        const uint8_t *newline = memchr(p, '\n', length);
+        size_t count = newline ? (size_t)(newline - p) : length;
+        if (count > 4 * 1024 * 1024 - _pending.length) {
+            _discarding = YES;
+            _pending.length = 0;
         }
-        start += len + 1;
+        if (!_discarding) [_pending appendBytes:p length:count];
+        if (!newline) break;
+        if (!_discarding && _pending.length) {
+            id message = [NSJSONSerialization JSONObjectWithData:_pending options:0 error:nil];
+            _pending.length = 0;
+            if ([message isKindOfClass:NSDictionary.class]) handler(message);
+        }
+        _discarding = NO;
+        length -= count + 1;
+        p = newline + 1;
     }
-    if (start) [_pending replaceBytesInRange:NSMakeRange(0, start) withBytes:NULL length:0];
 }
 
 @end

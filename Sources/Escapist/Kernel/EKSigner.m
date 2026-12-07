@@ -1,5 +1,6 @@
 // Escapist — signing guest code (see EKSigner.h). Signing itself is LiveContainer's ZSign.
 #import "EKSigner.h"
+#import <Security/Security.h>
 #include <sys/xattr.h>
 #include "../../Shared/EKMeta.h"
 #import "EKPaths.h"
@@ -46,7 +47,28 @@ static NSString *EKDBKey(NSString *path)
     return r.location == NSNotFound ? path : [@"@" stringByAppendingString:[path substringFromIndex:r.location + 1]];
 }
 
+static NSDictionary *EKCertificateQuery(void)
+{
+    return @{ (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+              (__bridge id)kSecAttrService: @"org.aquaappl.escapist.signer",
+              (__bridge id)kSecAttrAccount: @"certificate" };
+}
+
+static OSStatus EKStoreCertificate(NSDictionary *record)
+{
+    NSData *data = [NSPropertyListSerialization dataWithPropertyList:record format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
+    if (!data) return errSecParam;
+    NSDictionary *attrs = @{ (__bridge id)kSecValueData: data,
+                             (__bridge id)kSecAttrAccessible: (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly };
+    NSMutableDictionary *query = [EKCertificateQuery() mutableCopy];
+    OSStatus status = SecItemUpdate((__bridge CFDictionaryRef)query, (__bridge CFDictionaryRef)attrs);
+    if (status != errSecItemNotFound) return status;
+    [query addEntriesFromDictionary:attrs];
+    return SecItemAdd((__bridge CFDictionaryRef)query, NULL);
+}
+
 @implementation EKSigner {
+    NSString *_summary;
     os_unfair_lock _lock;
     NSMutableDictionary<NSString *, NSDictionary *> *_db;   // path → {k, e, b}
     BOOL _dirty;
@@ -74,7 +96,22 @@ static NSString *EKDBKey(NSString *path)
         for (NSString *k in db) {
             if ([k isKindOfClass:NSString.class]) _db[EKDBKey(k)] = db[k];
         }
-        NSDictionary *cert = [NSDictionary dictionaryWithContentsOfFile:[EKPaths.state stringByAppendingPathComponent:kCertFile]];
+        NSString *legacy = [EKPaths.state stringByAppendingPathComponent:kCertFile];
+        NSMutableDictionary *query = [EKCertificateQuery() mutableCopy];
+        query[(__bridge id)kSecReturnData] = @YES;
+        CFTypeRef result = NULL;
+        OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
+        NSData *data = CFBridgingRelease(result);
+        NSDictionary *cert = data ? [NSPropertyListSerialization propertyListWithData:data options:0 format:nil error:nil] : nil;
+        if (status == errSecItemNotFound) {
+            cert = [NSDictionary dictionaryWithContentsOfFile:legacy];
+            if (cert[@"p12"]) status = EKStoreCertificate(cert);
+        }
+        if (status == errSecSuccess && cert[@"p12"] && [NSFileManager.defaultManager fileExistsAtPath:legacy]) {
+            NSError *err;
+            if (![NSFileManager.defaultManager removeItemAtPath:legacy error:&err]) EKLog(@"signer: legacy certificate cleanup: %@", err.localizedDescription);
+        }
+        _summary = cert[@"summary"];
         _p12 = cert[@"p12"];
         _password = cert[@"password"];
     }
@@ -88,8 +125,7 @@ static NSString *EKDBKey(NSString *path)
 - (NSString *)certificateSummary
 {
     if (!self.hasCertificate) return nil;
-    NSString *s = [NSDictionary dictionaryWithContentsOfFile:[EKPaths.state stringByAppendingPathComponent:kCertFile]][@"summary"];
-    return s ?: @"certificate imported";
+    return _summary ?: @"certificate imported";
 }
 
 - (BOOL)setCertificate:(NSData *)p12 password:(NSString *)password error:(NSString **)error
@@ -99,27 +135,38 @@ static NSString *EKDBKey(NSString *path)
         if (error) *error = @"The certificate could not be opened (wrong password?)";
         return NO;
     }
+    NSString *summary = [NSString stringWithFormat:@"imported %@", [NSDateFormatter localizedStringFromDate:NSDate.date dateStyle:NSDateFormatterMediumStyle timeStyle:NSDateFormatterShortStyle]];
+    OSStatus status = EKStoreCertificate(@{ @"p12": p12, @"password": password ?: @"", @"summary": summary });
+    if (status != errSecSuccess) {
+        EKZSignAssetFree(asset);
+        if (error) *error = [NSString stringWithFormat:@"Keychain error %d", (int)status];
+        return NO;
+    }
+    _summary = summary;
     os_unfair_lock_lock(&_lock);
     if (_asset) EKZSignAssetFree(_asset);
     _asset = asset;
     _p12 = p12;
     _password = password;
     os_unfair_lock_unlock(&_lock);
-    NSString *summary = [NSString stringWithFormat:@"imported %@", [NSDateFormatter localizedStringFromDate:NSDate.date dateStyle:NSDateFormatterMediumStyle timeStyle:NSDateFormatterShortStyle]];
-    [@{ @"p12": p12, @"password": password ?: @"", @"summary": summary } writeToFile:[EKPaths.state stringByAppendingPathComponent:kCertFile] atomically:YES];
+
     EKLog(@"signer: certificate imported (%lu bytes)", (unsigned long)p12.length);
     return YES;
 }
 
-- (void)removeCertificate
+- (BOOL)removeCertificate
 {
+    NSString *legacy = [EKPaths.state stringByAppendingPathComponent:kCertFile];
+    if ([NSFileManager.defaultManager fileExistsAtPath:legacy] && ![NSFileManager.defaultManager removeItemAtPath:legacy error:nil]) return NO;
+    OSStatus status = SecItemDelete((__bridge CFDictionaryRef)EKCertificateQuery());
+    if (status != errSecSuccess && status != errSecItemNotFound) return NO;
     os_unfair_lock_lock(&_lock);
     if (_asset) EKZSignAssetFree(_asset);
     _asset = NULL;
     _p12 = nil;
     _password = nil;
     os_unfair_lock_unlock(&_lock);
-    [NSFileManager.defaultManager removeItemAtPath:[EKPaths.state stringByAppendingPathComponent:kCertFile] error:nil];
+    return YES;
 }
 
 - (void *)asset
@@ -335,15 +382,17 @@ static int EKDuplicateRpaths(NSString *path, BOOL remove)
 
 // LiveContainer's zsign.mm: replace the file with a copy so the kernel does not keep serving the
 // signature it cached for the old vnode.
-static void EKRefreshFile(NSString *path)
+static BOOL EKRefreshFile(NSString *path, NSString **error)
 {
-    NSString *tmp = [path stringByAppendingString:@".ektmp"];
-    NSFileManager *fm = NSFileManager.defaultManager;
-    [fm removeItemAtPath:tmp error:nil];
-    if ([fm copyItemAtPath:path toPath:tmp error:nil]) {
-        [fm removeItemAtPath:path error:nil];
-        [fm moveItemAtPath:tmp toPath:path error:nil];
+    NSString *tmp = [path.stringByDeletingLastPathComponent stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    NSError *err = nil;
+    if (![NSFileManager.defaultManager copyItemAtPath:path toPath:tmp error:&err] ||
+        rename(tmp.fileSystemRepresentation, path.fileSystemRepresentation) != 0) {
+        if (error) *error = err.localizedDescription ?: [NSString stringWithUTF8String:strerror(errno)];
+        unlink(tmp.fileSystemRepresentation);
+        return NO;
     }
+    return YES;
 }
 
 - (BOOL)signFile:(NSString *)path executable:(BOOL)executable bypass:(BOOL *)bypassOut error:(NSString **)error
@@ -378,7 +427,7 @@ static void EKRefreshFile(NSString *path)
     // checked) may not be written through a mapping — Escapist was killed for CODESIGNING
     // "Invalid Page" in ZSign's memmove when SpringBoard.app was signed again after the bootstrap
     // was removed (build ce2f75e7f495). The copy is a new vnode.
-    EKRefreshFile(path);
+    if (!EKRefreshFile(path, error)) return NO;
     if (!(mode & S_IWUSR)) chmod(path.fileSystemRepresentation, mode | S_IWUSR);
     EKDuplicateRpaths(path, YES);
     BOOL bypass = [old[@"b"] boolValue];
@@ -400,7 +449,7 @@ static void EKRefreshFile(NSString *path)
         if (error) *error = @"zsign failed";
         return NO;
     }
-    EKRefreshFile(path);
+    if (!EKRefreshFile(path, error)) return NO;
     // ZSign and the refresh copy write new files: put the permission bits back (dpkg and the shells
     // look for execute bits; build 0b1252d41dd6 lost them on every signed program)
     chmod(path.fileSystemRepresentation, mode & 0777);

@@ -5,6 +5,8 @@
 // ones, so Sileo / Zebra / apt install them like any other; the .deb that arrives is still rootless,
 // and the guest converts it with Patcher's patch.sh just before dpkg unpacks it (EKSpawn.c).
 #include <dirent.h>
+#include <stdint.h>
+#include <sys/stat.h>
 #include "EKRootlessIndex.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,13 +25,19 @@ bool ek_rootless_is_index(const char *path)
     return strstr(path, "/var/lib/apt/lists/") != NULL || strstr(path, "/var/lib/apt/sileolists/") != NULL;
 }
 
-typedef struct { char *p; size_t n, cap; } buf_t;
+typedef struct { char *p; size_t n, cap; bool failed; } buf_t;
 
 static void put(buf_t *b, const char *s, size_t n)
 {
-    if (b->n + n + 1 > b->cap) {
-        b->cap = (b->n + n + 1) * 2;
-        b->p = realloc(b->p, b->cap);
+    if (b->failed) return;
+    if (n >= SIZE_MAX - b->n) { b->failed = true; return; }
+    size_t need = b->n + n + 1;
+    if (need > b->cap) {
+        size_t cap = need <= SIZE_MAX / 2 ? need * 2 : need;
+        char *next = realloc(b->p, cap);
+        if (!next) { b->failed = true; return; }
+        b->cap = cap;
+        b->p = next;
     }
     memcpy(b->p + b->n, s, n);
     b->n += n;
@@ -72,23 +80,31 @@ int ek_rootless_index_rewrite(const char *path, bool convert)
 {
     FILE *f = fopen(path, "rb");
     if (f == NULL) return -1;
-    fseek(f, 0, SEEK_END);
+    if (fseek(f, 0, SEEK_END)) { fclose(f); return -1; }
     long size = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (size < 0) { fclose(f); return -1; }
+    if (size < 0 || fseek(f, 0, SEEK_SET)) { fclose(f); return -1; }
     char *text = malloc((size_t)size + 1);
+    if (!text) { fclose(f); return -1; }
+    struct stat original;
+    if (fstat(fileno(f), &original)) { free(text); fclose(f); return -1; }
     size_t got = fread(text, 1, (size_t)size, f);
-    fclose(f);
+    if (fclose(f) != 0 || got != (size_t)size) { free(text); return -1; }
     text[got] = 0;
 
     // split into lines
     size_t cap = 1024, nl = 0;
     line_t *lines = malloc(cap * sizeof(line_t));
+    if (!lines) { free(text); return -1; }
     for (char *s = text; *s;) {
         char *e = strchr(s, '\n');
         size_t n = e ? (size_t)(e - s) : strlen(s);
         if (n && s[n - 1] == '\r') n--;
-        if (nl == cap) { cap *= 2; lines = realloc(lines, cap * sizeof(line_t)); }
+        if (nl == cap) {
+            line_t *next = cap <= SIZE_MAX / sizeof(*lines) / 2 ? realloc(lines, cap * 2 * sizeof(*lines)) : NULL;
+            if (!next) { free(lines); free(text); return -1; }
+            cap *= 2;
+            lines = next;
+        }
         lines[nl++] = (line_t){ s, n };
         if (e == NULL) break;
         s = e + 1;
@@ -112,6 +128,7 @@ int ek_rootless_index_rewrite(const char *path, bool convert)
         }
     }
 
+    if (natives.failed) { free(natives.p); free(lines); free(text); return -1; }
     buf_t out = { 0 };
     int changed = 0;
     size_t start = 0;
@@ -170,14 +187,22 @@ int ek_rootless_index_rewrite(const char *path, bool convert)
         start = i + 1;
     }
 
-    int result = changed;
-    if (changed) {
-        char tmp[1100];
-        snprintf(tmp, sizeof(tmp), "%s.escapist-%d", path, (int)getpid());
-        FILE *w = fopen(tmp, "wb");
-        if (w == NULL || fwrite(out.p, 1, out.n, w) != out.n || fclose(w) != 0 || rename(tmp, path) != 0) {
-            unlink(tmp);
-            result = -1;
+    int result = out.failed ? -1 : changed;
+    if (result > 0) {
+        char *tmp = NULL;
+        if (asprintf(&tmp, "%s.escapist-XXXXXX", path) < 0) result = -1;
+        else {
+            int fd = mkstemp(tmp);
+            FILE *w = fd < 0 ? NULL : fdopen(fd, "wb");
+            if (!w) {
+                if (fd >= 0) close(fd);
+                result = -1;
+            } else {
+                bool complete = fchmod(fd, original.st_mode & 0777) == 0 && fwrite(out.p, 1, out.n, w) == out.n;
+                if (fclose(w) != 0 || !complete || rename(tmp, path) != 0) result = -1;
+            }
+            if (fd >= 0 && result < 0) unlink(tmp);
+            free(tmp);
         }
     }
     free(out.p);
@@ -190,6 +215,7 @@ int ek_rootless_index_rewrite(const char *path, bool convert)
 int ek_rootless_index_rewrite_all(const char *jbroot, bool convert, int *files)
 {
     static const char *dirs[] = { "/var/lib/apt/lists", "/var/lib/apt/sileolists" };
+    bool failed = false;
     int packages = 0, nfiles = 0;
     for (int d = 0; d < 2; d++) {
         char dir[1024];
@@ -202,10 +228,11 @@ int ek_rootless_index_rewrite_all(const char *jbroot, bool convert, int *files)
             snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
             if (!ek_rootless_is_index(path)) continue;
             int c = ek_rootless_index_rewrite(path, convert);
+            if (c < 0) failed = true;
             if (c > 0) { nfiles++; packages += c; }
         }
         closedir(dp);
     }
     if (files) *files = nfiles;
-    return packages;
+    return failed ? -1 : packages;
 }

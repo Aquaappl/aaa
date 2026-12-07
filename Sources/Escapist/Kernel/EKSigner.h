@@ -14,11 +14,11 @@ NS_ASSUME_NONNULL_BEGIN
 @interface EKSigner : NSObject
 @property (class, readonly) EKSigner *shared;
 
-// Certificate (p12 + password), kept in State/certificate.plist.
+// Certificate (p12 + password), kept in the Keychain.
 @property (readonly) BOOL hasCertificate;
 @property (readonly, nullable) NSString *certificateSummary;   // team / expiry, for the UI
 - (BOOL)setCertificate:(NSData *)p12 password:(NSString *)password error:(NSString *_Nullable *_Nullable)error;
-- (void)removeCertificate;
+- (BOOL)removeCertificate;
 
 /// Is `path` a Mach-O file (thin or fat)?
 + (BOOL)isMachO:(NSString *)path;

@@ -115,10 +115,13 @@ static void WGSave(NSDictionary<NSString *, WGExtension *> *all) {
 }
 
 + (void)refresh:(void (^)(void))completion {
+    static NSUInteger generation;
+    NSUInteger request = ++generation;
     NSArray *apps = WGInstalledApps();
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         NSDictionary *found = WGScanApps(apps);
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (request != generation) { if (completion) completion(); return; }
             BOOL changed = ![[NSSet setWithArray:found.allKeys] isEqualToSet:[NSSet setWithArray:gAll.allKeys ?: @[]]];
             // Same extensions: keep the objects (hosts are keyed by them), take new paths.
             NSMutableDictionary *merged = [NSMutableDictionary dictionary];
