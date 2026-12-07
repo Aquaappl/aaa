@@ -151,6 +151,11 @@ Escapist.app（ホスト）
 - **root で動かす**: Sileo・Zebra は apt/dpkg を `posix_spawnattr_set_persona_uid_np(0)` で起動する。ゲストが persona の設定を
   控えて spawn に載せ、カーネルは呼び出し元が root か、保存した entitlements に `com.apple.private.persona-mgmt` があれば
   子の uid/gid を 0 にする（脱獄環境と同じ条件）。
+  実際のファイルは全部アプリ（mobile）のものなので、効くのは所有者のビットだけ。本物の root はそれを無視するが、ここでは
+  u+w の無いディレクトリなどで root も止まる（NewTerm の依存の gettext-localizations で dpkg が「unable to open
+  '/usr/share/locale/C.UTF-8/LC_CTYPE.dpkg-new': Permission denied」）。→ 実効 uid が root のプロセスの open・mkdir・
+  unlink・rename などが EACCES になったら、親ディレクトリ（と open する本人）に要るビットをその間だけ足してやり直す
+  （`EKFiles.c` の `ek_unlock`、ログ `files: root went past the permissions of …` を 1 回）。実機未確認。
 
 ### 4.3 パスとアプリの互換
 - jbroot のプログラムに渡す環境は roothide の名前空間（PATH=/usr/bin…, HOME=/var/root, TMPDIR=/tmp）。libroothide は絶対パスに

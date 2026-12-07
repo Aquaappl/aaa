@@ -551,6 +551,110 @@ static int ek_open_ctty(int flags)
     return fd;
 }
 
+// ---- root and permissions ----
+//
+// Every real file belongs to mobile (the app), so the owner bits are the only ones that count. A
+// root process ignores them on a real system; here a directory or file without u+w/u+x/u+r stops
+// root the way it stops everyone (dpkg: "unable to open '/usr/share/locale/C.UTF-8/LC_CTYPE.dpkg-new':
+// Permission denied" while installing gettext-localizations for NewTerm). When a call of a process
+// whose effective uid is root fails with EACCES, the bits it needs are added for the moment and
+// the call is made again.
+
+typedef struct { int dfd; char path[PATH_MAX]; mode_t mode; bool changed; } ek_unlock_t;
+
+static bool ek_unlock(ek_unlock_t *u, int dfd, const char *path, mode_t need)
+{
+    u->changed = false;
+    if (path == NULL || path[0] == '\0' || strlen(path) >= sizeof(u->path)) return false;
+    struct stat st;
+    if (fstatat(dfd, path, &st, 0) != 0) return false;
+    if ((st.st_mode & need) == need) return false;
+    if (fchmodat(dfd, path, (st.st_mode & 07777) | need, 0) != 0) return false;
+    u->dfd = dfd;
+    strlcpy(u->path, path, sizeof(u->path));
+    u->mode = st.st_mode & 07777;
+    u->changed = true;
+    static bool said;
+    if (!said) { said = true; ek_log("files: root went past the permissions of %s", path); }
+    return true;
+}
+
+static void ek_relock(ek_unlock_t *u, int n)
+{
+    int e = errno;
+    for (int i = n - 1; i >= 0; i--)
+        if (u[i].changed) fchmodat(u[i].dfd, u[i].path, u[i].mode, 0);
+    errno = e;
+}
+
+// the directory a path is in ("." for a bare name)
+static const char *ek_parent_of(const char *path, char *buf, size_t size)
+{
+    const char *slash = path ? strrchr(path, '/') : NULL;
+    if (slash == NULL) return ".";
+    if (slash == path) return "/";
+    size_t n = (size_t)(slash - path);
+    if (n >= size) return NULL;
+    memcpy(buf, path, n);
+    buf[n] = '\0';
+    return buf;
+}
+
+static bool ek_root_retry(void) { return errno == EACCES && ek_id.euid == 0; }
+
+// unlocks the directory a path is in (to add, remove or rename names in it); returns how many entries it used
+static int ek_unlock_parent(ek_unlock_t *u, int dfd, const char *path)
+{
+    char pbuf[PATH_MAX];
+    const char *parent = ek_parent_of(path, pbuf, sizeof(pbuf));
+    return parent && ek_unlock(u, dfd, parent, S_IRWXU) ? 1 : 0;
+}
+
+static mode_t ek_open_need(int flags)
+{
+    int acc = flags & O_ACCMODE;
+    mode_t need = 0;
+    if (acc == O_RDONLY || acc == O_RDWR) need |= S_IRUSR;
+    if (acc == O_WRONLY || acc == O_RDWR || (flags & O_TRUNC)) need |= S_IWUSR;
+    if (flags & O_DIRECTORY) need |= S_IXUSR;
+    return need;
+}
+
+static int ek_root_openat(int dfd, const char *m, int flags, mode_t mode)
+{
+    ek_unlock_t u[2];
+    int n = ek_unlock_parent(&u[0], dfd, m);
+    mode_t need = ek_open_need(flags);
+    if (need && ek_unlock(&u[n], dfd, m, need)) n++;
+    if (n == 0) { errno = EACCES; return -1; }
+    int fd = openat(dfd, m, flags, mode);
+    ek_relock(u, n);
+    return fd;
+}
+
+// one name changes in a directory: mkdir, rmdir, unlink, symlink, mkfifo, link (the new name)
+#define EK_ROOT_NAME_OP(dfd, path, call) ({ \
+    int _r = (call); \
+    if (_r != 0 && ek_root_retry()) { \
+        ek_unlock_t _u[1]; \
+        int _n = ek_unlock_parent(_u, (dfd), (path)); \
+        if (_n) { _r = (call); ek_relock(_u, _n); } else errno = EACCES; \
+    } \
+    _r; })
+
+// a name moves from one directory to another (and a moved directory rewrites its "..")
+#define EK_ROOT_RENAME_OP(fa, a, fb, b, call) ({ \
+    int _r = (call); \
+    if (_r != 0 && ek_root_retry()) { \
+        ek_unlock_t _u[3]; \
+        int _n = ek_unlock_parent(_u, (fa), (a)); \
+        _n += ek_unlock_parent(&_u[_n], (fb), (b)); \
+        struct stat _st; \
+        if (fstatat((fa), (a), &_st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(_st.st_mode) && ek_unlock(&_u[_n], (fa), (a), S_IWUSR)) _n++; \
+        if (_n) { _r = (call); ek_relock(_u, _n); } else errno = EACCES; \
+    } \
+    _r; })
+
 // ---- opening ----
 
 static int ek_open(const char *p, int flags, ...)
@@ -567,7 +671,9 @@ static int ek_open(const char *p, int flags, ...)
         if (fd >= 0) return fd;
     }
     MAP(p, m);
-    return open(m, flags, mode);
+    int fd = open(m, flags, mode);
+    if (fd < 0 && ek_root_retry()) fd = ek_root_openat(AT_FDCWD, m, flags, mode);
+    return fd;
 }
 
 static int ek_openat(int dfd, const char *p, int flags, ...)
@@ -584,10 +690,18 @@ static int ek_openat(int dfd, const char *p, int flags, ...)
         if (fd >= 0) return fd;
     }
     MAPAT(dfd, p, m);
-    return openat(dfd, m, flags, mode);
+    int fd = openat(dfd, m, flags, mode);
+    if (fd < 0 && ek_root_retry()) fd = ek_root_openat(dfd, m, flags, mode);
+    return fd;
 }
 
-static int ek_creat(const char *p, mode_t mode) { MAP(p, m); return open(m, O_CREAT | O_TRUNC | O_WRONLY, mode); }
+static int ek_creat(const char *p, mode_t mode)
+{
+    MAP(p, m);
+    int fd = open(m, O_CREAT | O_TRUNC | O_WRONLY, mode);
+    if (fd < 0 && ek_root_retry()) fd = ek_root_openat(AT_FDCWD, m, O_CREAT | O_TRUNC | O_WRONLY, mode);
+    return fd;
+}
 static FILE *ek_fopen(const char *p, const char *mode)
 {
     if (p && strcmp(p, "/dev/tty") == 0) {
@@ -595,49 +709,57 @@ static FILE *ek_fopen(const char *p, const char *mode)
         if (fd >= 0) return fdopen(fd, mode);
     }
     MAP(p, m);
-    return fopen(m, mode);
+    FILE *f = fopen(m, mode);
+    if (f == NULL && ek_root_retry() && mode) {
+        int flags = mode[0] == 'r' ? (strchr(mode, '+') ? O_RDWR : O_RDONLY)
+                  : (strchr(mode, '+') ? O_RDWR : O_WRONLY) | O_CREAT | (mode[0] == 'w' ? O_TRUNC : O_APPEND);
+        if (strchr(mode, 'x')) flags |= O_EXCL;
+        int fd = ek_root_openat(AT_FDCWD, m, flags | O_CLOEXEC * (strchr(mode, 'e') != NULL), 0666);
+        if (fd >= 0) { f = fdopen(fd, mode); if (f == NULL) { int e = errno; close(fd); errno = e; } }
+    }
+    return f;
 }
 static FILE *ek_freopen(const char *p, const char *mode, FILE *f) { if (p == NULL) return freopen(p, mode, f); MAP(p, m); return freopen(m, mode, f); }
 static DIR *ek_opendir(const char *p) { MAP(p, m); return opendir(m); }
 static int ek_access(const char *p, int mode) { MAP(p, m); return access(m, mode); }
 static int ek_faccessat(int dfd, const char *p, int mode, int flag) { MAPAT(dfd, p, m); return faccessat(dfd, m, mode, flag); }
-static int ek_mkdir(const char *p, mode_t mode) { MAP(p, m); return mkdir(m, mode); }
-static int ek_mkdirat(int dfd, const char *p, mode_t mode) { MAPAT(dfd, p, m); return mkdirat(dfd, m, mode); }
-static int ek_rmdir(const char *p) { MAP(p, m); return rmdir(m); }
-static int ek_unlink(const char *p) { MAP(p, m); return unlink(m); }
-static int ek_unlinkat(int dfd, const char *p, int flag) { MAPAT(dfd, p, m); return unlinkat(dfd, m, flag); }
-static int ek_remove(const char *p) { MAP(p, m); return remove(m); }
+static int ek_mkdir(const char *p, mode_t mode) { MAP(p, m); return EK_ROOT_NAME_OP(AT_FDCWD, m, mkdir(m, mode)); }
+static int ek_mkdirat(int dfd, const char *p, mode_t mode) { MAPAT(dfd, p, m); return EK_ROOT_NAME_OP(dfd, m, mkdirat(dfd, m, mode)); }
+static int ek_rmdir(const char *p) { MAP(p, m); return EK_ROOT_NAME_OP(AT_FDCWD, m, rmdir(m)); }
+static int ek_unlink(const char *p) { MAP(p, m); return EK_ROOT_NAME_OP(AT_FDCWD, m, unlink(m)); }
+static int ek_unlinkat(int dfd, const char *p, int flag) { MAPAT(dfd, p, m); return EK_ROOT_NAME_OP(dfd, m, unlinkat(dfd, m, flag)); }
+static int ek_remove(const char *p) { MAP(p, m); return EK_ROOT_NAME_OP(AT_FDCWD, m, remove(m)); }
 static int ek_rename(const char *a, const char *b)
 {
     MAP(a, ma); MAP(b, mb);
-    int r = rename(ma, mb);
+    int r = EK_ROOT_RENAME_OP(AT_FDCWD, ma, AT_FDCWD, mb, rename(ma, mb));
     if (r == 0) { int e = errno; ek_rootless_index_written(mb); errno = e; }
     return r;
 }
 static int ek_renamex_np(const char *a, const char *b, unsigned int flags)
 {
     MAP(a, ma); MAP(b, mb);
-    int r = renamex_np(ma, mb, flags);
+    int r = EK_ROOT_RENAME_OP(AT_FDCWD, ma, AT_FDCWD, mb, renamex_np(ma, mb, flags));
     if (r == 0) { int e = errno; ek_rootless_index_written(mb); errno = e; }
     return r;
 }
 static int ek_renameatx_np(int fa, const char *a, int fb, const char *b, unsigned int flags)
 {
     MAPAT(fa, a, ma); MAPAT(fb, b, mb);
-    int r = renameatx_np(fa, ma, fb, mb, flags);
+    int r = EK_ROOT_RENAME_OP(fa, ma, fb, mb, renameatx_np(fa, ma, fb, mb, flags));
     if (r == 0 && mb[0] == '/') { int e = errno; ek_rootless_index_written(mb); errno = e; }
     return r;
 }
 static int ek_renameat(int fa, const char *a, int fb, const char *b)
 {
     MAPAT(fa, a, ma); MAPAT(fb, b, mb);
-    int r = renameat(fa, ma, fb, mb);
+    int r = EK_ROOT_RENAME_OP(fa, ma, fb, mb, renameat(fa, ma, fb, mb));
     if (r == 0 && mb[0] == '/') { int e = errno; ek_rootless_index_written(mb); errno = e; }
     return r;
 }
-static int ek_link(const char *a, const char *b) { MAP(a, ma); MAP(b, mb); return link(ma, mb); }
-static int ek_symlink(const char *target, const char *p) { MAP(p, m); return symlink(target, m); }
-static int ek_symlinkat(const char *target, int dfd, const char *p) { MAPAT(dfd, p, m); return symlinkat(target, dfd, m); }
+static int ek_link(const char *a, const char *b) { MAP(a, ma); MAP(b, mb); return EK_ROOT_NAME_OP(AT_FDCWD, mb, link(ma, mb)); }
+static int ek_symlink(const char *target, const char *p) { MAP(p, m); return EK_ROOT_NAME_OP(AT_FDCWD, m, symlink(target, m)); }
+static int ek_symlinkat(const char *target, int dfd, const char *p) { MAPAT(dfd, p, m); return EK_ROOT_NAME_OP(dfd, m, symlinkat(target, dfd, m)); }
 static ssize_t ek_readlink(const char *p, char *buf, size_t size) { MAP(p, m); return readlink(m, buf, size); }
 static ssize_t ek_readlinkat(int dfd, const char *p, char *buf, size_t size) { MAPAT(dfd, p, m); return readlinkat(dfd, m, buf, size); }
 static int ek_chdir(const char *p) { MAP(p, m); return chdir(m); }
@@ -645,7 +767,7 @@ static int ek_truncate(const char *p, off_t len) { MAP(p, m); return truncate(m,
 static int ek_utimes(const char *p, const struct timeval t[2]) { MAP(p, m); return utimes(m, t); }
 static int ek_lutimes(const char *p, const struct timeval t[2]) { MAP(p, m); return lutimes(m, t); }
 static int ek_utimensat(int dfd, const char *p, const struct timespec t[2], int flag) { MAPAT(dfd, p, m); return utimensat(dfd, m, t, flag); }
-static int ek_mkfifo(const char *p, mode_t mode) { MAP(p, m); return mkfifo(m, mode); }
+static int ek_mkfifo(const char *p, mode_t mode) { MAP(p, m); return EK_ROOT_NAME_OP(AT_FDCWD, m, mkfifo(m, mode)); }
 static int ek_statfs(const char *p, struct statfs *s) { MAP(p, m); return statfs(m, s); }
 static char *ek_realpath(const char *p, char *out)
 {
