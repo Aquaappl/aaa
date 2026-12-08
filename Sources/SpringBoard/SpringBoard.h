@@ -143,6 +143,9 @@ FOUNDATION_EXPORT void SBStageEnd(NSString *stage);
 - (void)_relaunchSpringBoardNow;
 @end
 
+/// SpringBoard's own status bar (SBStatusBar.m), which Escapist shows above everything.
+FOUNDATION_EXPORT void SBStatusBarStart(UIWindowScene *scene);
+
 @interface SBSceneDelegate : UIResponder <UIWindowSceneDelegate>
 @property (nonatomic, strong, nullable) UIWindow *window;
 @end

@@ -8,6 +8,7 @@
 #import "EKShellViewController.h"
 #import "EKSceneViewController.h"
 #import "EKSwitcherView.h"
+#import "EKWallpaperEditorViewController.h"
 #import "../Kernel/EKApps.h"
 #import "Loader/EKLoaderViewController.h"
 #import <PhotosUI/PhotosUI.h>
@@ -19,6 +20,7 @@
 #include "../../Shared/EKProtocol.h"
 #include <signal.h>
 #include <notify.h>
+#import <objc/message.h>
 
 static const CGFloat kNavBarHeight = EK_NAV_BAR_HEIGHT;
 
@@ -44,6 +46,13 @@ static const CGFloat kNavBarHeight = EK_NAV_BAR_HEIGHT;
 @implementation EKShellViewController {
     NSUInteger _backAttempt;
     int _backToken;
+    // SpringBoard's status bar (Sources/SpringBoard/SBStatusBar.m), shown above everything in place of iOS's
+    UIView *_sbBar;
+    CALayer *_sbBarHost;          // CALayerHost of SpringBoard's context
+    BOOL _sbBarHosted;
+    CGFloat _iosBarHeight;        // iOS's bar, measured while it was shown
+    int _sbBarToken;
+    uint64_t _sbBarState;
 }
 
 + (instancetype)shared
@@ -64,8 +73,12 @@ static const CGFloat kNavBarHeight = EK_NAV_BAR_HEIGHT;
         [NSNotificationCenter.defaultCenter addObserverForName:EKSceneStatusBarDidChange object:nil queue:NSOperationQueue.mainQueue
                                                     usingBlock:^(NSNotification *n) {
             EKShellViewController *s = weakSelf;
-            if (s && n.object == s.frontScene) [UIView animateWithDuration:0.2 animations:^{ [s setNeedsStatusBarAppearanceUpdate]; }];
+            if (s && n.object == s.frontScene) {
+                [s updateStatusBarHost];
+                [UIView animateWithDuration:0.2 animations:^{ [s setNeedsStatusBarAppearanceUpdate]; }];
+            }
         }];
+        notify_register_check(EK_NOTE_STATUSBAR, &_sbBarToken);
     }
     return self;
 }
@@ -84,6 +97,7 @@ static const CGFloat kNavBarHeight = EK_NAV_BAR_HEIGHT;
 }
 - (BOOL)prefersStatusBarHidden
 {
+    if (_sbBarHosted) return YES;   // SpringBoard's own bar is shown instead
     if (self.front == nil) return self.homeStatusBarHidden;
     return self.frontScene.appStatusBarHidden;
 }
@@ -114,6 +128,12 @@ static const CGFloat kNavBarHeight = EK_NAV_BAR_HEIGHT;
     [root addSubview:_appLayer];
     _navBar = [self makeNavBar];
     [root addSubview:_navBar];
+    _sbBar = [UIView new];
+    _sbBar.userInteractionEnabled = NO;   // touches go to what is under it, as under iOS's bar
+    _sbBar.hidden = YES;
+    _sbBarHost = [NSClassFromString(@"CALayerHost") layer];
+    if (_sbBarHost) [_sbBar.layer addSublayer:_sbBarHost];
+    [root addSubview:_sbBar];
     _loader = [EKLoaderViewController new];
 }
 
@@ -155,6 +175,77 @@ static const CGFloat kNavBarHeight = EK_NAV_BAR_HEIGHT;
 {
     BOOL overHome = self.front == nil && _switcher == nil && self.home != nil;
     _navBar.backgroundColor = overHome ? UIColor.clearColor : UIColor.blackColor;
+    [self updateStatusBarHost];
+}
+
+#pragma mark SpringBoard's status bar
+
+/// iOS's bar's height, kept from while it was shown (it is 0 while hidden).
+- (CGFloat)statusBarHeight
+{
+    CGFloat h = self.view.window.windowScene.statusBarManager.statusBarFrame.size.height;
+    if (h > 0 && !_sbBarHosted) _iosBarHeight = h;
+    if (_iosBarHeight > 0) return _iosBarHeight;
+    return MAX(self.view.safeAreaInsets.top, 20);
+}
+
+/// Shows or hides SpringBoard's bar and tells SpringBoard the colour the app in front asks for.
+- (void)updateStatusBarHost
+{
+    if (_sbBar == nil) return;
+    CGFloat h = [self statusBarHeight];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _sbBar.frame = CGRectMake(0, 0, self.view.bounds.size.width, h);
+    _sbBarHost.frame = _sbBar.bounds;
+    [CATransaction commit];
+    [self.view bringSubviewToFront:_sbBar];
+    BOOL hidden;
+    uint64_t style = EK_SB_STATE_LIGHT_TEXT;   // the home screen, the loader, the switcher: light text
+    EKSceneViewController *scene = self.frontScene;
+    if (self.front == nil) hidden = self.homeStatusBarHidden;
+    else if (scene == nil) hidden = NO;
+    else {
+        hidden = scene.appStatusBarHidden;
+        UIStatusBarStyle st = scene.appStatusBarStyle;
+        BOOL darkMode = self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
+        if (st == UIStatusBarStyleDarkContent || (st == UIStatusBarStyleDefault && !darkMode)) style = EK_SB_STATE_DARK_TEXT;
+    }
+    BOOL show = _sbBarHosted && !hidden;
+    CGFloat alpha = show ? 1 : 0;
+    if (show) _sbBar.hidden = NO;
+    if (_sbBar.alpha != alpha) {
+        [UIView animateWithDuration:0.2 animations:^{ self->_sbBar.alpha = alpha; }
+                         completion:^(BOOL done) { if (self->_sbBar.alpha == 0) self->_sbBar.hidden = YES; }];
+    } else if (!show) {
+        _sbBar.hidden = YES;
+    }
+    uint64_t state = style | ((uint64_t)llround(h * 4) & 0xffff) << EK_SB_STATE_HEIGHT_SHIFT;
+    if (state != _sbBarState && _sbBarToken) {
+        _sbBarState = state;
+        notify_set_state(_sbBarToken, state);
+        notify_post(EK_NOTE_STATUSBAR);
+    }
+}
+
+- (void)traitCollectionDidChange:(UITraitCollection *)previous
+{
+    [super traitCollectionDidChange:previous];
+    [self updateStatusBarHost];   // an app's default style follows light / dark
+}
+
+- (void)setStatusBarContext:(uint32_t)contextID
+{
+    [self statusBarHeight];   // measure iOS's bar before it goes
+    _sbBarState = 0;          // SpringBoard is new: tell it again
+    ((void (*)(id, SEL, uint32_t))objc_msgSend)(_sbBarHost, NSSelectorFromString(@"setContextId:"), contextID);
+    _sbBarHosted = contextID != 0 && _sbBarHost != nil;
+    EKLog(@"status bar: %@", _sbBarHosted ? [NSString stringWithFormat:@"SpringBoard's (context %u) in place of iOS's", contextID]
+                                          : @"iOS's");
+    _sbBar.alpha = 0;
+    _sbBar.hidden = YES;
+    [self updateStatusBarHost];
+    [self setNeedsStatusBarAppearanceUpdate];
 }
 
 - (void)viewDidLayoutSubviews
@@ -224,6 +315,7 @@ static const CGFloat kNavBarHeight = EK_NAV_BAR_HEIGHT;
 {
     if ([p.bundleID isEqualToString:@EK_SPRINGBOARD_ID]) {
         if (self.home && self.home.process == p) return;
+        if (_sbBarHosted) [self setStatusBarContext:0];   // iOS's bar until the new SpringBoard has one
         [self.home invalidate];
         [self.home.view removeFromSuperview];
         [self.home removeFromParentViewController];
@@ -261,6 +353,7 @@ static const CGFloat kNavBarHeight = EK_NAV_BAR_HEIGHT;
 {
     if ([p.bundleID isEqualToString:@EK_SPRINGBOARD_ID]) {
         if (self.home.process != p) return;
+        if (_sbBarHosted) [self setStatusBarContext:0];
         [self.home invalidate];
         [self.home.view removeFromSuperview];
         [self.home removeFromParentViewController];
@@ -571,7 +664,12 @@ static UIImage *EKAppIcon(NSString *bundleID)
     else if ([action isEqualToString:@"wallpaper"]) [self pickWallpaper];
     else if ([action isEqualToString:@"statusbar"]) {
         self.homeStatusBarHidden = [request[@"hidden"] boolValue];
+        [self updateStatusBarHost];
         [UIView animateWithDuration:0.25 animations:^{ [self setNeedsStatusBarAppearanceUpdate]; }];
+    }
+    else if ([action isEqualToString:@"statusbar-context"]) {
+        if (![request[@"caller"] isEqual:@EK_SPRINGBOARD_ID]) return;
+        [self setStatusBarContext:[request[@"id"] unsignedIntValue]];
     }
 }
 
@@ -590,20 +688,40 @@ static UIImage *EKAppIcon(NSString *bundleID)
 
 - (void)picker:(PHPickerViewController *)picker didFinishPicking:(NSArray<PHPickerResult *> *)results
 {
-    [picker dismissViewControllerAnimated:YES completion:nil];
     NSItemProvider *item = results.firstObject.itemProvider;
-    if (![item canLoadObjectOfClass:UIImage.class]) return;
-    [item loadObjectOfClass:UIImage.class completionHandler:^(id<NSItemProviderReading> obj, NSError *error) {
-        UIImage *img = (UIImage *)obj;
-        NSData *jpeg = [img isKindOfClass:UIImage.class] ? UIImageJPEGRepresentation(img, 0.9) : nil;
-        if (jpeg == nil) { EKLog(@"wallpaper: the picture could not be read: %@", error); return; }
-        NSString *dir = [EKPaths.rootfs stringByAppendingPathComponent:@"var/mobile/Library/SpringBoard"];
-        [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-        BOOL ok = [jpeg writeToFile:[dir stringByAppendingPathComponent:@"Wallpaper.jpg"] atomically:YES];
-        EKLog(@"wallpaper: %@ (%lu bytes)", ok ? @"saved" : @"NOT saved", (unsigned long)jpeg.length);
-        // the SpringBoard reloads its wallpaper when told (no respring)
-        if (ok) notify_post(EK_NOTE_WALLPAPER);
+    // Move and Scale comes once the picker is gone (the picture used to be cropped to the middle, with
+    // no say in it)
+    [picker dismissViewControllerAnimated:YES completion:^{
+        if (![item canLoadObjectOfClass:UIImage.class]) return;
+        [item loadObjectOfClass:UIImage.class completionHandler:^(id<NSItemProviderReading> obj, NSError *error) {
+            UIImage *img = (UIImage *)obj;
+            if (![img isKindOfClass:UIImage.class]) { EKLog(@"wallpaper: the picture could not be read: %@", error); return; }
+            dispatch_async(dispatch_get_main_queue(), ^{ [self adjustWallpaper:img]; });
+        }];
     }];
+}
+
+- (void)adjustWallpaper:(UIImage *)img
+{
+    EKWallpaperEditorViewController *editor = [[EKWallpaperEditorViewController alloc] initWithImage:img done:^(UIImage *wallpaper) {
+        if (wallpaper == nil) { EKLog(@"wallpaper: cancelled"); return; }
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ [self saveWallpaper:wallpaper]; });
+    }];
+    UIViewController *top = self;
+    while (top.presentedViewController) top = top.presentedViewController;
+    [top presentViewController:editor animated:YES completion:nil];
+}
+
+- (void)saveWallpaper:(UIImage *)img
+{
+    NSData *jpeg = UIImageJPEGRepresentation(img, 0.92);
+    if (jpeg == nil) { EKLog(@"wallpaper: the picture could not be encoded"); return; }
+    NSString *dir = [EKPaths.rootfs stringByAppendingPathComponent:@"var/mobile/Library/SpringBoard"];
+    [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    BOOL ok = [jpeg writeToFile:[dir stringByAppendingPathComponent:@"Wallpaper.jpg"] atomically:YES];
+    EKLog(@"wallpaper: %@ (%lu bytes)", ok ? @"saved" : @"NOT saved", (unsigned long)jpeg.length);
+    // the SpringBoard reloads its wallpaper when told (no respring)
+    if (ok) notify_post(EK_NOTE_WALLPAPER);
 }
 
 - (void)respring

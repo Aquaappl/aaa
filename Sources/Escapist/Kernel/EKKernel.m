@@ -1655,7 +1655,8 @@ static BOOL EKEnvHas(NSArray<NSString *> *env, NSString *entry)
 - (void)opShell:(EKRequest *)req
 {
     NSString *action = [self stringArg:req key:"action"] ?: @"";
-    NSDictionary *body = req.body ?: @{};
+    NSMutableDictionary *body = [req.body ?: @{} mutableCopy];
+    if (req.caller.bundleID) body[@"caller"] = req.caller.bundleID;   // who asked (the status bar is SpringBoard's only)
     [req reply:nil];
     void (^h)(NSString *, NSDictionary *) = self.shellActionHandler;
     if (h) dispatch_async(dispatch_get_main_queue(), ^{ h(action, body); });

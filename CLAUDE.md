@@ -30,7 +30,7 @@ Escapist は、**脱獄していない iPhone で、アプリの中に** roothid
 
 | 項目 | 決定 |
 |---|---|
-| iOS 本体 | **一切手を付けない**。アプリの外（iOS の SpringBoard・launchd・LaunchServices・chronod など）を読んだり変えたりしない |
+| iOS 本体 | **一切手を付けない**。アプリの外（iOS の SpringBoard・launchd・LaunchServices・chronod など）を読んだり変えたりしない（例外: ステータスバーの中身は、UIKit が全アプリに配る値（UIStatusBarServer）を自前の SpringBoard のバーが読む。2026-12-08、ユーザーの判断） |
 | 実行方式 | **JIT なし**。ゲストの Mach-O はユーザーのサイドロード証明書で ZSign 署名してから動かす |
 | 配布 | `.ipa` を SideStore / AltStore でサイドロード（TrollStore は iOS 27 で使えない）。entitlement は証明書が許す範囲だけ |
 | 中身 | bootstrap・deb は**実行時に配布元からダウンロード**する。bootstrap・deb・Apple のファームウェアや署名物はリポにも CI にも入れない |
@@ -321,6 +321,22 @@ Escapist.app（ホスト）
   で shell に `wallpaper` を頼む → shell が写真ピッカーを出し、`rootfs/var/mobile/Library/SpringBoard/Wallpaper.jpg` に保存して
   Darwin 通知 `EK_NOTE_WALLPAPER` → SpringBoard が壁紙を読み直す（respring しない。ローダーの Wallpaper… も同じ）。
   以前はこの delegate を実装しておらず、ボタンが何もしなかった。
+- **壁紙を選んだ後の「Move and Scale」**（`EKWallpaperEditorViewController`、ホスト）: 以前は選んだ写真を真ん中で自動で
+  切り取っていた。画面いっぱい（aspect fill）から最大 4 倍まで、ドラッグとピンチで位置と大きさを決め、画面に見えている部分を
+  画面の解像度で `Wallpaper.jpg` にする（大きい写真は先に画面の 3 倍の画素まで縮める）。ログ `wallpaper: moved and scaled …`。
+  iOS 純正のエディタ（PhotosPosterUI の写真のポスター編集）は使えない: PosterBoard が FrontBoard の編集シーンでホストする
+  ポスター拡張としてしか動かず（PosterKit の `PREditor` はそのシーンから作られる）、写真も Photos の private な entitlement で
+  読む。アプリの中にはどちらも無い → 自前の画面（§2 の「偽物は作らない」の例外。2026-12-08、ユーザーの指示）。実機未確認。
+- **ステータスバー**（`SBStatusBar.m`）: iOS の SpringBoard と同じく、自前の SpringBoard が UIKit の `UIStatusBar_Modern` を作る
+  （tweak がフックする `_UIStatusBarStringView` などが効く）。バーの layer を remote の CAContext に入れ、context id を
+  `EK_OP_SHELL` の `statusbar-context` でシェルへ（SpringBoard からのものだけ受ける。カーネルが `caller` を付ける）。シェルは
+  CALayerHost で全部の上（ホーム画面・アプリ・ローダー・スイッチャー）に出し、iOS のバーを隠す。中身は UIKit が全アプリに配る値
+  （UIStatusBarServer、§2 の例外）をバー自身が読む（1 秒ごとに `forceUpdateData:`）。データ（時刻）が来てから context を渡すので、
+  空のバーが iOS のバーの代わりになることはない（10 秒来なければ iOS のバーのまま、ログ `status bar: no data came …`）。
+  シェルは前面のアプリが頼んだ色（client settings の statusBarStyle。Default はライト／ダークに従う）と iOS のバーの高さを
+  Darwin 通知 `EK_NOTE_STATUSBAR` の state で知らせ、SpringBoard は `_UIStatusBar` の `foregroundColor` に入れる。非表示
+  （アプリが隠す・編集中）はシェルが CALayerHost を隠す。SpringBoard が終わると iOS のバーに戻る。作っている途中で SpringBoard が
+  落ちたら、次の起動ではバーを作らない（`Library/SpringBoard/StatusBarStarting`）。ログ `status bar: …`。実機未確認。
 - iOS 本物の SpringBoard・chronod のサービス（`com.apple.springboard*`・`com.apple.chrono*`）は引かない（EKServices で拒否）。
 
 ### 4.5 ウィジェット
@@ -385,9 +401,10 @@ Escapist.app（ホスト）
   バーの上に上げる（§4.4）。
   - ◀ 戻る: 前面アプリに Darwin 通知 `EK_NOTE_BACK`。ゲストの EKAppSupport が上のシート／アラートを閉じるか、一番深い
     UINavigationController を 1 画面戻し、`EK_NOTE_BACK_HANDLED` で答える。0.4 秒答えがなければホームへ。
-  - ステータスバーは iOS 本物（Escapist の窓のもの）。前面のアプリが頼んだ文字色・非表示（シーンの client settings の
-    `statusBarStyle`・`statusBarHidden`、FrontBoard の observer と前面の間 0.5 秒ごとの読み取り）に従う。ホーム画面・
-    ローダーでは白。ログ `scene: <id> status bar: style N, shown/hidden`（アプリごとに 1 回）。実機未確認。
+  - ステータスバーは自前の SpringBoard のもの（§4.4。出せないときは iOS 本物＝Escapist の窓のもの）。前面のアプリが頼んだ
+    文字色・非表示（シーンの client settings の `statusBarStyle`・`statusBarHidden`、FrontBoard の observer と前面の間 0.5 秒
+    ごとの読み取り）に従う。ホーム画面・ローダー・スイッチャーでは白。ログ `scene: <id> status bar: style N, shown/hidden`
+    （アプリごとに 1 回）。
   - ● ホーム（アプリは止めない）。▢ スイッチャー（アプリを閉じるのはスイッチャーで上にスワイプ）。
   - **スイッチャー**（`EKSwitcherView`）: iOS のスイッチャーは SpringBoard.framework の一部（`SBFluidSwitcherViewController`
     ほか約 400 クラス、本物の SpringBoard のシーン管理に依存）で動かせないので、**見た目と動きを iPhone の純正に似せて
@@ -447,7 +464,8 @@ Escapist.app（ホスト）
 | URL でアプリを開く | データコンテナの plist + Darwin 通知 | FrontBoard で URL を渡せない |
 | App ライブラリの分類 | provider の source を自前にして `LSApplicationCategoryType`（無ければ App Store の lookup の分類）から作った map を返す | iOS の分類サービスは Escapist のアプリを知らない |
 | アイコンのスタイル | ライト／ダークだけ（窓の interface style）。クリア・色合いは無し | IconServices は Escapist のアプリの外観付きアイコンを作れない |
-| 壁紙を編集 | 写真ピッカーで選んだ画像を壁紙にする | iOS の壁紙エディタ（PosterBoard）は iOS 自身の壁紙を編集する |
+| 壁紙を編集 | 写真ピッカーで選んだ画像を自前の Move and Scale で合わせて壁紙にする | iOS の壁紙エディタ（PosterBoard・PhotosPosterUI）は PosterBoard の編集シーンと Photos の entitlement が要る |
+| ステータスバーの中身 | UIKit が全アプリに配る値（UIStatusBarServer）を自前の SpringBoard のバーが読む | 時刻以外（電波・Wi-Fi・電池）はアプリが自分では集められない |
 | ホーム画面とナビゲーションバー | ホーム画面は画面全体、バーは下端に重ね、SpringBoardHome のレイアウトでドックを上げてページの上下の余白を減らす（`SBHomeLayout.m`） | 画面の下端は Escapist のバーが使う。縮小表示はフォルダ・App ライブラリに余白が出た |
 | ウィジェットのタップ | アクセシビリティ → 合成タッチの順 | ウィジェットにタッチを届ける iOS の経路（chronod）は使えない |
 | Intents 拡張の既定値・選択肢 | ウィジェットのホストに読み込んで聞く。クラスを多く共有する拡張には聞かない（`WGSharedClasses`） | 別プロセスで聞く仕組みが未実装。同じプロセスだと静的リンクした型がぶつかって落ちる |
@@ -492,7 +510,7 @@ Escapist.app（ホスト）
 
 ## 5. 現在の状態（2026-12-05 時点）
 
-最新は `Aquaappl/aaa` の `slop` ブランチ。rootless の tweak を Sileo・Zebra から roothide のように入れられるスイッチをローダーに足した（§4.3、実機未確認）。Patcher が遅い（lumenboard で 37 秒）→ tweak の準備を合うときだけにし、予備のプロセスは止めた（§4.2）。BoldersReborn（依存の ichitaso の IconOrder を入れたら入った）でフォルダを開くと落ちた → `-[SpringBoard addActiveOrientationObserver:]` など（§4.4）。予備のプロセスが使われていなかったのを直した（§4.2）。BoldersReborn の取り込みが失敗した（apt-get exit 100 の理由がログに無く、dpkg -i の後 apt-get -f が外し、apt-get が libdispatch で SIGTRAP）→ apt の出力をログに、依存が無ければ止めて名前を出す、crash info を出す（実機未確認）。起動済みの予備の拡張プロセスで spawn を速くした（§4.2、Patcher が遅い対策。実機未確認）。ステータスバーを前面アプリに従わせ、バッジ・編集モードの×・バックグラウンド再生を足した（実機未確認）。
+最新は `Aquaappl/aaa` の `slop` ブランチ。壁紙に Move and Scale を、ステータスバーを自前の SpringBoard の UIKit のバー（tweak が効く）にした（§4.4、実機未確認）。rootless の tweak を Sileo・Zebra から roothide のように入れられるスイッチをローダーに足した（§4.3、実機未確認）。Patcher が遅い（lumenboard で 37 秒）→ tweak の準備を合うときだけにし、予備のプロセスは止めた（§4.2）。BoldersReborn（依存の ichitaso の IconOrder を入れたら入った）でフォルダを開くと落ちた → `-[SpringBoard addActiveOrientationObserver:]` など（§4.4）。予備のプロセスが使われていなかったのを直した（§4.2）。BoldersReborn の取り込みが失敗した（apt-get exit 100 の理由がログに無く、dpkg -i の後 apt-get -f が外し、apt-get が libdispatch で SIGTRAP）→ apt の出力をログに、依存が無ければ止めて名前を出す、crash info を出す（実機未確認）。起動済みの予備の拡張プロセスで spawn を速くした（§4.2、Patcher が遅い対策。実機未確認）。ステータスバーを前面アプリに従わせ、バッジ・編集モードの×・バックグラウンド再生を足した（実機未確認）。
 壁紙の選択を iOS 純正（PosterBoard のギャラリー）にするのは §2（iOS 本体に触れない）に当たるので保留。TweakSettings の Actions（NSTask、§4.3）と、スタックの編集を純正のカード（§4.5）にした（実機未確認）。スイッチャーを純正に似せて書き直した（§4.6。実機で動いた）。build `77301c903d06` で Patcher で変換した TweakSettings に
 Cylinder が出なかった（`/var/jb` のパスが jbroot に向かない）→ `EKRootless.c`（§4.3）。build `7f2e01ec2dab` で一覧に出たが、効果が 0 個（libroot の代わりの `/var/jb`）
 → Escapist の libroot と、tweak の設定を SpringBoard と共有（§4.3）。build `1adb9d6261ff` で libroot は効いた（TweakSettings で

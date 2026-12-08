@@ -134,7 +134,7 @@ Open the loader from the **Escapist** icon on the home screen. It is based on Do
 | Settings › Tweak Injection | Turns tweak loading on or off for all programs. |
 | Settings › Rootless packages | Offers rootless packages in Sileo and Zebra and converts them on install (see below). |
 | Settings › Signing certificate | Replaces the certificate used for signing. |
-| Settings › Wallpaper | Picks a home screen wallpaper from your photos. |
+| Settings › Wallpaper | Picks a home screen wallpaper from your photos, then lets you move and scale it. |
 | Settings › Logs | Collects every log into one report that you can share. |
 | Settings › Uninstall | Removes the bootstrap, all packages and their data. |
 
@@ -177,8 +177,10 @@ Escapist runs entirely inside a sandboxed app, which sets some hard limits:
 
 - **Not available:** the lock screen, Control Center, Notification Center and the Settings app. iOS's own apps, such as
   Safari and Settings, cannot be run inside Escapist.
-- **The status bar** is iOS's own status bar of the Escapist window. Status bar tweaks have nothing to hook, and tweaks
-  for hardware Escapist does not reproduce, such as the Dynamic Island, do not apply.
+- **The status bar** is drawn by Escapist's SpringBoard with UIKit's own status bar class, as on iOS, so status bar tweaks
+  loaded into SpringBoard can hook it. Its contents are the values UIKit gives every app. If it cannot be made, iOS's
+  status bar of the Escapist window is shown instead. Tweaks for hardware Escapist does not reproduce, such as the
+  Dynamic Island, do not apply.
 - **No code patching.** `MSHookFunction` and similar are emulated by rebinding symbol pointers. Calls made from inside
   iOS's shared cache cannot be redirected.
 - **Icon themes** that work through IconServices are not drawn by Escapist's home screen. Icon maps written by
@@ -244,7 +246,7 @@ Confirmed on a device:
 - tweaks such as Cylinder Reborn, including rootless builds converted with roothide Patcher;
 - the app switcher.
 
-Recently added, but not yet confirmed on a device: status bar style following the front app, icon badges, deleting apps
+Recently added, but not yet confirmed on a device: SpringBoard's own status bar, Move and Scale for wallpapers, status bar style following the front app, icon badges, deleting apps
 from edit mode, background audio, respring requests from apps and tweaks, and LumenBoard theme icons.
 
 The design document [CLAUDE.md](CLAUDE.md) tracks the current state and known issues (§5).

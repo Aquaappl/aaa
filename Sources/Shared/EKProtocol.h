@@ -108,6 +108,15 @@ enum {
 #define EK_NOTE_WALLPAPER    "org.aquaappl.escapist.wallpaper"
 #define EK_NOTE_BACK         "org.aquaappl.escapist.back."
 #define EK_NOTE_BACK_HANDLED "org.aquaappl.escapist.back.handled."
+// SpringBoard's status bar (Sources/SpringBoard/SBStatusBar.m): SpringBoard draws UIKit's status bar in
+// a remote CAContext and gives Escapist its id (EK_OP_SHELL "statusbar-context" {id height}); Escapist
+// shows it above everything. Escapist tells SpringBoard the colour and the height of iOS's bar in the
+// notification's state: bits 0-3 the colour, bits 8-23 the height in quarter points.
+#define EK_NOTE_STATUSBAR    "org.aquaappl.escapist.statusbar"
+#define EK_SB_STATE_STYLE_MASK    0xfULL
+#define EK_SB_STATE_LIGHT_TEXT    0ULL
+#define EK_SB_STATE_DARK_TEXT     1ULL
+#define EK_SB_STATE_HEIGHT_SHIFT  8
 
 // EK_OP_NOW_PLAYING requests ("req"). Apps report what MPNowPlayingInfoCenter is told; SpringBoard
 // long-polls for changes and sends remote commands back, which the app long-polls for.

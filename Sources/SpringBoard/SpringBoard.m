@@ -1628,6 +1628,7 @@ static const unsigned long long SBLayoutOptionLargeIcons = 0x08 | 0x10;
     [w makeKeyAndVisible];
     self.window = w;
     ((SpringBoard *)UIApplication.sharedApplication).window = w;
+    SBStatusBarStart((UIWindowScene *)scene);
 }
 
 - (void)sceneDidBecomeActive:(UIScene *)scene
