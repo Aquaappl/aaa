@@ -7,12 +7,6 @@ name: Build Escapist
 # SideStore source: apps.json on the altstore branch,
 #   https://raw.githubusercontent.com/<owner>/<repo>/altstore/apps.json
 # A failed build becomes the prerelease build-<12 hex>-failed (errors in its notes and errors.txt).
-#
-# Where it runs: the author's Mac mini as a self-hosted runner (labels self-hosted, macOS, ARM64),
-# because GitHub's macOS runners were slow to be given. It needs Xcode with the iOS 27 SDK (the one
-# xcode-select points at), Homebrew (build.sh installs xcodegen) and gh. Only pushes to this
-# repository and manual runs start it (no pull_request trigger), so no one else's code runs there.
-# The repository variable EK_RUNS_ON (JSON, e.g. "macos-latest") sends it back to GitHub's runners.
 
 on:
   push:
@@ -29,30 +23,17 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ${{ fromJSON(vars.EK_RUNS_ON || '["self-hosted","macOS","ARM64"]') }}
+    runs-on: macos-latest
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
-        with:
-          # on the Mac mini, keep build/ (Xcode's derived data) between runs so a build is incremental;
-          # build.sh removes its own outputs before it starts
-          clean: ${{ runner.environment == 'github-hosted' }}
 
       - name: Select newest Xcode
-        if: runner.environment == 'github-hosted'
         run: |
           NEWEST="$(ls -d /Applications/Xcode_*.app | grep -v -i beta | sort -V | tail -1)"
           echo "selecting $NEWEST"
           sudo xcode-select -s "$NEWEST"
           xcodebuild -version
-
-      - name: Check the self-hosted Mac
-        if: runner.environment != 'github-hosted'
-        run: |
-          xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-version
-          command -v gh >/dev/null || { echo "::error::gh is not installed on this Mac (brew install gh)"; exit 1; }
-          command -v brew >/dev/null || command -v xcodegen >/dev/null || { echo "::error::neither Homebrew nor xcodegen is installed"; exit 1; }
 
       - name: Build (.ipa / .tipa)
         id: build

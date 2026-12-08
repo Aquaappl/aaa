@@ -218,7 +218,7 @@ SDK:
 SDK=/path/to/iPhoneOS.sdk scripts/check.sh
 ```
 
-Every push to the development branch is built by GitHub Actions (on the author's Mac as a self-hosted runner). Each build is published as a release named
+Every push to the development branch is built by GitHub Actions. Each build is published as a release named
 `build-<commit>` and added to the AltStore / SideStore source.
 
 ## Repository layout

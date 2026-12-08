@@ -614,10 +614,8 @@ plutil が exit 1 → `-[NSProcessInfo arguments]` がゲストの argv にな�
 - push の前に必ず `scripts/check.sh` を通す（clang + iOS SDK のヘッダで文法チェック）。SDK は
   `git clone --filter=blob:none --sparse https://github.com/xybp888/iOS-SDKs` で `iPhoneOS27.0.sdk` だけ sparse checkout し、
   `SDK=<そのパス> scripts/check.sh`。
-- `slop` ブランチに push すると、このリポだけで完結する `.github/workflows/build.yml`（作者の Mac mini の self-hosted ランナー
-  （ラベル self-hosted・macOS・ARM64、`~/actions-runner-escapist`）。GitHub の macOS ランナーは割り当てが遅かったため。2026-12-08、
-  ユーザーの指示。リポの変数 `EK_RUNS_ON`（JSON、例 `"macos-latest"`）で GitHub のランナーに戻せる。Mac mini では `build/` を残して
-  差分ビルド。pull_request では動かない。GITHUB_TOKEN だけで、ほかのリポや secret は使わない）が `scripts/build.sh` で未署名の .ipa / .tipa を作り（バージョンは `0.1.<run 番号>`、
+- `slop` ブランチに push すると、このリポだけで完結する `.github/workflows/build.yml`（macOS ランナー、GITHUB_TOKEN だけ。
+  ほかのリポや secret は使わない）が `scripts/build.sh` で未署名の .ipa / .tipa を作り（バージョンは `0.1.<run 番号>`、
   `EK_VERSION`・`EK_BUILD`）、このリポのリリース `build-<コミットの12桁>`（安定版・latest）に置き、AltStore / SideStore の
   ソース（`altstore` ブランチの `apps.json`、`scripts/altstore_source.py`。権限はビルドした Info.plist のプライバシーの説明文と
   木の entitlements から。新しい順に 20 個）に足す。ソースの URL は
