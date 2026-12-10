@@ -91,6 +91,9 @@ Escapist.app（ホスト）
 ### 4.1 インストール（ローダーの主ボタン）
 
 IPA は一時フォルダへ展開し、アーカイブの読み取り・書き込み、アプリの識別子と実行ファイルを確認する。既存アプリは同一ボリューム上のディレクトリ交換で更新し、その後に従来どおり配置先で署名する。tar の途中でヘッダを読み切れない場合は展開失敗を返す。
+.ipa の zip は libarchive の ARCHIVE_WARN（C ロケールで変換できない名前など）では止めず続ける（名前は `…_utf8` で取る）。中のシンボリックリンクが
+外を指さないかは名前だけで調べる（`EKLinkStaysInside`。実パスで比べると、在るパスだけ `/private` が外れて `Versions/Current` などを断った）。
+`prepareExecutable:`・`prepareLibrary:` は spawn・dlopen のたびにカーネルのキューから呼ばれるので、それぞれ autorelease pool を持つ。
 1. OwnGoal Stripe の `bootstrap-iphoneos-arm64e.tar.zst`（Stripe 1900、`https://stripe.owngoal.dev/`）をダウンロード。
 2. zstd+tar を流しながら jbroot に展開し、ファイルの所有者を `EKMeta` に記録。
 3. `usr/lib/roothideinit.dylib` を自作版（`Sources/RootHideInit`）に差し替え。

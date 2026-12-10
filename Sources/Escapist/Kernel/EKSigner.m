@@ -494,36 +494,52 @@ static BOOL EKRefreshFile(NSString *path, NSString **error)
 
 - (BOOL)prepareExecutable:(NSString *)path linkeditBypass:(BOOL *)linkeditBypass error:(NSString **)error
 {
-    if ([self isPrepared:path]) {
-        if (linkeditBypass) *linkeditBypass = [[self recordFor:path][@"b"] boolValue];
+    // its own pool: called for every spawn on the kernel's work queue, and the walk through the
+    // dependencies makes many strings (hundreds of spawns in a row for the Patcher)
+    BOOL ok = NO;
+    NSString *failure = nil;
+    @autoreleasepool {
+        if ([self isPrepared:path]) {
+            if (linkeditBypass) *linkeditBypass = [[self recordFor:path][@"b"] boolValue];
+            [self prepareDependenciesOf:path visited:[NSMutableSet set]];
+            return YES;
+        }
+        if (![EKSigner isMachO:path]) {
+            if (error) *error = @"not a Mach-O file";
+            return NO;
+        }
+        NSString *e = nil;
+        ok = [self signFile:path executable:EKIsExecutable(path) bypass:linkeditBypass error:&e];
+        failure = e;   // kept past the pool
+        if (ok) EKLog(@"signer: prepared %@", path.lastPathComponent);
+        else EKLog(@"signer: %@: %@", path, e ?: @"failed");
         [self prepareDependenciesOf:path visited:[NSMutableSet set]];
-        return YES;
     }
-    if (![EKSigner isMachO:path]) {
-        if (error) *error = @"not a Mach-O file";
-        return NO;
-    }
-    BOOL ok = [self signFile:path executable:EKIsExecutable(path) bypass:linkeditBypass error:error];
-    if (ok) EKLog(@"signer: prepared %@", path.lastPathComponent);
-    else EKLog(@"signer: %@: %@", path, error ? *error : @"failed");
-    [self prepareDependenciesOf:path visited:[NSMutableSet set]];
+    if (error && !ok) *error = failure;
     return ok;
 }
 
 - (BOOL)prepareLibrary:(NSString *)path error:(NSString **)error
 {
-    char real[PATH_MAX];
-    if (realpath(path.fileSystemRepresentation, real) == NULL) {
-        if (error) *error = @"no such file";
-        return NO;
-    }
-    NSString *p = @(real);
+    // its own pool, as above (every dlopen of a guest)
     BOOL ok = YES;
-    if (![self isPrepared:p] && [self isOurs:p] && [EKSigner isMachO:p]) {
-        ok = [self signFile:p executable:NO bypass:NULL error:error];
-        if (ok) EKLog(@"signer: prepared %@", p.lastPathComponent);
+    NSString *failure = nil;
+    @autoreleasepool {
+        char real[PATH_MAX];
+        if (realpath(path.fileSystemRepresentation, real) == NULL) {
+            if (error) *error = @"no such file";
+            return NO;
+        }
+        NSString *p = @(real);
+        if (![self isPrepared:p] && [self isOurs:p] && [EKSigner isMachO:p]) {
+            NSString *e = nil;
+            ok = [self signFile:p executable:NO bypass:NULL error:&e];
+            failure = e;
+            if (ok) EKLog(@"signer: prepared %@", p.lastPathComponent);
+        }
+        [self prepareDependenciesOf:p visited:[NSMutableSet set]];
     }
-    [self prepareDependenciesOf:p visited:[NSMutableSet set]];
+    if (error && !ok) *error = failure;
     return ok;
 }
 

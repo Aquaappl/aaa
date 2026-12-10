@@ -323,6 +323,27 @@ static BOOL EKCouldNotRun(NSString *output)
 typedef struct archive archive_t;
 typedef struct archive_entry archive_entry_t;
 
+#define EK_ARCHIVE_OK    0
+#define EK_ARCHIVE_EOF   1
+#define EK_ARCHIVE_WARN  (-20)
+
+/// Whether a link at `relDir` (inside the archive) pointing to `target` stays inside the archive.
+/// Worked out on the names alone: comparing real paths fails when one side exists and the other does
+/// not yet (only an existing path loses its /private), which turned links like Versions/Current away.
+static BOOL EKLinkStaysInside(NSString *relDir, NSString *target)
+{
+    if (target.length == 0 || target.isAbsolutePath) return NO;
+    NSInteger depth = 0;
+    NSMutableArray *parts = [relDir.pathComponents mutableCopy];
+    [parts addObjectsFromArray:target.pathComponents];
+    for (NSString *c in parts) {
+        if (c.length == 0 || [c isEqualToString:@"."] || [c isEqualToString:@"/"]) continue;
+        if ([c isEqualToString:@".."]) { if (--depth < 0) return NO; }
+        else depth++;
+    }
+    return YES;
+}
+
 static NSString *EKUnzip(NSString *zip, NSString *dest)
 {
     static void *h;
@@ -335,10 +356,12 @@ static NSString *EKUnzip(NSString *zip, NSString *dest)
     int (*next)(archive_t *, archive_entry_t **) = dlsym(h, "archive_read_next_header");
     int (*data_block)(archive_t *, const void **, size_t *, int64_t *) = dlsym(h, "archive_read_data_block");
     int (*rfree)(archive_t *) = dlsym(h, "archive_read_free");
-    const char *(*pathname)(archive_entry_t *) = dlsym(h, "archive_entry_pathname");
+    // the UTF-8 names: the plain ones are converted to the locale (C here) and come with
+    // ARCHIVE_WARN, or not at all, for names that are not ASCII
+    const char *(*pathname)(archive_entry_t *) = dlsym(h, "archive_entry_pathname_utf8") ?: dlsym(h, "archive_entry_pathname");
     unsigned (*filetype)(archive_entry_t *) = dlsym(h, "archive_entry_filetype");
     unsigned (*perm)(archive_entry_t *) = dlsym(h, "archive_entry_perm");
-    const char *(*symlinkTarget)(archive_entry_t *) = dlsym(h, "archive_entry_symlink");
+    const char *(*symlinkTarget)(archive_entry_t *) = dlsym(h, "archive_entry_symlink_utf8") ?: dlsym(h, "archive_entry_symlink");
     const char *(*errstr)(archive_t *) = dlsym(h, "archive_error_string");
     if (!read_new || !support_zip || !open_file || !next || !data_block || !rfree || !pathname || !filetype) return @"libarchive lacks what is needed";
     archive_t *a = read_new();
@@ -349,7 +372,14 @@ static NSString *EKUnzip(NSString *zip, NSString *dest)
     archive_entry_t *e = NULL;
     NSString *err = nil;
     int status;
-    while ((status = next(a, &e)) == 0) {
+    BOOL warned = NO;
+    // ARCHIVE_WARN is not the end: the entry is there (libarchive warns about names it could not
+    // convert, for one). Stopping at it used to leave the app half extracted.
+    while ((status = next(a, &e)) == EK_ARCHIVE_OK || status == EK_ARCHIVE_WARN) {
+        if (status == EK_ARCHIVE_WARN && !warned) {
+            warned = YES;
+            EKLog(@"import: libarchive warned (%s); going on", errstr ? errstr(a) ?: "?" : "?");
+        }
         NSString *rel = @(pathname(e) ?: "");
         if (rel.length == 0 || [rel.pathComponents containsObject:@".."] || rel.isAbsolutePath) continue;
         NSString *path = [dest stringByAppendingPathComponent:rel];
@@ -379,9 +409,8 @@ static NSString *EKUnzip(NSString *zip, NSString *dest)
         if (type == 0120000) {
             const char *target = symlinkTarget ? symlinkTarget(e) : NULL;
             NSString *link = target ? [NSString stringWithUTF8String:target] : nil;
-            NSString *resolved = [[parent stringByAppendingPathComponent:link ?: @""] stringByStandardizingPath];
-            if (!link.length || link.isAbsolutePath || ![resolved hasPrefix:[dest.stringByStandardizingPath stringByAppendingString:@"/"]] ||
-                symlink(target, path.fileSystemRepresentation) != 0) { err = [NSString stringWithFormat:@"cannot create link %@", rel]; break; }
+            if (!EKLinkStaysInside(rel.stringByDeletingLastPathComponent, link) ||
+                symlink(target, path.fileSystemRepresentation) != 0) { err = [NSString stringWithFormat:@"cannot create link %@ -> %@", rel, link ?: @"?"]; break; }
             continue;
         }
         int fd = open(path.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0644);
@@ -389,7 +418,7 @@ static NSString *EKUnzip(NSString *zip, NSString *dest)
         const void *buf;
         size_t size;
         int64_t off;
-        while ((status = data_block(a, &buf, &size, &off)) == 0) {
+        while ((status = data_block(a, &buf, &size, &off)) == EK_ARCHIVE_OK || status == EK_ARCHIVE_WARN) {
             const uint8_t *cursor = buf;
             while (size) {
                 ssize_t written = pwrite(fd, cursor, size, off);
@@ -401,12 +430,12 @@ static NSString *EKUnzip(NSString *zip, NSString *dest)
             }
             if (err) break;
         }
-        if (!err && status != 1) err = @(errstr ? errstr(a) ?: "archive data error" : "archive data error");
+        if (!err && status != EK_ARCHIVE_EOF) err = @(errstr ? errstr(a) ?: "archive data error" : "archive data error");
         if (!err && perm && fchmod(fd, (perm(e) & 0777) | 0600) != 0) err = [NSString stringWithFormat:@"chmod %@: %s", rel, strerror(errno)];
         if (close(fd) != 0 && !err) err = [NSString stringWithFormat:@"close %@: %s", rel, strerror(errno)];
         if (err) break;
     }
-    if (!err && status != 1) err = @(errstr ? errstr(a) ?: "archive header error" : "archive header error");
+    if (!err && status != EK_ARCHIVE_EOF) err = @(errstr ? errstr(a) ?: "archive header error" : "archive header error");
     rfree(a);
     return err;
 }
