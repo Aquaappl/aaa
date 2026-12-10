@@ -79,11 +79,12 @@ extern const char *ZSTD_getErrorName(size_t code);
     if ((self = [super init])) {
         _src = source;
         _ds = ZSTD_createDStream();
-        ZSTD_initDStream(_ds);
+        if (!_ds || ZSTD_isError(ZSTD_initDStream(_ds))) { self.error = @"cannot initialize zstd"; return self; }
         _inCap = ZSTD_DStreamInSize();
         _outCap = ZSTD_DStreamOutSize();
         _in = malloc(_inCap);
         _out = malloc(_outCap);
+        if (!_in || !_out) self.error = @"cannot allocate zstd buffers";
         _ib = (ZSTD_inBuffer){ _in, 0, 0 };
     }
     return self;
@@ -96,6 +97,7 @@ extern const char *ZSTD_getErrorName(size_t code);
 }
 - (NSInteger)read:(uint8_t *)buf length:(NSUInteger)len
 {
+    if (self.error) return -1;
     while (_outPos == _outLen) {
         if (_ib.pos == _ib.size) {
             if (_srcDone) return 0;
@@ -169,8 +171,12 @@ static void EKParsePax(NSData *d, NSMutableDictionary *out)
     while (p < end) {
         char *sp = memchr(p, ' ', (size_t)(end - p));
         if (sp == NULL) break;
-        long len = strtol(p, NULL, 10);
-        if (len <= 0 || p + len > end) break;
+        size_t len = 0;
+        for (const char *digit = p; digit < sp; digit++) {
+            if (*digit < '0' || *digit > '9' || len > (SIZE_MAX - 9) / 10) return;
+            len = len * 10 + (size_t)(*digit - '0');
+        }
+        if (len > (size_t)(end - p) || len <= (size_t)(sp - p) + 2) break;
         const char *kv = sp + 1, *rec_end = p + len - 1;   // without the trailing \n
         const char *eq = memchr(kv, '=', (size_t)(rec_end - kv));
         if (eq) {
@@ -194,10 +200,11 @@ static NSString *EKExtract(EKByteSource *src, NSString *dest, BOOL ownership, NS
     NSMutableDictionary *globalPax = [NSMutableDictionary dictionary];
     NSMutableArray<NSArray *> *dirModes = [NSMutableArray array];
     uint8_t *buf = malloc(1 << 20);
+    if (!buf) return @"cannot allocate tar buffer";
     NSString *err = nil;
     int zeros = 0;
     for (;;) {
-        if (!EKReadFully(src, hdr, 512)) { if (entries == 0) err = src.error ?: @"not a tar archive (empty)"; break; }
+        if (!EKReadFully(src, hdr, 512)) { err = src.error ?: (entries == 0 ? @"not a tar archive (empty)" : @"tar: missing end of archive"); break; }
         BOOL allZero = YES;
         for (int i = 0; i < 512; i++) if (hdr[i]) { allZero = NO; break; }
         if (allZero) { if (++zeros >= 2) break; continue; }

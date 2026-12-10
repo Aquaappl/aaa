@@ -325,7 +325,9 @@ typedef struct archive_entry archive_entry_t;
 
 static NSString *EKUnzip(NSString *zip, NSString *dest)
 {
-    void *h = dlopen("/usr/lib/libarchive.2.dylib", RTLD_NOW);
+    static void *h;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ h = dlopen("/usr/lib/libarchive.2.dylib", RTLD_NOW); });
     if (h == NULL) return @"libarchive is not available";
     archive_t *(*read_new)(void) = dlsym(h, "archive_read_new");
     int (*support_zip)(archive_t *) = dlsym(h, "archive_read_support_format_zip");
@@ -340,30 +342,71 @@ static NSString *EKUnzip(NSString *zip, NSString *dest)
     const char *(*errstr)(archive_t *) = dlsym(h, "archive_error_string");
     if (!read_new || !support_zip || !open_file || !next || !data_block || !rfree || !pathname || !filetype) return @"libarchive lacks what is needed";
     archive_t *a = read_new();
+    if (!a) return @"cannot allocate archive reader";
     support_zip(a);
     if (open_file(a, zip.fileSystemRepresentation, 1 << 16) != 0) { NSString *e = @(errstr ? errstr(a) ?: "open failed" : "open failed"); rfree(a); return e; }
     NSFileManager *fm = NSFileManager.defaultManager;
     archive_entry_t *e = NULL;
     NSString *err = nil;
-    while (next(a, &e) == 0) {
+    int status;
+    while ((status = next(a, &e)) == 0) {
         NSString *rel = @(pathname(e) ?: "");
         if (rel.length == 0 || [rel.pathComponents containsObject:@".."] || rel.isAbsolutePath) continue;
         NSString *path = [dest stringByAppendingPathComponent:rel];
         unsigned type = filetype(e);
-        if (type == 0040000) { [fm createDirectoryAtPath:path withIntermediateDirectories:YES attributes:nil error:nil]; continue; }
-        [fm createDirectoryAtPath:path.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
-        if (type == 0120000 && symlinkTarget) { symlink(symlinkTarget(e), path.fileSystemRepresentation); continue; }
-        int fd = open(path.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-        if (fd < 0) { err = [NSString stringWithFormat:@"cannot write %@", rel]; break; }
+        NSString *parent = path.stringByDeletingLastPathComponent;
+        // Each import owns its empty staging directory. Never use an archived link as
+        // a parent when materializing a later entry.
+        NSString *ancestor = parent;
+        struct stat st;
+        while (ancestor.length > dest.length) {
+            if (lstat(ancestor.fileSystemRepresentation, &st) == 0 && !S_ISDIR(st.st_mode)) {
+                err = [NSString stringWithFormat:@"invalid parent directory for %@", rel];
+                break;
+            }
+            ancestor = ancestor.stringByDeletingLastPathComponent;
+        }
+        if (err) break;
+        NSError *failure = nil;
+        if (![fm createDirectoryAtPath:parent withIntermediateDirectories:YES attributes:nil error:&failure]) {
+            err = failure.localizedDescription;
+            break;
+        }
+        if (type == 0040000) {
+            if (![fm createDirectoryAtPath:path withIntermediateDirectories:YES attributes:nil error:&failure]) { err = failure.localizedDescription; break; }
+            continue;
+        }
+        if (type == 0120000) {
+            const char *target = symlinkTarget ? symlinkTarget(e) : NULL;
+            NSString *link = target ? [NSString stringWithUTF8String:target] : nil;
+            NSString *resolved = [[parent stringByAppendingPathComponent:link ?: @""] stringByStandardizingPath];
+            if (!link.length || link.isAbsolutePath || ![resolved hasPrefix:[dest.stringByStandardizingPath stringByAppendingString:@"/"]] ||
+                symlink(target, path.fileSystemRepresentation) != 0) { err = [NSString stringWithFormat:@"cannot create link %@", rel]; break; }
+            continue;
+        }
+        int fd = open(path.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0644);
+        if (fd < 0) { err = [NSString stringWithFormat:@"cannot write %@: %s", rel, strerror(errno)]; break; }
         const void *buf;
         size_t size;
         int64_t off;
-        while (data_block(a, &buf, &size, &off) == 0) {
-            if (pwrite(fd, buf, size, off) != (ssize_t)size) break;
+        while ((status = data_block(a, &buf, &size, &off)) == 0) {
+            const uint8_t *cursor = buf;
+            while (size) {
+                ssize_t written = pwrite(fd, cursor, size, off);
+                if (written < 0 && errno == EINTR) continue;
+                if (written <= 0) { err = [NSString stringWithFormat:@"write %@: %s", rel, written ? strerror(errno) : "no progress"]; break; }
+                cursor += written;
+                off += written;
+                size -= (size_t)written;
+            }
+            if (err) break;
         }
-        if (perm) fchmod(fd, (perm(e) & 0777) | 0600);
-        close(fd);
+        if (!err && status != 1) err = @(errstr ? errstr(a) ?: "archive data error" : "archive data error");
+        if (!err && perm && fchmod(fd, (perm(e) & 0777) | 0600) != 0) err = [NSString stringWithFormat:@"chmod %@: %s", rel, strerror(errno)];
+        if (close(fd) != 0 && !err) err = [NSString stringWithFormat:@"close %@: %s", rel, strerror(errno)];
+        if (err) break;
     }
+    if (!err && status != 1) err = @(errstr ? errstr(a) ?: "archive header error" : "archive header error");
     rfree(a);
     return err;
 }
@@ -495,8 +538,23 @@ static NSString *EKTreeStamp(NSString *dir)
         for (NSString *n in [fm contentsOfDirectoryAtPath:payload error:nil]) if ([n.pathExtension isEqualToString:@"app"]) app = n;
         if (app == nil) { [fm removeItemAtPath:tmp error:nil]; say(@"no app in the .ipa"); return NO; }
         NSString *dest = [jb stringByAppendingPathComponent:[@"Applications" stringByAppendingPathComponent:app]];
-        [fm removeItemAtPath:dest error:nil];
-        if (![fm moveItemAtPath:[payload stringByAppendingPathComponent:app] toPath:dest error:nil]) { [fm removeItemAtPath:tmp error:nil]; say(@"cannot move the app"); return NO; }
+        NSString *incoming = [payload stringByAppendingPathComponent:app];
+        NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[incoming stringByAppendingPathComponent:@"Info.plist"]];
+        NSString *exe = info[@"CFBundleExecutable"];
+        if (![info[@"CFBundleIdentifier"] isKindOfClass:NSString.class] || ![info[@"CFBundleIdentifier"] length] ||
+            ![exe isKindOfClass:NSString.class] || !exe.length || ![exe isEqual:exe.lastPathComponent] ||
+            ![EKSigner isMachO:[incoming stringByAppendingPathComponent:exe]]) {
+            [fm removeItemAtPath:tmp error:nil];
+            say(@"The IPA is missing a valid app identifier or executable.");
+            return NO;
+        }
+        int moved = renamex_np(incoming.fileSystemRepresentation, dest.fileSystemRepresentation, RENAME_EXCL);
+        if (moved < 0 && errno == EEXIST) moved = renamex_np(incoming.fileSystemRepresentation, dest.fileSystemRepresentation, RENAME_SWAP);
+        if (moved < 0) {
+            say([NSString stringWithFormat:@"cannot install %@: %s", app, strerror(errno)]);
+            [fm removeItemAtPath:tmp error:nil];
+            return NO;
+        }
         [fm removeItemAtPath:tmp error:nil];
         NSMutableArray *errors = [NSMutableArray array];
         NSUInteger n = [EKSigner.shared prepareTree:dest errors:errors progress:nil];

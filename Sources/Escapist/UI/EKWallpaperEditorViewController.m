@@ -25,7 +25,7 @@ static UIImage *EKWallpaperWorkingImage(UIImage *image)
     CGFloat longest = MAX(image.size.width, image.size.height) * image.scale;
     if (longest <= limit || longest <= 0) return image;
     CGFloat k = limit / longest;
-    CGSize size = CGSizeMake(floor(image.size.width * image.scale * k), floor(image.size.height * image.scale * k));
+    CGSize size = CGSizeMake(MAX(1, floor(image.size.width * image.scale * k)), MAX(1, floor(image.size.height * image.scale * k)));
     UIGraphicsImageRendererFormat *f = [UIGraphicsImageRendererFormat preferredFormat];
     f.scale = 1;
     f.opaque = YES;
@@ -124,6 +124,7 @@ static UIImage *EKWallpaperWorkingImage(UIImage *image)
 
 - (void)finish:(UIImage *)result
 {
+    if (!_done) return;
     void (^done)(UIImage *) = _done;
     _done = nil;
     [self.presentingViewController dismissViewControllerAnimated:YES completion:^{ if (done) done(result); }];

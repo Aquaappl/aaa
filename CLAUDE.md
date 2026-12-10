@@ -89,6 +89,8 @@ Escapist.app（ホスト）
 ## 4. 実装の詳細
 
 ### 4.1 インストール（ローダーの主ボタン）
+
+IPA は一時フォルダへ展開し、アーカイブの読み取り・書き込み、アプリの識別子と実行ファイルを確認する。既存アプリは同一ボリューム上のディレクトリ交換で更新し、その後に従来どおり配置先で署名する。tar の途中でヘッダを読み切れない場合は展開失敗を返す。
 1. OwnGoal Stripe の `bootstrap-iphoneos-arm64e.tar.zst`（Stripe 1900、`https://stripe.owngoal.dev/`）をダウンロード。
 2. zstd+tar を流しながら jbroot に展開し、ファイルの所有者を `EKMeta` に記録。
 3. `usr/lib/roothideinit.dylib` を自作版（`Sources/RootHideInit`）に差し替え。
@@ -102,6 +104,8 @@ Escapist.app（ホスト）
 8. 同梱の SpringBoard を入れる。
 
 ### 4.2 プロセス・署名・コードの読み込み
+
+署名記録の明示保存と遅延保存は同じ直列キューで処理する。書き込み失敗時は次の保存時に再試行する。証明書を差し替えたときは進行中の署名が終わるまで旧証明書の署名用オブジェクトを保持する。
 - **署名**: ゲストの Mach-O はユーザー証明書で ZSign 署名する。毎回ファイルの**新しいコピー**に書いてから置き換える
   （実行済みの vnode に書くと CODESIGNING で落ちる）。署名の記録（sigdb）は `Library/Escapist/` からのパスがキー（`EKDBKey`）。
   元の entitlements は sigdb と、ファイルの xattr `org.aquaappl.escapist.entitlements` の両方に保存し、xattr を優先して読む。
@@ -340,6 +344,8 @@ Escapist.app（ホスト）
 - iOS 本物の SpringBoard・chronod のサービス（`com.apple.springboard*`・`com.apple.chrono*`）は引かない（EKServices で拒否）。
 
 ### 4.5 ウィジェット
+
+スタック編集を終了したら、その表示要求のタイマーを無効にする。閉じた直後に代替シートが開いたり、前回のタイマーが次の表示要求の起動記録を消したりするのを防ぐ。
 - 各アプリの WidgetKit 拡張を iOS と同じく**別プロセス**で動かし、アプリ自身の SwiftUI で描く（本物のウィジェット。作者の
   SwitzachWidgetProbe（github.com/Aquaappl/switzachwidgetprobe）を元に Escapist 用に直したもの）。
 - ホスト `EscapistWidgetHost`（`SpringBoard.app/WidgetHost/`、.app ではないので普通のプロセスとして起動）が拡張を dlopen →
@@ -482,6 +488,8 @@ Escapist.app（ホスト）
 | entitlements の保存 | sigdb と xattr の二重 | アップデートでパスが変わると sigdb の記録が失われることがあった |
 
 ### 4.8 ログ（ローダーの Logs）
+
+kernel.log の経過秒数は単調時計で測り、短い書き込みや割り込みが起きても残りを追記する。
 - 置き場所: `Library/Escapist/Logs/`（`kernel.log`＝カーネル、`guest.log`＝全ゲストの ek_log と os_log/NSLog/syslog の写しと
   クラッシュ、`app-<bundle id>.log`・`daemon-*.log`＝stdout/stderr）、ウィジェットは `rootfs/var/mobile/Library/Caches/Widgets/`
   の `runtime.txt`・`hosts-stderr.txt`。Logs を開くと `EKDiagnostics` が全部まとめて `diagnostics.txt` にする。

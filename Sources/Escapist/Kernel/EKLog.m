@@ -3,15 +3,18 @@
 #import "EKPaths.h"
 #include <fcntl.h>
 #include <unistd.h>
-#include <sys/time.h>
+#include <time.h>
+#include <errno.h>
 
 static int gLogFD = -1;
 static dispatch_queue_t gLogQueue;
+static uint64_t gLogStart;
 
 static void EKLogOpen(void)
 {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        gLogStart = clock_gettime_nsec_np(CLOCK_MONOTONIC);
         gLogQueue = dispatch_queue_create("escapist.log", DISPATCH_QUEUE_SERIAL);
         [NSFileManager.defaultManager createDirectoryAtPath:EKPaths.logs withIntermediateDirectories:YES attributes:nil error:nil];
         gLogFD = open([EKPaths.logs stringByAppendingPathComponent:@"kernel.log"].fileSystemRepresentation,
@@ -22,15 +25,19 @@ static void EKLogOpen(void)
 void EKLogLine(NSString *line)
 {
     EKLogOpen();
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    static double start;
-    if (start == 0) start = tv.tv_sec + tv.tv_usec / 1e6;
-    double t = tv.tv_sec + tv.tv_usec / 1e6 - start;
+    double t = (clock_gettime_nsec_np(CLOCK_MONOTONIC) - gLogStart) / 1e9;
     NSString *stamped = [NSString stringWithFormat:@"[%9.3f] %@\n", t, line];
     NSData *data = [stamped dataUsingEncoding:NSUTF8StringEncoding allowLossyConversion:YES];
     dispatch_async(gLogQueue, ^{
-        if (gLogFD >= 0) write(gLogFD, data.bytes, data.length);
+        const uint8_t *bytes = data.bytes;
+        size_t remaining = data.length;
+        while (gLogFD >= 0 && remaining) {
+            ssize_t n = write(gLogFD, bytes, remaining);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            bytes += n;
+            remaining -= (size_t)n;
+        }
     });
 }
 

@@ -67,12 +67,28 @@ static OSStatus EKStoreCertificate(NSDictionary *record)
     return SecItemAdd((__bridge CFDictionaryRef)query, NULL);
 }
 
+// A signing operation retains its identity even if the loader replaces the certificate.
+@interface EKSigningIdentity : NSObject
+@property (nonatomic, readonly) void *handle;
+- (instancetype)initWithHandle:(void *)handle;
+@end
+
+@implementation EKSigningIdentity
+- (instancetype)initWithHandle:(void *)handle
+{
+    if (!handle) return nil;
+    if ((self = [super init])) _handle = handle;
+    return self;
+}
+- (void)dealloc { EKZSignAssetFree(_handle); }
+@end
+
 @implementation EKSigner {
     NSString *_summary;
     os_unfair_lock _lock;
     NSMutableDictionary<NSString *, NSDictionary *> *_db;   // path → {k, e, b}
     BOOL _dirty;
-    void *_asset;
+    EKSigningIdentity *_asset;
     NSData *_p12;
     NSString *_password;
     dispatch_queue_t _saveQueue;
@@ -144,8 +160,7 @@ static OSStatus EKStoreCertificate(NSDictionary *record)
     }
     _summary = summary;
     os_unfair_lock_lock(&_lock);
-    if (_asset) EKZSignAssetFree(_asset);
-    _asset = asset;
+    _asset = [[EKSigningIdentity alloc] initWithHandle:asset];
     _p12 = p12;
     _password = password;
     os_unfair_lock_unlock(&_lock);
@@ -161,21 +176,20 @@ static OSStatus EKStoreCertificate(NSDictionary *record)
     OSStatus status = SecItemDelete((__bridge CFDictionaryRef)EKCertificateQuery());
     if (status != errSecSuccess && status != errSecItemNotFound) return NO;
     os_unfair_lock_lock(&_lock);
-    if (_asset) EKZSignAssetFree(_asset);
-    _asset = NULL;
+    _asset = nil;
     _p12 = nil;
     _password = nil;
     os_unfair_lock_unlock(&_lock);
     return YES;
 }
 
-- (void *)asset
+- (EKSigningIdentity *)asset
 {
     os_unfair_lock_lock(&_lock);
-    if (_asset == NULL && _p12.length) {
-        _asset = EKZSignAssetCreate(_p12.bytes, (int)_p12.length, _password.UTF8String ?: "");
+    if (!_asset && _p12.length) {
+        _asset = [[EKSigningIdentity alloc] initWithHandle:EKZSignAssetCreate(_p12.bytes, (int)_p12.length, _password.UTF8String ?: "")];
     }
-    void *a = _asset;
+    EKSigningIdentity *a = _asset;
     os_unfair_lock_unlock(&_lock);
     return a;
 }
@@ -240,17 +254,27 @@ static NSString *EKFileKey(NSString *path)
     }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), _saveQueue, ^{
         @synchronized (self) { pending = NO; }
-        [self flush];
+        [self writeDirtyRecords];
     });
 }
 
 - (void)flush
 {
+    dispatch_sync(_saveQueue, ^{ [self writeDirtyRecords]; });
+}
+
+- (void)writeDirtyRecords
+{
     os_unfair_lock_lock(&_lock);
     NSDictionary *copy = _dirty ? [_db copy] : nil;
     _dirty = NO;
     os_unfair_lock_unlock(&_lock);
-    if (copy) [copy writeToFile:[EKPaths.state stringByAppendingPathComponent:kDBFile] atomically:YES];
+    if (copy && ![copy writeToFile:[EKPaths.state stringByAppendingPathComponent:kDBFile] atomically:YES]) {
+        os_unfair_lock_lock(&_lock);
+        _dirty = YES;
+        os_unfair_lock_unlock(&_lock);
+        EKLog(@"signer: could not save signing records");
+    }
 }
 
 static int EKDuplicateRpaths(NSString *path, BOOL remove);
@@ -398,7 +422,7 @@ static BOOL EKRefreshFile(NSString *path, NSString **error)
 - (BOOL)signFile:(NSString *)path executable:(BOOL)executable bypass:(BOOL *)bypassOut error:(NSString **)error
 {
     EKEnsureJBRootLink(path.stringByDeletingLastPathComponent);
-    void *asset = [self asset];
+    __attribute__((objc_precise_lifetime)) EKSigningIdentity *asset = [self asset];
     if (asset == NULL) {
         if (error) *error = @"no certificate";
         return NO;
@@ -442,7 +466,7 @@ static BOOL EKRefreshFile(NSString *path, NSString **error)
     }
     BOOL ok = NO;
     {
-        ok = EKZSignFile(asset, path.fileSystemRepresentation, NSBundle.mainBundle.bundleIdentifier.UTF8String ?: "org.aquaappl.escapist");
+        ok = EKZSignFile(asset.handle, path.fileSystemRepresentation, NSBundle.mainBundle.bundleIdentifier.UTF8String ?: "org.aquaappl.escapist");
     }
     if (!(mode & S_IWUSR)) chmod(path.fileSystemRepresentation, mode);
     if (!ok) {
@@ -470,47 +494,43 @@ static BOOL EKRefreshFile(NSString *path, NSString **error)
 
 - (BOOL)prepareExecutable:(NSString *)path linkeditBypass:(BOOL *)linkeditBypass error:(NSString **)error
 {
-    @autoreleasepool {
-        if ([self isPrepared:path]) {
-            if (linkeditBypass) *linkeditBypass = [[self recordFor:path][@"b"] boolValue];
-            [self prepareDependenciesOf:path visited:[NSMutableSet set]];
-            return YES;
-        }
-        if (![EKSigner isMachO:path]) {
-            if (error) *error = @"not a Mach-O file";
-            return NO;
-        }
-        BOOL ok = [self signFile:path executable:EKIsExecutable(path) bypass:linkeditBypass error:error];
-        if (ok) EKLog(@"signer: prepared %@", path.lastPathComponent);
-        else EKLog(@"signer: %@: %@", path, error ? *error : @"failed");
+    if ([self isPrepared:path]) {
+        if (linkeditBypass) *linkeditBypass = [[self recordFor:path][@"b"] boolValue];
         [self prepareDependenciesOf:path visited:[NSMutableSet set]];
-        return ok;
+        return YES;
     }
+    if (![EKSigner isMachO:path]) {
+        if (error) *error = @"not a Mach-O file";
+        return NO;
+    }
+    BOOL ok = [self signFile:path executable:EKIsExecutable(path) bypass:linkeditBypass error:error];
+    if (ok) EKLog(@"signer: prepared %@", path.lastPathComponent);
+    else EKLog(@"signer: %@: %@", path, error ? *error : @"failed");
+    [self prepareDependenciesOf:path visited:[NSMutableSet set]];
+    return ok;
 }
 
 - (BOOL)prepareLibrary:(NSString *)path error:(NSString **)error
 {
-    @autoreleasepool {
-        char real[PATH_MAX];
-        if (realpath(path.fileSystemRepresentation, real) == NULL) {
-            if (error) *error = @"no such file";
-            return NO;
-        }
-        NSString *p = @(real);
-        BOOL ok = YES;
-        if (![self isPrepared:p] && [self isOurs:p] && [EKSigner isMachO:p]) {
-            ok = [self signFile:p executable:NO bypass:NULL error:error];
-            if (ok) EKLog(@"signer: prepared %@", p.lastPathComponent);
-        }
-        [self prepareDependenciesOf:p visited:[NSMutableSet set]];
-        return ok;
+    char real[PATH_MAX];
+    if (realpath(path.fileSystemRepresentation, real) == NULL) {
+        if (error) *error = @"no such file";
+        return NO;
     }
+    NSString *p = @(real);
+    BOOL ok = YES;
+    if (![self isPrepared:p] && [self isOurs:p] && [EKSigner isMachO:p]) {
+        ok = [self signFile:p executable:NO bypass:NULL error:error];
+        if (ok) EKLog(@"signer: prepared %@", p.lastPathComponent);
+    }
+    [self prepareDependenciesOf:p visited:[NSMutableSet set]];
+    return ok;
 }
 
 // Only files inside the host's container are ever touched.
 - (BOOL)isOurs:(NSString *)path
 {
-    return [path hasPrefix:EKPaths.base];
+    return [path hasPrefix:[EKPaths.base stringByAppendingString:@"/"]];
 }
 
 // The jbroot / container libraries `path` links (resolving @loader_path, @rpath, .jbroot links).

@@ -133,6 +133,12 @@ static void WGPresentStackSheet(UIView *iconView, id icon) {
 
 static NSString *const WGNativeStackCardKey = @"WGNativeStackCardOpening"; // set while the card opens
 static BOOL gNativeStackCardOff;
+static NSUInteger gStackAttempt;
+
+static void WGEndStackAttempt(void) {
+    ++gStackAttempt;
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:WGNativeStackCardKey];
+}
 
 void WGEditStack(UIView *iconView, id icon) {
     WGLog(@"Edit Stack: %lu widget(s)", (unsigned long)WGIconWidgets(icon).count);
@@ -142,6 +148,7 @@ void WGEditStack(UIView *iconView, id icon) {
         return;
     }
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    NSUInteger attempt = ++gStackAttempt;
     [d setBool:YES forKey:WGNativeStackCardKey];
     [d synchronize];
     @try {
@@ -155,14 +162,18 @@ void WGEditStack(UIView *iconView, id icon) {
     __weak UIView *weakIconView = iconView;
     __weak id weakIcon = icon;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (attempt != gStackAttempt) return;
         UIView *v = weakIconView;
         id shown = v ? WGCall(v, @"currentStackConfigurationInteraction") : nil;
         WGLog(@"Edit Stack: SpringBoardHome's card %@", shown ? @"shown" : @"not shown; our sheet");
-        if (!shown && v && weakIcon) WGPresentStackSheet(v, weakIcon);
+        if (!shown) {
+            WGEndStackAttempt();
+            if (v.window && weakIcon) WGPresentStackSheet(v, weakIcon);
+        }
     });
     // Still up after 3 s: it works here (the flag only marks a card that took SpringBoard down).
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [d removeObjectForKey:WGNativeStackCardKey];
+        if (attempt == gStackAttempt) WGEndStackAttempt();
     });
 }
 
@@ -175,6 +186,7 @@ static void hook_stackCommit(id self, SEL _cmd, id controller, id configuration)
 }
 static IMP orig_stackEnd;
 static void hook_stackEnd(id self, SEL _cmd, BOOL animated) {
+    WGEndStackAttempt();
     ((void (*)(id, SEL, BOOL))orig_stackEnd)(self, _cmd, animated);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ WGSaveIconState(); });
 }

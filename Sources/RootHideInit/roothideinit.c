@@ -44,13 +44,19 @@ static void ek_find_root(void)
     __roothideinit_JBROOT = strdup(real);
 }
 
+static int ek_under_directory(const char *path, const char *directory)
+{
+    size_t n = strlen(directory);
+    return strncmp(path, directory, n) == 0 && (path[n] == 0 || path[n] == '/');
+}
+
 static void ek_locale_path(void)
 {
     if (__roothideinit_JBROOT == NULL || issetugid()) return;
     int saved = errno;
     const char *path = getenv("PATH_LOCALE");
     if (path == NULL) path = "/usr/share/locale";
-    else if (strncmp(path, "/usr/share/locale", 17) != 0 && strncmp(path, "/usr/local/share/locale", 23) != 0) { errno = saved; return; }
+    else if (!ek_under_directory(path, "/usr/share/locale") && !ek_under_directory(path, "/usr/local/share/locale")) { errno = saved; return; }
     char buf[PATH_MAX];
     size_t need = strlen(__roothideinit_JBROOT) + strlen(path);
     if (need < PATH_MAX - 44) {
