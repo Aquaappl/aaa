@@ -242,6 +242,30 @@ static NSString *EKShortPaths(NSString *text)
     return [EKKernel.shared runCommand:@[ @"/bin/sh", @"-c", script ] timeout:45];
 }
 
+// What of iOS's own SpringBoard code loads in a guest (the plan in CLAUDE.md §4.9): one framework per
+// process (EscapistWidgetHost --probe-framework), so a crash takes only that process down.
++ (NSString *)frameworkProbes
+{
+    NSString *exe = [EKPaths.springBoardBundle stringByAppendingPathComponent:@"WidgetHost/EscapistWidgetHost"];
+    if (![NSFileManager.defaultManager isExecutableFileAtPath:exe]) return @"(no widget host)\n";
+    NSString *pf = @"/System/Library/PrivateFrameworks";
+    NSArray<NSArray<NSString *> *> *probes = @[
+        @[ [pf stringByAppendingPathComponent:@"SpringBoardFoundation.framework/SpringBoardFoundation"], @"SBFWallpaperView", @"SBFStaticWallpaperView" ],
+        @[ [pf stringByAppendingPathComponent:@"FrontBoard.framework/FrontBoard"], @"FBSceneManager", @"FBProcessManager", @"FBSystemApp" ],
+        @[ [pf stringByAppendingPathComponent:@"SpringBoardUI.framework/SpringBoardUI"] ],
+        @[ [pf stringByAppendingPathComponent:@"SpringBoard.framework/SpringBoard"], @"SpringBoard", @"SBApplicationController",
+           @"SBIconController", @"SBHomeScreenViewController", @"SBFluidSwitcherViewController", @"SBMainSwitcherControllerCoordinator",
+           @"SBWallpaperController", @"SBTodayViewController", @"SBSpotlightMultiplexingViewController" ],
+    ];
+    NSMutableString *out = [NSMutableString string];
+    for (NSArray<NSString *> *probe in probes) {
+        NSMutableArray *argv = [NSMutableArray arrayWithObjects:exe, @"--probe-framework", nil];
+        [argv addObjectsFromArray:probe];
+        [out appendString:[EKKernel.shared runCommand:argv timeout:30]];
+    }
+    return out;
+}
+
 // Disk use in Escapist's container ("Documents & Data" in iOS's storage settings), largest first:
 // the container's folders, then the jbroot's, var's and the guest apps' data containers.
 static unsigned long long EKAllocated(NSURL *url)
@@ -316,6 +340,7 @@ static void EKSizesOf(NSMutableString *out, NSString *title, NSString *dir, NSUI
     EKSection(body, @"apps", apps);
     EKSection(body, @"tweak settings (shared preferences)", [self sharedPreferences]);
     if (EKInstaller.isInstalled && EKSigner.shared.hasCertificate) EKSection(body, @"inside the jbroot", [self guestChecks]);
+    if (EKInstaller.isInstalled && EKSigner.shared.hasCertificate) EKSection(body, @"iOS's SpringBoard code in a process of its own", [self frameworkProbes]);
     EKSection(body, @"kernel.log", EKCollapseRepeats(EKTail([EKPaths.logs stringByAppendingPathComponent:@"kernel.log"], 160 * 1024)));
     EKSection(body, @"guest.log", EKCollapseRepeats(EKTail([EKPaths.logs stringByAppendingPathComponent:@"guest.log"], 160 * 1024)));
     EKSection(body, @"install.log", EKTail(EKInstaller.installLogPath, 64 * 1024));

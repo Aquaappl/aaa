@@ -526,11 +526,29 @@ kernel.log の経過秒数は単調時計で測り、短い書き込みや割り
   1.77 GB → 1.39 GB。残りの大半は取り込んだアプリ（YouTube 355 MB・Spotify 270 MB など、jbroot/Applications 計 841 MB）。
 - ログを足すときは「1 回の確認で原因まで分かる」ことを優先する: 状態（数・有無）を 1 行で、繰り返す処理は 1 回だけ。
 
+
+### 4.9 方針: iOS 純正のコードを増やす（2026-12-17、ユーザーの判断）
+tiann/iDroid（Android で書き換えない iOS を動かす。seccomp で全システムコールを横取りし ikernel が XNU の代わり）と同じ形は
+iPhone では作れない: seccomp に当たるものが無く、JIT なしでは共有キャッシュの中の呼び出しを書き換えられない、別のバージョンの
+共有キャッシュは端末のものとぶつかる、描画と IOKit は本物の iOS が持つ、iDroid の要件は RAM 8 GB（13 mini は 4 GB）。
+→ JIT なしのまま、**端末自身の共有キャッシュにある純正のコード**（SpringBoard.framework・SpringBoardFoundation・FrontBoard
+など。署名も要らずそのまま実行できる）を、自前のものの代わりにできるだけ使う。順に:
+0. 調べる: Logs を開くと、純正のフレームワークを 1 つずつ別のプロセス（`EscapistWidgetHost --probe-framework`）で読み込み、
+   読み込めたか・クラス数・主なクラスの有無を「iOS's SpringBoard code in a process of its own」に出す（落ちてもそのプロセスだけ）。
+1. SpringBoard.framework 無しで使えるもの（SpringBoardFoundation の壁紙の view など）から置き換える。
+2. SpringBoard.framework を自前の SpringBoard に読み込む。自前の `SpringBoard`・`SBApplicationController`・`SBIconController`・
+   `SBHomeScreenViewController` は同じ名前の純正のクラスとぶつかるので、純正のクラスに合わせて自前の側を作り直す。
+3. 純正のスイッチャー（`SBFluidSwitcherViewController`）・Today・Spotlight（`SBTodayViewController`・
+   `SBSpotlightMultiplexingViewController`）に、自前のもの（`EKSwitcherView` など）を置き換える。
+4. 最終的には純正の `SBSystemAppMain` を動かし、それが頼る FrontBoard・BackBoard・RunningBoard のサービスを Escapist の
+   launchd が答える（iDroid の ikernel を Mach サービスの層でやる形）。
+今動いているもの（Cylinder・Sileo・ウィジェットなど）を壊さないよう、一段ずつ実機で確かめる。
+
 ---
 
 ## 5. 現在の状態（2026-12-05 時点）
 
-最新は `Aquaappl/aaa` の `slop` ブランチ。壁紙に Move and Scale を、ステータスバーを自前の SpringBoard の UIKit のバー（tweak が効く）にした（§4.4、実機未確認）。rootless の tweak を Sileo・Zebra から roothide のように入れられるスイッチをローダーに足した（§4.3、実機未確認）。Patcher が遅い（lumenboard で 37 秒）→ tweak の準備を合うときだけにし、予備のプロセスは止めた（§4.2）。BoldersReborn（依存の ichitaso の IconOrder を入れたら入った）でフォルダを開くと落ちた → `-[SpringBoard addActiveOrientationObserver:]` など（§4.4）。予備のプロセスが使われていなかったのを直した（§4.2）。BoldersReborn の取り込みが失敗した（apt-get exit 100 の理由がログに無く、dpkg -i の後 apt-get -f が外し、apt-get が libdispatch で SIGTRAP）→ apt の出力をログに、依存が無ければ止めて名前を出す、crash info を出す（実機未確認）。起動済みの予備の拡張プロセスで spawn を速くした（§4.2、Patcher が遅い対策。実機未確認）。ステータスバーを前面アプリに従わせ、バッジ・編集モードの×・バックグラウンド再生を足した（実機未確認）。
+最新は `Aquaappl/aaa` の `slop` ブランチ。iOS 純正のコードを増やす方針にした（§4.9）。まず Logs で純正のフレームワークが読み込めるかを調べる。壁紙に Move and Scale を、ステータスバーを自前の SpringBoard の UIKit のバー（tweak が効く）にした（§4.4、実機未確認）。rootless の tweak を Sileo・Zebra から roothide のように入れられるスイッチをローダーに足した（§4.3、実機未確認）。Patcher が遅い（lumenboard で 37 秒）→ tweak の準備を合うときだけにし、予備のプロセスは止めた（§4.2）。BoldersReborn（依存の ichitaso の IconOrder を入れたら入った）でフォルダを開くと落ちた → `-[SpringBoard addActiveOrientationObserver:]` など（§4.4）。予備のプロセスが使われていなかったのを直した（§4.2）。BoldersReborn の取り込みが失敗した（apt-get exit 100 の理由がログに無く、dpkg -i の後 apt-get -f が外し、apt-get が libdispatch で SIGTRAP）→ apt の出力をログに、依存が無ければ止めて名前を出す、crash info を出す（実機未確認）。起動済みの予備の拡張プロセスで spawn を速くした（§4.2、Patcher が遅い対策。実機未確認）。ステータスバーを前面アプリに従わせ、バッジ・編集モードの×・バックグラウンド再生を足した（実機未確認）。
 壁紙の選択を iOS 純正（PosterBoard のギャラリー）にするのは §2（iOS 本体に触れない）に当たるので保留。TweakSettings の Actions（NSTask、§4.3）と、スタックの編集を純正のカード（§4.5）にした（実機未確認）。スイッチャーを純正に似せて書き直した（§4.6。実機で動いた）。build `77301c903d06` で Patcher で変換した TweakSettings に
 Cylinder が出なかった（`/var/jb` のパスが jbroot に向かない）→ `EKRootless.c`（§4.3）。build `7f2e01ec2dab` で一覧に出たが、効果が 0 個（libroot の代わりの `/var/jb`）
 → Escapist の libroot と、tweak の設定を SpringBoard と共有（§4.3）。build `1adb9d6261ff` で libroot は効いた（TweakSettings で

@@ -785,7 +785,52 @@ static void WGHostStart(void) {
 }
 @end
 
+// ---- --probe-framework: what of iOS's own SpringBoard code runs in Escapist ----
+//
+// The plan (CLAUDE.md §4.9) is to run more of iOS's own SpringBoard code (SpringBoard.framework,
+// SpringBoardFoundation, FrontBoard, all in the device's shared cache) in place of Escapist's own.
+// Loading one in Escapist's SpringBoard could take the home screen down, so the Logs run this in a
+// process of its own, one framework per process: "EscapistWidgetHost --probe-framework <path>
+// [class …]". It loads the framework (as Escapist's SpringBoard loads SpringBoardHome: as an
+// internal build would), counts its classes and says which of the named classes are there. A crash
+// shows in the Logs as the signal of this process.
+static int WGProbeFramework(int argc, char *argv[]) {
+    if (argc < 3) { printf("usage: --probe-framework <path> [class …]\n"); return 2; }
+    const char *path = argv[2];
+    void (*bypass)(void (^)(void)) = (void (*)(void (^)(void)))dlsym(RTLD_DEFAULT, "bypass_os_variant_has_internal_content");
+    __block void *handle = NULL;
+    uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    void (^load)(void) = ^{ handle = dlopen(path, RTLD_NOW | RTLD_GLOBAL); };
+    if (bypass) bypass(load); else load();
+    double ms = (clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0) / 1e6;
+    if (handle == NULL) {
+        const char *e = dlerror();
+        printf("%s: NOT loaded (%.0f ms): %s\n", path, ms, e ? e : "?");
+        return 1;
+    }
+    unsigned int n = 0;
+    const char **names = objc_copyClassNamesForImage(path, &n);
+    free(names);
+    printf("%s: loaded in %.0f ms, %u classes, os_variant bypass %s\n", path, ms, n, bypass ? "used" : "not found");
+    NSMutableArray *present = [NSMutableArray array], *missing = [NSMutableArray array];
+    for (int i = 3; i < argc; i++) {
+        Class c = objc_getClass(argv[i]);
+        if (c == Nil) { [missing addObject:@(argv[i])]; continue; }
+        Dl_info info = {0};
+        dladdr((__bridge const void *)c, &info);
+        NSString *where = info.dli_fname ? @(info.dli_fname).lastPathComponent : @"?";
+        [present addObject:[NSString stringWithFormat:@"%s (%@)", argv[i], where]];
+    }
+    if (present.count) printf("  present: %s\n", [present componentsJoinedByString:@", "].UTF8String);
+    if (missing.count) printf("  missing: %s\n", [missing componentsJoinedByString:@", "].UTF8String);
+    fflush(stdout);
+    return 0;
+}
+
 int main(int argc, char *argv[]) {
+    if (argc >= 2 && strcmp(argv[1], "--probe-framework") == 0) {
+        @autoreleasepool { return WGProbeFramework(argc, argv); }
+    }
     @autoreleasepool {
         NSMutableArray *args = [NSMutableArray array];
         for (int i = 1; i < argc; i++) [args addObject:@(argv[i])];
