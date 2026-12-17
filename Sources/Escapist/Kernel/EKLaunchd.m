@@ -36,7 +36,8 @@
 @property int lastStatus;
 @property NSUInteger quickExits;
 @property double lastStart;
-@property BOOL starting, stopping;
+@property BOOL starting, stopping, restartOnExit;
+@property NSUInteger generation;   // invalidate delayed retries after a new start or explicit stop
 @end
 @implementation EKDaemon
 @end
@@ -76,6 +77,11 @@ static BOOL EKPortAlive(mach_port_t port)
 
 - (void)registerService:(NSString *)name port:(mach_port_t)port owner:(EKProcess *)owner
 {
+    EKDaemon *d = [self daemonForService:name];
+    if (d.stopping && (d.pid == owner.pid || d.starting)) {
+        mach_port_deallocate(mach_task_self(), port);
+        return;
+    }
     EKService *old = _services[name];
     if (old) mach_port_deallocate(mach_task_self(), old.port);
     EKService *s = [EKService new];
@@ -98,8 +104,9 @@ static BOOL EKPortAlive(mach_port_t port)
 - (void)lookupService:(NSString *)name request:(EKRequest *)request
 {
     if (name.length == 0) { [request fail:EINVAL]; return; }
+    EKDaemon *d = [self daemonForService:name];
     EKService *s = _services[name];
-    if (s && !EKPortAlive(s.port)) {
+    if (s && ((d.stopping && d.pid == s.owner) || !EKPortAlive(s.port))) {
         mach_port_deallocate(mach_task_self(), s.port);
         [_services removeObjectForKey:name];
         s = nil;
@@ -108,10 +115,11 @@ static BOOL EKPortAlive(mach_port_t port)
         [request reply:nil ports:@[ @(s.port) ] disposition:MACH_MSG_TYPE_COPY_SEND];
         return;
     }
-    EKDaemon *d = [self daemonForService:name];
     if (d == nil) { [request fail:ESRCH]; return; }   // not ours: the guest asks iOS's launchd
     NSMutableArray *list = _pending[name] ?: (_pending[name] = [NSMutableArray array]);
     [list addObject:request];
+    // A lookup during shutdown needs the replacement, never the outgoing port.
+    if (d.stopping) d.restartOnExit = YES;
     if (d.pid == 0 && !d.starting) {
         EKLog(@"launchd: %@ wanted by [%d %@], starting %@", name, request.caller.pid, request.caller.name, d.label);
         [self start:d];
@@ -121,6 +129,7 @@ static BOOL EKPortAlive(mach_port_t port)
         EKRequest *r = weakReq;
         if (r == nil || r.answered) return;
         [self->_pending[name] removeObject:r];
+        if (!self->_pending[name].count) [self->_pending removeObjectForKey:name];
         EKLog(@"launchd: %@ was not registered in time", name);
         [r fail:ETIMEDOUT];
     });
@@ -137,11 +146,18 @@ static BOOL EKPortAlive(mach_port_t port)
         if (d.pid != process.pid) continue;
         d.pid = 0;
         d.lastStatus = process.waitStatus;
-        double ran = NSDate.date.timeIntervalSince1970 - d.lastStart;
+        double ran = NSProcessInfo.processInfo.systemUptime - d.lastStart;
         d.quickExits = ran < 10 ? d.quickExits + 1 : 0;
         BOOL stopping = d.stopping;
         d.stopping = NO;
-        if (!d.loaded || stopping) continue;
+        if (!d.loaded) continue;
+        if (d.restartOnExit) {
+            d.restartOnExit = NO;
+            d.quickExits = 0;
+            [self start:d];
+            continue;
+        }
+        if (stopping) continue;
         BOOL again = d.keepAlive || (self->_pending.count && [self hasPendingFor:d]);
         if (!again) continue;
         if (d.quickExits >= 6) {
@@ -150,8 +166,9 @@ static BOOL EKPortAlive(mach_port_t port)
         }
         double delay = ran < 10 ? 10 - ran : 0.1;   // launchd's ThrottleInterval
         EKLog(@"launchd: %@ exited (%@), restarting in %.0fs", d.label, [self describeStatus:d.lastStatus], delay);
+        NSUInteger generation = d.generation;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), EKKernel.shared.queue, ^{
-            if (d.loaded && d.pid == 0 && !d.starting) [self start:d];
+            if (d.loaded && generation == d.generation && (d.keepAlive || [self hasPendingFor:d])) [self start:d];
         });
     }
 }
@@ -252,7 +269,8 @@ static BOOL EKPortAlive(mach_port_t port)
 
 - (void)start:(EKDaemon *)d
 {
-    if (d.pid || d.starting) return;
+    if (!d.loaded || d.pid || d.starting) return;
+    d.generation++;
     NSDictionary *pl = d.plist;
     NSMutableArray<NSString *> *argv = [NSMutableArray array];
     if ([pl[@"ProgramArguments"] isKindOfClass:NSArray.class]) for (id a in pl[@"ProgramArguments"]) [argv addObject:[a description]];
@@ -300,9 +318,19 @@ static BOOL EKPortAlive(mach_port_t port)
     r.daemonLabel = d.label;
     r.stdioLog = log;
     d.starting = YES;
-    d.lastStart = NSDate.date.timeIntervalSince1970;
+    d.lastStart = NSProcessInfo.processInfo.systemUptime;
     [k spawn:r parent:k.launchdProcess completion:^(EKProcess *p, int error) {
         d.starting = NO;
+        // An unload can finish while the extension is still starting. A replacement
+        // daemon may already own the same label and its pending lookups.
+        if (!d.loaded) {
+            if (p) [k deliverSignal:SIGKILL to:p];
+            return;
+        }
+        if (p == nil || p.state == EKProcZombie) {
+            d.restartOnExit = NO;
+            d.stopping = NO;
+        }
         if (p == nil) {
             EKLog(@"launchd: cannot start %@ (%@): error %d", d.label, program, error);
             for (NSString *n in d.machServices) {
@@ -313,6 +341,7 @@ static BOOL EKPortAlive(mach_port_t port)
         }
         if (p.state == EKProcZombie) return;   // a builtin, already done
         d.pid = p.pid;
+        if (d.stopping) [k deliverSignal:SIGKILL to:p];
         EKLog(@"launchd: %@ started as [%d]", d.label, p.pid);
     }];
 }
@@ -405,15 +434,9 @@ static BOOL EKPortAlive(mach_port_t port)
             if ([a hasPrefix:@"-"]) continue;
             EKDaemon *d = [self daemonNamed:a];
             if (d == nil) { [out appendFormat:@"Could not find service \"%@\"\n", a]; return 113; }
-            if (d.pid && killFirst) {
-                d.stopping = YES;
-                [k deliverSignal:SIGKILL to:k.procs[@(d.pid)]];
-                pid_t old = d.pid;
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), k.queue, ^{
-                    if (d.pid == old) d.pid = 0;
-                    [self start:d];
-                });
-            } else if (d.pid == 0) {
+            if (killFirst || d.stopping) {
+                [self restartDaemon:d];
+            } else if (!d.pid) {
                 [self start:d];
             }
             if (printPid) [out appendFormat:@"service spawned with pid: %d\n", d.pid];
@@ -437,10 +460,12 @@ static BOOL EKPortAlive(mach_port_t port)
         }
         for (NSString *t in targets) {
             EKDaemon *d = [self daemonNamed:t];
-            if (d.pid) {
-                if (!d.keepAlive || [cmd isEqualToString:@"stop"]) d.stopping = ![cmd isEqualToString:@"kill"];
-                [k deliverSignal:sig to:k.procs[@(d.pid)]];
+            if ([cmd isEqualToString:@"stop"]) {
+                d.generation++;
+                d.restartOnExit = NO;
+                d.stopping = d.pid || d.starting;
             }
+            if (d.pid) [k deliverSignal:sig to:k.procs[@(d.pid)]];
         }
         return 0;
     }
@@ -498,13 +523,31 @@ static BOOL EKPortAlive(mach_port_t port)
     return 1;
 }
 
+// Keep the old pid until processExited: retires its services. A fixed delay
+// could leave two instances running or start a daemon after it was unloaded.
+- (void)restartDaemon:(EKDaemon *)d
+{
+    d.quickExits = 0;
+    if (!d.pid && !d.starting) {
+        [self start:d];
+        return;
+    }
+    d.stopping = YES;
+    d.restartOnExit = YES;
+    if (d.pid) [EKKernel.shared deliverSignal:SIGKILL to:EKKernel.shared.procs[@(d.pid)]];
+}
+
 - (void)restartAll
 {
-    EKKernel *k = EKKernel.shared;
     for (EKDaemon *d in _daemons.allValues) {
-        if (d.pid) {
-            EKProcess *p = k.procs[@(d.pid)];
-            [k deliverSignal:SIGKILL to:p];
+        if (d.runAtLoad || d.keepAlive || [self hasPendingFor:d]) {
+            [self restartDaemon:d];
+        } else {
+            // An idle on-demand service waits for its next lookup after reboot.
+            d.generation++;
+            d.restartOnExit = NO;
+            d.stopping = d.pid || d.starting;
+            if (d.pid) [EKKernel.shared deliverSignal:SIGKILL to:EKKernel.shared.procs[@(d.pid)]];
         }
     }
 }
@@ -515,7 +558,7 @@ static BOOL EKPortAlive(mach_port_t port)
     [EKKernel.shared sync:^{
         [s appendString:@"daemons:\n"];
         for (EKDaemon *d in [self->_daemons.allValues sortedArrayUsingDescriptors:@[ [NSSortDescriptor sortDescriptorWithKey:@"label" ascending:YES] ]]) {
-            [s appendFormat:@"  %-40@ %@ last=%@%@%@\n", d.label, d.pid ? [NSString stringWithFormat:@"pid %d", d.pid] : @"-",
+            [s appendFormat:@"  %-40@ %@ last=%@%@%@\n", d.label, d.pid ? [NSString stringWithFormat:@"pid %d", d.pid] : (d.starting ? @"starting" : @"-"),
                 [self describeStatus:d.lastStatus], d.keepAlive ? @" KeepAlive" : @"",
                 d.machServices.count ? [@" " stringByAppendingString:[d.machServices componentsJoinedByString:@","]] : @""];
         }
