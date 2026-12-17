@@ -1722,6 +1722,11 @@ static BOOL EKEnvHas(NSArray<NSString *> *env, NSString *entry)
 
 - (void)openApplication:(NSString *)bundleID url:(NSString *)url
 {
+    [self openApplication:bundleID url:url failure:nil];
+}
+
+- (void)openApplication:(NSString *)bundleID url:(NSString *)url failure:(void (^)(int))failure
+{
     if ([bundleID isEqualToString:@EK_LOADER_BUNDLE_ID]) {
         void (^h)(NSString *, NSDictionary *) = self.shellActionHandler;
         if (h) dispatch_async(dispatch_get_main_queue(), ^{ h(@"loader", @{}); });
@@ -1755,7 +1760,11 @@ static BOOL EKEnvHas(NSArray<NSString *> *env, NSString *entry)
             NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[EKPaths.springBoardBundle stringByAppendingPathComponent:@"Info.plist"]];
             if (info[@"CFBundleExecutable"]) exe = [EKPaths.springBoardBundle stringByAppendingPathComponent:info[@"CFBundleExecutable"]];
         }
-        if (exe == nil) { EKLog(@"kernel: no app %@", bundleID); return; }
+        if (exe == nil) {
+            EKLog(@"kernel: no app %@", bundleID);
+            if (failure) dispatch_async(dispatch_get_main_queue(), ^{ failure(ENOENT); });
+            return;
+        }
         uid_t uid = [bundleID isEqualToString:@EK_SPRINGBOARD_ID] ? 501 : 501;
         NSMutableArray *env = [[self defaultEnvForUID:uid] mutableCopy];
         if (url.length) [env addObject:[@"EK_OPEN_URL=" stringByAppendingString:url]];
@@ -1777,7 +1786,10 @@ static BOOL EKEnvHas(NSArray<NSString *> *env, NSString *entry)
         r.gid = uid;
         r.setsid = YES;
         [self spawn:r parent:self->_init completion:^(EKProcess *p, int error) {
-            if (error) EKLog(@"kernel: cannot open %@: %d", bundleID, error);
+            if (error) {
+                EKLog(@"kernel: cannot open %@: %d", bundleID, error);
+                if (failure) dispatch_async(dispatch_get_main_queue(), ^{ failure(error); });
+            }
         }];
     });
 }

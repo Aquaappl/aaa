@@ -138,7 +138,7 @@
 "Escapist_Status_Installing" = "Installing";
 "Escapist_Section_Settings" = "Escapist";
 "Escapist_Button_Certificate_Settings" = "Signing Certificate";
-"Escapist_Button_Import" = "Install a .deb or .ipa";
+"Escapist_Button_Import" = "Install a .deb, .ipa or .tipa";
 "Escapist_Button_Wallpaper" = "Wallpaper";
 "Escapist_Button_Logs" = "Logs";
 "Escapist_Button_Uninstall" = "Uninstall";

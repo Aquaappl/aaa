@@ -20,7 +20,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// Import from SideStore or a .p12 file, or remove: an action sheet anchored to `sender`.
 - (void)certificateFrom:(UIViewController *)vc sender:(nullable UIView *)sender;
-/// .deb / .ipa files from Files, imported one at a time. `progress` gets each line.
+/// .deb / .ipa / .tipa imports. `progress` gets one summary per file.
 - (void)importPackagesFrom:(UIViewController *)vc progress:(nullable void (^)(NSString *line))progress done:(nullable void (^)(void))done;
 - (void)logsFrom:(UIViewController *)vc;
 - (void)uninstallFrom:(UIViewController *)vc done:(nullable void (^)(void))done;

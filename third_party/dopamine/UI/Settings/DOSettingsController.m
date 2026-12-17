@@ -200,7 +200,7 @@
     __weak DOSettingsController *weakSelf = self;
     __block NSMutableArray<NSString *> *results = [NSMutableArray array];
     [[EKLoaderActions shared] importPackagesFrom:self progress:^(NSString *line) {
-        if ([line containsString:@": "]) [results addObject:line];
+        [results addObject:line];
     } done:^{
         DOSettingsController *s = weakSelf;
         if (s && results.count) [[EKLoaderActions shared] alertFrom:s title:DOLocalizedString(@"Escapist_Button_Import") message:[results componentsJoinedByString:@"\n"]];

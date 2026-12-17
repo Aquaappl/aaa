@@ -149,9 +149,10 @@ typedef NS_ENUM(NSInteger, EKPickPurpose) { EKPickCertificate, EKPickPackage };
     _pickProgress = [progress copy];
     _pickDone = [done copy];
     NSMutableArray *types = [NSMutableArray array];
-    UTType *deb = [UTType typeWithFilenameExtension:@"deb"], *ipa = [UTType typeWithFilenameExtension:@"ipa"];
-    if (deb) [types addObject:deb];
-    if (ipa) [types addObject:ipa];
+    for (NSString *ext in @[@"deb", @"ipa", @"tipa"]) {
+        UTType *type = [UTType typeWithFilenameExtension:ext];
+        if (type) [types addObject:type];
+    }
     [types addObject:UTTypeData];
     UIDocumentPickerViewController *p = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:types asCopy:YES];
     p.delegate = self;
@@ -176,11 +177,10 @@ typedef NS_ENUM(NSInteger, EKPickPurpose) { EKPickCertificate, EKPickPackage };
     __block NSUInteger left = urls.count;
     if (left == 0 && done) done();
     for (NSURL *u in urls) {
-        [EKInstaller importFile:u progress:^(NSString *line) { if (progress) progress(line); } completion:^(BOOL ok, NSString *summary) {
+        [EKInstaller importFile:u progress:nil completion:^(BOOL ok, NSString *summary) {
             if (progress) progress([NSString stringWithFormat:@"%@: %@", u.lastPathComponent, summary]);
             if (--left == 0) {
                 if (EKInstaller.takeImportNeedsRespring) {
-                    if (progress) progress(@"Restarting SpringBoard for the new tweaks…");
                     [EKShellViewController.shared respring];
                 }
                 if (done) done();

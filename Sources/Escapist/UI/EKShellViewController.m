@@ -39,6 +39,9 @@ static const CGFloat kNavBarHeight = EK_NAV_BAR_HEIGHT;
 @property (nonatomic, copy, nullable) NSString *front;
 @property (nonatomic, strong) EKLoaderViewController *loader;
 @property (nonatomic) NSUInteger springBoardCrashes;
+@property (nonatomic) BOOL startingHome;
+@property (nonatomic) NSUInteger homeAttempt;
+@property (nonatomic) NSTimeInterval homeStartedAt;
 @property (nonatomic) BOOL respringing;
 @property (nonatomic) BOOL homeStatusBarHidden;   // SpringBoard asks for it while editing, as iOS does
 @end
@@ -286,19 +289,32 @@ static const CGFloat kNavBarHeight = EK_NAV_BAR_HEIGHT;
 
 - (void)startHome
 {
+    if (self.home || self.startingHome) return;
+    NSUInteger attempt = ++self.homeAttempt;
     self.homeStatusBarHidden = NO;   // a SpringBoard that died while editing does not get it back
     [self setNeedsStatusBarAppearanceUpdate];
     if (!EKSigner.shared.hasCertificate) {
         _homeMessage.text = @"Import a signing certificate to start.";
         return;
     }
-    if (self.home) return;
+    self.startingHome = YES;
     _homeMessage.text = @"Starting SpringBoard…";
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         BOOL ok = [EKInstaller ensureSpringBoard];
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (!ok) { self.homeMessage.text = @"The SpringBoard could not be installed. See Logs."; return; }
-            [EKKernel.shared openApplication:@EK_SPRINGBOARD_ID url:nil];
+            if (attempt != self.homeAttempt || self.home) return;
+            if (!ok) {
+                self.startingHome = NO;
+                self.homeMessage.text = @"SpringBoard installation failed. See Logs.";
+                [self showLoader];
+                return;
+            }
+            [EKKernel.shared openApplication:@EK_SPRINGBOARD_ID url:nil failure:^(int error) {
+                if (attempt != self.homeAttempt || self.home) return;
+                self.startingHome = NO;
+                self.homeMessage.text = [NSString stringWithFormat:@"SpringBoard launch failed (%d). See Logs.", error];
+                [self showLoader];
+            }];
         });
     });
 }
@@ -327,6 +343,8 @@ static const CGFloat kNavBarHeight = EK_NAV_BAR_HEIGHT;
         [_homeLayer addSubview:vc.view];
         [vc didMoveToParentViewController:self];
         self.home = vc;
+        self.startingHome = NO;
+        self.homeStartedAt = NSProcessInfo.processInfo.systemUptime;
         _homeMessage.hidden = YES;
         self.respringing = NO;
         [self updateNavBarBackground];
@@ -361,10 +379,13 @@ static const CGFloat kNavBarHeight = EK_NAV_BAR_HEIGHT;
         _homeMessage.hidden = NO;
         [self updateNavBarBackground];
         if (self.respringing) {
+            self.respringing = NO;
             _homeMessage.text = @"Respring…";
             [self startHome];
             return;
         }
+        // A stable session breaks the crash loop, even if it eventually exits.
+        if (NSProcessInfo.processInfo.systemUptime - self.homeStartedAt >= 60) self.springBoardCrashes = 0;
         self.springBoardCrashes += 1;
         if (self.springBoardCrashes >= 3) {
             _homeMessage.text = @"The SpringBoard keeps stopping. Open Logs from the loader.";
@@ -372,7 +393,10 @@ static const CGFloat kNavBarHeight = EK_NAV_BAR_HEIGHT;
             return;
         }
         _homeMessage.text = @"SpringBoard stopped; starting it again…";
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [self startHome]; });
+        NSUInteger attempt = self.homeAttempt;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            if (attempt == self.homeAttempt) [self startHome];
+        });
         return;
     }
     EKSceneViewController *vc = (EKSceneViewController *)self.apps[p.bundleID];

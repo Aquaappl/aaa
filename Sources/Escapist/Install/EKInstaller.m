@@ -17,6 +17,7 @@
 #import "../Kernel/EKSigner.h"
 #import "../Kernel/EKLog.h"
 #import "../Kernel/EKApps.h"
+#include "../../Shared/EKProtocol.h"
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -301,19 +302,43 @@ static BOOL EKCouldNotRun(NSString *output)
 
 #pragma mark SpringBoard
 
+static BOOL EKValidSpringBoard(NSString *path)
+{
+    NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[path stringByAppendingPathComponent:@"Info.plist"]];
+    return [info[@"CFBundleIdentifier"] isEqual:@EK_SPRINGBOARD_ID] &&
+           [info[@"CFBundleExecutable"] isEqual:@"SpringBoard"] &&
+           [EKSigner isMachO:[path stringByAppendingPathComponent:@"SpringBoard"]];
+}
+
 + (BOOL)ensureSpringBoard
 {
+    NSString *dest = EKPaths.springBoardBundle;
     NSString *tar = [NSBundle.mainBundle pathForResource:@"SpringBoard" ofType:@"tar"];
-    if (tar == nil) { EKLog(@"springboard: not bundled"); return [NSFileManager.defaultManager fileExistsAtPath:EKPaths.springBoardBundle]; }
+    if (!tar) { EKLog(@"springboard: not bundled"); return EKValidSpringBoard(dest); }
     NSString *build = [NSBundle.mainBundle objectForInfoDictionaryKey:@"EKBuildID"] ?: @"dev";
     NSString *stamp = [EKPaths.state stringByAppendingPathComponent:@"springboard.build"];
     NSString *have = [NSString stringWithContentsOfFile:stamp encoding:NSUTF8StringEncoding error:nil];
-    if ([have isEqualToString:build] && [NSFileManager.defaultManager fileExistsAtPath:EKPaths.springBoardBundle]) return YES;
-    NSString *dir = EKPaths.springBoardBundle.stringByDeletingLastPathComponent;
-    [NSFileManager.defaultManager removeItemAtPath:EKPaths.springBoardBundle error:nil];
-    NSString *err = EKExtractTarFile(tar, dir, NO, nil, NULL, nil);
+    if ([have isEqualToString:build] && EKValidSpringBoard(dest)) return YES;
+
+    // Keep the installed home intact until the entire new archive has been checked.
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *tmp = [dest.stringByDeletingLastPathComponent stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    NSString *incoming = [tmp stringByAppendingPathComponent:dest.lastPathComponent];
+    NSError *error = nil;
+    if (![fm createDirectoryAtPath:tmp withIntermediateDirectories:YES attributes:nil error:&error]) {
+        EKLog(@"springboard: %@", error);
+        return NO;
+    }
+    NSString *err = EKExtractTarFile(tar, tmp, NO, nil, NULL, nil);
+    if (!err && !EKValidSpringBoard(incoming)) err = @"invalid SpringBoard bundle";
+    if (!err) {
+        int moved = renamex_np(incoming.fileSystemRepresentation, dest.fileSystemRepresentation, RENAME_EXCL);
+        if (moved < 0 && errno == EEXIST) moved = renamex_np(incoming.fileSystemRepresentation, dest.fileSystemRepresentation, RENAME_SWAP);
+        if (moved < 0) err = [NSString stringWithFormat:@"cannot install SpringBoard: %s", strerror(errno)];
+    }
+    [fm removeItemAtPath:tmp error:nil];
     if (err) { EKLog(@"springboard: %@", err); return NO; }
-    [build writeToFile:stamp atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    if (![build writeToFile:stamp atomically:YES encoding:NSUTF8StringEncoding error:&error]) EKLog(@"springboard: %@", error);
     EKLog(@"springboard: installed (%@)", build);
     return YES;
 }
@@ -492,14 +517,16 @@ static NSString *EKTreeStamp(NSString *dir)
     static dispatch_once_t once;
     dispatch_once(&once, ^{ queue = dispatch_queue_create("org.aquaappl.escapist.import", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0)); });
     dispatch_async(queue, ^{
+        __block NSString *lastMessage = nil;
         void (^say)(NSString *) = ^(NSString *l) {
+            if (![l hasPrefix:@"$ "]) lastMessage = l;
             EKLog(@"import: %@", [l componentsSeparatedByString:@"\n"].firstObject);
             if (progress) dispatch_async(dispatch_get_main_queue(), ^{ progress(l); });
         };
         BOOL access = [url startAccessingSecurityScopedResource];
         BOOL ok = [self importPath:url.path say:say];
         if (access) [url stopAccessingSecurityScopedResource];
-        dispatch_async(dispatch_get_main_queue(), ^{ if (completion) completion(ok, ok ? @"Done" : @"Failed (see the log)"); });
+        dispatch_async(dispatch_get_main_queue(), ^{ if (completion) completion(ok, ok ? @"Done" : (lastMessage ?: @"Failed (see the log)")); });
     });
 }
 
@@ -525,7 +552,7 @@ static NSString *EKTreeStamp(NSString *dir)
         EKRun(@[ @"/usr/bin/dpkg", @"--configure", @"-a" ], 300);
         NSString *out = EKRun(@[ @"/usr/bin/apt-get", @"install", @"-y", @"--allow-downgrades", @"--reinstall", virtualPath ], 600);
         say(out);
-        BOOL ok = [out containsString:@"[exit 0]"];
+        BOOL ok = [out hasSuffix:@"[exit 0]\n"];
         // apt's own words go to the log too (only the command line did, and the reason was lost:
         // BoldersReborn, build a7029b94e8c1)
         if (!ok) EKLogOutput(@"apt-get", out);
@@ -541,8 +568,10 @@ static NSString *EKTreeStamp(NSString *dir)
             say(@"apt-get could not install it; dpkg -i instead");
             NSString *dpkgOut = EKRun(@[ @"/usr/bin/dpkg", @"-i", virtualPath ], 600);
             say(dpkgOut);
-            if (![dpkgOut containsString:@"[exit 0]"]) EKLogOutput(@"dpkg -i", dpkgOut);
-            NSString *fixOut = EKRun(@[ @"/bin/sh", @"-c", @"apt-get install -f -y 2>&1 | tail -20" ], 600);
+            ok = [dpkgOut hasSuffix:@"[exit 0]\n"];
+            if (!ok) EKLogOutput(@"dpkg -i", dpkgOut);
+            NSString *fixOut = EKRun(@[ @"/usr/bin/apt-get", @"install", @"-f", @"-y" ], 600);
+            ok = ok && [fixOut hasSuffix:@"[exit 0]\n"];
             say(fixOut);
             EKLogOutput(@"apt-get -f", fixOut);
         }
@@ -552,9 +581,10 @@ static NSString *EKTreeStamp(NSString *dir)
         // a tweak came, went or changed: the processes it is for need to start again (Sileo
         // offers a respring for the same reason)
         if (![EKTreeStamp(tweaks) isEqualToString:tweaksBefore]) { say(@"tweaks changed: respring"); gImportNeedsRespring = YES; }
-        return YES;
+        if (!ok) say(@"Package installation could not be confirmed. Check Logs for dpkg and apt errors.");
+        return ok;
     }
-    if ([ext isEqualToString:@"ipa"]) {
+    if ([ext isEqualToString:@"ipa"] || [ext isEqualToString:@"tipa"]) {
         // each import unpacks in a folder of its own (several picked at once ran together and
         // emptied each other's folder: YouTube's widget extension came out cut short, build 7a2ff058b10f)
         NSString *tmp = [EKPaths.base stringByAppendingPathComponent:[@"Downloads/ipa-" stringByAppendingString:NSUUID.UUID.UUIDString]];
@@ -564,8 +594,12 @@ static NSString *EKTreeStamp(NSString *dir)
         if (err) { [fm removeItemAtPath:tmp error:nil]; say(err); return NO; }
         NSString *payload = [tmp stringByAppendingPathComponent:@"Payload"];
         NSString *app = nil;
-        for (NSString *n in [fm contentsOfDirectoryAtPath:payload error:nil]) if ([n.pathExtension isEqualToString:@"app"]) app = n;
-        if (app == nil) { [fm removeItemAtPath:tmp error:nil]; say(@"no app in the .ipa"); return NO; }
+        for (NSString *n in [fm contentsOfDirectoryAtPath:payload error:nil]) {
+            if (![n.pathExtension isEqualToString:@"app"]) continue;
+            if (app) { [fm removeItemAtPath:tmp error:nil]; say(@"Multiple apps in Payload."); return NO; }
+            app = n;
+        }
+        if (app == nil) { [fm removeItemAtPath:tmp error:nil]; say(@"No app in Payload."); return NO; }
         NSString *dest = [jb stringByAppendingPathComponent:[@"Applications" stringByAppendingPathComponent:app]];
         NSString *incoming = [payload stringByAppendingPathComponent:app];
         NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[incoming stringByAppendingPathComponent:@"Info.plist"]];
@@ -577,8 +611,28 @@ static NSString *EKTreeStamp(NSString *dir)
             say(@"The IPA is missing a valid app identifier or executable.");
             return NO;
         }
+        NSString *bid = info[@"CFBundleIdentifier"];
+        if ([bid isEqual:@EK_SPRINGBOARD_ID] || [bid isEqual:@EK_LOADER_BUNDLE_ID]) {
+            [fm removeItemAtPath:tmp error:nil];
+            say(@"This identifier belongs to the home screen or loader.");
+            return NO;
+        }
+        EKApp *installed = [EKApps.shared appWithID:bid];
+        if (installed.path.length && ![installed.path isEqual:dest] && [fm fileExistsAtPath:installed.path]) {
+            [fm removeItemAtPath:tmp error:nil];
+            say([NSString stringWithFormat:@"This identifier is already installed as %@.", installed.path.lastPathComponent]);
+            return NO;
+        }
         int moved = renamex_np(incoming.fileSystemRepresentation, dest.fileSystemRepresentation, RENAME_EXCL);
-        if (moved < 0 && errno == EEXIST) moved = renamex_np(incoming.fileSystemRepresentation, dest.fileSystemRepresentation, RENAME_SWAP);
+        if (moved < 0 && errno == EEXIST) {
+            NSDictionary *old = [NSDictionary dictionaryWithContentsOfFile:[dest stringByAppendingPathComponent:@"Info.plist"]];
+            if (![old[@"CFBundleIdentifier"] isEqual:info[@"CFBundleIdentifier"]]) {
+                [fm removeItemAtPath:tmp error:nil];
+                say([NSString stringWithFormat:@"Cannot replace %@. Its app identifier does not match.", app]);
+                return NO;
+            }
+            moved = renamex_np(incoming.fileSystemRepresentation, dest.fileSystemRepresentation, RENAME_SWAP);
+        }
         if (moved < 0) {
             say([NSString stringWithFormat:@"cannot install %@: %s", app, strerror(errno)]);
             [fm removeItemAtPath:tmp error:nil];
@@ -592,7 +646,7 @@ static NSString *EKTreeStamp(NSString *dir)
         [EKApps.shared rescan];
         return errors.count == 0 || n > 0;
     }
-    say(@"Choose a .deb or an .ipa.");
+    say(@"Choose a .deb, .ipa or .tipa file.");
     return NO;
 }
 

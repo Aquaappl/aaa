@@ -14,7 +14,7 @@ NS_ASSUME_NONNULL_BEGIN
 + (void)uninstallWithCompletion:(nullable void (^)(void))completion;
 /// Unpacks the bundled SpringBoard into rootfs when missing or from another build.
 + (BOOL)ensureSpringBoard;
-/// Installs a .deb (dpkg) or an .ipa (into the jbroot's Applications) picked in Files.
+/// Installs a .deb (apt/dpkg) or an .ipa or .tipa (into the jbroot's Applications) picked in Files.
 + (void)importFile:(NSURL *)url progress:(nullable void (^)(NSString *line))progress completion:(nullable void (^)(BOOL ok, NSString *summary))completion;
 /// Whether an import since the last call changed the tweaks (then SpringBoard should be restarted).
 + (BOOL)takeImportNeedsRespring;

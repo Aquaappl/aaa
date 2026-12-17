@@ -138,7 +138,7 @@
 "Escapist_Status_Installing" = "インストール中";
 "Escapist_Section_Settings" = "Escapist";
 "Escapist_Button_Certificate_Settings" = "署名用の証明書";
-"Escapist_Button_Import" = ".deb / .ipa をインストール";
+"Escapist_Button_Import" = ".deb / .ipa / .tipa をインストール";
 "Escapist_Button_Wallpaper" = "壁紙";
 "Escapist_Button_Logs" = "ログ";
 "Escapist_Button_Uninstall" = "アンインストール";

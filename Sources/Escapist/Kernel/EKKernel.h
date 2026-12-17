@@ -82,6 +82,8 @@ typedef void (^EKAppLaunchHandler)(EKProcess *process);
 
 /// Opens an installed app (or the loader pseudo-app) as a new process, or brings it forward.
 - (void)openApplication:(NSString *)bundleID url:(nullable NSString *)url;
+/// Reports lookup or spawn failures on the main queue. Success goes to appLaunchHandler.
+- (void)openApplication:(NSString *)bundleID url:(nullable NSString *)url failure:(nullable void (^)(int error))failure;
 
 /// Runs a command (resolved in the jbroot) with stdout+stderr into a pipe, waits up to `timeout`
 /// seconds and returns "exit N"/"signal N" plus the output. Never call on the main thread.

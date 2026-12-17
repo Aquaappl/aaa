@@ -130,7 +130,7 @@ Open the loader from the **Escapist** icon on the home screen. It is based on Do
 |---|---|
 | Restart SpringBoard | Restarts Escapist's home screen (a respring). Apps are closed, as on iOS. |
 | Restart userspace | Restarts every guest program. |
-| Install a .deb or .ipa | Installs a package with apt, or imports an app. |
+| Install a .deb, .ipa or .tipa | Installs a package with apt, or imports an app. |
 | Settings › Tweak Injection | Turns tweak loading on or off for all programs. |
 | Settings › Rootless packages | Offers rootless packages in Sileo and Zebra and converts them on install (see below). |
 | Settings › Signing certificate | Replaces the certificate used for signing. |
@@ -161,7 +161,7 @@ run time.
 
 ### Your own apps
 
-Import a decrypted `.ipa` with **Install a .deb or .ipa** on the loader's front page. The app appears on the home screen. To delete an imported app, use **Delete App** in edit mode. Apps installed by a package
+Import a decrypted `.ipa` or IPA-format `.tipa` with **Install a .deb, .ipa or .tipa** on the loader's front page. The app appears on the home screen. To delete an imported app, use **Delete App** in edit mode. Apps installed by a package
 manager are removed with that package manager instead.
 
 ### The navigation bar
