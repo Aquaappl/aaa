@@ -130,15 +130,14 @@ static Class SBClass(NSString *name)
 
 #pragma mark - Applications
 
-// App icons are the apps' own images, in the light or dark variant of the appearance (the
-// home screen follows the light / dark choice of Edit › Customize, SBAppearanceMenu.m).
-// Tried and given up (2026-12-05): having IconServices draw the icon for Customize's dark, clear and
-// tinted styles. For Escapist's apps it only gave its blank placeholder tile (those styles are made
-// by iOS's icon agent, which cannot read Escapist's apps): every icon was blank on builds
-// 164cc20d9d30 (ISIcon to SpringBoardHome), 4cbeee7134d1 and d467d14477fb (drawn in the data source).
+@protocol EKIconSegmenter
+- (instancetype)initWithIdiom:(NSUInteger)idiom;
+- (CGImageRef)createSolariumTintableImageWithCGImage:(CGImageRef)image feedback:(id __autoreleasing *)feedback CF_RETURNS_RETAINED;
+@end
+
 @implementation SBApplication {
     NSBundle *_bundle;
-    UIImage *_icon, *_darkIcon;
+    UIImage *_icon, *_darkIcon, *_glassSource, *_glassIcon;
     BOOL _iconLoaded, _darkIconLoaded, _themed;
 }
 
@@ -307,6 +306,55 @@ static UIImage *SBThemeIcon(NSString *bundleID, BOOL dark)
     return YES;
 }
 
+// Process the app's image locally. Resolving a guest bundle ID via the system icon
+// agent only yields a placeholder. The native segmentation result already carries alpha.
+- (UIImage *)glassArtwork:(UIImage *)base
+{
+    if (!base.CGImage) return nil;
+    if (_glassSource == base) return _glassIcon;
+    _glassSource = base;
+    _glassIcon = nil;
+    @try {
+        Class cls = NSClassFromString(@"ISIconSegmentation");
+        SEL init = NSSelectorFromString(@"initWithIdiom:");
+        SEL make = NSSelectorFromString(@"createSolariumTintableImageWithCGImage:feedback:");
+        if (![cls instancesRespondToSelector:init] || ![cls instancesRespondToSelector:make]) return nil;
+        static id segmenter;
+        if (!segmenter) segmenter = [(id<EKIconSegmenter>)[cls alloc] initWithIdiom:1];
+        // Keep temporary segmentation buffers bounded even for a 1024px source asset.
+        UIImage *input = base;
+        if (MAX(CGImageGetWidth(base.CGImage), CGImageGetHeight(base.CGImage)) > 256) {
+            UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat preferredFormat];
+            format.scale = 1;
+            input = [[[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(256,256) format:format]
+                     imageWithActions:^(UIGraphicsImageRendererContext *ctx) { [base drawInRect:CGRectMake(0,0,256,256)]; }];
+        }
+        if (SBStageFailedBefore(@"iconSegmentation")) {
+            static BOOL reportedFailure;
+            if (!reportedFailure) { reportedFailure = YES; SBLog(@"icon style: segmentation interrupted twice, keeping originals"); }
+            return nil;
+        }
+        SBStageBegin(@"iconSegmentation");
+        CGImageRef image = [(id<EKIconSegmenter>)segmenter createSolariumTintableImageWithCGImage:input.CGImage feedback:NULL];
+        SBStageEnd(@"iconSegmentation");
+        if (image) {
+            _glassIcon = [UIImage imageWithCGImage:image scale:input.scale orientation:UIImageOrientationUp];
+            CGImageRelease(image);
+        }
+        static BOOL reported[2];
+        BOOL ok = _glassIcon != nil;
+        if (!reported[ok]) {
+            reported[ok] = YES;
+            SBLog(@"icon style: local segmentation %@ for %@", ok ? @"ready" : @"no image, keeping original", self.bundleIdentifier);
+        }
+    } @catch (NSException *e) {
+        SBStageEnd(@"iconSegmentation");
+        static BOOL logged;
+        if (!logged) { logged = YES; SBLog(@"icon style: segmentation failed %@", e.reason); }
+    }
+    return _glassIcon;
+}
+
 /// The app's icon at the size SpringBoardHome asks for; `masked` clips it to the icon shape.
 - (UIImage *)renderIconWithInfo:(SBIconImageInfo)info masked:(BOOL)masked
 {
@@ -319,12 +367,19 @@ static UIImage *SBThemeIcon(NSString *bundleID, BOOL dark)
     if (size.width <= 0 || size.height <= 0) size = CGSizeMake(60, 60);
     UIGraphicsImageRendererFormat *f = [UIGraphicsImageRendererFormat preferredFormat];
     f.scale = info.scale > 0 ? info.scale : UIScreen.mainScreen.scale;
-    f.opaque = !masked;
-    UIImage *src = [self iconImageForTraits:traits];
+    traits = traits ?: ((SpringBoard *)UIApplication.sharedApplication).window.traitCollection;
+    WGAppearance *look = [WGAppearance appearanceForTraits:traits];
+    UIImage *glass = look.accented ? [self glassArtwork:self.iconImage] : nil;
+    f.opaque = !masked && !glass;
+    UIImage *src = glass ?: [self iconImageForTraits:[UITraitCollection traitCollectionWithUserInterfaceStyle:look.scheme]];
     CGFloat radius = info.continuousCornerRadius > 0 ? info.continuousCornerRadius : size.width * 0.225;
     return [[[UIGraphicsImageRenderer alloc] initWithSize:size format:f] imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
         CGRect r = { CGPointZero, size };
         if (masked) [[UIBezierPath bezierPathWithRoundedRect:r cornerRadius:radius] addClip];
+        if (glass) {
+            [glass drawInRect:r]; // SBIconImageView supplies the real glass underneath.
+            return;
+        }
         if (src) {
             // under an icon that leaves its corners or background clear: the base iOS puts there
             [(traits.userInterfaceStyle == UIUserInterfaceStyleDark ? UIColor.blackColor : UIColor.whiteColor) setFill];

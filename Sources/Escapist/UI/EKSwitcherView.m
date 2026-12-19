@@ -1,12 +1,7 @@
-// Escapist — the app switcher, laid out and moving like iOS's card deck on iPhone.
-//
-// iOS's switcher (SBFluidSwitcherViewController and its ~400 classes) is part of SpringBoard.framework
-// and drives the real SpringBoard's scenes, so it cannot run here; the user asked for one that looks
-// and moves like it (2026-12-06). The deck: the most recent app's card in the middle, older ones to
-// the left under it, each step to the left shorter than the last; the app's icon and name above each
-// card; a horizontal swipe moves through the deck and settles on a card; a swipe up throws a card
-// away (closing the app); a tap grows the card into the app; opened over an app, that app's screen
-// shrinks into its card. The home screen stays visible behind, blurred and dimmed.
+// Escapist supplies app snapshots, gestures and virtual process actions. EKNativeDeck
+// uses SpringBoard's presentation classes without a system scene coordinator.
+// The local layout remains for iOS versions without compatible components.
+#import "EKNativeDeck.h"
 #import "EKSwitcherView.h"
 
 @implementation EKSwitcherItem
@@ -37,6 +32,7 @@ static const CGFloat kHeaderHeight = 36;     // icon and name above the card
     UIScrollView *_scroll;
     CGFloat _cornerRadius;
     BOOL _leaving;
+    EKNativeDeck *_deck;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame appSize:(CGSize)appSize items:(NSArray<EKSwitcherItem *> *)items
@@ -60,7 +56,8 @@ static const CGFloat kHeaderHeight = 36;     // icon and name above the card
     _backdropDim.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [self addSubview:_backdropDim];
 
-    _scroll = [[UIScrollView alloc] initWithFrame:self.bounds];
+    _deck = [EKNativeDeck beginWithBounds:(CGRect){CGPointZero, _appSize} count:items.count];
+    _scroll = [_deck scrollView:self.bounds] ?: [[UIScrollView alloc] initWithFrame:self.bounds];
     _scroll.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     _scroll.showsHorizontalScrollIndicator = NO;
     _scroll.showsVerticalScrollIndicator = NO;
@@ -111,6 +108,8 @@ static const CGFloat kHeaderHeight = 36;     // icon and name above the card
         item.snapshot.frame = card.content.bounds;
         [card.content addSubview:item.snapshot];
     }
+    UIView *page = [_deck pageWithContent:card.content];
+    if (page) card.content = page;
     card.content.transform = CGAffineTransformMakeScale(kCardScale, kCardScale);
     card.content.center = CGPointMake(cs.width / 2, cs.height / 2);
     [card.clip addSubview:card.content];
@@ -180,6 +179,10 @@ static const CGFloat kHeaderHeight = 36;     // icon and name above the card
         x = w / 2 - d * cardW * 1.1;   // newer cards leave to the right faster
     }
     CGFloat scale = d > 0 ? 1 - 0.035 * MIN(d, 4) : 1;
+    CGFloat nativeScale, titleAlpha = -1;
+    NSUInteger index = [_cards indexOfObjectIdenticalTo:card];
+    if ([_deck placeIndex:index count:_cards.count focus:(CGFloat)index - d center:&x scale:&nativeScale titleAlpha:&titleAlpha])
+        scale = nativeScale / kCardScale;
     CGFloat y = self.bounds.size.height / 2 + kHeaderHeight / 3;
     card.bounds = CGRectMake(0, 0, cs.width, cs.height);
     card.center = CGPointMake(_scroll.contentOffset.x + x, y);
@@ -190,7 +193,7 @@ static const CGFloat kHeaderHeight = 36;     // icon and name above the card
     CGFloat left = card.center.x - cs.width * scale / 2, top = y - cs.height * scale / 2;
     card.header.frame = CGRectMake(left, top - kHeaderHeight, cs.width, kHeaderHeight - 4);
     card.header.layer.zPosition = -d;
-    card.header.alpha = d > 2.2 ? MAX(0, 3.2 - d) : (d < -0.5 ? MAX(0, 1 + (d + 0.5) * 2) : 1);
+    card.header.alpha = titleAlpha >= 0 ? titleAlpha : d > 2.2 ? MAX(0, 3.2 - d) : (d < -0.5 ? MAX(0, 1 + (d + 0.5) * 2) : 1);
 }
 
 - (void)layoutCards
@@ -226,6 +229,9 @@ static const CGFloat kHeaderHeight = 36;     // icon and name above the card
 {
     [self layoutIfNeeded];
     [self layoutCards];
+    // Keep the guard until UIKit has had a chance to display the pages.
+    EKNativeDeck *deck = _deck;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [deck finish]; });
     _backdrop.alpha = 0;
     _backdropDim.alpha = 0;
     EKSwitcherCard *first = _cards.firstObject;
@@ -234,12 +240,13 @@ static const CGFloat kHeaderHeight = 36;     // icon and name above the card
             // the app's screen shrinks into its card
             CGFloat s = 1 / kCardScale;
             CGPoint finalCenter = c.center;
+            CGAffineTransform finalTransform = c.transform;
             c.transform = CGAffineTransformMakeScale(s, s);
             c.center = CGPointMake(_scroll.contentOffset.x + _appSize.width / 2, _appSize.height / 2);
             c.clip.layer.cornerRadius = 0;
             c.header.alpha = 0;
             [UIView animateWithDuration:0.42 delay:0 usingSpringWithDamping:0.86 initialSpringVelocity:0 options:UIViewAnimationOptionAllowUserInteraction animations:^{
-                c.transform = CGAffineTransformIdentity;
+                c.transform = finalTransform;
                 c.center = finalCenter;
                 c.clip.layer.cornerRadius = self->_cornerRadius;
                 c.header.alpha = 1;

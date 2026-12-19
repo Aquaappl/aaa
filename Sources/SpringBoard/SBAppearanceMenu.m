@@ -1,13 +1,5 @@
-// Escapist's SpringBoard — Edit › Customize as a plain menu: Automatic / Light / Dark, large icons
-// and dimming the wallpaper.
-//
-// iOS's Customize (PosterUI's style picker: default, dark, clear, tinted) was given up
-// (2026-12-05, the user's choice): Escapist's apps cannot be drawn in the clear and tinted styles
-// (IconServices only gives its blank placeholder for them, see the comment above SBApplication).
-// SpringBoardHome's own edit menu (-[SBRootFolderView editMenu]) is kept; only its "customize"
-// item becomes a UIKit menu with the choices that work. Light and dark are the window's interface
-// style: SpringBoardHome then asks for the icons in that style and the apps' own light or dark
-// images are drawn. Large icons and dimming are the same delegate calls the picker's buttons made.
+// Keep SpringBoardHome’s Edit › Customize action intact when its native picker is available.
+// The simple menu remains for systems that lack the picker callbacks.
 #import "SpringBoard.h"
 #import <objc/message.h>
 #import <objc/runtime.h>
@@ -99,6 +91,13 @@ static UIMenu *SBEditMenu(id self, SEL _cmd)
 {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        Class manager = NSClassFromString(@"SBHIconManager");
+        if ([manager instancesRespondToSelector:NSSelectorFromString(@"stylePickerViewController:didUpdateHomeScreenConfiguration:")] &&
+            [manager instancesRespondToSelector:NSSelectorFromString(@"persistedHomeScreenColorConfiguration")]) {
+            SBLog(@"icon style: using SpringBoardHome Customize action, segmentation=%d",
+                  [NSClassFromString(@"ISIconSegmentation") instancesRespondToSelector:NSSelectorFromString(@"createSolariumTintableImageWithCGImage:feedback:")]);
+            return;
+        }
         Class View = NSClassFromString(@"SBRootFolderView");
         Method m = View ? class_getInstanceMethod(View, NSSelectorFromString(@"editMenu")) : NULL;
         if (!m) { SBLog(@"appearance: -[SBRootFolderView editMenu] not found"); return; }

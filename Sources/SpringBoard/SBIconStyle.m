@@ -71,7 +71,11 @@ static NSString *const kStyleKey = @"EKSBIconStyle";   // archived SBHIconImageS
     } else {
         [NSUserDefaults.standardUserDefaults removeObjectForKey:kStyleKey];
     }
-    SBLog(@"icon style: %@", configuration);
+    static Class lastKind;
+    if ([configuration class] != lastKind) {
+        lastKind = [configuration class];
+        SBLog(@"icon style: %@", configuration);
+    }
     [self apply];
     [NSNotificationCenter.defaultCenter postNotificationName:SBIconStyleDidChangeNotification object:nil];
 }
@@ -88,10 +92,14 @@ static void SBTellIconView(UIView *view)
     id config = SBIconStyle.shared.configuration;
     SEL tell = NSSelectorFromString(@"homeScreenService:homeScreenIconStyleConfigurationDidChange:");
     SEL sbsSel = NSSelectorFromString(@"homeScreenIconStyleConfiguration");
-    if (config == nil || ![view respondsToSelector:tell] || ![config respondsToSelector:sbsSel]) return;
-    if ([objc_getAssociatedObject(view, kViewGeneration) unsignedIntegerValue] == gStyleGeneration) return;
+    SEL override = NSSelectorFromString(@"setOverrideIconImageStyleConfiguration:");
+    if (!config && !objc_getAssociatedObject(view, kViewGeneration)) return;
+    if ([objc_getAssociatedObject(view, kViewGeneration) isEqual:@(gStyleGeneration)]) return;
     objc_setAssociatedObject(view, kViewGeneration, @(gStyleGeneration), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     @try {
+        if ([view respondsToSelector:override])
+            ((void (*)(id, SEL, id))objc_msgSend)(view, override, config);
+        if (![view respondsToSelector:tell] || ![config respondsToSelector:sbsSel]) return;
         id sbs = ((id (*)(id, SEL))objc_msgSend)(config, sbsSel);
         if (sbs) ((void (*)(id, SEL, id, id))objc_msgSend)(view, tell, nil, sbs);
     } @catch (NSException *e) {
@@ -136,7 +144,7 @@ static void SBIconViewDidMoveToWindow(UIView *self_, SEL _cmd)
 
 #pragma mark iOS's Customize picker
 
-static IMP gOrigDidUpdate, gOrigFetch;
+static IMP gOrigDidUpdate;
 
 static void SBStylePickerDidUpdate(id self, SEL _cmd, id picker, id homeScreenConfiguration)
 {
@@ -158,23 +166,10 @@ static void SBStylePickerDidUpdate(id self, SEL _cmd, id picker, id homeScreenCo
         logged = YES;
         SBLog(@"icon style: picker gives %@ → %@", homeScreenConfiguration, config);
     }
-    if (config) SBIconStyle.shared.configuration = config;
-}
-
-// What the icon manager hands the picker (asked when Customize opens; not an icon style object:
-// answering with one crashed SpringBoard, "-[SBHClearIconImageStyleConfiguration layoutInsets]",
-// build 5666d81b394e). Only logged.
-static id SBFetchCurrentStyle(id self, SEL _cmd)
-{
-    id r = nil;
-    @try {
-        r = gOrigFetch ? ((id (*)(id, SEL))gOrigFetch)(self, _cmd) : nil;
-    } @catch (NSException *e) {
-        SBLog(@"icon style: the current style: %@", e.reason);
+    if (config) {
+        if (SBAppearance.choice) SBAppearance.choice = 0;
+        SBIconStyle.shared.configuration = config;
     }
-    static BOOL logged;
-    if (!logged) { logged = YES; SBLog(@"icon style: the picker starts from %@ (%@)", r, r ? NSStringFromClass([r class]) : @"-"); }
-    return r;
 }
 
 static IMP SBReplace(Class cls, NSString *name, IMP replacement)
@@ -195,9 +190,46 @@ static IMP SBReplace(Class cls, NSString *name, IMP replacement)
     dispatch_once(&once, ^{
         Class Manager = NSClassFromString(@"SBHIconManager");
         gOrigDidUpdate = SBReplace(Manager, @"stylePickerViewController:didUpdateHomeScreenConfiguration:", (IMP)SBStylePickerDidUpdate);
-        gOrigFetch = SBReplace(Manager, @"_fetchCurrentStyleConfiguration", (IMP)SBFetchCurrentStyle);
         gOrigDidMoveToWindow = SBReplace(NSClassFromString(@"SBIconView"), @"didMoveToWindow", (IMP)SBIconViewDidMoveToWindow);
     });
 }
 
+@end
+
+// The picker expects a PosterUIFoundation configuration, including layoutInsets.
+// Persist that object separately from the SpringBoardHome style used for rendering.
+static NSString *const kPickerKey = @"EKSBPickerHome";
+static id gPickerHome;
+
+@implementation SBIconController (EKPicker)
+- (id)iconStylePickerConfigurationForIconManager:(id)manager
+{
+    if (gPickerHome) return gPickerHome;
+    NSData *bytes = [NSUserDefaults.standardUserDefaults dataForKey:kPickerKey];
+    Class cls = NSClassFromString(@"PUIStylePickerHomeScreenConfiguration");
+    if (bytes && cls) {
+        @try {
+            gPickerHome = [NSKeyedUnarchiver unarchivedObjectOfClass:cls fromData:bytes error:nil];
+        } @catch (NSException *e) {
+            SBLog(@"icon style: picker restore %@", e.name);
+        }
+    }
+    return gPickerHome;
+}
+
+- (void)updateStyleConfiguration:(id)home forIconManager:(id)manager
+{
+    if (![home isKindOfClass:NSClassFromString(@"PUIStylePickerHomeScreenConfiguration")]) return;
+    gPickerHome = [home copy];
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    [defaults removeObjectForKey:kPickerKey];
+    @try {
+        NSError *error = nil;
+        NSData *bytes = [NSKeyedArchiver archivedDataWithRootObject:gPickerHome requiringSecureCoding:YES error:&error];
+        if (bytes) [defaults setObject:bytes forKey:kPickerKey];
+        SBLog(@"icon style: picker finished %@ saved=%d error=%@", [home class], bytes != nil, error.domain);
+    } @catch (NSException *e) {
+        SBLog(@"icon style: picker archive %@", e.name);
+    }
+}
 @end

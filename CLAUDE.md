@@ -150,9 +150,14 @@ Escapist.app（ホスト）
   `SBHomeScreenViewController`）。SpringBoardHome の読み込みは LC の `bypass_os_variant_has_internal_content` で包む（SpringBoardUI の +load 対策）。
 - tweak が呼ぶ iOS の SpringBoard にしか無い `-[SpringBoard …]` は、よく呼ばれるものを実装し、それ以外は `forwardInvocation:` で 0/nil。
   実装していない SpringBoardHome の delegate メッセージも 0/nil（`EKSBAnswering`）。
-- 配置は `~/Library/SpringBoard/IconState.plist`。アイコンはアプリ自身の画像（ダークのアセットがあればそれ）。IconServices では Escapist の
-  アプリのアイコンは作れない（空白になる）。LumenBoard の `var/mobile/Library/LumenBoard/IconMap.plist` にあればその画像。
-- 編集 › カスタマイズは UIKit のメニュー（自動／ライト／ダーク、大きいアイコン、壁紙を暗く）。大きいアイコンは
+- 配置は `~/Library/SpringBoard/IconState.plist`。アイコンはアプリ自身の画像（ダークのアセットがあればそれ）。システムのアイコンエージェントに
+  ゲストの ID を渡すと空白になる。LumenBoard の `var/mobile/Library/LumenBoard/IconMap.plist` にあればその画像。
+- 編集 › カスタマイズは SpringBoardHome のアクションをそのまま使う。選択画面に返す PosterUIFoundation の
+  `PUIStylePickerHomeScreenConfiguration` と描画用の `SBHIconImageStyleConfiguration` は別々に保存する。
+  後者を選択画面に渡すと layoutInsets がなく落ちる。選択画面のメソッドがない場合のみ UIKit の簡易メニューを使う。
+  クリア・色合い調整ではアプリ自身の画像を同一プロセスの `ISIconSegmentation` で分離し、透明部分を塗らずに
+  `SBIconView` にスタイルを渡す。ガラスと色は SpringBoardHome が担当。分離できないものは元画像のまま。
+  ウィジェットも同じ設定を優先。大きいアイコンは
   `setListLayoutProviderLayoutOptions:` に `0x18`（0x08 と 0x10 の両方。名前を消すのは 0x10）。
 - App ライブラリ: `SBHLibraryCategoryMapProvider` の source を自前にし（`EKSBLibraryCategorySource`）、`LSApplicationCategoryType`、
   無ければ App Store の lookup（`itunes.apple.com/lookup?bundleId=`、`AppStoreCategories.plist` に覚える）で分類する。App ライブラリで
@@ -190,8 +195,11 @@ Escapist.app（ホスト）
 ### 4.6 シェルとローダー
 - 下に 52pt のナビゲーションバー。アプリはバーの上で終わる。◀ は前面アプリに `EK_NOTE_BACK`（シート／アラートを閉じるか 1 画面戻る。
   0.4 秒答えが無ければホーム）、● ホーム、▢ スイッチャー。
-- スイッチャー（`EKSwitcherView`）は iPhone の純正に似せた自前（純正は SpringBoard.framework の中で、本物の SpringBoard の
-  シーン管理に依存）。前面を外れたアプリの画面はそのときに写して覚える。
+- スイッチャーはホストの `EKNativeDeck` が SpringBoard.framework を遅延ロードする。ゲスト側の同名クラスとの衝突を避ける。
+  `SBDeckSwitcherModifier` のサブクラスにコンテナの大きさ・枚数・スクロール進捗を渡し、カード位置と倍率、タイトルの濃さを得る。
+  `SBAppSwitcherScrollView` と `SBAppSwitcherPageView` に Escapist の画面の写しを載せる。シーン管理が要る
+  `SBFluidSwitcherViewController` は起動せず、タップ・スワイプ・アプリ切替と終了は `EKSwitcherView` が担当する。
+  利用できない部品は個別に従来の表示へ戻す。初回表示中に落ちた場合は起動マーカーを残し、同じビルドでは読み込まない。
 - ローダー（ホーム画面の Escapist アイコン）は Dopamine の UI そのもの。トップのメニュー: 設定 / SpringBoard を再起動 / Userspace を
   再起動 / .deb / .ipa / .tipa をインストール / クレジット。下のボタンは「証明書を取り込む」→「インストール」→「インストール済み」。
   段階の見出しは `DOJailbreaker.m` の `EKInstallPhaseFor` が EKInstaller の行の先頭で決める（文言を変えたらここも直す）。Dopamine の
@@ -203,6 +211,7 @@ Escapist.app（ホスト）
   ウィジェットは `rootfs/var/mobile/Library/Caches/Widgets/`。起動時に 4MB を超えたら最後の 512KB に縮める。
 - Logs を開くと `EKDiagnostics` が全部を `diagnostics.txt` にまとめる: 先頭に problems、storage、パスは `$JB`・`$E`・`~` に置き換え、
   jbroot の中のチェック（`EK_LOG_QUIET=1`）、純正のフレームワークの読み込みの調べ（§5）。
+- `switcher:` は読み込んだクラスと表示できたページ数、`icon style:` は選択画面・画像分離・保存の結果を見る。
 - WidgetHost は診断とホームの両方で stat して通常ファイルならゲストとして起動する。コンテナ内の X_OK は拒否されるので使わない。
   見つからないときはパス・errno・有無・mode を見る。
 - `status bar:` は UIKit のメソッド、選んだ経路と中身、失敗時はホストの変換直後・シーン・ゲストの current/aggregate の text と各項目の有無を比較する。
@@ -229,7 +238,7 @@ tiann/iDroid のような書き換えない iOS は iPhone では動かせない
 編集・カスタマイズ、ウィジェット（表示・タップ・純正の追加画面）、スイッチャー、roothide Patcher、Patcher で変換した Cylinder
 （設定とアニメーション）、rootless パッケージのスイッチ（Cylinder・Felicity Pro）、LumenBoard の respring、アップデート後の起動。
 
-**実機未確認**: XPC 無効化待ちによる dash の SIGTRAP 対策、子シェル異常の検出、ステータスバーの時刻表示、Move and Scale、root の権限の越え方（`ek_unlock`）、テーマのアイコン、
+**実機未確認**: 純正デッキ・ページ、純正のカスタマイズとガラス用の画像分離、XPC 無効化待ちによる dash の SIGTRAP 対策、子シェル異常の検出、ステータスバーの時刻表示、Move and Scale、root の権限の越え方（`ek_unlock`）、テーマのアイコン、
 NSTask、バッジ、バックグラウンド再生、Delete App、SpringBoard の入れ替えと自動再起動の止め方。
 
 **未解決**:
@@ -239,7 +248,7 @@ NSTask、バッジ、バックグラウンド再生、Delete App、SpringBoard �
 - fork の子を後回しにしても、親がパイプへの write で詰まる場合は止まる。
 - Irisin は未確認。Fila は filad につながる。
 
-**やめたもの**（繰り返さない）: IconServices でアイコンを描く（空白・落ちる）、PosterUI のアイコンのスタイル、ホーム画面の縮小表示
+**やめたもの**（繰り返さない）: アイコンエージェントにゲストの ID で描画を頼む（空白・落ちる）、ホーム画面の縮小表示
 （左右に余白）、予備の拡張プロセス（使われずに消えた）、Sileo の警告に rootless のスイッチの案内を足すこと、Mac mini での CI。
 
 ## 7. 作業のルール

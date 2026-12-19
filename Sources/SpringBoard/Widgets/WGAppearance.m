@@ -2,8 +2,8 @@
 //
 // The style is chosen with iOS's own Customize picker and kept by SBIconStyle (an
 // SBHIconImageStyleConfiguration; SpringBoardHome applies it to its icons itself, and
-// SBIconStyleDidChangeNotification is posted on a change). Widgets read the icon tint trait that
-// reaches their own view if SpringBoardHome set one, SBIconStyle's configuration otherwise.
+// SBIconStyleDidChangeNotification is posted on a change). A saved selection takes priority over the default
+// color trait that UIKit still supplies to some recycled icon views.
 //
 // Everything a widget's look depends on is SpringBoardHome's own: the icon image appearance the
 // configuration gives for the system's light / dark (-iconImageAppearanceWithUserInterfaceStyle:: its
@@ -77,7 +77,7 @@ static NSArray<NSNumber *> *WGNativeColorMatrix(UIColor *color) {
 
 + (instancetype)appearanceForTraits:(UITraitCollection *)traits {
     WGAppearance *a = [WGAppearance new];
-    id config = WGTraitValue(traits) ?: WGIconStyleConfiguration();
+    id config = WGIconStyleConfiguration() ?: WGTraitValue(traits);
     BOOL systemDark = traits.userInterfaceStyle == UIUserInterfaceStyleDark;
     SEL appearanceSel = NSSelectorFromString(@"iconImageAppearanceWithUserInterfaceStyle:");
     id appearance = nil;
@@ -122,8 +122,9 @@ static NSArray<NSNumber *> *WGNativeColorMatrix(UIColor *color) {
     static NSMutableSet *logged;
     if (logged == nil) logged = [NSMutableSet set];
     NSString *summary = [NSString stringWithFormat:@"%@ ← %@ / %@ (filter %@)", a, config, appearance, a->_colorMatrix ? @"SpringBoardHome's" : @"none"];
-    if (![logged containsObject:summary]) {
-        [logged addObject:summary];
+    NSString *kindKey = [NSString stringWithFormat:@"%ld/%d/%d", (long)a.mode, a.darkGlass, a.colorMatrix != nil];
+    if (![logged containsObject:kindKey]) {
+        [logged addObject:kindKey];
         WGLog(@"Icon style: %@", summary);
     }
     return a;

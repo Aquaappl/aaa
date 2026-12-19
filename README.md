@@ -246,6 +246,8 @@ Confirmed on a device:
 - tweaks such as Cylinder Reborn, including rootless builds converted with roothide Patcher;
 - the app switcher.
 
+The native Customize sheet, on-device icon segmentation for clear and tinted styles, and SpringBoard's deck layout and snapshot views are experimental. Escapist manages its own app switching and dismissal.
+
 Recently added, but not yet confirmed on a device: SpringBoard's own status bar, Move and Scale for wallpapers, status bar style following the front app, icon badges, deleting apps
 from edit mode, background audio, respring requests from apps and tweaks, and LumenBoard theme icons.
 
