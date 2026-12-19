@@ -1665,6 +1665,8 @@ static BOOL EKEnvHas(NSArray<NSString *> *env, NSString *entry)
 static NSDictionary *EKHostStatusData(void)
 {
     static UIView *bar;
+    static __weak UIStatusBarManager *owner;
+    static id local;
     static dispatch_once_t once;
     @try {
         Class cls = NSClassFromString(@"UIStatusBar_Modern");
@@ -1673,22 +1675,34 @@ static NSDictionary *EKHostStatusData(void)
         NSString *route = nil;
         id data = EKStatusRead(bar, NO, &route);
         Class dataClass = NSClassFromString(@"_UIStatusBarData");
-        if (![data isKindOfClass:dataClass] || !EKStatusObject(EKStatusObject(data, @"timeEntry"), @"stringValue")) {
-            // Some UIKit versions expose only the scene's aggregated data.
+        id legacy = data, current = nil, aggregate = nil;
+        if (!EKStatusTime(data)) {
+            // Keep the scene's local bar alive between requests so UIKit can populate it.
             for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
                 if (![scene isKindOfClass:UIWindowScene.class] || scene.activationState != UISceneActivationStateForegroundActive) continue;
-                id local = EKStatusObject(((UIWindowScene *)scene).statusBarManager, @"createLocalStatusBar");
-                id inner = EKStatusObject(local, @"statusBar");
-                id current = EKStatusObject(inner, @"currentData") ?: EKStatusObject(inner, @"currentAggregatedData");
-                if ([current isKindOfClass:dataClass]) { data = current; route = @"scene"; break; }
+                UIStatusBarManager *manager = ((UIWindowScene *)scene).statusBarManager;
+                if (manager != owner || !local) {
+                    owner = manager;
+                    local = EKStatusObject(manager, @"createLocalStatusBar");
+                }
+                id inner = EKStatusObject(local, @"statusBar") ?: local;
+                current = EKStatusObject(inner, @"currentData");
+                aggregate = EKStatusObject(inner, @"currentAggregatedData");
+                if ([aggregate isKindOfClass:dataClass] && EKStatusTime(aggregate)) {
+                    data = aggregate; route = @"scene aggregate"; break;
+                }
+                if ([current isKindOfClass:dataClass] && EKStatusTime(current)) {
+                    data = current; route = @"scene current"; break;
+                }
             }
         }
         NSError *error = nil;
         NSData *bytes = [data isKindOfClass:dataClass] ?
             [NSKeyedArchiver archivedDataWithRootObject:data requiringSecureCoding:YES error:&error] : nil;
         dispatch_once(&once, ^{
-            EKLog(@"status bar: host %@, %@, bytes=%lu error=%@ server=[%@]", route, [data class],
-                  (unsigned long)bytes.length, error.domain, EKStatusMethods(object_getClass(NSClassFromString(@"UIStatusBarServer"))));
+            EKLog(@"status bar: host %@ bytes=%lu error=%@ legacy[%@] scene=%@ current[%@] aggregate[%@]",
+                  route, (unsigned long)bytes.length, error.domain, EKStatusFields(legacy), [local class],
+                  EKStatusFields(current), EKStatusFields(aggregate));
         });
         return @{@"data": bytes ?: NSData.data, @"route": route ?: @"none", @"error": error.domain ?: @""};
     } @catch (NSException *e) {

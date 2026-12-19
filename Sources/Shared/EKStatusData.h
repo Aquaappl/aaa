@@ -37,6 +37,29 @@ static inline id EKStatusObject(id target, NSString *name)
     return ((id (*)(id, SEL))objc_msgSend)(target, sel);
 }
 
+// Time can be supplied in either layout, and UIKit can aggregate it locally.
+static inline NSString *EKStatusTime(id data)
+{
+    for (NSString *key in @[@"timeEntry", @"shortTimeEntry"]) {
+        id value = EKStatusObject(EKStatusObject(data, key), @"stringValue");
+        if ([value isKindOfClass:NSString.class] && [value length]) return value;
+        if ([value isKindOfClass:NSAttributedString.class] && [value length]) return [value string];
+    }
+    return nil;
+}
+
+static inline NSString *EKStatusFields(id data)
+{
+    if (!data) return @"nil";
+    id normal = EKStatusObject(data, @"timeEntry");
+    id compact = EKStatusObject(data, @"shortTimeEntry");
+    return [NSString stringWithFormat:@"time=%@/%@ short=%@/%@ text=%d battery=%d wifi=%d cell=%d",
+            [normal class], [EKStatusObject(normal, @"stringValue") class],
+            [compact class], [EKStatusObject(compact, @"stringValue") class], EKStatusTime(data) != nil,
+            EKStatusObject(data, @"mainBatteryEntry") != nil, EKStatusObject(data, @"wifiEntry") != nil,
+            EKStatusObject(data, @"cellularEntry") != nil];
+}
+
 static inline BOOL EKStatusApply(id bar, id data)
 {
     SEL update = NSSelectorFromString(@"_updateWithData:force:");

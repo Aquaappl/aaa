@@ -169,7 +169,9 @@ Escapist.app（ホスト）
   `forceUpdateData:` で時刻が来なければ `UIStatusBarServer` の `getStatusBarData` を読む。構造体ポインタは型の合う
   UIKit の受信メソッドか変換メソッドにその場で渡す。ゲストで時刻が来なければ `EK_OP_SHELL` の `statusbar-data` で
   ホストの UIKit にも聞く。プロセス間は `_UIStatusBarData` の secure coding だけで、ポインタは渡さない。
-  時刻が入るまで context を渡さず、10 秒で諦めて iOS のバーを残す。最初のデータ待ちまでに落ちたら次は作らない。
+  currentData が存在しても時刻が空の場合がある。currentAggregatedData と timeEntry・shortTimeEntry も調べ、
+  UIKit の時刻アイテムが表示中の文字も確認する。ホストはシーンのローカルバーを保持し、更新を待つ。
+  データ適用だけではホスト経路に固定しない。時刻が入るまで context を渡さず、10 秒で諦めて iOS のバーを残す。最初のデータ待ちまでに落ちたら次は作らない。
   色と高さは `EK_NOTE_STATUSBAR` の state。
 
 ### 4.5 ウィジェット
@@ -203,7 +205,7 @@ Escapist.app（ホスト）
   jbroot の中のチェック（`EK_LOG_QUIET=1`）、純正のフレームワークの読み込みの調べ（§5）。
 - WidgetHost は診断とホームの両方で stat して通常ファイルならゲストとして起動する。コンテナ内の X_OK は拒否されるので使わない。
   見つからないときはパス・errno・有無・mode を見る。
-- `status bar:` は UIKit のメソッド、選んだ経路と中身、失敗時はゲストとホストの応答を確認する。
+- `status bar:` は UIKit のメソッド、選んだ経路と中身、失敗時はホストの変換直後・シーン・ゲストの current/aggregate の text と各項目の有無を比較する。
 - `fork: child … receive/set` は子の前後の受信権・ポート集合の数と、消失・追加した名前（16進、各先頭 8 件）。
   同じ種類の変化は初回だけ。負数は取得エラー。クラッシュの pid と照合する。拡張の終了理由が不明なら SIGKILL 扱いになる。
 - SIGABRT・SIGTRAP・SIGILL では全イメージの `__crash_info` を出す。
@@ -223,11 +225,11 @@ tiann/iDroid のような書き換えない iOS は iPhone では動かせない
 
 ## 6. 状態
 
-**実機で動いている**: インストール、Zebra・Sileo（root の dpkg）、.ipa のサイドロード（YouTube・Spotify など）、ホーム画面・フォルダ・
+**実機で動いている**: 純正フレームワーク 4 本の読み込み調査、インストール、Zebra・Sileo（root の dpkg）、.ipa のサイドロード（YouTube・Spotify など）、ホーム画面・フォルダ・
 編集・カスタマイズ、ウィジェット（表示・タップ・純正の追加画面）、スイッチャー、roothide Patcher、Patcher で変換した Cylinder
 （設定とアニメーション）、rootless パッケージのスイッチ（Cylinder・Felicity Pro）、LumenBoard の respring、アップデート後の起動。
 
-**実機未確認**: XPC 無効化待ちによる dash の SIGTRAP 対策、子シェル異常の検出、ステータスバーの両経路、Move and Scale、root の権限の越え方（`ek_unlock`）、純正のフレームワークの調べ、テーマのアイコン、
+**実機未確認**: XPC 無効化待ちによる dash の SIGTRAP 対策、子シェル異常の検出、ステータスバーの時刻表示、Move and Scale、root の権限の越え方（`ek_unlock`）、テーマのアイコン、
 NSTask、バッジ、バックグラウンド再生、Delete App、SpringBoard の入れ替えと自動再起動の止め方。
 
 **未解決**:

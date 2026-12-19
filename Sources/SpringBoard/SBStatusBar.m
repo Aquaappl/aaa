@@ -65,23 +65,47 @@ static CGFloat SBStatusBarHeight(UIWindowScene *scene)
     return h;
 }
 
+// UIKit may supply the time directly to the time item. Accept only its own attached,
+// visible labels, never an arbitrary string that happens to look like a clock.
+static NSString *SBRenderedTime(UIView *inner)
+{
+    NSDictionary *items = EKStatusObject(inner, @"items");
+    if (![items isKindOfClass:NSDictionary.class]) return nil;
+    for (id item in items.allValues) {
+        if (![item isKindOfClass:NSClassFromString(@"_UIStatusBarTimeItem")]) continue;
+        for (NSString *key in @[@"timeView", @"shortTimeView", @"pillTimeView"]) {
+            UIView *view = EKStatusObject(item, key);
+            if (![view isKindOfClass:UIView.class] || ![view isDescendantOfView:inner] || CGRectIsEmpty(view.bounds)) continue;
+            UIView *v = view;
+            while (v && !v.hidden && v.alpha > 0.01 && v != inner) v = v.superview;
+            if (v != inner) continue;
+            NSString *text = EKStatusObject(view, @"text");
+            if ([text isKindOfClass:NSString.class] && text.length) return text;
+        }
+    }
+    return nil;
+}
+
 /// The bar's data, as "time 9:41, battery 80" (nil while it has none).
 static NSString *SBStatusBarDataSummary(void)
 {
     id inner = SBSend(gBar, @"statusBar");   // _UIStatusBar
-    id data = SBKey(inner, @"currentData") ?: SBKey(inner, @"currentAggregatedData");
-    if (data == nil) return nil;
+    id current = SBKey(inner, @"currentData");
+    id aggregate = SBKey(inner, @"currentAggregatedData");
+    NSString *t = EKStatusTime(current);
+    NSString *source = @"current";
+    if (!t) { t = EKStatusTime(aggregate); source = @"aggregate"; }
+    if (!t) { t = SBRenderedTime(inner); source = @"time view"; }
+    if (!t) return nil;
+    id data = aggregate ?: current;
     NSMutableArray *parts = [NSMutableArray array];
-    id time = SBKey(data, @"timeEntry");
-    NSString *t = SBKey(time, @"stringValue");
-    if (![t isKindOfClass:NSString.class]) return nil;
-    if (t.length) [parts addObject:[NSString stringWithFormat:@"time %@", t]];
+    [parts addObject:[NSString stringWithFormat:@"time %@ (%@)", t, source]];
     id battery = SBKey(data, @"mainBatteryEntry");
     id cap = SBKey(battery, @"capacity");
     if (cap) [parts addObject:[NSString stringWithFormat:@"battery %@", cap]];
     if (SBKey(data, @"wifiEntry")) [parts addObject:@"wifi"];
     if (SBKey(data, @"cellularEntry")) [parts addObject:@"cellular"];
-    return parts.count && t.length ? [parts componentsJoinedByString:@", "] : nil;
+    return [parts componentsJoinedByString:@", "];
 }
 
 static void SBStatusBarApplyState(void)
@@ -109,7 +133,7 @@ static void SBStatusBarApplyState(void)
 
 static NSString *gRoute = @"UIKit";
 static NSString *gGuestResult = @"untried", *gHostResult = @"untried";
-static BOOL gWaiting, gUsingHost, gStopped;
+static BOOL gWaiting, gUsingHost, gStopped, gHostHadTime;
 
 static void SBRequestHostData(void)
 {
@@ -126,11 +150,14 @@ static void SBRequestHostData(void)
                 NSError *error = nil;
                 Class cls = NSClassFromString(@"_UIStatusBarData");
                 id data = bytes.length && cls ? [NSKeyedUnarchiver unarchivedObjectOfClass:cls fromData:bytes error:&error] : nil;
-                BOOL applied = EKStatusApply(gBar, data);
-                gHostResult = [NSString stringWithFormat:@"%@ rpc=%d bytes=%lu error=%@/%ld applied=%d",
-                               r[@"route"], err, (unsigned long)bytes.length, error.domain ?: r[@"error"], (long)error.code, applied];
+                // An empty snapshot must not replace a working clock.
+                BOOL hasTime = EKStatusTime(data) != nil;
+                BOOL applied = (!gReported || !gHostHadTime || hasTime) && EKStatusApply(gBar, data);
+                gHostResult = [NSString stringWithFormat:@"%@ rpc=%d bytes=%lu error=%@/%ld applied=%d time=%d",
+                               r[@"route"], err, (unsigned long)bytes.length, error.domain ?: r[@"error"], (long)error.code, applied, hasTime];
                 if (applied) {
-                    gUsingHost = YES;
+                    gHostHadTime = hasTime;
+                    gUsingHost = SBStatusBarDataSummary() != nil;
                     gRoute = [@"host " stringByAppendingString:r[@"route"] ?: @"unknown"];
                 }
             } @catch (NSException *e) { gHostResult = e.name; }
@@ -142,6 +169,8 @@ static void SBStatusBarTick(void)
 {
     if (gStopped) return;
     gTries++;
+    // UIKit can finish applying the previous host reply on the next run loop.
+    if (!gUsingHost && [gRoute hasPrefix:@"host "] && SBStatusBarDataSummary()) gUsingHost = YES;
     @try {
         if (gTries == 1) {
             Class server = NSClassFromString(@"UIStatusBarServer");
@@ -165,14 +194,19 @@ static void SBStatusBarTick(void)
         }
     } @catch (NSException *e) { gGuestResult = e.name; }
     NSString *summary = SBStatusBarDataSummary();
+    if (!gReported && gTries == 2) {
+        id inner = SBSend(gBar, @"statusBar");
+        SBLog(@"status bar: guest current[%@] aggregate[%@]", EKStatusFields(SBKey(inner, @"currentData")),
+              EKStatusFields(SBKey(inner, @"currentAggregatedData")));
+    }
     if ((gUsingHost && (gReported || summary)) || (!summary && gTries >= 2 && gTries < 11)) SBRequestHostData();
     if (gReported) return;
     if (!summary && gTries < 11) return; // first tick is immediate
     SBStatusBarGuardClear();
     if (!summary) {
         id inner = SBSend(gBar, @"statusBar");
-        SBLog(@"status bar: no time after 10s; guest=%@ host=%@ pending=%d inner=%@ data=%@; iOS's bar stays",
-              gGuestResult, gHostResult, gWaiting, [inner class], [SBKey(inner, @"currentData") class]);
+        SBLog(@"status bar: no time after 10s; guest=%@ host=%@ pending=%d current[%@] aggregate[%@]; iOS's bar stays",
+              gGuestResult, gHostResult, gWaiting, EKStatusFields(SBKey(inner, @"currentData")), EKStatusFields(SBKey(inner, @"currentAggregatedData")));
         gStopped = YES;
         [gTimer invalidate];
         return;
