@@ -531,6 +531,7 @@ static const CGFloat kNavBarHeight = EK_NAV_BAR_HEIGHT;
         _appLayer.transform = CGAffineTransformIdentity;
         _appLayer.alpha = 1;
     } else if (wasHidden) {
+        notify_post([@EK_NOTE_HOME_OPEN stringByAppendingString:bundleID].UTF8String);
         _appLayer.transform = [self transformForIcon:bundleID];
         _appLayer.alpha = 0;
         [UIView animateWithDuration:UIAccessibilityIsReduceMotionEnabled() ? 0.15 : 0.4 delay:0 usingSpringWithDamping:0.9 initialSpringVelocity:0 options:UIViewAnimationOptionBeginFromCurrentState animations:^{
@@ -544,6 +545,7 @@ static const CGFloat kNavBarHeight = EK_NAV_BAR_HEIGHT;
 {
     [self hideSwitcher];
     NSString *front = self.front;
+    if (animated && front.length && !_appLayer.hidden) notify_post([@EK_NOTE_HOME_ZOOM stringByAppendingString:front].UTF8String);
     if (front) [self keepSnapshotOf:front];
     UIViewController *vc = front ? self.apps[front] : nil;
     if ([vc isKindOfClass:EKSceneViewController.class]) ((EKSceneViewController *)vc).sceneForeground = NO;

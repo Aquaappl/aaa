@@ -156,7 +156,14 @@ Escapist.app（ホスト）
   ゲストのアプリ名・Bundle ID を検索し、端末の Spotlight インデックスは参照しない。
 - アイコンは宣言された画像と PNG の倍率違いの実ピクセルを比較する。テーマが優先。描画倍率は画面倍率以上。
   クリア用の分離入力は最大 512px。Solarium の画像が取れなければ同じクラスの前景抽出を試す。
-- 壁紙の切替、視差、ぼかしは UIKit。視差は被写体の深度分離をしない。「視差効果を減らす」ではズームと視差を省く。
+- マスク済み画像の角は IconServices の `ISShapeCompositorResource` の連続角マスクを使う。
+  取得できない場合は指定半径でクリップする。元画像とテーマの選択はゲスト側に残す。
+- ゲストの `PBUIStaticWallpaperView` に Escapist の画像だけを渡す。ファイル URL と cacheGroup は nil。
+  端末の壁紙管理サービスは使わない。視差とぼかし画像は PaperBoardUI に依頼し、取得できないときは
+  UIKit の画像ビュー・視差・ぼかしで表示する。切替のクロスフェードは UIKit。被写体の深度分離はしない。
+- ホーム側の開閉は `SBScaleIconZoomAnimator` にゲストのモデル、現在のリスト、Dock、実際のアイコンを渡す。
+  `EKHomeZoom` はコンテナを仲介する。prepare 後の完了・中断・タイムアウトで cleanup し、前の完了で次の
+  アニメーションを消さない。ズームと壁紙、初回マスク取得はそれぞれ連続中断を検出して停止する。
 - 中身は **iOS の SpringBoardHome**（SBHIconManager・フォルダ・App ライブラリ・編集）をそのまま動かす。自前なのは SpringBoard.framework
   側の役だけで、名前も iOS と同じ（`SpringBoard`・`SBApplicationController`/`SBApplication`・`SBApplicationIcon`・`SBIconController`・
   `SBHomeScreenViewController`）。SpringBoardHome の読み込みは LC の `bypass_os_variant_has_internal_content` で包む（SpringBoardUI の +load 対策）。
@@ -207,7 +214,8 @@ Escapist.app（ホスト）
 ### 4.6 シェルとローダー
 - 下端から上にスワイプでホーム、途中で約 0.22 秒止めるとスイッチャー。ローダーの「ホームとアプリ別設定」で
   ボタンを隠せる。ローダーとホーム未起動時は残す。Dock の余白は Respring 時に読み直す。
-  開閉はゲストから渡されたアイコン矩形を基準に UIKit でシーンを拡縮する。矩形がない場合は中央で拡縮。
+  開閉時に Bundle ID ごとの通知でゲストのアイコンを動かす。別プロセスのアプリシーンはホストが
+  アイコン矩形を基準に UIKit で拡縮する。矩形がない場合は中央で拡縮。「視差効果を減らす」では拡縮しない。
 - 下に 52pt のナビゲーションバー。アプリはバーの上で終わる。◀ は前面アプリに `EK_NOTE_BACK`（シート／アラートを閉じるか 1 画面戻る。
   0.4 秒答えが無ければホーム）、● ホーム、▢ スイッチャー。
 - スイッチャーはホストの `EKNativeDeck` が SpringBoard.framework を遅延ロードする。ゲスト側の同名クラスとの衝突を避ける。
@@ -222,6 +230,8 @@ Escapist.app（ホスト）
 - SpringBoard が続けて落ちたら自動の再起動を止めてローダーを出す。
 
 ### 4.7 ログ（ローダーの Logs）
+- `home zoom open/close` はアニメーターの呼び出し結果、`icon mask` はマスク取得元、
+  `wallpaper:` は描画クラスとぼかしの取得元、視差設定メソッドの有無。実際の見え方は実機で確かめる。
 - `icon pixels` はアプリ・外観ごとに元絵、使用画像、ガラス分離の成否、描画先を記録。
   `Today:`、`pages:`、`quick actions:`、`launch`、`tweaks: per-app exclusions` で接続と適用対象を確認する。
 - `Library/Escapist/Logs/`: `kernel.log`、`guest.log`（全ゲストの ek_log・os_log/NSLog/syslog の写し・クラッシュ）、`app-<id>.log`・`daemon-*.log`。
@@ -255,7 +265,7 @@ tiann/iDroid のような書き換えない iOS は iPhone では動かせない
 編集・カスタマイズ、ウィジェット（表示・タップ・純正の追加画面）、スイッチャー、roothide Patcher、Patcher で変換した Cylinder
 （設定とアニメーション）、rootless パッケージのスイッチ（Cylinder・Felicity Pro）、LumenBoard の respring、アップデート後の起動。
 
-**実機未確認**: Today の表示と保存、ページ編集後の復元、下スワイプ検索、開閉と下端操作、画像選択、壁紙効果、クイックアクション、アプリ別 tweak 除外、
+**実機未確認**: ホームの純正ズーム、IconServices のマスク、PaperBoardUI の描画と tweak の反映、Today の表示と保存、ページ編集後の復元、下スワイプ検索、開閉と下端操作、画像選択、壁紙効果、クイックアクション、アプリ別 tweak 除外、
 純正デッキ・ページ、純正のカスタマイズとガラス用の画像分離、XPC 無効化待ちによる dash の SIGTRAP 対策、子シェル異常の検出、ステータスバーの時刻表示、Move and Scale、root の権限の越え方（`ek_unlock`）、テーマのアイコン、
 NSTask、バッジ、バックグラウンド再生、Delete App、SpringBoard の入れ替えと自動再起動の止め方。
 

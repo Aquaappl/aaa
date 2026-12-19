@@ -130,6 +130,81 @@ static Class SBClass(NSString *name)
 
 #pragma mark - Applications
 
+// Keep all three lookups in the process that owns SBIconView and loads Home tweaks.
+@protocol EKLocalHomeResources <NSObject>
+- (instancetype)initWithCGImage:(CGImageRef)image scale:(CGFloat)scale orientation:(NSInteger)orientation wallpaperFileURL:(NSURL *)url;
+- (instancetype)initWithVariant:(NSInteger)variant type:(NSInteger)type;
+- (instancetype)initWithFrame:(CGRect)frame configuration:(id)config variant:(NSInteger)variant cacheGroup:(NSString *)group delegate:(id)delegate options:(NSUInteger)options;
+- (id)imageForSize:(CGSize)size scale:(CGFloat)scale;
+- (instancetype)initWithAnimationContainer:(id)container targetIcon:(id)icon;
+- (void)setFraction:(double)fraction;
+- (void)animateToFraction:(double)value afterDelay:(double)delay withCompletion:(void (^)(BOOL))completion;
+- (void)prepare;
+- (void)cleanup;
+@end
+
+static UIImage *SBLocalMask(CGSize size, CGFloat scale)
+{
+    @try {
+        Class cls = NSClassFromString(@"ISShapeCompositorResource");
+        if (![cls respondsToSelector:NSSelectorFromString(@"continuousRoundedRectShape")]) return nil;
+        id<EKLocalHomeResources> shape = SBGet(cls, @"continuousRoundedRectShape");
+        if (![shape respondsToSelector:@selector(imageForSize:scale:)]) return nil;
+        id image = [shape imageForSize:size scale:scale];
+        if ([image isKindOfClass:UIImage.class]) return image;
+        for (NSString *name in @[@"CGImage", @"cgImage"]) {
+            SEL sel = NSSelectorFromString(name);
+            NSMethodSignature *sig = [image methodSignatureForSelector:sel];
+            if (sig && !strcmp(sig.methodReturnType, @encode(CGImageRef))) {
+                CGImageRef cg = ((CGImageRef(*)(id,SEL))objc_msgSend)(image,sel);
+                if (cg) return [UIImage imageWithCGImage:cg scale:scale orientation:UIImageOrientationUp];
+            }
+        }
+    } @catch (NSException *e) { }
+    return nil;
+}
+
+// The guest has no system poster or wallpaper store. Supply the user's cropped image
+// directly and leave cacheGroup and the file URL nil to keep rendering in memory.
+static UIView *SBLocalWallpaper(UIImage *image, CGRect bounds, BOOL blur, BOOL *didBlur)
+{
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        if (!NSClassFromString(@"PBUIStaticWallpaperView"))
+            dlopen("/System/Library/PrivateFrameworks/PaperBoardUI.framework/PaperBoardUI", RTLD_LAZY | RTLD_LOCAL);
+    });
+    Class pic = NSClassFromString(@"PBUIWallpaperImage");
+    Class cfg = NSClassFromString(@"PBUIWallpaperConfiguration");
+    Class view = NSClassFromString(@"PBUIStaticWallpaperView");
+    if (!image.CGImage || ![pic instancesRespondToSelector:@selector(initWithCGImage:scale:orientation:wallpaperFileURL:)] ||
+        ![cfg instancesRespondToSelector:@selector(initWithVariant:type:)] ||
+        ![view instancesRespondToSelector:@selector(initWithFrame:configuration:variant:cacheGroup:delegate:options:)]) return nil;
+    id photo = [(id<EKLocalHomeResources>)[pic alloc] initWithCGImage:image.CGImage scale:image.scale orientation:image.imageOrientation wallpaperFileURL:nil];
+    if (!photo) return nil;
+    id config = [(id<EKLocalHomeResources>)[cfg alloc] initWithVariant:1 type:0];
+    [config setValue:photo forKey:@"wallpaperImage"];
+    [config setValue:[NSClassFromString(@"PBUIWallpaperOptions") new] forKey:@"wallpaperOptions"];
+    if (!config || ![config valueForKey:@"wallpaperImage"]) return nil;
+    UIView *wall = (id)[(id<EKLocalHomeResources>)[view alloc] initWithFrame:bounds configuration:config variant:1 cacheGroup:nil delegate:nil options:0];
+    if (!wall) return nil;
+    wall.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    wall.userInteractionEnabled = NO;
+    if ([wall respondsToSelector:NSSelectorFromString(@"setParallaxEnabled:")])
+        SBSetBool(wall, @"setParallaxEnabled:", !UIAccessibilityIsReduceMotionEnabled());
+    if (blur && [wall respondsToSelector:NSSelectorFromString(@"_blurredImage")]) {
+        UIImage *result = SBGet(wall, @"_blurredImage");
+        if ([result isKindOfClass:UIImage.class] && result.CGImage) {
+            UIImageView *overlay = [[UIImageView alloc] initWithImage:result];
+            overlay.frame = wall.bounds;
+            overlay.contentMode = UIViewContentModeScaleAspectFill;
+            overlay.autoresizingMask = wall.autoresizingMask;
+            [wall addSubview:overlay];
+            *didBlur = YES;
+        }
+    }
+    return wall;
+}
+
 @protocol EKIconSegmenter
 - (instancetype)initWithIdiom:(NSUInteger)idiom;
 - (CGImageRef)createForegroundImageWithCGImage:(CGImageRef)image feedback:(id __autoreleasing *)feedback CF_RETURNS_RETAINED;
@@ -386,11 +461,27 @@ static UIImage *SBThemeIcon(NSString *bundleID, BOOL dark)
         [reported addObject:key];
         SBLog(@"icon pixels: %@ base=%zu source=%zu glass=%d target=%.0fpx", key, SBPixels(self.iconImage), SBPixels(src), glass != nil, size.width*f.scale);
     }
+    static dispatch_once_t maskOnce;
+    static BOOL disableMask;
+    UIImage *shape = nil;
+    if (masked) {
+        dispatch_once(&maskOnce, ^{
+            disableMask = SBStageFailedBefore(@"iconMask");
+            if (!disableMask) SBStageBegin(@"iconMask");
+        });
+        if (!disableMask) shape = SBLocalMask(size, f.scale);
+        static dispatch_once_t reportOnce;
+        dispatch_once(&reportOnce, ^{
+            if (!disableMask) SBStageEnd(@"iconMask");
+            SBLog(@"icon mask: %@", shape.CGImage ? @"IconServices" : @"local path");
+        });
+    }
     CGFloat radius = info.continuousCornerRadius > 0 ? info.continuousCornerRadius : size.width * 0.225;
     return [[[UIGraphicsImageRenderer alloc] initWithSize:size format:f] imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
         CGRect r = { CGPointZero, size };
         CGContextSetInterpolationQuality(ctx.CGContext, kCGInterpolationHigh);
-        if (masked) [[UIBezierPath bezierPathWithRoundedRect:r cornerRadius:radius] addClip];
+        if (shape.CGImage) CGContextClipToMask(ctx.CGContext, r, shape.CGImage);
+        else if (masked) [[UIBezierPath bezierPathWithRoundedRect:r cornerRadius:radius] addClip];
         if (glass) {
             [glass drawInRect:r]; // SBIconImageView supplies the real glass underneath.
             return;
@@ -587,7 +678,7 @@ static UIImage *SBThemeIcon(NSString *bundleID, BOOL dark)
 - (void)reloadWallpaper;
 @end
 
-@implementation EKSBWallpaperView
+@implementation EKSBWallpaperView { UIView *_paper; }
 
 - (instancetype)initWithFrame:(CGRect)frame
 {
@@ -621,19 +712,40 @@ static UIImage *SBThemeIcon(NSString *bundleID, BOOL dark)
     NSString *path = info[@"wallpaper"];
     UIImage *img = [path isKindOfClass:NSString.class] ? [UIImage imageWithContentsOfFile:path] : nil;
     UIImage *next = img ?: [self defaultWallpaper];
-    if (self.window && self.image && !UIAccessibilityIsReduceMotionEnabled()) {
-        [UIView transitionWithView:self duration:0.28 options:UIViewAnimationOptionTransitionCrossDissolve | UIViewAnimationOptionBeginFromCurrentState
-                       animations:^{ self.image = next; } completion:nil];
-    } else self.image = next;
-    UIVisualEffectView *blur = [self viewWithTag:7041];
-    if ([info[@"blur"] boolValue] && !blur) {
-        blur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterial]];
-        blur.tag = 7041;
-        blur.frame = self.bounds;
-        blur.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        [self insertSubview:blur atIndex:0];
-    } else if (![info[@"blur"] boolValue]) [blur removeFromSuperview];
-    if (UIAccessibilityIsReduceMotionEnabled()) {
+    BOOL blur = [info[@"blur"] boolValue], didBlur = NO;
+    UIView *paper = nil;
+    static NSUInteger paperGeneration;
+    NSUInteger generation = ++paperGeneration;
+    if (!SBStageFailedBefore(@"paperView") || _paper) {
+        SBStageBegin(@"paperView");
+        @try { paper = SBLocalWallpaper(next, self.bounds, blur, &didBlur); }
+        @catch (NSException *e) { SBLog(@"paper view: %@", e.reason); }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2*NSEC_PER_SEC), dispatch_get_main_queue(), ^{ if (generation == paperGeneration) SBStageEnd(@"paperView"); });
+    }
+    static BOOL logged[2];
+    if (!logged[blur]) {
+        logged[blur] = YES;
+        SBLog(@"wallpaper: %@ blur=%@ parallaxSelector=%d", paper.class ?: UIImageView.class,
+              !blur ? @"off" : didBlur ? @"PaperBoardUI" : @"UIKit", [paper respondsToSelector:NSSelectorFromString(@"setParallaxEnabled:")]);
+    }
+    void (^update)(void) = ^{
+        [self->_paper removeFromSuperview];
+        self->_paper = paper;
+        self.image = next; // cover the asynchronous first frame
+        if (paper) [self insertSubview:paper atIndex:0];
+        [[self viewWithTag:7041] removeFromSuperview];
+        if (blur && !didBlur) {
+            UIVisualEffectView *effect = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterial]];
+            effect.tag = 7041;
+            effect.frame = self.bounds;
+            effect.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+            [self insertSubview:effect atIndex:paper ? 1 : 0];
+        }
+    };
+    if (self.window && self.image && !UIAccessibilityIsReduceMotionEnabled())
+        [UIView transitionWithView:self duration:0.28 options:UIViewAnimationOptionTransitionCrossDissolve | UIViewAnimationOptionBeginFromCurrentState animations:update completion:nil];
+    else update();
+    if (paper || UIAccessibilityIsReduceMotionEnabled()) {
         self.motionEffects = @[];
         self.transform = CGAffineTransformIdentity;
     } else if (!self.motionEffects.count) {
@@ -876,6 +988,111 @@ void SBStageEnd(NSString *stage)
     [NSFileManager.defaultManager removeItemAtPath:SBStagePath(stage) error:nil];
 }
 
+// The shell owns the remote app scene. Only the guest has the real list and icon views.
+@interface EKHomeZoom : NSObject
+@property (nonatomic, weak) UIView *folder;
+@property (nonatomic, strong) id<EKLocalHomeResources> animator;
+@property (nonatomic, weak) UIView *source;
+@property (nonatomic, weak) id icon;
+@property (nonatomic, copy) NSString *bundleID;
+@property (nonatomic) int token;
+@property (nonatomic) int openToken;
+@end
+
+@implementation EKHomeZoom
+- (UIView *)containerView { return self.folder; }
+- (UIWindow *)animationWindow { return self.folder.window; }
+- (id)iconModel { return SBIconController.sharedInstance.model; }
+- (id)currentIconListView { return SBGet(self.folder, @"currentIconListView"); }
+- (id)dockIconListView { return SBGet(self.folder, @"dockListView"); }
+- (UIView *)fallbackIconContainerView { return self.folder; }
+- (void)setContentAlpha:(CGFloat)alpha { self.folder.alpha = alpha; }
+- (id)forwardingTargetForSelector:(SEL)sel {
+    if ([self.folder respondsToSelector:sel]) return self.folder;
+    return [super forwardingTargetForSelector:sel];
+}
+- (void)finish:(id<EKLocalHomeResources>)animator {
+    if (!animator || self.animator != animator) return;
+    self.animator = nil;
+    @try { [animator cleanup]; }
+    @catch (NSException *e) { SBLog(@"home zoom cleanup: %@", e.reason); }
+    self.folder.alpha = 1;
+    SBStageEnd(@"homeZoom");
+}
+- (void)runOpening:(BOOL)opening {
+    [self finish:self.animator];
+    if (!self.source.window || !self.icon || !self.folder.window || UIAccessibilityIsReduceMotionEnabled()) return;
+    if (SBStageFailedBefore(@"homeZoom")) {
+        static BOOL disabled;
+        if (!disabled) { disabled = YES; SBLog(@"home zoom: interrupted twice, disabled"); }
+        return;
+    }
+    Class cls = NSClassFromString(@"SBScaleIconZoomAnimator");
+    SEL validate = NSSelectorFromString(@"validateAnimationContainer:targetIcon:");
+    static BOOL logged[2];
+    NSString *result = @"unavailable";
+    SBStageBegin(@"homeZoom");
+    @try {
+        if (![cls respondsToSelector:validate] || ![cls instancesRespondToSelector:@selector(initWithAnimationContainer:targetIcon:)]) return;
+        result = @"icon outside current list";
+        if (!((BOOL(*)(id,SEL,id,id))objc_msgSend)(cls,validate,self,self.icon)) return;
+        id settings = [NSClassFromString(@"SBHScaleZoomSettings") new];
+        result = @"missing settings or methods";
+        if (!settings) return;
+        id<EKLocalHomeResources> a = [(id<EKLocalHomeResources>)[cls alloc] initWithAnimationContainer:self targetIcon:self.icon];
+        if (![a respondsToSelector:@selector(prepare)] || ![a respondsToSelector:@selector(cleanup)] ||
+            ![a respondsToSelector:@selector(setFraction:)] || ![a respondsToSelector:NSSelectorFromString(@"setSettings:")] ||
+            ![a respondsToSelector:@selector(animateToFraction:afterDelay:withCompletion:)]) return;
+        self.animator = a;
+        SBSetObject(a, @"setSettings:", settings);
+        if ([a respondsToSelector:NSSelectorFromString(@"setReferenceIconView:")]) SBSetObject(a, @"setReferenceIconView:", self.source);
+        [a prepare];
+        if ([a respondsToSelector:NSSelectorFromString(@"referenceIconView")] && !SBGet(a, @"referenceIconView")) {
+            result = @"no reference icon after prepare";
+            [self finish:a];
+            return;
+        }
+        [a setFraction:opening ? 0 : 1];
+        __weak id weakAnimator = a;
+        [a animateToFraction:opening ? 1 : 0 afterDelay:0 withCompletion:^(BOOL finished) {
+            dispatch_async(dispatch_get_main_queue(), ^{ [self finish:weakAnimator]; });
+        }];
+        result = NSStringFromClass(cls);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            [self finish:weakAnimator];
+        });
+    } @catch (NSException *e) {
+        result = e.reason;
+        [self finish:self.animator];
+    } @finally {
+        if (!self.animator) SBStageEnd(@"homeZoom");
+        if (!logged[opening]) { logged[opening] = YES; SBLog(@"home zoom %@: %@ (%@)", opening ? @"open" : @"close", result, self.folder.class); }
+    }
+}
+- (void)start:(UIView *)source icon:(id)icon bundle:(NSString *)bid {
+    [self finish:self.animator];
+    if (_token) { notify_cancel(_token); _token = 0; }
+    if (_openToken) { notify_cancel(_openToken); _openToken = 0; }
+    self.source = source;
+    self.icon = icon;
+    self.bundleID = bid;
+    UIView *root = source;
+    while (root && ![root isKindOfClass:NSClassFromString(@"SBRootFolderView")]) root = root.superview;
+    self.folder = root;
+    if (!root || !source.window) {
+        static BOOL missing;
+        if (!missing) { missing = YES; SBLog(@"home zoom: no visible root for %@ source=%@", bid, source.class); }
+        return;
+    }
+    notify_register_dispatch([@EK_NOTE_HOME_OPEN stringByAppendingString:bid].UTF8String, &_openToken, dispatch_get_main_queue(), ^(int token) {
+        if (self.openToken == token && [self.bundleID isEqual:bid]) [self runOpening:YES];
+    });
+    notify_register_dispatch([@EK_NOTE_HOME_ZOOM stringByAppendingString:bid].UTF8String, &_token, dispatch_get_main_queue(), ^(int token) {
+        if (self.token == token && [self.bundleID isEqual:bid]) [self runOpening:NO];
+    });
+}
+@end
+
 @implementation SBIconController {
     SBHomeScreenViewController *_home;
     id _iconManager;
@@ -926,15 +1143,20 @@ void SBStageEnd(NSString *stage)
     if (!bid.length) return;
     NSMutableDictionary *request = [@{@"bundleId":bid} mutableCopy];
     if (shortcut) request[@"shortcut"] = shortcut;
+    UIView *source = nil;
     SEL first = NSSelectorFromString(@"firstIconViewForIcon:");
     if (_icons[bid] && [_iconManager respondsToSelector:first]) {
         UIView *v = ((id (*)(id,SEL,id))objc_msgSend)(_iconManager,first,_icons[bid]);
+        source = v;
         if ([v respondsToSelector:NSSelectorFromString(@"currentImageView")]) v = SBGet(v, @"currentImageView") ?: v;
         if (v.window) {
             CGRect r = [v convertRect:v.bounds toView:v.window];
             if (CGRectContainsRect(v.window.bounds,r) && !CGRectIsEmpty(r)) request[@"iconRect"] = NSStringFromCGRect(r);
         }
     }
+    static EKHomeZoom *zoom;
+    if (!zoom) zoom = [EKHomeZoom new];
+    [zoom start:source icon:_icons[bid] bundle:bid];
     SBLog(@"launch %@ icon=%@ shortcut=%@",bid,request[@"iconRect"],shortcut[@"type"]);
     int err = 0;
     [SBKernel call:EK_OP_OPEN_APP request:request error:&err];
