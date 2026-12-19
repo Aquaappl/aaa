@@ -31,4 +31,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)alertFrom:(UIViewController *)vc title:(NSString *)title message:(nullable NSString *)message;
 @end
 
+@interface EKLoaderActions (HomeOptions)
+- (void)homeOptionsFrom:(UIViewController *)vc;
+@end
+
 NS_ASSUME_NONNULL_END

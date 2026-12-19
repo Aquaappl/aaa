@@ -85,6 +85,11 @@ static void EKCleanCaches(void)
     if (EKPaths.jbroot) d[@EK_INFO_JBROOT] = EKPaths.jbroot;
     d[@EK_INFO_BOOT] = @(EKKernelBootTime());
     if (self.bundleID) d[@EK_INFO_BUNDLE_ID] = self.bundleID;
+    if (self.isApp && self.bundleID && self.tweaks) {
+        NSArray *excluded = [NSUserDefaults.standardUserDefaults dictionaryForKey:@"EKExcludedTweaks"][self.bundleID];
+        if ([excluded containsObject:@"*"]) d[@EK_INFO_TWEAKS] = @NO;
+        else if (excluded.count) d[@"excludedTweaks"] = excluded;
+    }
     if (self.bundlePath) d[@EK_INFO_BUNDLE_PATH] = self.bundlePath;
     if (self.home) d[@EK_INFO_HOME] = self.home;
     return d;
@@ -1657,6 +1662,19 @@ static BOOL EKEnvHas(NSArray<NSString *> *env, NSString *entry)
     if (bid.length == 0 && url.length) bid = [EKApps.shared bundleIDForURL:url];
     if (bid.length == 0) { [req fail:ENOENT]; return; }
     if (![bid isEqualToString:@EK_LOADER_BUNDLE_ID] && [EKApps.shared appWithID:bid] == nil) { [req fail:ENOENT]; return; }
+    if ([req.caller.bundleID isEqual:@EK_SPRINGBOARD_ID]) {
+        NSDictionary *shortcut = req.body[@"shortcut"];
+        if ([shortcut isKindOfClass:NSDictionary.class] && ![bid isEqual:@EK_LOADER_BUNDLE_ID]) {
+            NSString *dir = [[EKPaths dataContainerForBundleID:bid] stringByAppendingPathComponent:@"Library/Caches"];
+            [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+            if (![@{@"shortcut":shortcut, @"app":bid, @"time":@(CFAbsoluteTimeGetCurrent())}
+                  writeToFile:[dir stringByAppendingPathComponent:@EK_OPEN_URL_FILE] atomically:YES]) { [req fail:EIO]; return; }
+            notify_post([@EK_NOTE_OPEN_URL stringByAppendingString:bid].UTF8String);
+        }
+        void (^h)(NSString *, NSDictionary *) = self.shellActionHandler;
+        NSString *rect = [self stringArg:req key:"iconRect"] ?: @"";
+        if (h) dispatch_async(dispatch_get_main_queue(), ^{ h(@"origin", @{@"app":bid, @"rect":rect, @"caller":@EK_SPRINGBOARD_ID}); });
+    }
     [req reply:nil];
     [self openApplication:bid url:url];
 }
@@ -1738,6 +1756,8 @@ static NSDictionary *EKHostStatusData(void)
     NSMutableDictionary *d = [@{ @"running": running, @"loader": @EK_LOADER_BUNDLE_ID,
                                  @"tweaks": @(![NSUserDefaults.standardUserDefaults boolForKey:@"EKTweaksDisabled"]) } mutableCopy];
     if ([NSFileManager.defaultManager fileExistsAtPath:wallpaper]) d[@"wallpaper"] = wallpaper;
+    d[@"blur"] = @([NSUserDefaults.standardUserDefaults boolForKey:@"EKBlurWallpaper"]);
+    d[@"gestureOnly"] = @([NSUserDefaults.standardUserDefaults boolForKey:@"EKGestureOnly"]);
     if (EKPaths.jbroot) d[@"jbroot"] = EKPaths.jbroot;
     [req reply:d];
 }

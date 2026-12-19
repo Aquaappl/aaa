@@ -192,7 +192,7 @@ static bool ek_image_loaded(const char *file)
 
 static int ek_reverse_alpha(const struct dirent **a, const struct dirent **b) { return -strcmp((*a)->d_name, (*b)->d_name); }
 
-static void ek_tweaks_load_missing(void)
+static void ek_tweaks_load_missing(NSArray *excluded)
 {
     char dir[PATH_MAX];
     if (!ek_jb_path("/usr/lib/TweakInject", dir, sizeof(dir))) return;
@@ -202,7 +202,7 @@ static void ek_tweaks_load_missing(void)
     for (int i = 0; i < n; i++) {
         const char *name = files[i]->d_name;
         size_t len = strlen(name);
-        if (len > 6 && strcmp(name + len - 6, ".dylib") == 0 && !ek_image_loaded(name)) {
+        if (len > 6 && strcmp(name + len - 6, ".dylib") == 0 && ![excluded containsObject:@(name)] && !ek_image_loaded(name)) {
             char dylib[PATH_MAX], plist[PATH_MAX];
             snprintf(dylib, sizeof(dylib), "%s/%s", dir, name);
             snprintf(plist, sizeof(plist), "%s/%.*s.plist", dir, (int)(len - 6), name);
@@ -210,7 +210,7 @@ static void ek_tweaks_load_missing(void)
             if ([info isKindOfClass:NSDictionary.class] && ek_filter_matches((__bridge CFDictionaryRef)info[@"Filter"])) {
                 ek_prepare(dylib);
                 void *h = dlopen(dylib, RTLD_LAZY | RTLD_GLOBAL);
-                ek_log("tweaks: %s matches but ellekit's injector did not load it; Escapist loaded it%s%s", name, h ? "" : " — failed: ", h ? "" : (dlerror() ?: "?"));
+                ek_log("tweaks: matching %s%s%s", name, h ? "" : " — failed: ", h ? "" : (dlerror() ?: "?"));
             }
         }
         free(files[i]);
@@ -246,7 +246,7 @@ static void ek_tweaks_report(void)
     if (loaded[0] || skipped[0]) ek_log("tweaks: loaded %s; not for this process: %s", loaded[0] ? loaded : "none", skipped[0] ? skipped : "none");
 }
 
-void ek_tweaks_load(void)
+void ek_tweaks_load(CFArrayRef exclusions)
 {
     if (!ek_proc.tweaks) return;
     int count = 0;
@@ -255,6 +255,15 @@ void ek_tweaks_load(void)
         return;
     }
     ek_tweaks_prepare_libs();
+    NSArray *excluded = (__bridge NSArray *)exclusions;
+    if (excluded.count) {
+        // The autonomous injector cannot observe per-app exclusions. Keep the same
+        // filter checks and load only the allowed matches through the existing loader.
+        ek_log("tweaks: per-app exclusions %s", [excluded componentsJoinedByString:@","].UTF8String);
+        ek_tweaks_load_missing(excluded);
+        ek_tweaks_report();
+        return;
+    }
     static const char *injectors[] = {
         "/usr/lib/ellekit/libinjector.dylib",
         "/usr/lib/TweakLoader.dylib",
@@ -269,7 +278,7 @@ void ek_tweaks_load(void)
         // success shows on the program's start line (one line per process instead of two)
         if (h) ek_tweaks_injector = injectors[i];
         else ek_log("tweaks: %s: %s", injectors[i], dlerror());
-        if (h) ek_tweaks_load_missing();
+        if (h) ek_tweaks_load_missing(nil);
         if (h && (ek_proc.isApp || !ek_log_quiet())) ek_tweaks_report();
         return;
     }

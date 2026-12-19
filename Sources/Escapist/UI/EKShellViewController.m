@@ -24,7 +24,7 @@
 
 static const CGFloat kNavBarHeight = EK_NAV_BAR_HEIGHT;
 
-@interface EKShellViewController () <PHPickerViewControllerDelegate, EKSwitcherViewDelegate>
+@interface EKShellViewController () <PHPickerViewControllerDelegate, EKSwitcherViewDelegate, UIGestureRecognizerDelegate>
 @property (nonatomic, strong) UIView *homeLayer;
 @property (nonatomic, strong) UIView *appLayer;
 @property (nonatomic, strong) UIView *navBar;
@@ -50,6 +50,11 @@ static const CGFloat kNavBarHeight = EK_NAV_BAR_HEIGHT;
     NSUInteger _backAttempt;
     int _backToken;
     // SpringBoard's status bar (Sources/SpringBoard/SBStatusBar.m), shown above everything in place of iOS's
+    NSMutableDictionary<NSString *, NSValue *> *_iconRects;
+    UIPanGestureRecognizer *_homePan;
+    NSUInteger _panToken, _transitionToken;
+    BOOL _panSwitched;
+    CGFloat _pauseAnchor;
     UIView *_sbBar;
     CALayer *_sbBarHost;          // CALayerHost of SpringBoard's context
     BOOL _sbBarHosted;
@@ -138,6 +143,12 @@ static const CGFloat kNavBarHeight = EK_NAV_BAR_HEIGHT;
     if (_sbBarHost) [_sbBar.layer addSublayer:_sbBarHost];
     [root addSubview:_sbBar];
     _loader = [EKLoaderViewController new];
+    _iconRects = [NSMutableDictionary dictionary];
+    _homePan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(homePan:)];
+    _homePan.maximumNumberOfTouches = 1;
+    _homePan.delegate = self;
+    [root addGestureRecognizer:_homePan];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(homeOptionsChanged:) name:@"EKHomeOptionsChanged" object:nil];
 }
 
 - (UIButton *)navButton:(NSString *)symbol action:(SEL)action label:(NSString *)label
@@ -174,8 +185,71 @@ static const CGFloat kNavBarHeight = EK_NAV_BAR_HEIGHT;
 
 /// Black under an app or the switcher; nothing over the home screen, whose wallpaper goes on under
 /// the bar (SpringBoard's dock ends above it).
+- (BOOL)gestureOnly
+{
+    // The loader always retains a way back, including when no home could be started.
+    return self.home && ![self.front isEqual:@EK_LOADER_BUNDLE_ID] &&
+        [NSUserDefaults.standardUserDefaults boolForKey:@"EKGestureOnly"];
+}
+
+- (void)homeOptionsChanged:(NSNotification *)note
+{
+    [self setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
+    [self.view setNeedsLayout];
+}
+
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gesture
+{
+    if (gesture != _homePan) return YES;
+    CGPoint v = [_homePan velocityInView:self.view];
+    CGPoint p = [_homePan locationInView:self.view];
+    p.y -= [_homePan translationInView:self.view].y;
+    CGFloat zone = MAX(self.view.safeAreaInsets.bottom + 12, kNavBarHeight);
+    return !self.presentedViewController && p.y >= self.view.bounds.size.height - zone && v.y < -fabs(v.x);
+}
+
+- (void)homePan:(UIPanGestureRecognizer *)pan
+{
+    CGFloat travel = -[pan translationInView:self.view].y;
+    CGFloat velocity = -[pan velocityInView:self.view].y;
+    if (pan.state == UIGestureRecognizerStateBegan) { _panSwitched = NO; _pauseAnchor = 0; }
+    if (_panSwitched) return;
+    if (pan.state == UIGestureRecognizerStateChanged || pan.state == UIGestureRecognizerStateBegan) {
+        if (travel < 45 || _switcher) { ++_panToken; _pauseAnchor = 0; return; }
+        if (fabs(travel - _pauseAnchor) <= 12) return;
+        _pauseAnchor = travel;
+        NSUInteger token = ++_panToken;
+        CGFloat position = travel;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 220*NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            if (token != self->_panToken || (pan.state != UIGestureRecognizerStateChanged && pan.state != UIGestureRecognizerStateBegan) ||
+                fabs(position + [pan translationInView:self.view].y) > 12 || self.presentedViewController) return;
+            self->_panSwitched = YES;
+            [self showSwitcher];
+        });
+        return;
+    }
+    ++_panToken;
+    if (pan.state == UIGestureRecognizerStateEnded && (travel > 56 || (travel > 20 && velocity > 550))) [self homeTapped];
+}
+
+- (CGAffineTransform)transformForIcon:(NSString *)bid
+{
+    CGRect r = bid ? [_iconRects[bid] CGRectValue] : CGRectZero;
+    CGRect b = self.appLayer.bounds;
+    if (UIAccessibilityIsReduceMotionEnabled()) return CGAffineTransformIdentity;
+    if (CGRectIsEmpty(r) || CGRectIsEmpty(b) || !CGRectContainsRect(self.view.bounds, r)) return CGAffineTransformMakeScale(0.85,0.85);
+    // Match the icon's centre and width, preserving the scene's aspect ratio.
+    CGFloat scale = r.size.width / b.size.width;
+    return CGAffineTransformMake(scale,0,0,scale,CGRectGetMidX(r)-CGRectGetMidX(b),CGRectGetMidY(r)-CGRectGetMidY(b));
+}
+
 - (void)updateNavBarBackground
 {
+    if (_navBar.hidden != self.gestureOnly) {
+        _navBar.hidden = self.gestureOnly;
+        [self setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
+        [self.view setNeedsLayout];
+    }
     BOOL overHome = self.front == nil && _switcher == nil && self.home != nil;
     _navBar.backgroundColor = overHome ? UIColor.clearColor : UIColor.blackColor;
     [self updateStatusBarHost];
@@ -255,11 +329,16 @@ static const CGFloat kNavBarHeight = EK_NAV_BAR_HEIGHT;
 {
     [super viewDidLayoutSubviews];
     CGRect b = self.view.bounds;
+    CGFloat bottom = self.gestureOnly ? 0 : kNavBarHeight;
     _navBar.frame = CGRectMake(0, b.size.height - kNavBarHeight, b.size.width, kNavBarHeight);
     [_navBar viewWithTag:1].frame = _navBar.bounds;
-    CGRect content = CGRectMake(0, 0, b.size.width, b.size.height - kNavBarHeight);
+    CGRect content = CGRectMake(0, 0, b.size.width, b.size.height - bottom);
     _homeLayer.frame = b;   // the home screen goes under the bar, as on iOS (see the top)
-    _appLayer.frame = content;
+    _appLayer.bounds = content;
+    _appLayer.center = CGPointMake(CGRectGetMidX(content), CGRectGetMidY(content));
+    for (UIViewController *vc in self.apps.allValues)
+        if ([vc isKindOfClass:EKSceneViewController.class])
+            ((EKSceneViewController *)vc).bottomInset = self.gestureOnly ? self.view.safeAreaInsets.bottom : 0;
     _homeMessage.frame = CGRectInset(content, 30, 0);
     for (UIView *v in _homeLayer.subviews) if (v != _homeMessage) v.frame = _homeLayer.bounds;
     [self updateNavBarBackground];
@@ -342,6 +421,7 @@ static const CGFloat kNavBarHeight = EK_NAV_BAR_HEIGHT;
         vc.view.frame = _homeLayer.bounds;
         [_homeLayer addSubview:vc.view];
         [vc didMoveToParentViewController:self];
+        [_iconRects removeAllObjects];
         self.home = vc;
         self.startingHome = NO;
         self.homeStartedAt = NSProcessInfo.processInfo.systemUptime;
@@ -442,7 +522,8 @@ static const CGFloat kNavBarHeight = EK_NAV_BAR_HEIGHT;
     self.front = bundleID;
     [self setNeedsStatusBarAppearanceUpdate];
     [self updateNavBarBackground];
-    BOOL wasHidden = _appLayer.hidden;
+    ++_transitionToken;
+    BOOL wasHidden = _appLayer.hidden || _appLayer.alpha == 0;
     _appLayer.hidden = NO;
     if (self.skipFrontAnimation) {
         // the switcher's card has already grown into the app
@@ -450,9 +531,9 @@ static const CGFloat kNavBarHeight = EK_NAV_BAR_HEIGHT;
         _appLayer.transform = CGAffineTransformIdentity;
         _appLayer.alpha = 1;
     } else if (wasHidden) {
-        _appLayer.transform = CGAffineTransformMakeScale(0.85, 0.85);
+        _appLayer.transform = [self transformForIcon:bundleID];
         _appLayer.alpha = 0;
-        [UIView animateWithDuration:0.25 delay:0 usingSpringWithDamping:0.9 initialSpringVelocity:0 options:0 animations:^{
+        [UIView animateWithDuration:UIAccessibilityIsReduceMotionEnabled() ? 0.15 : 0.4 delay:0 usingSpringWithDamping:0.9 initialSpringVelocity:0 options:UIViewAnimationOptionBeginFromCurrentState animations:^{
             self.appLayer.transform = CGAffineTransformIdentity;
             self.appLayer.alpha = 1;
         } completion:nil];
@@ -469,11 +550,19 @@ static const CGFloat kNavBarHeight = EK_NAV_BAR_HEIGHT;
     self.front = nil;
     [self setNeedsStatusBarAppearanceUpdate];
     [self updateNavBarBackground];
-    if (!animated || _appLayer.hidden) { _appLayer.hidden = YES; return; }
-    [UIView animateWithDuration:0.22 animations:^{
-        self.appLayer.transform = CGAffineTransformMakeScale(0.85, 0.85);
+    NSUInteger token = ++_transitionToken;
+    if (!animated || _appLayer.hidden) {
+        _appLayer.hidden = YES;
+        _appLayer.transform = CGAffineTransformIdentity;
+        _appLayer.alpha = 1;
+        return;
+    }
+    [UIView animateWithDuration:UIAccessibilityIsReduceMotionEnabled() ? 0.15 : 0.34 delay:0
+        usingSpringWithDamping:0.94 initialSpringVelocity:0 options:UIViewAnimationOptionBeginFromCurrentState animations:^{
+        self.appLayer.transform = [self transformForIcon:front];
         self.appLayer.alpha = 0;
     } completion:^(BOOL f) {
+        if (token != self->_transitionToken) return;
         self.appLayer.hidden = YES;
         self.appLayer.transform = CGAffineTransformIdentity;
         self.appLayer.alpha = 1;
@@ -620,7 +709,7 @@ static UIImage *EKAppIcon(NSString *bundleID)
         _appLayer.transform = CGAffineTransformIdentity;
         _appLayer.alpha = 1;
     }
-    CGRect content = CGRectMake(0, 0, self.view.bounds.size.width, self.view.bounds.size.height - kNavBarHeight);
+    CGRect content = CGRectMake(0, 0, self.view.bounds.size.width, self.view.bounds.size.height - (self.gestureOnly ? 0 : kNavBarHeight));
     EKSwitcherView *sw = [[EKSwitcherView alloc] initWithFrame:content appSize:content.size items:items];
     sw.delegate = self;
     [self.view insertSubview:sw belowSubview:_navBar];
@@ -681,7 +770,14 @@ static UIImage *EKAppIcon(NSString *bundleID)
 
 - (void)shellAction:(NSString *)action request:(NSDictionary *)request
 {
-    if ([action isEqualToString:@"loader"]) [self showLoader];
+    if ([action isEqualToString:@"origin"] && [request[@"caller"] isEqual:@EK_SPRINGBOARD_ID]) {
+        NSString *bid = request[@"app"];
+        if (!bid.length) return;
+        CGRect r = CGRectFromString(request[@"rect"] ?: @"");
+        if (!CGRectIsEmpty(r) && CGRectContainsRect(self.view.bounds, r)) _iconRects[bid] = [NSValue valueWithCGRect:r];
+        else [_iconRects removeObjectForKey:bid];
+    }
+    else if ([action isEqualToString:@"loader"]) [self showLoader];
     else if ([action isEqualToString:@"home"]) [self showHomeAnimated:YES];
     else if ([action isEqualToString:@"switcher"]) [self showSwitcher];
     else if ([action isEqualToString:@"respring"]) [self respring];

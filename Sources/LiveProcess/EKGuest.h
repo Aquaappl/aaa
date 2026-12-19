@@ -108,7 +108,7 @@ void *ek_libroot_sym(const char *symbol);
 void ek_services_install(void);
 void ek_crash_install(void);
 void ek_tweaks_prepare(void);       // before the program image is loaded
-void ek_tweaks_load(void);          // after it, before its main
+void ek_tweaks_load(CFArrayRef excluded);          // after it, before its main
 void ek_app_install(void);
 void ek_badge_install(void);
 /// apps and the SpringBoard: FrontBoard relaunch requests (SBSRelaunchAction) → Escapist's SpringBoard restarts (EKRespring.m).

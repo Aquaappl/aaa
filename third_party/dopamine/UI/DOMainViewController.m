@@ -94,6 +94,9 @@
         [UIAction actionWithTitle:DOLocalizedString(@"Menu_Settings_Title") image:[UIImage systemImageNamed:@"gearshape" withConfiguration:[DOGlobalAppearance smallIconImageConfiguration]] identifier:@"settings" handler:^(__kindof UIAction * _Nonnull action) {
             [self.navigationController pushViewController:[[DOSettingsController alloc] init] animated:YES];
         }],
+        [UIAction actionWithTitle:([NSLocale.preferredLanguages.firstObject hasPrefix:@"ja"] ? @"ホームとアプリ別設定" : @"Home & per-app settings") image:[UIImage systemImageNamed:@"slider.horizontal.3"] identifier:@"home-options" handler:^(UIAction *action) {
+            [[EKLoaderActions shared] homeOptionsFrom:self];
+        }],
         [UIAction actionWithTitle:DOLocalizedString(@"Menu_Restart_SpringBoard_Title") image:[UIImage systemImageNamed:@"arrow.clockwise" withConfiguration:[DOGlobalAppearance smallIconImageConfiguration]] identifier:@"respring" handler:^(__kindof UIAction * _Nonnull action) {
             [self fadeToBlack:^{
                 [[DOEnvironmentManager sharedManager] respring];

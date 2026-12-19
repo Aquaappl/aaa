@@ -48,3 +48,4 @@ Dopamine logo. Dopamine's backend classes the UI talks to are Escapist's stand-i
 - `Escapist_Rootless_Packages_Footer`: says that Sileo and Zebra need reopening after switching.
 - `UI/DOMainViewController.m` and `UI/Settings/DOSettingsController.m` display one result per
   imported file from EKLoaderActions. Both Japanese and English import labels include .tipa.
+- `UI/DOMainViewController.m` opens home and per-app preferences through EKLoaderActions.

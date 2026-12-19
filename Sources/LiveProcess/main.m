@@ -542,7 +542,7 @@ static int ek_guest_main(void)
         [NSUserDefaults performSelector:@selector(initialize)];
         [bundle loadAndReturnError:nil];
     }
-    ek_tweaks_load();
+    ek_tweaks_load((__bridge CFArrayRef)info[@"excludedTweaks"]);
     gTimeTweaks = ek_ms_since_start();
 
     char *apple[] = { NULL, NULL };

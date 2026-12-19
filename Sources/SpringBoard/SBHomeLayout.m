@@ -82,6 +82,10 @@ static id SBLayoutWithRoomForBar(id provider, NSString *location, id layout)
 
     // The dock: its platter (inset dock) ends above the bar; a dock without a platter keeps its
     // background down to the edge and only its icons move up.
+    static BOOL gestures;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ gestures = [[SBKernel call:EK_OP_SB_INFO request:nil error:NULL][@"gestureOnly"] boolValue]; });
+    if (gestures) return nil;
     CGFloat bar = EK_NAV_BAR_HEIGHT;
     CGFloat height = SBGetDouble(visual, @"dockViewHeight");
     UIEdgeInsets background = SBGetInsets(visual, @"dockBackgroundViewInsets");

@@ -92,6 +92,9 @@ Escapist.app（ホスト）
   中のリンクが外を指さないかは名前だけで調べる（`EKLinkStaysInside`。実パスで比べると `/private` の有無で正しいリンクを断る）。
 
 ### 4.2 プロセス・署名・コード
+- アプリ別の tweak 設定はホストの `EKExcludedTweaks`。Bundle ID ごとに除外する dylib 名を保存し、`*` は全除外。
+  全体の無効化・`_SafeMode=1`・`DISABLE_TWEAKS=1` が優先。check-in で該当分だけを渡す。
+  個別除外があるときは自動注入に任せず、既存の Filter に合うものから除外分を引いて読み込む。反映は次回起動時。
 - **署名**: 毎回ファイルの**新しいコピー**に書いてから置き換える（実行済みの vnode に書くと CODESIGNING で落ちる）。記録（sigdb）は
   `Library/Escapist/` からのパスがキー。元の entitlements は sigdb と xattr `org.aquaappl.escapist.entitlements` に保存（xattr 優先）。
   `EKMeta` の xattr は ZSign で消えるので、署名の前に読んで後で戻す（消えると setuid が消える）。roothide の依存探し用に、Mach-O の
@@ -118,6 +121,9 @@ Escapist.app（ホスト）
   合う tweak は Escapist が同じ規則で dlopen。MSHookFunction は GOT 書き換えで代替（共有キャッシュの中の呼び出しは変えられない）。
 
 ### 4.3 互換
+- 長押しのクイックアクションは Info.plist とゲストが設定した shortcutItems を合わせて最大 4 件。
+  動的項目はゲストの Library/Caches に保存。システムのアイコンには登録しない。選択時に型を照合し、
+  URL と共通の受け渡しファイルから前面の scene またはアプリの delegate に渡す。userInfo は plist 互換のみ。
 - jbroot のプログラムの環境は roothide の名前空間（PATH=/usr/bin…, HOME=/var/root, TMPDIR=/tmp）。libroothide は絶対パスに JBROOT を
   足す（`/rootfs/X` だけは実パス）ので、実パスを PATH に入れない。cwd だけは実パス。シバンはカーネルが解釈する。
 - **argv**: `_NSGetArgv` と `-[NSProcessInfo setArguments:]`。iOS 27 ではそれでも拡張の引数が返るので `-arguments` を差し替え、
@@ -145,6 +151,12 @@ Escapist.app（ホスト）
 - プライバシーの説明文（NS*UsageDescription）は拡張とアプリ本体の両方の Info.plist に要る（無いと TCC で abort）。
 
 ### 4.4 ホーム画面（`Sources/SpringBoard`）
+- 左端に SpringBoardHome の `SBHTodayViewController` を設定し、Today.plist をホームの配置と分ける。
+  ページ編集を閉じたら icon manager の delegate から配置を保存する。下スワイプは UISearchController で
+  ゲストのアプリ名・Bundle ID を検索し、端末の Spotlight インデックスは参照しない。
+- アイコンは宣言された画像と PNG の倍率違いの実ピクセルを比較する。テーマが優先。描画倍率は画面倍率以上。
+  クリア用の分離入力は最大 512px。Solarium の画像が取れなければ同じクラスの前景抽出を試す。
+- 壁紙の切替、視差、ぼかしは UIKit。視差は被写体の深度分離をしない。「視差効果を減らす」ではズームと視差を省く。
 - 中身は **iOS の SpringBoardHome**（SBHIconManager・フォルダ・App ライブラリ・編集）をそのまま動かす。自前なのは SpringBoard.framework
   側の役だけで、名前も iOS と同じ（`SpringBoard`・`SBApplicationController`/`SBApplication`・`SBApplicationIcon`・`SBIconController`・
   `SBHomeScreenViewController`）。SpringBoardHome の読み込みは LC の `bypass_os_variant_has_internal_content` で包む（SpringBoardUI の +load 対策）。
@@ -193,20 +205,25 @@ Escapist.app（ホスト）
 - App Group は rootfs の AppGroup、ログは `rootfs/var/mobile/Library/Caches/Widgets/`。
 
 ### 4.6 シェルとローダー
+- 下端から上にスワイプでホーム、途中で約 0.22 秒止めるとスイッチャー。ローダーの「ホームとアプリ別設定」で
+  ボタンを隠せる。ローダーとホーム未起動時は残す。Dock の余白は Respring 時に読み直す。
+  開閉はゲストから渡されたアイコン矩形を基準に UIKit でシーンを拡縮する。矩形がない場合は中央で拡縮。
 - 下に 52pt のナビゲーションバー。アプリはバーの上で終わる。◀ は前面アプリに `EK_NOTE_BACK`（シート／アラートを閉じるか 1 画面戻る。
   0.4 秒答えが無ければホーム）、● ホーム、▢ スイッチャー。
 - スイッチャーはホストの `EKNativeDeck` が SpringBoard.framework を遅延ロードする。ゲスト側の同名クラスとの衝突を避ける。
   `SBDeckSwitcherModifier` のサブクラスにコンテナの大きさ・枚数・スクロール進捗を渡し、カード位置と倍率、タイトルの濃さを得る。
   `SBAppSwitcherScrollView` と `SBAppSwitcherPageView` に Escapist の画面の写しを載せる。シーン管理が要る
   `SBFluidSwitcherViewController` は起動せず、タップ・スワイプ・アプリ切替と終了は `EKSwitcherView` が担当する。
-  利用できない部品は個別に従来の表示へ戻す。初回表示中に落ちた場合は起動マーカーを残し、同じビルドでは読み込まない。
-- ローダー（ホーム画面の Escapist アイコン）は Dopamine の UI そのもの。トップのメニュー: 設定 / SpringBoard を再起動 / Userspace を
+  利用できない部品は個別に従来の表示へ戻す。初回表示中に落ちた場合は起動マーカーを残し、同じ iOS バージョンでは読み込まない。
+- ローダー（ホーム画面の Escapist アイコン）は Dopamine の UI そのもの。トップのメニュー: 設定 / ホームとアプリ別設定 / SpringBoard を再起動 / Userspace を
   再起動 / .deb / .ipa / .tipa をインストール / クレジット。下のボタンは「証明書を取り込む」→「インストール」→「インストール済み」。
   段階の見出しは `DOJailbreaker.m` の `EKInstallPhaseFor` が EKInstaller の行の先頭で決める（文言を変えたらここも直す）。Dopamine の
   裏方は `Sources/Escapist/UI/Loader` の同名の代わりが答える。Dopamine が exit・フェードする所は UI を作り直す。
 - SpringBoard が続けて落ちたら自動の再起動を止めてローダーを出す。
 
 ### 4.7 ログ（ローダーの Logs）
+- `icon pixels` はアプリ・外観ごとに元絵、使用画像、ガラス分離の成否、描画先を記録。
+  `Today:`、`pages:`、`quick actions:`、`launch`、`tweaks: per-app exclusions` で接続と適用対象を確認する。
 - `Library/Escapist/Logs/`: `kernel.log`、`guest.log`（全ゲストの ek_log・os_log/NSLog/syslog の写し・クラッシュ）、`app-<id>.log`・`daemon-*.log`。
   ウィジェットは `rootfs/var/mobile/Library/Caches/Widgets/`。起動時に 4MB を超えたら最後の 512KB に縮める。
 - Logs を開くと `EKDiagnostics` が全部を `diagnostics.txt` にまとめる: 先頭に problems、storage、パスは `$JB`・`$E`・`~` に置き換え、
@@ -229,7 +246,7 @@ tiann/iDroid のような書き換えない iOS は iPhone では動かせない
 0. 調べる: Logs が純正のフレームワークを 1 つずつ別のプロセス（`EscapistWidgetHost --probe-framework`）で読み込み、結果を出す。
 1. SpringBoard.framework 無しで使えるもの（SpringBoardFoundation の壁紙の view など）から置き換える。
 2. SpringBoard.framework を自前の SpringBoard に読み込む。同じ名前の自前のクラスは、純正のクラスに合わせて作り直す。
-3. 純正のスイッチャー（`SBFluidSwitcherViewController`）・Today・Spotlight に置き換える。
+3. 純正のスイッチャー（`SBFluidSwitcherViewController`）に置き換える。ゲスト内に限定できる純正検索を調べる。
 4. 純正の `SBSystemAppMain` を動かし、それが頼る FrontBoard・BackBoard・RunningBoard のサービスに Escapist の launchd が答える。
 
 ## 6. 状態
@@ -238,7 +255,8 @@ tiann/iDroid のような書き換えない iOS は iPhone では動かせない
 編集・カスタマイズ、ウィジェット（表示・タップ・純正の追加画面）、スイッチャー、roothide Patcher、Patcher で変換した Cylinder
 （設定とアニメーション）、rootless パッケージのスイッチ（Cylinder・Felicity Pro）、LumenBoard の respring、アップデート後の起動。
 
-**実機未確認**: 純正デッキ・ページ、純正のカスタマイズとガラス用の画像分離、XPC 無効化待ちによる dash の SIGTRAP 対策、子シェル異常の検出、ステータスバーの時刻表示、Move and Scale、root の権限の越え方（`ek_unlock`）、テーマのアイコン、
+**実機未確認**: Today の表示と保存、ページ編集後の復元、下スワイプ検索、開閉と下端操作、画像選択、壁紙効果、クイックアクション、アプリ別 tweak 除外、
+純正デッキ・ページ、純正のカスタマイズとガラス用の画像分離、XPC 無効化待ちによる dash の SIGTRAP 対策、子シェル異常の検出、ステータスバーの時刻表示、Move and Scale、root の権限の越え方（`ek_unlock`）、テーマのアイコン、
 NSTask、バッジ、バックグラウンド再生、Delete App、SpringBoard の入れ替えと自動再起動の止め方。
 
 **未解決**:

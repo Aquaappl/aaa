@@ -82,9 +82,21 @@ static Class DeckClass(void)
     if (!count || CGRectIsEmpty(bounds)) return nil;
     static BOOL unavailable, checked;
     if (unavailable) return nil;
-    NSString *build = [NSBundle.mainBundle objectForInfoDictionaryKey:@"EKBuildID"] ?: @"dev";
-    NSString *marker = [EKPaths.base stringByAppendingPathComponent:[@"SwitcherStarting-" stringByAppendingString:build]];
-    if (!checked && ([NSFileManager.defaultManager fileExistsAtPath:marker] || ![NSData.data writeToFile:marker atomically:YES])) {
+    // An app update still loads the same system framework. Retry after an OS update.
+    NSString *marker = [EKPaths.base stringByAppendingPathComponent:
+        [@"DeckStarting-" stringByAppendingString:UIDevice.currentDevice.systemVersion]];
+    BOOL interrupted = NO;
+    if (!checked) {
+        NSFileManager *fm = NSFileManager.defaultManager;
+        for (NSString *file in [fm contentsOfDirectoryAtPath:EKPaths.base error:nil]) {
+            if (![file hasPrefix:@"SwitcherStarting-"]) continue;
+            if (![fm fileExistsAtPath:marker])
+                [fm moveItemAtPath:[EKPaths.base stringByAppendingPathComponent:file] toPath:marker error:nil];
+            interrupted = YES;
+        }
+        interrupted |= [fm fileExistsAtPath:marker];
+    }
+    if (!checked && (interrupted || ![NSData.data writeToFile:marker atomically:YES])) {
         unavailable = YES;
         EKLog(@"switcher: previous start interrupted or marker unavailable, using local cards");
         return nil;

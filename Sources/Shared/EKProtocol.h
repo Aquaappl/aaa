@@ -95,6 +95,7 @@ enum {
 #define EK_SPRINGBOARD_ID    "com.apple.springboard"
 // EK_OP_OPEN_APP with a URL: the kernel leaves {url app time} in the app's Library/Caches under this
 // name, and the app's guest runtime delivers it once the app is in front.
+#define EK_SHORTCUT_FILE     "org.aquaappl.escapist.shortcuts.plist"
 #define EK_OPEN_URL_FILE     "org.aquaappl.escapist.openurl.plist"
 // Darwin notifications between Escapist and a guest app (the name ends with the app's bundle id):
 //   openurl: a URL was left in EK_OPEN_URL_FILE (the app may already be running)

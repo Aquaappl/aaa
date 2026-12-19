@@ -192,6 +192,54 @@ static BOOL ek_deliver_to_app_delegate(NSURL *url)
     }
 }
 
+// Keep dynamic shortcuts in the guest's own cache, never on the host's icon.
+@implementation UIApplication (EKGuestShortcuts)
+- (void)ek_setShortcutItems:(NSArray<UIApplicationShortcutItem *> *)items
+{
+    NSMutableArray *entries = [NSMutableArray array];
+    for (UIApplicationShortcutItem *item in items) {
+        if (!item.type.length || !item.localizedTitle.length) continue;
+        NSMutableDictionary *entry = [@{@"UIApplicationShortcutItemType": item.type,
+                                         @"UIApplicationShortcutItemTitle": item.localizedTitle} mutableCopy];
+        if (item.localizedSubtitle) entry[@"UIApplicationShortcutItemSubtitle"] = item.localizedSubtitle;
+        if (item.userInfo && [NSPropertyListSerialization propertyList:item.userInfo isValidForFormat:NSPropertyListBinaryFormat_v1_0])
+            entry[@"UIApplicationShortcutItemUserInfo"] = item.userInfo;
+        [entries addObject:entry];
+        if (entries.count == 4) break;
+    }
+    NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches/" EK_SHORTCUT_FILE];
+    [entries writeToFile:path atomically:YES];
+    objc_setAssociatedObject(self, @selector(ek_shortcutItems), items, OBJC_ASSOCIATION_COPY_NONATOMIC);
+}
+- (NSArray *)ek_shortcutItems
+{
+    return objc_getAssociatedObject(self, @selector(ek_shortcutItems));
+}
+@end
+
+static BOOL ek_deliver_shortcut(NSDictionary *action)
+{
+    if (![action[@"type"] isKindOfClass:NSString.class] || ![action[@"title"] isKindOfClass:NSString.class]) return YES;
+    UIApplication *app = ((UIApplication *(*)(id,SEL))objc_msgSend)(UIApplication.class, @selector(sharedApplication));
+    UIApplicationShortcutItem *item = [[UIApplicationShortcutItem alloc] initWithType:action[@"type"]
+        localizedTitle:action[@"title"] localizedSubtitle:([action[@"subtitle"] isKindOfClass:NSString.class] ? action[@"subtitle"] : nil)
+        icon:nil userInfo:([action[@"user"] isKindOfClass:NSDictionary.class] ? action[@"user"] : nil)];
+    void (^completion)(BOOL) = ^(BOOL ok) { ek_log("quick action: %s handled=%d", item.type.UTF8String, ok); };
+    for (UIWindowScene *scene in app.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class] || scene.activationState != UISceneActivationStateForegroundActive) continue;
+        id<UIWindowSceneDelegate> delegate = (id)scene.delegate;
+        if ([delegate respondsToSelector:@selector(windowScene:performActionForShortcutItem:completionHandler:)]) {
+            [delegate windowScene:scene performActionForShortcutItem:item completionHandler:completion];
+            return YES;
+        }
+    }
+    if ([app.delegate respondsToSelector:@selector(application:performActionForShortcutItem:completionHandler:)]) {
+        [app.delegate application:app performActionForShortcutItem:item completionHandler:completion];
+        return YES;
+    }
+    return NO;
+}
+
 static void ek_deliver_pending_url(void)
 {
     NSString *path = ek_open_url_path();
@@ -200,6 +248,10 @@ static void ek_deliver_pending_url(void)
     NSString *s = [d[@"url"] isKindOfClass:NSString.class] ? d[@"url"] : nil;
     NSURL *url = s ? [NSURL URLWithString:s] : nil;
     BOOL fresh = CFAbsoluteTimeGetCurrent() - [d[@"time"] doubleValue] < 45;
+    if (fresh && [d[@"shortcut"] isKindOfClass:NSDictionary.class] && [d[@"app"] isEqual:@(ek_proc.bundleID)]) {
+        if (ek_deliver_shortcut(d[@"shortcut"])) [NSFileManager.defaultManager removeItemAtPath:path error:nil];
+        return;
+    }
     if (!url || !fresh || ek_deliver_to_scenes(url) || ek_deliver_to_app_delegate(url))
         [NSFileManager.defaultManager removeItemAtPath:path error:nil];
 }
@@ -335,7 +387,12 @@ void ek_app_install(void)
     }
     ek_now_playing_install();
     if (strcmp(ek_proc.bundleID, EK_SPRINGBOARD_ID) != 0) {
+        if (class_getInstanceMethod(UIApplication.class, @selector(shortcutItems)))
+            ek_swap(UIApplication.class, @selector(shortcutItems), @selector(ek_shortcutItems));
+        if (class_getInstanceMethod(UIApplication.class, @selector(setShortcutItems:)))
+            ek_swap(UIApplication.class, @selector(setShortcutItems:), @selector(ek_setShortcutItems:));
         ek_open_url_install();
+        ek_schedule_url_delivery();
         ek_back_install();
         ek_badge_install();
     }

@@ -132,6 +132,7 @@ static Class SBClass(NSString *name)
 
 @protocol EKIconSegmenter
 - (instancetype)initWithIdiom:(NSUInteger)idiom;
+- (CGImageRef)createForegroundImageWithCGImage:(CGImageRef)image feedback:(id __autoreleasing *)feedback CF_RETURNS_RETAINED;
 - (CGImageRef)createSolariumTintableImageWithCGImage:(CGImageRef)image feedback:(id __autoreleasing *)feedback CF_RETURNS_RETAINED;
 @end
 
@@ -157,17 +158,27 @@ static Class SBClass(NSString *name)
     return b;
 }
 
+static size_t SBPixels(UIImage *image)
+{
+    CGImageRef cg = image.CGImage;
+    return cg ? MIN(CGImageGetWidth(cg), CGImageGetHeight(cg)) : 0;
+}
+
 static UIImage *SBLoadImageForTraits(NSBundle *b, NSString *name, UITraitCollection *traits)
 {
-    if (![name isKindOfClass:NSString.class] || name.length == 0) return nil;
-    UIImage *img = [UIImage imageNamed:name inBundle:b compatibleWithTraitCollection:traits];
-    if (img) return img;
+    if (![name isKindOfClass:NSString.class] || !name.length || ![name.lastPathComponent isEqual:name]) return nil;
+    UITraitCollection *requested = [UITraitCollection traitCollectionWithTraitsFromCollections:@[
+        traits ?: [UITraitCollection traitCollectionWithUserInterfaceStyle:UIUserInterfaceStyleLight],
+        [UITraitCollection traitCollectionWithDisplayScale:UIScreen.mainScreen.scale]]];
+    UIImage *best = [UIImage imageNamed:name inBundle:b compatibleWithTraitCollection:requested];
+    if (traits && best) return best;
+    NSString *stem = [name.pathExtension.lowercaseString isEqual:@"png"] ? name.stringByDeletingPathExtension : name;
     for (NSString *suffix in @[ @"@3x.png", @"@2x.png", @".png", @"" ]) {
-        NSString *p = [b.bundlePath stringByAppendingPathComponent:[name stringByAppendingString:suffix]];
-        img = [UIImage imageWithContentsOfFile:p];
-        if (img) return img;
+        NSString *p = [b.bundlePath stringByAppendingPathComponent:[stem stringByAppendingString:suffix]];
+        UIImage *img = [UIImage imageWithContentsOfFile:p];
+        if (SBPixels(img) > SBPixels(best)) best = img;
     }
-    return nil;
+    return best;
 }
 
 static UIImage *SBLoadImage(NSBundle *b, NSString *name) { return SBLoadImageForTraits(b, name, nil); }
@@ -250,21 +261,15 @@ static UIImage *SBThemeIcon(NSString *bundleID, BOOL dark)
     NSDictionary *primary = info[@"CFBundleIcons"][@"CFBundlePrimaryIcon"];
     if (![primary isKindOfClass:NSDictionary.class]) primary = nil;
     _icon = SBLoadImage(b, primary[@"CFBundleIconName"]);
-    if (_icon == nil) {
-        NSArray *files = primary[@"CFBundleIconFiles"] ?: info[@"CFBundleIconFiles"];
-        if ([files isKindOfClass:NSArray.class]) {
-            for (NSString *f in files.reverseObjectEnumerator) {
-                _icon = SBLoadImage(b, f);
-                if (_icon) break;
-            }
-        }
-    }
-    if (_icon == nil) _icon = SBLoadImage(b, info[@"CFBundleIconFile"]);
-    if (_icon == nil) {
-        for (NSString *n in @[ @"AppIcon60x60", @"AppIcon", @"Icon", @"icon" ]) {
-            _icon = SBLoadImage(b, n);
-            if (_icon) break;
-        }
+    NSMutableOrderedSet *names = [NSMutableOrderedSet orderedSet];
+    for (id list in @[primary[@"CFBundleIconFiles"] ?: @[], info[@"CFBundleIconFiles"] ?: @[]])
+        if ([list isKindOfClass:NSArray.class]) [names addObjectsFromArray:list];
+    if (info[@"CFBundleIconFile"]) [names addObject:info[@"CFBundleIconFile"]];
+    if (SBPixels(_icon) < 60 * UIScreen.mainScreen.scale)
+        [names addObjectsFromArray:@[@"AppIcon60x60", @"AppIcon", @"Icon", @"icon"]];
+    for (id name in names) {
+        UIImage *candidate = SBLoadImage(b, name);
+        if (SBPixels(candidate) > SBPixels(_icon)) _icon = candidate;
     }
     return _icon;
 }
@@ -323,11 +328,11 @@ static UIImage *SBThemeIcon(NSString *bundleID, BOOL dark)
         if (!segmenter) segmenter = [(id<EKIconSegmenter>)[cls alloc] initWithIdiom:1];
         // Keep temporary segmentation buffers bounded even for a 1024px source asset.
         UIImage *input = base;
-        if (MAX(CGImageGetWidth(base.CGImage), CGImageGetHeight(base.CGImage)) > 256) {
+        if (MAX(CGImageGetWidth(base.CGImage), CGImageGetHeight(base.CGImage)) > 512) {
             UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat preferredFormat];
             format.scale = 1;
-            input = [[[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(256,256) format:format]
-                     imageWithActions:^(UIGraphicsImageRendererContext *ctx) { [base drawInRect:CGRectMake(0,0,256,256)]; }];
+            input = [[[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(512,512) format:format]
+                     imageWithActions:^(UIGraphicsImageRendererContext *ctx) { [base drawInRect:CGRectMake(0,0,512,512)]; }];
         }
         if (SBStageFailedBefore(@"iconSegmentation")) {
             static BOOL reportedFailure;
@@ -336,6 +341,8 @@ static UIImage *SBThemeIcon(NSString *bundleID, BOOL dark)
         }
         SBStageBegin(@"iconSegmentation");
         CGImageRef image = [(id<EKIconSegmenter>)segmenter createSolariumTintableImageWithCGImage:input.CGImage feedback:NULL];
+        if (!image && [segmenter respondsToSelector:@selector(createForegroundImageWithCGImage:feedback:)])
+            image = [(id<EKIconSegmenter>)segmenter createForegroundImageWithCGImage:input.CGImage feedback:NULL];
         SBStageEnd(@"iconSegmentation");
         if (image) {
             _glassIcon = [UIImage imageWithCGImage:image scale:input.scale orientation:UIImageOrientationUp];
@@ -366,15 +373,23 @@ static UIImage *SBThemeIcon(NSString *bundleID, BOOL dark)
     CGSize size = info.size;
     if (size.width <= 0 || size.height <= 0) size = CGSizeMake(60, 60);
     UIGraphicsImageRendererFormat *f = [UIGraphicsImageRendererFormat preferredFormat];
-    f.scale = info.scale > 0 ? info.scale : UIScreen.mainScreen.scale;
+    f.scale = MAX(info.scale, UIScreen.mainScreen.scale);
     traits = traits ?: ((SpringBoard *)UIApplication.sharedApplication).window.traitCollection;
     WGAppearance *look = [WGAppearance appearanceForTraits:traits];
     UIImage *glass = look.accented ? [self glassArtwork:self.iconImage] : nil;
     f.opaque = !masked && !glass;
     UIImage *src = glass ?: [self iconImageForTraits:[UITraitCollection traitCollectionWithUserInterfaceStyle:look.scheme]];
+    static NSMutableSet *reported;
+    if (!reported) reported = [NSMutableSet set];
+    NSString *key = [NSString stringWithFormat:@"%@/%ld/%d", self.bundleIdentifier, (long)look.scheme, look.accented];
+    if (![reported containsObject:key]) {
+        [reported addObject:key];
+        SBLog(@"icon pixels: %@ base=%zu source=%zu glass=%d target=%.0fpx", key, SBPixels(self.iconImage), SBPixels(src), glass != nil, size.width*f.scale);
+    }
     CGFloat radius = info.continuousCornerRadius > 0 ? info.continuousCornerRadius : size.width * 0.225;
     return [[[UIGraphicsImageRenderer alloc] initWithSize:size format:f] imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
         CGRect r = { CGPointZero, size };
+        CGContextSetInterpolationQuality(ctx.CGContext, kCGInterpolationHigh);
         if (masked) [[UIBezierPath bezierPathWithRoundedRect:r cornerRadius:radius] addClip];
         if (glass) {
             [glass drawInRect:r]; // SBIconImageView supplies the real glass underneath.
@@ -605,7 +620,31 @@ static UIImage *SBThemeIcon(NSString *bundleID, BOOL dark)
     NSDictionary *info = [SBKernel call:EK_OP_SB_INFO request:nil error:NULL];
     NSString *path = info[@"wallpaper"];
     UIImage *img = [path isKindOfClass:NSString.class] ? [UIImage imageWithContentsOfFile:path] : nil;
-    self.image = img ?: [self defaultWallpaper];
+    UIImage *next = img ?: [self defaultWallpaper];
+    if (self.window && self.image && !UIAccessibilityIsReduceMotionEnabled()) {
+        [UIView transitionWithView:self duration:0.28 options:UIViewAnimationOptionTransitionCrossDissolve | UIViewAnimationOptionBeginFromCurrentState
+                       animations:^{ self.image = next; } completion:nil];
+    } else self.image = next;
+    UIVisualEffectView *blur = [self viewWithTag:7041];
+    if ([info[@"blur"] boolValue] && !blur) {
+        blur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterial]];
+        blur.tag = 7041;
+        blur.frame = self.bounds;
+        blur.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        [self insertSubview:blur atIndex:0];
+    } else if (![info[@"blur"] boolValue]) [blur removeFromSuperview];
+    if (UIAccessibilityIsReduceMotionEnabled()) {
+        self.motionEffects = @[];
+        self.transform = CGAffineTransformIdentity;
+    } else if (!self.motionEffects.count) {
+        for (NSInteger axis = 0; axis < 2; axis++) {
+            UIInterpolatingMotionEffect *motion = [[UIInterpolatingMotionEffect alloc] initWithKeyPath:axis ? @"center.y" : @"center.x" type:axis];
+            motion.minimumRelativeValue = @(-8);
+            motion.maximumRelativeValue = @8;
+            [self addMotionEffect:motion];
+        }
+        self.transform = CGAffineTransformMakeScale(1.06, 1.06);
+    }
 }
 
 @end
@@ -641,6 +680,16 @@ static UIImage *SBThemeIcon(NSString *bundleID, BOOL dark)
     tap.cancelsTouchesInView = NO;
     tap.delegate = self;
     [v addGestureRecognizer:tap];
+    UISwipeGestureRecognizer *search = [[UISwipeGestureRecognizer alloc] initWithTarget:self action:@selector(searchDown:)];
+    search.direction = UISwipeGestureRecognizerDirectionDown;
+    search.delegate = self;
+    [v addGestureRecognizer:search];
+}
+
+- (void)searchDown:(UISwipeGestureRecognizer *)gesture
+{
+    extern void EKShowAppSearch(UIViewController *);
+    EKShowAppSearch(self);
 }
 
 - (void)viewDidLoad
@@ -761,6 +810,13 @@ static BOOL SBTouchIsOnIcon(UIView *v)
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldReceiveTouch:(UITouch *)touch
 {
     if (_root == nil) return NO;
+    if ([g isKindOfClass:UISwipeGestureRecognizer.class]) {
+        id m = SBIconController.sharedInstance.iconManager;
+        if ([m isEditing] || self.presentedViewController || [touch locationInView:self.view].y < self.view.safeAreaInsets.top) return NO;
+        for (UIView *v = touch.view; v; v = v.superview)
+            if ([v isKindOfClass:UIControl.class] || ([v isKindOfClass:UIScrollView.class] && ((UIScrollView *)v).contentSize.height > v.bounds.size.height + 1)) return NO;
+        return YES;
+    }
     if (SBTouchIsOnIcon(touch.view)) return NO;
     if ([g isKindOfClass:UITapGestureRecognizer.class]) return [SBIconController.sharedInstance.iconManager isEditing];
     return YES;
@@ -861,9 +917,27 @@ void SBStageEnd(NSString *stage)
 - (void)launchApplication:(SBApplication *)application
 {
     if (application.bundleIdentifier.length == 0) return;
-    SBLog(@"launch %@", application.bundleIdentifier);
+    [self openApplication:application shortcut:nil];
+}
+
+- (void)openApplication:(SBApplication *)application shortcut:(NSDictionary *)shortcut
+{
+    NSString *bid = application.bundleIdentifier;
+    if (!bid.length) return;
+    NSMutableDictionary *request = [@{@"bundleId":bid} mutableCopy];
+    if (shortcut) request[@"shortcut"] = shortcut;
+    SEL first = NSSelectorFromString(@"firstIconViewForIcon:");
+    if (_icons[bid] && [_iconManager respondsToSelector:first]) {
+        UIView *v = ((id (*)(id,SEL,id))objc_msgSend)(_iconManager,first,_icons[bid]);
+        if ([v respondsToSelector:NSSelectorFromString(@"currentImageView")]) v = SBGet(v, @"currentImageView") ?: v;
+        if (v.window) {
+            CGRect r = [v convertRect:v.bounds toView:v.window];
+            if (CGRectContainsRect(v.window.bounds,r) && !CGRectIsEmpty(r)) request[@"iconRect"] = NSStringFromCGRect(r);
+        }
+    }
+    SBLog(@"launch %@ icon=%@ shortcut=%@",bid,request[@"iconRect"],shortcut[@"type"]);
     int err = 0;
-    [SBKernel call:EK_OP_OPEN_APP request:@{ @"bundleId": application.bundleIdentifier } error:&err];
+    [SBKernel call:EK_OP_OPEN_APP request:request error:&err];
     if (err) SBLog(@"cannot open %@: %d", application.bundleIdentifier, err);
 }
 
@@ -1008,6 +1082,11 @@ void SBStageEnd(NSString *stage)
 
     SBLog(@"model");
     _model = ((id (*)(id, SEL, id, id))objc_msgSend)([Model alloc], NSSelectorFromString(@"initWithStore:iconRepository:"), store, _repository);
+    if ([_model respondsToSelector:NSSelectorFromString(@"setTodayListsStore:")]) {
+        NSURL *url = [NSURL fileURLWithPath:[dir stringByAppendingPathComponent:@"Today.plist"]];
+        id todayStore = ((id (*)(id, SEL, id, id))objc_msgSend)([Store alloc], NSSelectorFromString(@"initWithIconStateURL:desiredIconStateURL:"), url, [url URLByAppendingPathExtension:@"desired"]);
+        SBSetObject(_model, @"setTodayListsStore:", todayStore);
+    }
     for (SBApplication *a in [self visibleApplications]) [self iconForApplication:a];
     // widgets take more than one cell
     if (GridSizes && [GridSizes respondsToSelector:NSSelectorFromString(@"gridSizeClassSetForAllGridSizeClasses")])
@@ -1337,6 +1416,27 @@ static NSString *SBLibraryCategoryKey(NSString *type)
     if ([configuration respondsToSelector:NSSelectorFromString(@"setShowsAddWidgetButtonWhileEditingAllowedOrientations:")])
         ((void (*)(id, SEL, NSUInteger))objc_msgSend)(configuration, NSSelectorFromString(@"setShowsAddWidgetButtonWhileEditingAllowedOrientations:"),
                                                      UIInterfaceOrientationMaskAll);
+    // Location 1 is left of Home. Never request the cover sheet or the system widget store.
+    Class todayClass = NSClassFromString(@"SBHTodayViewController");
+    SEL make = NSSelectorFromString(@"initWithListLayoutProvider:iconViewProvider:location:");
+    if ([todayClass instancesRespondToSelector:make] &&
+        [configuration respondsToSelector:NSSelectorFromString(@"setLeadingCustomViewController:")] &&
+        !SBStageFailedBefore(@"today")) {
+        SBStageBegin(@"today");
+        @try {
+            id folder = SBGet(_model, @"rootFolder");
+            id layout = SBGet(manager, @"listLayoutProvider");
+            if (folder && layout) {
+                id today = ((id (*)(id,SEL,id,id,NSInteger))objc_msgSend)([todayClass alloc],make,layout,manager,1);
+                if ([today respondsToSelector:NSSelectorFromString(@"setIconManager:")]) SBSetObject(today, @"setIconManager:", manager);
+                if ([today respondsToSelector:@selector(setDelegate:)]) SBSetObject(today, @"setDelegate:", manager);
+                SBSetObject(today, @"setRootFolder:", folder);
+                SBSetObject(configuration, @"setLeadingCustomViewController:", today);
+                SBLog(@"Today: %@ list=%@ manager=%@", [today class], [SBGet(today, @"listModel") class], [SBGet(today, @"iconManager") class]);
+            }
+        } @catch (NSException *e) { SBLog(@"Today: %@", e.reason); }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5*NSEC_PER_SEC), dispatch_get_main_queue(), ^{ SBStageEnd(@"today"); });
+    }
     if (_noLibrary) return;
     @try {
         _library = [self makeLibraryForManager:manager];
@@ -1379,7 +1479,76 @@ static NSString *SBLibraryCategoryKey(NSString *type)
 - (id)iconManager:(id)manager reasonToDisallowTapOnIconView:(id)iconView { return nil; }
 - (BOOL)iconManagerCanBeginIconDrags:(id)manager { return YES; }
 - (BOOL)iconManager:(id)manager canBeginDragForIconView:(id)iconView { return YES; }
-- (BOOL)iconManager:(id)manager shouldActivateApplicationShortcutItem:(id)item atIndex:(NSUInteger)index forIconView:(id)iconView { return NO; }
+- (SBApplication *)applicationForShortcutView:(id)view
+{
+    id icon = [view respondsToSelector:@selector(icon)] ? SBGet(view, @"icon") : nil;
+    if ([icon isKindOfClass:SBApplicationIcon.class]) return [icon application];
+    NSString *bid = [icon respondsToSelector:@selector(applicationBundleID)] ? [icon applicationBundleID] : nil;
+    return bid ? [SBApplicationController.sharedInstance applicationWithBundleIdentifier:bid] : nil;
+}
+
+- (NSArray *)iconManager:(id)manager applicationShortcutItemsForIconView:(id)view
+{
+    SBApplication *app = [self applicationForShortcutView:view];
+    if (!app.bundle) return @[];
+    Class cls = NSClassFromString(@"SBSApplicationShortcutItem");
+    SEL parse = NSSelectorFromString(@"_staticApplicationShortcutItemsFromInfoPlistEntry:");
+    if (![cls respondsToSelector:parse]) return @[];
+    @try {
+        NSArray *items = app.bundle.infoDictionary[@"UIApplicationShortcutItems"];
+        NSMutableArray *input = [NSMutableArray array];
+        if ([items isKindOfClass:NSArray.class]) [input addObjectsFromArray:items];
+        NSString *path = [app.dataPath stringByAppendingPathComponent:@"Library/Caches/" EK_SHORTCUT_FILE];
+        NSArray *dynamic = path ? [NSArray arrayWithContentsOfFile:path] : nil;
+        if (dynamic) [input addObjectsFromArray:dynamic];
+        NSMutableArray *localized = [NSMutableArray array];
+        for (NSDictionary *entry in input) {
+            if (![entry isKindOfClass:NSDictionary.class]) continue;
+            NSMutableDictionary *copy = entry.mutableCopy;
+            for (NSString *key in @[@"UIApplicationShortcutItemTitle", @"UIApplicationShortcutItemSubtitle"]) {
+                NSString *value = entry[key];
+                if ([value isKindOfClass:NSString.class]) copy[key] = [app.bundle localizedStringForKey:value value:value table:@"InfoPlist"];
+            }
+            [localized addObject:copy];
+            if (localized.count == 4) break;
+        }
+        if (!localized.count) return @[];
+        NSArray *result = ((id (*)(id,SEL,id))objc_msgSend)(cls,parse,localized);
+        static NSMutableSet *seen;
+        if (!seen) seen = [NSMutableSet set];
+        if (![seen containsObject:app.bundleIdentifier]) {
+            [seen addObject:app.bundleIdentifier];
+            SBLog(@"quick actions: %@ %lu entries -> %lu items", app.bundleIdentifier, (unsigned long)localized.count, (unsigned long)result.count);
+        }
+        return result ?: @[];
+    } @catch (NSException *e) { SBLog(@"quick actions: %@", e.name); return @[]; }
+}
+
+- (BOOL)iconManager:(id)manager shouldActivateApplicationShortcutItem:(id)item atIndex:(NSUInteger)index forIconView:(id)view
+{
+    SBApplication *app = [self applicationForShortcutView:view];
+    if (!app || ![item respondsToSelector:@selector(type)]) return NO;
+    NSString *type = SBGet(item, @"type");
+    if (![type isKindOfClass:NSString.class] || !type.length) return NO;
+    for (id candidate in [self iconManager:manager applicationShortcutItemsForIconView:view]) {
+        if (![type isEqual:SBGet(candidate, @"type")]) continue;
+        NSMutableDictionary *shortcut = [@{@"type": type, @"title": SBGet(candidate, @"localizedTitle") ?: type} mutableCopy];
+        id user = SBGet(candidate, @"userInfo");
+        if ([user isKindOfClass:NSDictionary.class] && [NSPropertyListSerialization propertyList:user isValidForFormat:NSPropertyListBinaryFormat_v1_0])
+            shortcut[@"user"] = user;
+        id subtitle = SBGet(candidate, @"localizedSubtitle");
+        if (subtitle) shortcut[@"subtitle"] = subtitle;
+        [self openApplication:app shortcut:shortcut];
+        break;
+    }
+    return NO; // handled here; SpringBoardHome must not launch the system app
+}
+
+- (void)iconManager:(id)manager didDismissPageManagementWithLayoutManager:(id)layout context:(id)context
+{
+    [self saveIconState];
+    SBLog(@"pages: native editor dismissed, icon state saved");
+}
 - (BOOL)iconManager:(id)manager isTimedOutForDataSourceContainerBundleIdentifier:(NSString *)bundleID { return NO; }
 - (NSUInteger)allowedInterfaceOrientationsForIconManager:(id)manager { return UIInterfaceOrientationMaskPortrait; }
 - (NSInteger)interfaceOrientationForIconManager:(id)manager { return UIInterfaceOrientationPortrait; }
