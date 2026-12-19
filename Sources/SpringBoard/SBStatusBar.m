@@ -8,12 +8,13 @@
 // hides iOS's bar.
 //
 // What the bar shows (time, signal, Wi-Fi, battery) is what UIKit gives every app (UIStatusBarServer),
-// read by the bar itself (-forceUpdateData:). Escapist is told the context only once data has come,
+// read locally or supplied by the host. Escapist is told the context only once data has come,
 // so a bar that stays empty never takes iOS's place.
 //
 // Escapist sends the colour the app in front asks for and the height of iOS's bar through the state
 // of the Darwin notification EK_NOTE_STATUSBAR (EK_SB_STATE_*).
 #import "SpringBoard.h"
+#import "../Shared/EKStatusData.h"
 #import <objc/message.h>
 #import <dlfcn.h>
 #include "../Shared/EKProtocol.h"
@@ -73,6 +74,7 @@ static NSString *SBStatusBarDataSummary(void)
     NSMutableArray *parts = [NSMutableArray array];
     id time = SBKey(data, @"timeEntry");
     NSString *t = SBKey(time, @"stringValue");
+    if (![t isKindOfClass:NSString.class]) return nil;
     if (t.length) [parts addObject:[NSString stringWithFormat:@"time %@", t]];
     id battery = SBKey(data, @"mainBatteryEntry");
     id cap = SBKey(battery, @"capacity");
@@ -105,21 +107,74 @@ static void SBStatusBarApplyState(void)
     }
 }
 
+static NSString *gRoute = @"UIKit";
+static NSString *gGuestResult = @"untried", *gHostResult = @"untried";
+static BOOL gWaiting, gUsingHost, gStopped;
+
+static void SBRequestHostData(void)
+{
+    if (gWaiting) return;
+    gWaiting = YES;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        int err = 0;
+        NSDictionary *r = [SBKernel call:EK_OP_SHELL request:@{@"action": @"statusbar-data"} error:&err];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            gWaiting = NO;
+            if (gStopped || (!gUsingHost && (gReported || SBStatusBarDataSummary()))) return;
+            @try {
+                NSData *bytes = r[@"data"];
+                NSError *error = nil;
+                Class cls = NSClassFromString(@"_UIStatusBarData");
+                id data = bytes.length && cls ? [NSKeyedUnarchiver unarchivedObjectOfClass:cls fromData:bytes error:&error] : nil;
+                BOOL applied = EKStatusApply(gBar, data);
+                gHostResult = [NSString stringWithFormat:@"%@ rpc=%d bytes=%lu error=%@/%ld applied=%d",
+                               r[@"route"], err, (unsigned long)bytes.length, error.domain ?: r[@"error"], (long)error.code, applied];
+                if (applied) {
+                    gUsingHost = YES;
+                    gRoute = [@"host " stringByAppendingString:r[@"route"] ?: @"unknown"];
+                }
+            } @catch (NSException *e) { gHostResult = e.name; }
+        });
+    });
+}
+
 static void SBStatusBarTick(void)
 {
-    SEL force = NSSelectorFromString(@"forceUpdateData:");
-    if ([gBar respondsToSelector:force]) ((void (*)(id, SEL, BOOL))objc_msgSend)(gBar, force, NO);
-    if (gReported) return;
+    if (gStopped) return;
     gTries++;
-    if (gTries == 3) SBStatusBarGuardClear();   // it has run for a while
+    @try {
+        if (gTries == 1) {
+            Class server = NSClassFromString(@"UIStatusBarServer");
+            SBLog(@"status bar: getter=%d observer=%d callback=%d update=%d server+[%@] server-[%@] bar[%@]",
+                  [server respondsToSelector:NSSelectorFromString(@"getStatusBarData")],
+                  [server respondsToSelector:NSSelectorFromString(@"addObserver:")],
+                  [gBar respondsToSelector:NSSelectorFromString(@"statusBarServer:didReceiveStatusBarData:withActions:")],
+                  [gBar respondsToSelector:NSSelectorFromString(@"_updateWithData:force:")],
+                  EKStatusMethods(object_getClass(server)), EKStatusMethods(server), EKStatusMethods([gBar class]));
+        }
+        if (!gUsingHost) {
+            SEL force = NSSelectorFromString(@"forceUpdateData:");
+            if ([gBar respondsToSelector:force]) ((void (*)(id, SEL, BOOL))objc_msgSend)(gBar, force, NO);
+            if (!SBStatusBarDataSummary() || [gRoute hasPrefix:@"guest"]) {
+                NSString *route = nil;
+                id data = EKStatusRead(gBar, YES, &route);
+                BOOL applied = EKStatusApply(gBar, data);
+                gGuestResult = [NSString stringWithFormat:@"%@ %@ applied=%d", route, [data class], applied];
+                if (applied || [route isEqualToString:@"server callback"]) gRoute = [@"guest " stringByAppendingString:route];
+            }
+        }
+    } @catch (NSException *e) { gGuestResult = e.name; }
     NSString *summary = SBStatusBarDataSummary();
-    if (summary == nil && gTries < 10) return;
-    if (summary == nil) {
-        // no data after 10 s: iOS's bar stays (once, with what the bar has, to find out why)
+    if ((gUsingHost && (gReported || summary)) || (!summary && gTries >= 2 && gTries < 11)) SBRequestHostData();
+    if (gReported) return;
+    if (!summary && gTries < 11) return; // first tick is immediate
+    SBStatusBarGuardClear();
+    if (!summary) {
         id inner = SBSend(gBar, @"statusBar");
-        SBLog(@"status bar: no data came to UIStatusBar_Modern (%@; inner %@, data %@); iOS's status bar stays",
-              NSStringFromClass([gBar class]), NSStringFromClass([inner class]), [SBKey(inner, @"currentData") description] ?: @"nil");
-        gReported = YES;
+        SBLog(@"status bar: no time after 10s; guest=%@ host=%@ pending=%d inner=%@ data=%@; iOS's bar stays",
+              gGuestResult, gHostResult, gWaiting, [inner class], [SBKey(inner, @"currentData") class]);
+        gStopped = YES;
+        [gTimer invalidate];
         return;
     }
     [CATransaction flush];
@@ -127,7 +182,7 @@ static void SBStatusBarTick(void)
     int err = 0;
     [SBKernel call:EK_OP_SHELL request:@{ @"action": @"statusbar-context", @"id": @(cid), @"height": @(gBar.frame.size.height) } error:&err];
     gReported = YES;
-    SBLog(@"status bar: %@ (%@), context %u, %.0f pt, handed to Escapist%@", NSStringFromClass([gBar class]), summary, cid,
+    SBLog(@"status bar: %@ via %@ (%@), context %u, %.0f pt, handed to Escapist%@", NSStringFromClass([gBar class]), gRoute, summary, cid,
           gBar.frame.size.height, err ? [NSString stringWithFormat:@" — error %d", err] : @"");
 }
 

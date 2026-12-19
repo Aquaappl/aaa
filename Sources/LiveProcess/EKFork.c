@@ -131,6 +131,9 @@ typedef struct ek_level {
     // memory
     size_t nregions;
     ek_region_t regions[EK_MAX_REGIONS];
+    mach_port_name_t receivers[256];
+    int receiverCount, endCount;
+    mach_port_name_t endReceivers[256];
     // threads
     mach_msg_type_number_t nthreads;
     thread_act_t threads[EK_MAX_THREADS];
@@ -335,6 +338,57 @@ static void ek_resume_threads(ek_level_t *L)
     L->nthreads = 0;
 }
 
+// Only inspect rights. A new receiver may belong to libdispatch itself and must never
+// be destroyed just because its name appeared while the simulated child was running.
+static int ek_receivers(mach_port_name_t *out, size_t limit)
+{
+    mach_port_name_array_t names;
+    mach_port_type_array_t types;
+    mach_msg_type_number_t n, m;
+    kern_return_t kr = mach_port_names(mach_task_self(), &names, &n, &types, &m);
+    if (kr != KERN_SUCCESS) return -(int)kr;
+    size_t count = 0;
+    for (unsigned i = 0; i < MIN(n, m); i++) {
+        if (types[i] & (MACH_PORT_TYPE_RECEIVE | MACH_PORT_TYPE_PORT_SET)) {
+            if (count < limit) out[count] = names[i];
+            count++;
+        }
+    }
+    vm_deallocate(mach_task_self(), (vm_address_t)names, n * sizeof(*names));
+    vm_deallocate(mach_task_self(), (vm_address_t)types, m * sizeof(*types));
+    return count > limit ? -KERN_RESOURCE_SHORTAGE : (int)count;
+}
+
+static int ek_missing(const mach_port_name_t *a, int n, const mach_port_name_t *b, int m, char *buf, size_t len)
+{
+    int count = 0;
+    for (int i = 0; i < n; i++) {
+        int j = 0;
+        while (j < m && b[j] != a[i]) j++;
+        if (j < m) continue;
+        if (count++ < 8) snprintf(buf + strlen(buf), len - strlen(buf), " %x", a[i]);
+    }
+    return count;
+}
+
+static void ek_check_receivers(ek_level_t *L)
+{
+    static unsigned reported;
+    mach_port_name_t *now = L->endReceivers;
+    int n = L->receiverCount, m = L->endCount;
+    char lost[96] = "", added[96] = "";
+    int gone = 0, made = 0;
+    if (n >= 0 && m >= 0) {
+        gone = ek_missing(L->receivers, n, now, m, lost, sizeof(lost));
+        made = ek_missing(now, m, L->receivers, n, added, sizeof(added));
+    }
+    unsigned kind = n < 0 || m < 0 ? 1 : gone ? 2 : made ? 4 : 8;
+    if (reported & kind) return;
+    reported |= kind;
+    ek_log("fork: child %d receive/set %d -> %d (negative = -kr), lost %d[%s] new %d[%s]",
+           L->child, n, m, gone, lost, made, added);
+}
+
 // ---- memory ----
 
 static bool ek_tag_ours(unsigned tag)
@@ -444,6 +498,7 @@ static void ek_back_to_parent(ek_level_t *L)
         vm_deallocate(mach_task_self(), (vm_address_t)list, count * sizeof(thread_act_t));
     }
     mach_port_deallocate(mach_task_self(), self);
+    L->endCount = ek_receivers(L->endReceivers, 256);
     ek_call_on_stack((uint8_t *)L->altstack + EK_ALT_STACK - 64, ek_restore_and_jump, L);
 }
 
@@ -664,6 +719,7 @@ static void ek_parent_resume(ek_level_t *L)
     ek_resume_threads(L);
     if (pParent) pParent();
     pthread_sigmask(SIG_SETMASK, &L->mask, NULL);
+    ek_check_receivers(L);
     ek_free_snapshot(L);
     // what the child wrote into pipes beyond their capacity
     for (int i = 0; i < L->nspools; i++) ek_pump_enqueue(&L->spools[i]);
@@ -709,6 +765,7 @@ static pid_t ek_fork(void)
     if (pPrepare) pPrepare();
     ek_suspend_threads(L);
     ek_save_fds(L);
+    L->receiverCount = ek_receivers(L->receivers, 256);
 
     ek_level_t *volatile saved = L;
     if (ek_ctx_save(&L->ctx) != 0) {
@@ -1000,6 +1057,7 @@ static void ek_run_parked(ek_parked_t *P)
     if (pPrepare) pPrepare();
     ek_suspend_threads(L);
     ek_save_fds(L);
+    L->receiverCount = ek_receivers(L->receivers, 256);
 
     ek_level_t *volatile saved = L;
     if (ek_ctx_save(&L->ctx) != 0) {

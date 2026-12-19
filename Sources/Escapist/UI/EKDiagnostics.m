@@ -9,6 +9,7 @@
 //     summed up per pair of images;
 //   - the checks run inside the jbroot run with EK_LOG_QUIET=1, so collecting the logs does not
 //     fill kernel.log and guest.log with its own commands.
+#include <sys/stat.h>
 #import "EKDiagnostics.h"
 #import <UIKit/UIKit.h>
 #import "../Kernel/EKKernel.h"
@@ -247,7 +248,12 @@ static NSString *EKShortPaths(NSString *text)
 + (NSString *)frameworkProbes
 {
     NSString *exe = [EKPaths.springBoardBundle stringByAppendingPathComponent:@"WidgetHost/EscapistWidgetHost"];
-    if (![NSFileManager.defaultManager isExecutableFileAtPath:exe]) return @"(no widget host)\n";
+    // X_OK is denied in the container. Like WGHostConnection, let the guest loader decide.
+    struct stat st = {0};
+    int err = stat(exe.fileSystemRepresentation, &st) ? errno : 0;
+    NSString *state = [NSString stringWithFormat:@"widget host: %@ stat=%d exists=%@ mode=%06o\n",
+                       exe, err, err ? (err == ENOENT ? @"no" : @"unknown") : @"yes", st.st_mode];
+    if (err || !S_ISREG(st.st_mode)) return state;
     NSString *pf = @"/System/Library/PrivateFrameworks";
     NSArray<NSArray<NSString *> *> *probes = @[
         @[ [pf stringByAppendingPathComponent:@"SpringBoardFoundation.framework/SpringBoardFoundation"], @"SBFWallpaperView", @"SBFStaticWallpaperView" ],
@@ -257,7 +263,7 @@ static NSString *EKShortPaths(NSString *text)
            @"SBIconController", @"SBHomeScreenViewController", @"SBFluidSwitcherViewController", @"SBMainSwitcherControllerCoordinator",
            @"SBWallpaperController", @"SBTodayViewController", @"SBSpotlightMultiplexingViewController" ],
     ];
-    NSMutableString *out = [NSMutableString string];
+    NSMutableString *out = [state mutableCopy];
     for (NSArray<NSString *> *probe in probes) {
         NSMutableArray *argv = [NSMutableArray arrayWithObjects:exe, @"--probe-framework", nil];
         [argv addObjectsFromArray:probe];

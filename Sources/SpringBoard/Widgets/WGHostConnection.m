@@ -13,6 +13,7 @@
 // When a host ends while it had widgets to show, it is started again and every view shown again;
 // one that keeps ending right after starting is not started again in this SpringBoard session.
 
+#include <sys/stat.h>
 #import "WGSpringBoard.h"
 #import <dlfcn.h>
 #import <fcntl.h>
@@ -30,11 +31,12 @@ static NSString *WGHostExecutable(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSString *exe = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"WidgetHost/EscapistWidgetHost"];
-        // Only whether it is there: the sandbox answers access(X_OK) with a refusal for any file of
-        // Escapist's container (build ecd5e41fe97a), and the kernel starts programs without exec.
-        BOOL dir = NO;
-        if ([[NSFileManager defaultManager] fileExistsAtPath:exe isDirectory:&dir] && !dir) executable = exe;
-        else WGLogImportant(@"The widget host was not found (%@)", exe);
+        // The sandbox denies X_OK even for files the guest loader can start.
+        struct stat st = {0};
+        int err = stat(exe.fileSystemRepresentation, &st) ? errno : 0;
+        if (!err && S_ISREG(st.st_mode)) executable = exe;
+        else WGLogImportant(@"widget host: %@ stat=%d exists=%@ mode=%06o", exe, err,
+                            err ? (err == ENOENT ? @"no" : @"unknown") : @"yes", st.st_mode);
     });
     return executable;
 }

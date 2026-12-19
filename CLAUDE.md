@@ -105,6 +105,10 @@ Escapist.app（ホスト）
   後回しにして親を先に進め、親が wait・空のパイプの read・exit に来たら子を戻して最後まで走らせる（dpkg-deb -b のため）。後回しの間、
   子が待つパイプはリレーのスレッドがメモリに溜める。ポンプがまだ書いているパイプでは後回しにしない。親がパイプへの write で
   詰まる場合はまだ止まる。
+  Mach の受信権はメモリと一緒には戻らない。チェックイン用 XPC は fd とカーネルのポートを受け取ってから明示的に
+  cancel し、ゲスト開始前に無効化通知を最大 1 秒待つ。fork 中に増えた受信権には libdispatch のものもあり、一律に破棄しない。
+- **セットアップ中のシェル**: sh・dash・bash がシグナルで終わったら、親子関係を外す前に最初の異常を祖先に伝える。
+  prep が 0 を返しても、該当するコマンドの出力に `[shell failure: …]` があれば Installed with problems にする。
 - **root**: Sileo・Zebra は apt/dpkg を `posix_spawnattr_set_persona_uid_np(0)` で起動する。呼び出し元が root か、元の entitlements に
   `com.apple.private.persona-mgmt` があれば子を uid/gid 0 にする。実ファイルは全部アプリのものなので所有者のビットしか効かない →
   実効 uid が root の open・mkdir・unlink・rename などが EACCES なら、親（と本人）に要るビットをその間だけ足してやり直す（`ek_unlock`）。
@@ -162,7 +166,11 @@ Escapist.app（ホスト）
   エディタ（PhotosPosterUI）は PosterBoard の編集シーンと Photos の entitlement が要るので使えない。
 - ステータスバー（`SBStatusBar.m`）: SpringBoard が UIKit の `UIStatusBar_Modern` を作り（tweak がフックするクラス）、layer を remote の
   CAContext に入れて context id を `EK_OP_SHELL` の `statusbar-context` で渡す。シェルが CALayerHost で全部の上に出し、iOS のバーを隠す。
-  データ（時刻）が来てから渡す（来なければ iOS のバーのまま）。色と高さは `EK_NOTE_STATUSBAR` の state。作る途中で落ちたら次は作らない。
+  `forceUpdateData:` で時刻が来なければ `UIStatusBarServer` の `getStatusBarData` を読む。構造体ポインタは型の合う
+  UIKit の受信メソッドか変換メソッドにその場で渡す。ゲストで時刻が来なければ `EK_OP_SHELL` の `statusbar-data` で
+  ホストの UIKit にも聞く。プロセス間は `_UIStatusBarData` の secure coding だけで、ポインタは渡さない。
+  時刻が入るまで context を渡さず、10 秒で諦めて iOS のバーを残す。最初のデータ待ちまでに落ちたら次は作らない。
+  色と高さは `EK_NOTE_STATUSBAR` の state。
 
 ### 4.5 ウィジェット
 - 各アプリの WidgetKit 拡張を**別プロセス**（`EscapistWidgetHost`、`SpringBoard.app/WidgetHost/`）で dlopen し、アプリ自身の SwiftUI で
@@ -193,6 +201,11 @@ Escapist.app（ホスト）
   ウィジェットは `rootfs/var/mobile/Library/Caches/Widgets/`。起動時に 4MB を超えたら最後の 512KB に縮める。
 - Logs を開くと `EKDiagnostics` が全部を `diagnostics.txt` にまとめる: 先頭に problems、storage、パスは `$JB`・`$E`・`~` に置き換え、
   jbroot の中のチェック（`EK_LOG_QUIET=1`）、純正のフレームワークの読み込みの調べ（§5）。
+- WidgetHost は診断とホームの両方で stat して通常ファイルならゲストとして起動する。コンテナ内の X_OK は拒否されるので使わない。
+  見つからないときはパス・errno・有無・mode を見る。
+- `status bar:` は UIKit のメソッド、選んだ経路と中身、失敗時はゲストとホストの応答を確認する。
+- `fork: child … receive/set` は子の前後の受信権・ポート集合の数と、消失・追加した名前（16進、各先頭 8 件）。
+  同じ種類の変化は初回だけ。負数は取得エラー。クラッシュの pid と照合する。拡張の終了理由が不明なら SIGKILL 扱いになる。
 - SIGABRT・SIGTRAP・SIGILL では全イメージの `__crash_info` を出す。
 - カーネルは起動時に、残った .deb（apt・取り込み・rootless の変換）・Patcher の作業フォルダ・インストール済みなら Downloads を消す。
 - ログを足すときは「1 回の確認で原因まで分かる」ように: 状態を 1 行で、繰り返す処理は 1 回だけ。
@@ -214,10 +227,11 @@ tiann/iDroid のような書き換えない iOS は iPhone では動かせない
 編集・カスタマイズ、ウィジェット（表示・タップ・純正の追加画面）、スイッチャー、roothide Patcher、Patcher で変換した Cylinder
 （設定とアニメーション）、rootless パッケージのスイッチ（Cylinder・Felicity Pro）、LumenBoard の respring、アップデート後の起動。
 
-**実機未確認**: ステータスバー、Move and Scale、root の権限の越え方（`ek_unlock`）、純正のフレームワークの調べ、テーマのアイコン、
+**実機未確認**: XPC 無効化待ちによる dash の SIGTRAP 対策、子シェル異常の検出、ステータスバーの両経路、Move and Scale、root の権限の越え方（`ek_unlock`）、純正のフレームワークの調べ、テーマのアイコン、
 NSTask、バッジ、バックグラウンド再生、Delete App、SpringBoard の入れ替えと自動再起動の止め方。
 
 **未解決**:
+- セットアップ中の dash で libdispatch の Mach 受信が失敗する原因は未確定。fork と受信権の変化が重なるかログで確認する。
 - ウィジェットのドラッグ・並べ替えがおかしい（保留。`WGHome.m` に調べ用のログ）。
 - Chrome は起動時に SIGTRAP（PartitionAlloc のアドレス空間の予約。`extended-virtual-addressing` が付かず、今の配布方法では直せない）。
 - fork の子を後回しにしても、親がパイプへの write で詰まる場合は止まる。

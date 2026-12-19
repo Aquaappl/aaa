@@ -1,6 +1,7 @@
 // Escapist — the kernel (see EKKernel.h).
 #import "../../Shared/EKRootlessIndex.h"
 #import "EKKernelInternal.h"
+#import "../../Shared/EKStatusData.h"
 #import "EKPrivate.h"
 #import "EKPaths.h"
 #import "EKLog.h"
@@ -1287,6 +1288,14 @@ static BOOL EKEnvHas(NSArray<NSString *> *env, NSString *entry)
 - (void)process:(EKProcess *)p exitedWithStatus:(int)status
 {
     if (p.state == EKProcZombie || _procs[@(p.pid)] != p || p == _init) return;
+    // A script may ignore a failed postinst and exit 0. Preserve the first failure before
+    // wait/reparenting removes its ancestry. An extension lost without an exit RPC reports SIGKILL.
+    if (WIFSIGNALED(status) && p.state != EKProcReserved &&
+        [@[@"sh", @"dash", @"bash"] containsObject:p.path.lastPathComponent]) {
+        NSString *failure = [NSString stringWithFormat:@"[shell failure: %d %@ signal %d]", p.pid, p.name, WTERMSIG(status)];
+        for (EKProcess *q = p; q && q != _init; q = _procs[@(q.ppid)])
+            if (!q.shellFailure) q.shellFailure = failure;
+    }
     p.state = EKProcZombie;
     p.waitStatus = status;
     if (p.realPid && _byReal[@(p.realPid)] == p) [_byReal removeObjectForKey:@(p.realPid)];
@@ -1652,9 +1661,52 @@ static BOOL EKEnvHas(NSArray<NSString *> *env, NSString *entry)
     [self openApplication:bid url:url];
 }
 
+// Main queue only. Reading the host's UIKit data must not block the kernel queue.
+static NSDictionary *EKHostStatusData(void)
+{
+    static UIView *bar;
+    static dispatch_once_t once;
+    @try {
+        Class cls = NSClassFromString(@"UIStatusBar_Modern");
+        if (!bar && [cls isSubclassOfClass:UIView.class])
+            bar = [[cls alloc] initWithFrame:CGRectMake(0, 0, UIScreen.mainScreen.bounds.size.width, 44)];
+        NSString *route = nil;
+        id data = EKStatusRead(bar, NO, &route);
+        Class dataClass = NSClassFromString(@"_UIStatusBarData");
+        if (![data isKindOfClass:dataClass] || !EKStatusObject(EKStatusObject(data, @"timeEntry"), @"stringValue")) {
+            // Some UIKit versions expose only the scene's aggregated data.
+            for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+                if (![scene isKindOfClass:UIWindowScene.class] || scene.activationState != UISceneActivationStateForegroundActive) continue;
+                id local = EKStatusObject(((UIWindowScene *)scene).statusBarManager, @"createLocalStatusBar");
+                id inner = EKStatusObject(local, @"statusBar");
+                id current = EKStatusObject(inner, @"currentData") ?: EKStatusObject(inner, @"currentAggregatedData");
+                if ([current isKindOfClass:dataClass]) { data = current; route = @"scene"; break; }
+            }
+        }
+        NSError *error = nil;
+        NSData *bytes = [data isKindOfClass:dataClass] ?
+            [NSKeyedArchiver archivedDataWithRootObject:data requiringSecureCoding:YES error:&error] : nil;
+        dispatch_once(&once, ^{
+            EKLog(@"status bar: host %@, %@, bytes=%lu error=%@ server=[%@]", route, [data class],
+                  (unsigned long)bytes.length, error.domain, EKStatusMethods(object_getClass(NSClassFromString(@"UIStatusBarServer"))));
+        });
+        return @{@"data": bytes ?: NSData.data, @"route": route ?: @"none", @"error": error.domain ?: @""};
+    } @catch (NSException *e) {
+        return @{@"error": e.name};
+    }
+}
+
 - (void)opShell:(EKRequest *)req
 {
     NSString *action = [self stringArg:req key:"action"] ?: @"";
+    if ([action isEqualToString:@"statusbar-data"]) {
+        if (![req.caller.bundleID isEqualToString:@EK_SPRINGBOARD_ID]) { [req fail:EPERM]; return; }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSDictionary *result = EKHostStatusData();
+            dispatch_async(self->_queue, ^{ [req reply:result]; });
+        });
+        return;
+    }
     NSMutableDictionary *body = [req.body ?: @{} mutableCopy];
     if (req.caller.bundleID) body[@"caller"] = req.caller.bundleID;   // who asked (the status bar is SpringBoard's only)
     [req reply:nil];
@@ -1864,7 +1916,8 @@ static NSString *EKFindInPath(NSString *name)
     if (output) {
         NSString *s = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
         if (s == nil) s = [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding];
-        *output = s ?: @"";
+        NSString *failure = proc.shellFailure;
+        *output = failure ? [NSString stringWithFormat:@"%@\n%@\n", s ?: @"", failure] : (s ?: @"");
     }
     return status;
 }

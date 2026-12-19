@@ -208,7 +208,13 @@ static BOOL EKCouldNotRun(NSString *output)
 
     // 4. first-run script
     say(@"Running the bootstrap's setup…");
-    NSString *prep = EKRun(@[ @"/bin/sh", @"-c", @"export NO_PASSWORD_PROMPT=1 RELAXIN_DEFAULT_PASSWORD=alpine; [ -f /prep_bootstrap.sh ] && /bin/sh /prep_bootstrap.sh 2>&1; echo prep:$?" ], 600);
+    NSString *(^runSetup)(NSArray *, NSTimeInterval) = ^NSString *(NSArray *args, NSTimeInterval timeout) {
+        NSString *result = EKRun(args, timeout);
+        if ([result containsString:@"[shell failure:"] && ![problems containsObject:@"a setup shell died by signal"])
+            [problems addObject:@"a setup shell died by signal"];
+        return result;
+    };
+    NSString *prep = runSetup(@[ @"/bin/sh", @"-c", @"export NO_PASSWORD_PROMPT=1 RELAXIN_DEFAULT_PASSWORD=alpine; [ -f /prep_bootstrap.sh ] && /bin/sh /prep_bootstrap.sh 2>&1; printf '\\nprep:%s\\n' $?" ], 600);
     say(prep);
     if (EKCouldNotRun(prep) && ![prep containsString:@"prep:"]) {
         say(@"Stopped: the bootstrap's shell could not be started, so nothing else would work (guest.log in Logs says why). The unpacked bootstrap was removed; the download is kept for the next try.");
@@ -233,7 +239,7 @@ static BOOL EKCouldNotRun(NSString *output)
         [kZebraSources writeToFile:[zebraDir stringByAppendingPathComponent:@"sources.list"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
     }
     say(@"apt-get update…");
-    say(EKRun(@[ @"/bin/sh", @"-c", @"apt-get update 2>&1; echo update:$?" ], 900));
+    say(runSetup(@[ @"/bin/sh", @"-c", @"apt-get update 2>&1; echo update:$?" ], 900));
 
     // 6. packages
     NSMutableArray<NSArray<NSString *> *> *wanted = [NSMutableArray array];
@@ -260,10 +266,10 @@ static BOOL EKCouldNotRun(NSString *output)
         say([NSString stringWithFormat:@"dpkg -i %@", [debs componentsJoinedByString:@" "]]);
         NSMutableArray *argv = [@[ @"/usr/bin/dpkg", @"-i" ] mutableCopy];
         [argv addObjectsFromArray:debs];
-        NSString *dpkg = EKRun(argv, 900);
+        NSString *dpkg = runSetup(argv, 900);
         say(dpkg);
         if (![dpkg containsString:@"[exit 0]"]) [problems addObject:@"dpkg -i did not finish"];
-        NSString *fix = EKRun(@[ @"/bin/sh", @"-c", @"apt-get install -f -y 2>&1 | tail -20; echo fix:$?" ], 900);
+        NSString *fix = runSetup(@[ @"/bin/sh", @"-c", @"apt-get install -f -y 2>&1 | tail -20; echo fix:$?" ], 900);
         say(fix);
         if ([fix containsString:@"\nE: "]) [problems addObject:@"apt-get install -f reported errors"];
     }
@@ -275,8 +281,11 @@ static BOOL EKCouldNotRun(NSString *output)
 
     [@{ @"bootstrap": @"OwnGoal Stripe 1900", @"jbroot": jb.lastPathComponent, @"date": NSDate.date,
         @"build": [NSBundle.mainBundle objectForInfoDictionaryKey:@"EKBuildID"] ?: @"dev" } writeToFile:self.markerPath atomically:YES];
+    if (![prep containsString:@"\nprep:0\n"] && ![prep containsString:@"\nprep:0\r\n"])
+        [problems addObject:@"bootstrap setup did not report success"];
+
     if (problems.count)
-        say([NSString stringWithFormat:@"Installed with problems (%@) — the bootstrap works; send the Logs.", [problems componentsJoinedByString:@"; "]]);
+        say([NSString stringWithFormat:@"Installed with problems (%@) — check the Logs before using it.", [problems componentsJoinedByString:@"; "]]);
     say([NSString stringWithFormat:@"Done in %.0f s. Terminal password for mobile: alpine (change it with passwd).", -t0.timeIntervalSinceNow]);
     return YES;
 }

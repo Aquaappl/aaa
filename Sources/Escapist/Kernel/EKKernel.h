@@ -54,6 +54,7 @@ typedef void (^EKAppLaunchHandler)(EKProcess *process);
 @property (copy, nullable) NSString *stdioLog;       // daemons: where stdout/stderr go
 @property double startTime;                          // seconds since 1970
 @property double launchTime;                         // this executable's launch (spawn or exec), seconds since 1970
+@property (copy, nullable) NSString *shellFailure; // first signalled shell in this command tree
 @property BOOL quiet;                                // EK_LOG_QUIET=1: its routine lines stay out of kernel.log
 @property int pendingSignal;                         // sent before the process was up
 @property (strong, nullable) id launchSlot;           // EKLaunchSlot: the extension process this incarnation runs in

@@ -178,13 +178,17 @@ static void ek_fatal(const char *what)
     _exit(126);
 }
 
+static bool gCheckInTimeout;
 static NSDictionary *ek_check_in(void)
 {
     NSXPCListenerEndpoint *ep = gUserInfo[@EK_USERINFO_ENDPOINT];
     NSString *token = gUserInfo[@EK_USERINFO_TOKEN];
     if (![ep isKindOfClass:NSXPCListenerEndpoint.class] || token.length == 0) ek_fatal("started without a kernel request");
     xpc_connection_t c = xpc_connection_create_from_endpoint([ep _endpoint]);
-    xpc_connection_set_event_handler(c, ^(xpc_object_t e) {});
+    dispatch_semaphore_t invalidated = dispatch_semaphore_create(0);
+    xpc_connection_set_event_handler(c, ^(xpc_object_t e) {
+        if (e == XPC_ERROR_CONNECTION_INVALID) dispatch_semaphore_signal(invalidated);
+    });
     xpc_connection_resume(c);
     xpc_object_t msg = xpc_dictionary_create(NULL, NULL, 0);
     xpc_dictionary_set_string(msg, EK_XPC_KEY_OP, EK_XPC_OP_CHECKIN);
@@ -236,6 +240,10 @@ static NSDictionary *ek_check_in(void)
         int nul = open("/dev/null", O_RDWR);
         if (nul >= 0 && nul != t) { dup2(nul, t); close(nul); }
     }
+    // The connection is only for check-in. Avoid asynchronous teardown on a workqueue
+    // during the first simulated fork, where memory rolls back but Mach rights do not.
+    xpc_connection_cancel(c);
+    gCheckInTimeout = dispatch_semaphore_wait(invalidated, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) != 0;
     ek_release_placeholders(used);
     return info;
 }
@@ -390,6 +398,7 @@ static int ek_guest_main(void)
     NSDictionary *info = ek_check_in();
     gTimeCheckIn = ek_ms_since_start();
     ek_setup_identity(info);
+    if (gCheckInTimeout) ek_log("check-in: XPC invalidation still pending after 1s");
     // before the guest's environment replaces HOME: the extension's own container is the only
     // place iOS lets it map code from (see EKDyldMap.c)
     ek_dyld_map_install(NSHomeDirectory().fileSystemRepresentation);
