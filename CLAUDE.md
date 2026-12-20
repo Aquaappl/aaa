@@ -177,7 +177,7 @@ Escapist.app（ホスト）
   `PUIStylePickerHomeScreenConfiguration` と描画用の `SBHIconImageStyleConfiguration` は別々に保存する。
   後者を選択画面に渡すと layoutInsets がなく落ちる。選択画面のメソッドがない場合のみ UIKit の簡易メニューを使う。
   クリア・色合い調整ではアプリ自身の画像を同一プロセスの `ISIconSegmentation` で分離し、透明部分を塗らずに
-  `SBIconView` にスタイルを渡す。ガラスと色は SpringBoardHome が担当。分離できないものは元画像のまま。
+  `SBIconView` にスタイルを渡す。ガラスと色は SpringBoardHome が担当。分離できない場合、白い外周で十分なコントラストのある不透明画像だけ Core Image の CIColorInvert と CIMaskToAlpha でマスク化し、それ以外は元画像を残す。
   ウィジェットも同じ設定を優先。大きいアイコンは
   `setListLayoutProviderLayoutOptions:` に `0x18`（0x08 と 0x10 の両方。名前を消すのは 0x10）。
 - App ライブラリ: `SBHLibraryCategoryMapProvider` の source を自前にし（`EKSBLibraryCategorySource`）、`LSApplicationCategoryType`、
@@ -197,7 +197,7 @@ Escapist.app（ホスト）
   ホストの UIKit にも聞く。プロセス間は `_UIStatusBarData` の secure coding だけで、ポインタは渡さない。
   currentData が存在しても時刻が空の場合がある。currentAggregatedData と timeEntry・shortTimeEntry も調べ、
   UIKit の時刻アイテムが表示中の文字も確認する。ホストはシーンのローカルバーを保持し、更新を待つ。
-  データ適用だけではホスト経路に固定しない。時刻が入るまで context を渡さず、10 秒で諦めて iOS のバーを残す。最初のデータ待ちまでに落ちたら次は作らない。
+  データ適用だけではホスト経路に固定しない。時刻が入るまで context を渡さず、10 秒で諦めて iOS のバーを残す。UIKit の変換で時刻が空なら型が一致する場合のみ同じサーバーのキャッシュを独立したコピーに補う。初期化が連続2回中断されたら1回休む。
   色と高さは `EK_NOTE_STATUSBAR` の state。
 
 ### 4.5 ウィジェット
@@ -235,6 +235,7 @@ Escapist.app（ホスト）
 - `home zoom open/close` はアニメーターの呼び出し結果、`icon mask` はマスク取得元、
   `wallpaper:` は描画クラスとぼかしの取得元、視差設定メソッドの有無。実際の見え方は実機で確かめる。
 - 純正カスタマイズシートの表示中はホームの下端ボタンとジェスチャーを止める。開閉は SBHIconManager の通知で追う。
+- ゲストの初期化中の印は回数と起動ごとの EK_SB_RUN を記録。同じ起動内の再読み込みは加算しない。exit(0) とホストが明示して送った SIGKILL・SIGTERM の終了時は一致する起動分だけ戻す。原因不明の切断も SIGKILL になるため、シグナル番号だけで印を消さない。ホストのデッキは別管理。
 - `icon pixels` はアプリ・外観ごとに元絵、使用画像、ガラス分離の成否、描画先を記録。
   `Today:`、`pages:`、`quick actions:`、`launch`、`tweaks: per-app exclusions` で接続と適用対象を確認する。
 - `Library/Escapist/Logs/`: `kernel.log`、`guest.log`（全ゲストの ek_log・os_log/NSLog/syslog の写し・クラッシュ）、`app-<id>.log`・`daemon-*.log`。

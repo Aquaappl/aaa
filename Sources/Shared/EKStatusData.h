@@ -100,7 +100,29 @@ static inline id EKStatusRead(id bar, BOOL deliver, NSString **route)
     if (c.numberOfArguments == 3 && *c.methodReturnType == '@' &&
         !strcmp(type, EKStatusType([c getArgumentTypeAtIndex:2]))) {
         *route = @"legacy conversion";
-        return ((id (*)(id, SEL, const void *))objc_msgSend)(bar, convert, raw);
+        id data = ((id (*)(id, SEL, const void *))objc_msgSend)(bar, convert, raw);
+        // UIKit sometimes supplies the clock separately. Only accept the same
+        // borrowed pointer ABI and never edit the server's shared entries.
+        SEL cached = NSSelectorFromString(@"_cachedTimeStringFromData:");
+        NSMethodSignature *clock = EKStatusSignature(server, cached);
+        if (data && !EKStatusTime(data) && clock.numberOfArguments == 3 &&
+            *clock.methodReturnType == '@' && !strcmp(type, EKStatusType([clock getArgumentTypeAtIndex:2]))) {
+            @try {
+                id text = ((id (*)(id, SEL, const void *))objc_msgSend)(server, cached, raw);
+                if (![text isKindOfClass:NSString.class] || ![text length]) return data;
+                id copy = [data copy];
+                id entry = EKStatusObject(copy, @"timeEntry");
+                SEL set = NSSelectorFromString(@"setStringValue:");
+                NSMethodSignature *setter = EKStatusSignature(entry, set);
+                if (copy != data && entry != EKStatusObject(data, @"timeEntry") &&
+                    setter.numberOfArguments == 3 && *setter.methodReturnType == 'v' &&
+                    *[setter getArgumentTypeAtIndex:2] == '@') {
+                    ((void (*)(id, SEL, id))objc_msgSend)(entry, set, text);
+                    if (EKStatusTime(copy)) { *route = @"legacy conversion + UIKit clock"; return copy; }
+                }
+            } @catch (__unused NSException *exception) {}
+        }
+        return data;
     }
     *route = @"no compatible receiver";
     return nil;

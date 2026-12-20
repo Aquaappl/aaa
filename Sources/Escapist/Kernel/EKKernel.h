@@ -50,6 +50,7 @@ typedef void (^EKAppLaunchHandler)(EKProcess *process);
 @property (strong, nullable) NSUUID *requestID;
 @property NSInteger generation;                      // bumps on exec
 @property int lastSignal;
+@property (copy, nullable) NSString *springBoardRun;
 @property (copy, nullable) NSString *daemonLabel;
 @property (copy, nullable) NSString *stdioLog;       // daemons: where stdout/stderr go
 @property double startTime;                          // seconds since 1970

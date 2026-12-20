@@ -1000,6 +1000,10 @@ static BOOL EKEnvHas(NSArray<NSString *> *env, NSString *entry)
         p.home = [p.bundleID isEqualToString:@EK_SPRINGBOARD_ID] ? [EKPaths.rootfs stringByAppendingPathComponent:@"var/mobile"]
                                                                   : [EKPaths dataContainerForBundleID:p.bundleID ?: resolved];
         [NSFileManager.defaultManager createDirectoryAtPath:p.home withIntermediateDirectories:YES attributes:nil error:nil];
+        if ([p.bundleID isEqual:@EK_SPRINGBOARD_ID]) {
+            p.springBoardRun = NSUUID.UUID.UUIDString;
+            p.env = EKEnvSet(p.env ?: @[], @{@"EK_SB_RUN":p.springBoardRun});
+        }
         p.env = EKEnvSet(p.env ?: @[], @{
             @"HOME": p.home, @"CFFIXED_USER_HOME": p.home,
             @"TMPDIR": [[p.home stringByAppendingPathComponent:@"tmp"] stringByAppendingString:@"/"],
@@ -1290,9 +1294,33 @@ static BOOL EKEnvHas(NSArray<NSString *> *env, NSString *entry)
     return NO;
 }
 
+// An unexplained extension loss is also reported as SIGKILL. Only undo the
+// current launch's increment when we requested that signal or saw exit(0).
+static void EKFinishSpringBoardRun(EKProcess *p, int status)
+{
+    if (!p.springBoardRun.length || !p.home.length) return;
+    BOOL clean = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    BOOL requested = WIFSIGNALED(status) && WTERMSIG(status) == p.lastSignal &&
+                     (p.lastSignal == SIGKILL || p.lastSignal == SIGTERM);
+    if (!clean && !requested) return;
+    NSString *dir = [p.home stringByAppendingPathComponent:@"Library/SpringBoard"];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    for (NSString *file in [fm contentsOfDirectoryAtPath:dir error:nil]) {
+        if (![file hasPrefix:@".escapist-"] || ![file hasSuffix:@"-in-progress"]) continue;
+        NSString *path = [dir stringByAppendingPathComponent:file];
+        NSString *record = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+        if (![record hasSuffix:[@" " stringByAppendingString:p.springBoardRun]]) continue;
+        NSInteger prior = record.integerValue - 1;
+        BOOL ok = prior > 0 ? [[@(prior) stringValue] writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil]
+                            : [fm removeItemAtPath:path error:nil];
+        EKLog(@"springboard: %@ %@ prior=%ld", ok ? @"rolled back" : @"cannot roll back", file, (long)prior);
+    }
+}
+
 - (void)process:(EKProcess *)p exitedWithStatus:(int)status
 {
     if (p.state == EKProcZombie || _procs[@(p.pid)] != p || p == _init) return;
+    EKFinishSpringBoardRun(p, status);
     // A script may ignore a failed postinst and exit 0. Preserve the first failure before
     // wait/reparenting removes its ancestry. An extension lost without an exit RPC reports SIGKILL.
     if (WIFSIGNALED(status) && p.state != EKProcReserved &&

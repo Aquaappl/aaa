@@ -386,6 +386,41 @@ static UIImage *SBThemeIcon(NSString *bundleID, BOOL dark)
     return YES;
 }
 
+// Only key a near-white matte when the perimeter is uniform and there is
+// enough contrast to keep a recognizable mark. Preserve antialiased edges.
+static CGImageRef SBWhiteMatte(CGImageRef source) CF_RETURNS_RETAINED
+{
+    size_t w = CGImageGetWidth(source), h = CGImageGetHeight(source);
+    if (w < 16 || h < 16 || w > 512 || h > 512) return NULL;
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef ctx = CGBitmapContextCreate(NULL, w, h, 8, w*4, space,
+                                            kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(space);
+    if (!ctx) return NULL;
+    CGContextDrawImage(ctx, CGRectMake(0,0,w,h), source);
+    uint8_t *pixels = CGBitmapContextGetData(ctx);
+    size_t edge = 0, white = 0, ink = 0;
+    for (size_t y = 0; y < h; ++y) for (size_t x = 0; x < w; ++x) {
+        uint8_t *p = pixels + 4*(y*w+x);
+        unsigned a = p[3] - MIN(p[0], MIN(p[1], p[2]));
+        if (x == 0 || y == 0 || x+1 == w || y+1 == h) {
+            ++edge;
+            if (p[3] >= 250 && a <= 10) ++white;
+        }
+        if (a >= 48) ++ink;
+        if (p[3] != 255) { CGContextRelease(ctx); return NULL; }
+    }
+    CGContextRelease(ctx);
+    if (white*100 < edge*95 || ink*100 < w*h || ink*10 >= w*h*9) return NULL;
+    CIImage *input = [CIImage imageWithCGImage:source];
+    CIImage *mask = [[input imageByApplyingFilter:@"CIColorInvert"] imageByApplyingFilter:@"CIMaskToAlpha"];
+    if (!mask) return NULL;
+    static CIContext *context;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ context = [CIContext contextWithOptions:nil]; });
+    return [context createCGImage:mask fromRect:input.extent];
+}
+
 // Process the app's image locally. Resolving a guest bundle ID via the system icon
 // agent only yields a placeholder. The native segmentation result already carries alpha.
 - (UIImage *)glassArtwork:(UIImage *)base
@@ -429,6 +464,10 @@ static UIImage *SBThemeIcon(NSString *bundleID, BOOL dark)
                      }];
             image = [(id<EKIconSegmenter>)segmenter createSolariumTintableImageWithCGImage:input.CGImage feedback:NULL];
             SBLog(@"icon style: normalized segmentation %@ success=%d", self.bundleIdentifier, image != NULL);
+        }
+        if (!image) {
+            image = SBWhiteMatte(input.CGImage);
+            SBLog(@"icon style: white matte %@ success=%d", self.bundleIdentifier, image != NULL);
         }
         SBStageEnd(@"iconSegmentation");
         if (image) {
@@ -728,11 +767,13 @@ static UIImage *SBThemeIcon(NSString *bundleID, BOOL dark)
     UIView *paper = nil;
     static NSUInteger paperGeneration;
     NSUInteger generation = ++paperGeneration;
-    if (!SBStageFailedBefore(@"paperView") || _paper) {
-        SBStageBegin(@"paperView");
+    if (!_paper && SBStageFailedBefore(@"paperViewRun")) {
+        SBLog(@"wallpaper: skipped after two interrupted starts");
+    } else {
+        SBStageBegin(@"paperViewRun");
         @try { paper = SBLocalWallpaper(next, self.bounds, blur, &didBlur); }
         @catch (NSException *e) { SBLog(@"paper view: %@", e.reason); }
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2*NSEC_PER_SEC), dispatch_get_main_queue(), ^{ if (generation == paperGeneration) SBStageEnd(@"paperView"); });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2*NSEC_PER_SEC), dispatch_get_main_queue(), ^{ if (generation == paperGeneration) SBStageEnd(@"paperViewRun"); });
     }
     static BOOL logged[2];
     if (!logged[blur]) {
@@ -976,8 +1017,8 @@ static NSString *SBStagePath(NSString *stage)
     return [dir stringByAppendingPathComponent:[NSString stringWithFormat:@".escapist-%@-in-progress", stage]];
 }
 
-/// The file counts the launches that died inside the step. One is not enough to give up: SpringBoard
-/// is also killed on purpose (respring, Uninstall), which can land inside the step (build c5958ae9d13c).
+// The run identifier lets the host roll back a planned exit without losing
+// an earlier failure or clearing another process's in-flight steps.
 static NSInteger SBStageFailures(NSString *stage)
 {
     NSString *s = [NSString stringWithContentsOfFile:SBStagePath(stage) encoding:NSUTF8StringEncoding error:nil];
@@ -991,7 +1032,11 @@ BOOL SBStageFailedBefore(NSString *stage)
 
 void SBStageBegin(NSString *stage)
 {
-    NSString *n = [NSString stringWithFormat:@"%ld", (long)SBStageFailures(stage) + 1];
+    const char *run = getenv("EK_SB_RUN");
+    NSString *owner = run ? [NSString stringWithUTF8String:run] : @"unknown";
+    NSString *previous = [NSString stringWithContentsOfFile:SBStagePath(stage) encoding:NSUTF8StringEncoding error:nil];
+    if (run && [previous hasSuffix:[@" " stringByAppendingString:owner]]) return;
+    NSString *n = [NSString stringWithFormat:@"%ld %@", previous ? (long)MAX(previous.integerValue, 1) + 1 : 1L, owner];
     [n writeToFile:SBStagePath(stage) atomically:YES encoding:NSUTF8StringEncoding error:nil];
 }
 

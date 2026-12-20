@@ -32,16 +32,9 @@ static int gTries;
 static int gToken;
 static uint64_t gState;
 
-/// Set while the bar is being made and its first data awaited; if SpringBoard dies in between, the
-/// next start leaves the bar out (iOS's stays) rather than dying again.
-static NSString *SBStatusBarGuardPath(void)
-{
-    return [NSHomeDirectory() stringByAppendingPathComponent:@"Library/SpringBoard/StatusBarStarting"];
-}
-
 static void SBStatusBarGuardClear(void)
 {
-    [NSFileManager.defaultManager removeItemAtPath:SBStatusBarGuardPath() error:nil];
+    SBStageEnd(@"statusBar");
 }
 
 static id SBSend(id obj, NSString *sel)
@@ -226,14 +219,14 @@ void SBStatusBarStart(UIWindowScene *scene)
     Class cls = NSClassFromString(@"UIStatusBar_Modern");
     Class contextClass = NSClassFromString(@"CAContext");
     if (cls == Nil || contextClass == Nil) { SBLog(@"status bar: no UIStatusBar_Modern / CAContext; iOS's status bar stays"); return; }
-    NSString *guard = SBStatusBarGuardPath();
-    if ([NSFileManager.defaultManager fileExistsAtPath:guard]) {
+    if (SBStageFailedBefore(@"statusBar")) {
         SBStatusBarGuardClear();   // the next start tries again
-        SBLog(@"status bar: SpringBoard stopped while making it last time; iOS's status bar this time");
+        SBLog(@"status bar: two interrupted starts; iOS's status bar this time");
         return;
     }
-    [NSFileManager.defaultManager createDirectoryAtPath:guard.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
-    [NSData.data writeToFile:guard atomically:NO];
+    [NSFileManager.defaultManager createDirectoryAtPath:[NSHomeDirectory() stringByAppendingPathComponent:@"Library/SpringBoard"]
+                           withIntermediateDirectories:YES attributes:nil error:nil];
+    SBStageBegin(@"statusBar");
 
     notify_register_dispatch(EK_NOTE_STATUSBAR, &gToken, dispatch_get_main_queue(), ^(int t) {
         notify_get_state(t, &gState);
