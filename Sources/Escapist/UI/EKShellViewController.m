@@ -51,6 +51,7 @@ static const CGFloat kNavBarHeight = EK_NAV_BAR_HEIGHT;
     int _backToken;
     // SpringBoard's status bar (Sources/SpringBoard/SBStatusBar.m), shown above everything in place of iOS's
     NSMutableDictionary<NSString *, NSValue *> *_iconRects;
+    BOOL _styleSheetVisible;
     UIPanGestureRecognizer *_homePan;
     NSUInteger _panToken, _transitionToken;
     BOOL _panSwitched;
@@ -201,6 +202,7 @@ static const CGFloat kNavBarHeight = EK_NAV_BAR_HEIGHT;
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gesture
 {
     if (gesture != _homePan) return YES;
+    if (_styleSheetVisible && !self.front && !_switcher) return NO;
     CGPoint v = [_homePan velocityInView:self.view];
     CGPoint p = [_homePan locationInView:self.view];
     p.y -= [_homePan translationInView:self.view].y;
@@ -245,12 +247,13 @@ static const CGFloat kNavBarHeight = EK_NAV_BAR_HEIGHT;
 
 - (void)updateNavBarBackground
 {
-    if (_navBar.hidden != self.gestureOnly) {
-        _navBar.hidden = self.gestureOnly;
+    BOOL overHome = self.front == nil && _switcher == nil && self.home != nil;
+    BOOL hidden = self.gestureOnly || (overHome && _styleSheetVisible);
+    if (_navBar.hidden != hidden) {
+        _navBar.hidden = hidden;
         [self setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
         [self.view setNeedsLayout];
     }
-    BOOL overHome = self.front == nil && _switcher == nil && self.home != nil;
     _navBar.backgroundColor = overHome ? UIColor.clearColor : UIColor.blackColor;
     [self updateStatusBarHost];
 }
@@ -455,6 +458,7 @@ static const CGFloat kNavBarHeight = EK_NAV_BAR_HEIGHT;
         [self.home invalidate];
         [self.home.view removeFromSuperview];
         [self.home removeFromParentViewController];
+        _styleSheetVisible = NO;
         self.home = nil;
         _homeMessage.hidden = NO;
         [self updateNavBarBackground];
@@ -778,6 +782,10 @@ static UIImage *EKAppIcon(NSString *bundleID)
         CGRect r = CGRectFromString(request[@"rect"] ?: @"");
         if (!CGRectIsEmpty(r) && CGRectContainsRect(self.view.bounds, r)) _iconRects[bid] = [NSValue valueWithCGRect:r];
         else [_iconRects removeObjectForKey:bid];
+    }
+    else if ([action isEqualToString:@"style-sheet"] && [request[@"caller"] isEqual:@EK_SPRINGBOARD_ID]) {
+        _styleSheetVisible = [request[@"visible"] boolValue];
+        [self updateNavBarBackground];
     }
     else if ([action isEqualToString:@"loader"]) [self showLoader];
     else if ([action isEqualToString:@"home"]) [self showHomeAnimated:YES];

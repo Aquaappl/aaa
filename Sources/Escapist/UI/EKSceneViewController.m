@@ -19,6 +19,7 @@ NSNotificationName const EKSceneStatusBarDidChange = @"EKSceneStatusBarDidChange
     UIView *_content;
     NSString *_sceneID;
     BOOL _invalidated;
+    NSUInteger _pidRetries;
 }
 
 - (instancetype)initWithProcess:(EKProcess *)process
@@ -47,6 +48,16 @@ NSNotificationName const EKSceneStatusBarDidChange = @"EKSceneStatusBarDidChange
 
 - (void)setUpScene
 {
+    if (_invalidated) return;
+    // A second tap can bring the app forward before the first launch checks in.
+    _pid = _process.realPid;
+    if (_pid <= 0 && _pidRetries++ < 100) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            [weakSelf setUpScene];
+        });
+        return;
+    }
     if (_pid <= 0) { EKLog(@"scene: %@ has no process", _bundleID); return; }
     RBSProcessPredicate *predicate = [EKPriv(RBSProcessPredicate) predicateMatchingIdentifier:@(_pid)];
     RBSProcessHandle *handle = [EKPriv(RBSProcessHandle) handleForPredicate:predicate error:nil];

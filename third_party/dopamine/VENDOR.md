@@ -49,3 +49,5 @@ Dopamine logo. Dopamine's backend classes the UI talks to are Escapist's stand-i
 - `UI/DOMainViewController.m` and `UI/Settings/DOSettingsController.m` display one result per
   imported file from EKLoaderActions. Both Japanese and English import labels include .tipa.
 - `UI/DOMainViewController.m` opens home and per-app preferences through EKLoaderActions.
+
+The six loader actions share the previous five rows’ height budget, with a 44 pt minimum. DOMainViewController gives the stack more vertical room for the subtitle and install button.

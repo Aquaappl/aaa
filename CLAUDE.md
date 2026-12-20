@@ -152,10 +152,12 @@ Escapist.app（ホスト）
 
 ### 4.4 ホーム画面（`Sources/SpringBoard`）
 - 左端に SpringBoardHome の `SBHTodayViewController` を設定し、Today.plist をホームの配置と分ける。
+  Today の delegate は回転状態を答える SBIconController。SBHIconManager はアイコンの供給を担当する。
   ページ編集を閉じたら icon manager の delegate から配置を保存する。下スワイプは UISearchController で
   ゲストのアプリ名・Bundle ID を検索し、端末の Spotlight インデックスは参照しない。
 - アイコンは宣言された画像と PNG の倍率違いの実ピクセルを比較する。テーマが優先。描画倍率は画面倍率以上。
   クリア用の分離入力は最大 512px。Solarium の画像が取れなければ同じクラスの前景抽出を試す。
+  両方失敗した小画像は標準レンジの 256px に変換し一度だけ再試行する。テーマ以外でダーク画像の解像度が通常版より低ければ通常版を使う。
 - マスク済み画像の角は IconServices の `ISShapeCompositorResource` の連続角マスクを使う。
   取得できない場合は指定半径でクリップする。元画像とテーマの選択はゲスト側に残す。
 - ゲストの `PBUIStaticWallpaperView` に Escapist の画像だけを渡す。ファイル URL と cacheGroup は nil。
@@ -232,6 +234,7 @@ Escapist.app（ホスト）
 ### 4.7 ログ（ローダーの Logs）
 - `home zoom open/close` はアニメーターの呼び出し結果、`icon mask` はマスク取得元、
   `wallpaper:` は描画クラスとぼかしの取得元、視差設定メソッドの有無。実際の見え方は実機で確かめる。
+- 純正カスタマイズシートの表示中はホームの下端ボタンとジェスチャーを止める。開閉は SBHIconManager の通知で追う。
 - `icon pixels` はアプリ・外観ごとに元絵、使用画像、ガラス分離の成否、描画先を記録。
   `Today:`、`pages:`、`quick actions:`、`launch`、`tweaks: per-app exclusions` で接続と適用対象を確認する。
 - `Library/Escapist/Logs/`: `kernel.log`、`guest.log`（全ゲストの ek_log・os_log/NSLog/syslog の写し・クラッシュ）、`app-<id>.log`・`daemon-*.log`。

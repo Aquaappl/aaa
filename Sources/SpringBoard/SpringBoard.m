@@ -248,7 +248,7 @@ static UIImage *SBLoadImageForTraits(NSBundle *b, NSString *name, UITraitCollect
     UIImage *best = [UIImage imageNamed:name inBundle:b compatibleWithTraitCollection:requested];
     if (traits && best) return best;
     NSString *stem = [name.pathExtension.lowercaseString isEqual:@"png"] ? name.stringByDeletingPathExtension : name;
-    for (NSString *suffix in @[ @"@3x.png", @"@2x.png", @".png", @"" ]) {
+    for (NSString *suffix in @[ @"@3x~iphone.png", @"@3x.png", @"@2x~iphone.png", @"@2x.png", @".png", @"" ]) {
         NSString *p = [b.bundlePath stringByAppendingPathComponent:[stem stringByAppendingString:suffix]];
         UIImage *img = [UIImage imageWithContentsOfFile:p];
         if (SBPixels(img) > SBPixels(best)) best = img;
@@ -319,7 +319,7 @@ static UIImage *SBThemeIcon(NSString *bundleID, BOOL dark)
     NSDictionary *primary = self.iconBundle.infoDictionary[@"CFBundleIcons"][@"CFBundlePrimaryIcon"];
     NSString *name = [primary isKindOfClass:NSDictionary.class] ? primary[@"CFBundleIconName"] : nil;
     UIImage *dark = SBLoadImageForTraits(self.iconBundle, name, [UITraitCollection traitCollectionWithUserInterfaceStyle:UIUserInterfaceStyleDark]);
-    _darkIcon = dark != base ? dark : nil;
+    _darkIcon = dark != base && SBPixels(dark) >= SBPixels(base) ? dark : nil;
     return _darkIcon ?: base;
 }
 
@@ -418,6 +418,18 @@ static UIImage *SBThemeIcon(NSString *bundleID, BOOL dark)
         CGImageRef image = [(id<EKIconSegmenter>)segmenter createSolariumTintableImageWithCGImage:input.CGImage feedback:NULL];
         if (!image && [segmenter respondsToSelector:@selector(createForegroundImageWithCGImage:feedback:)])
             image = [(id<EKIconSegmenter>)segmenter createForegroundImageWithCGImage:input.CGImage feedback:NULL];
+        if (!image && SBPixels(input) < 256) {
+            UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat preferredFormat];
+            format.scale = 1;
+            format.preferredRange = UIGraphicsImageRendererFormatRangeStandard;
+            input = [[[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(256,256) format:format]
+                     imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+                         CGContextSetInterpolationQuality(ctx.CGContext, kCGInterpolationHigh);
+                         [base drawInRect:CGRectMake(0,0,256,256)];
+                     }];
+            image = [(id<EKIconSegmenter>)segmenter createSolariumTintableImageWithCGImage:input.CGImage feedback:NULL];
+            SBLog(@"icon style: normalized segmentation %@ success=%d", self.bundleIdentifier, image != NULL);
+        }
         SBStageEnd(@"iconSegmentation");
         if (image) {
             _glassIcon = [UIImage imageWithCGImage:image scale:input.scale orientation:UIImageOrientationUp];
@@ -506,7 +518,7 @@ static UIImage *SBThemeIcon(NSString *bundleID, BOOL dark)
 {
     static NSMutableSet *seen;
     if (!seen) seen = [NSMutableSet set];
-    NSString *key = [NSString stringWithFormat:@"%ld/%lu/%@", (long)traits.userInterfaceStyle, (unsigned long)options, [WGAppearance appearanceForTraits:traits]];
+    NSString *key = [NSString stringWithFormat:@"%ld/%lu/%d", (long)traits.userInterfaceStyle, (unsigned long)options, [WGAppearance appearanceForTraits:traits].accented];
     if (![seen containsObject:key]) {
         [seen addObject:key];
         Class Tint = NSClassFromString(@"SBHTraitIconTint");
@@ -1021,7 +1033,10 @@ void SBStageEnd(NSString *stage)
 }
 - (void)runOpening:(BOOL)opening {
     [self finish:self.animator];
-    if (!self.source.window || !self.icon || !self.folder.window || UIAccessibilityIsReduceMotionEnabled()) return;
+    if (!self.source.window || !self.icon || !self.folder.window || UIAccessibilityIsReduceMotionEnabled()) {
+        SBLog(@"home zoom: skipped source=%d icon=%d folder=%d reduceMotion=%d", self.source.window != nil, self.icon != nil, self.folder.window != nil, UIAccessibilityIsReduceMotionEnabled());
+        return;
+    }
     if (SBStageFailedBefore(@"homeZoom")) {
         static BOOL disabled;
         if (!disabled) { disabled = YES; SBLog(@"home zoom: interrupted twice, disabled"); }
@@ -1084,12 +1099,13 @@ void SBStageEnd(NSString *stage)
         if (!missing) { missing = YES; SBLog(@"home zoom: no visible root for %@ source=%@", bid, source.class); }
         return;
     }
-    notify_register_dispatch([@EK_NOTE_HOME_OPEN stringByAppendingString:bid].UTF8String, &_openToken, dispatch_get_main_queue(), ^(int token) {
+    int openStatus = notify_register_dispatch([@EK_NOTE_HOME_OPEN stringByAppendingString:bid].UTF8String, &_openToken, dispatch_get_main_queue(), ^(int token) {
         if (self.openToken == token && [self.bundleID isEqual:bid]) [self runOpening:YES];
     });
-    notify_register_dispatch([@EK_NOTE_HOME_ZOOM stringByAppendingString:bid].UTF8String, &_token, dispatch_get_main_queue(), ^(int token) {
+    int closeStatus = notify_register_dispatch([@EK_NOTE_HOME_ZOOM stringByAppendingString:bid].UTF8String, &_token, dispatch_get_main_queue(), ^(int token) {
         if (self.token == token && [self.bundleID isEqual:bid]) [self runOpening:NO];
     });
+    SBLog(@"home zoom: %@ registration open=%d close=%d", bid, openStatus, closeStatus);
 }
 @end
 
@@ -1162,6 +1178,10 @@ void SBStageEnd(NSString *stage)
     [SBKernel call:EK_OP_OPEN_APP request:request error:&err];
     if (err) SBLog(@"cannot open %@: %d", application.bundleIdentifier, err);
 }
+
+// The guest home stays in portrait. SBHIconManager supplies icons, not Today delegate callbacks.
+- (BOOL)isTodayViewRotating:(id)today { return NO; }
+- (void)todayViewDidAppear:(id)today {}
 
 - (NSString *)springBoardDirectory
 {
@@ -1643,21 +1663,21 @@ static NSString *SBLibraryCategoryKey(NSString *type)
     SEL make = NSSelectorFromString(@"initWithListLayoutProvider:iconViewProvider:location:");
     if ([todayClass instancesRespondToSelector:make] &&
         [configuration respondsToSelector:NSSelectorFromString(@"setLeadingCustomViewController:")] &&
-        !SBStageFailedBefore(@"today")) {
-        SBStageBegin(@"today");
+        !SBStageFailedBefore(@"todayDelegate")) {
+        SBStageBegin(@"todayDelegate");
         @try {
             id folder = SBGet(_model, @"rootFolder");
             id layout = SBGet(manager, @"listLayoutProvider");
             if (folder && layout) {
                 id today = ((id (*)(id,SEL,id,id,NSInteger))objc_msgSend)([todayClass alloc],make,layout,manager,1);
                 if ([today respondsToSelector:NSSelectorFromString(@"setIconManager:")]) SBSetObject(today, @"setIconManager:", manager);
-                if ([today respondsToSelector:@selector(setDelegate:)]) SBSetObject(today, @"setDelegate:", manager);
+                if ([today respondsToSelector:@selector(setDelegate:)]) SBSetObject(today, @"setDelegate:", self);
                 SBSetObject(today, @"setRootFolder:", folder);
                 SBSetObject(configuration, @"setLeadingCustomViewController:", today);
                 SBLog(@"Today: %@ list=%@ manager=%@", [today class], [SBGet(today, @"listModel") class], [SBGet(today, @"iconManager") class]);
             }
         } @catch (NSException *e) { SBLog(@"Today: %@", e.reason); }
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5*NSEC_PER_SEC), dispatch_get_main_queue(), ^{ SBStageEnd(@"today"); });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5*NSEC_PER_SEC), dispatch_get_main_queue(), ^{ SBStageEnd(@"todayDelegate"); });
     }
     if (_noLibrary) return;
     @try {

@@ -13,6 +13,7 @@
 //   - it is saved in SpringBoard's defaults (archived) and put back at launch.
 // The widgets read the same configuration (Widgets/WGAppearance.m).
 #import "SpringBoard.h"
+#include "../Shared/EKProtocol.h"
 #import <objc/message.h>
 #import <objc/runtime.h>
 
@@ -188,6 +189,13 @@ static IMP SBReplace(Class cls, NSString *name, IMP replacement)
 {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        NSString *show = @"SBHIconManagerWillPresentStyleEditingSheetNotification";
+        for (NSString *name in @[show, @"SBHIconManagerDidDismissStyleEditingSheetNotification"]) {
+            [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:NSOperationQueue.mainQueue
+                usingBlock:^(NSNotification *note) {
+                    [SBKernel call:EK_OP_SHELL request:@{@"action":@"style-sheet", @"visible":@([note.name isEqual:show])} error:NULL];
+                }];
+        }
         Class Manager = NSClassFromString(@"SBHIconManager");
         gOrigDidUpdate = SBReplace(Manager, @"stylePickerViewController:didUpdateHomeScreenConfiguration:", (IMP)SBStylePickerDidUpdate);
         gOrigDidMoveToWindow = SBReplace(NSClassFromString(@"SBIconView"), @"didMoveToWindow", (IMP)SBIconViewDidMoveToWindow);

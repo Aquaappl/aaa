@@ -45,6 +45,9 @@
     if ([DOGlobalAppearance isSmallDevice])
         button_height = UI_ACTION_HEIGHT_TINY;
 
+    // Keep the original five-row footprint when the loader adds another action.
+    if (self.actions.count > 5) button_height = MAX(44, button_height * 5 / (int)self.actions.count);
+
     [self.actions enumerateObjectsUsingBlock:^(UIAction *action, NSUInteger idx, BOOL *stop) {
         DOActionMenuButton *button = [DOActionMenuButton buttonWithAction:action chevron:[self.delegate actionMenuShowsChevronForAction:action]];
         button.enabled = [self.delegate actionMenuActionIsEnabled:action];
