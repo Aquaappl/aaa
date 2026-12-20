@@ -1,11 +1,8 @@
-// In-process SpringBoard presentation components. The inputs are Escapist's snapshots.
+// Immutable geometry computed in a separate guest. All UI stays in EKSwitcherView.
 #import <UIKit/UIKit.h>
 
 @interface EKNativeDeck : NSObject
-+ (instancetype)beginWithBounds:(CGRect)bounds count:(NSUInteger)count;
-- (UIScrollView *)scrollView:(CGRect)frame;
-- (UIView *)pageWithContent:(UIView *)content;
++ (void)requestSize:(CGSize)size count:(NSUInteger)count ready:(void (^)(EKNativeDeck *))ready;
 - (BOOL)placeIndex:(NSUInteger)index count:(NSUInteger)count focus:(CGFloat)focus
             center:(CGFloat *)x scale:(CGFloat *)scale titleAlpha:(CGFloat *)alpha;
-- (void)finish;
 @end

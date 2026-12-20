@@ -1,6 +1,4 @@
-// Escapist supplies app snapshots, gestures and virtual process actions. EKNativeDeck
-// uses SpringBoard's presentation classes without a system scene coordinator.
-// The local layout remains for iOS versions without compatible components.
+#import "../Kernel/EKLog.h"
 #import "EKNativeDeck.h"
 #import "EKSwitcherView.h"
 
@@ -56,8 +54,7 @@ static const CGFloat kHeaderHeight = 36;     // icon and name above the card
     _backdropDim.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [self addSubview:_backdropDim];
 
-    _deck = [EKNativeDeck beginWithBounds:(CGRect){CGPointZero, _appSize} count:items.count];
-    _scroll = [_deck scrollView:self.bounds] ?: [[UIScrollView alloc] initWithFrame:self.bounds];
+    _scroll = [[UIScrollView alloc] initWithFrame:self.bounds];
     _scroll.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     _scroll.showsHorizontalScrollIndicator = NO;
     _scroll.showsVerticalScrollIndicator = NO;
@@ -76,6 +73,7 @@ static const CGFloat kHeaderHeight = 36;     // icon and name above the card
         [_scroll addSubview:c];
     }
     [self updateContentSizeKeepingFocus:0];
+    [self requestGeometry];
     return self;
 }
 
@@ -108,8 +106,6 @@ static const CGFloat kHeaderHeight = 36;     // icon and name above the card
         item.snapshot.frame = card.content.bounds;
         [card.content addSubview:item.snapshot];
     }
-    UIView *page = [_deck pageWithContent:card.content];
-    if (page) card.content = page;
     card.content.transform = CGAffineTransformMakeScale(kCardScale, kCardScale);
     card.content.center = CGPointMake(cs.width / 2, cs.height / 2);
     [card.clip addSubview:card.content];
@@ -196,6 +192,39 @@ static const CGFloat kHeaderHeight = 36;     // icon and name above the card
     card.header.alpha = titleAlpha >= 0 ? titleAlpha : d > 2.2 ? MAX(0, 3.2 - d) : (d < -0.5 ? MAX(0, 1 + (d + 0.5) * 2) : 1);
 }
 
+- (void)requestGeometry
+{
+    _deck = nil;
+    NSUInteger count = _cards.count;
+    __weak typeof(self) weakSelf = self;
+    [EKNativeDeck requestSize:_appSize count:count ready:^(EKNativeDeck *deck) {
+        EKSwitcherView *view = weakSelf;
+        if (!view || view->_leaving || view->_cards.count != count) {
+            EKLog(@"switcher: guest result cached, presentation changed");
+            return;
+        }
+        // Do not move hit targets under the user's finger.
+        if (view->_scroll.tracking || view->_scroll.decelerating || view->_scroll.dragging) {
+            EKLog(@"switcher: local cards, scrolling, guest result cached");
+            return;
+        }
+        for (EKSwitcherCard *card in view->_cards) {
+            if (card.tag || card.layer.animationKeys.count) {
+                EKLog(@"switcher: local cards, animating, guest result cached");
+                return;
+            }
+            for (UIGestureRecognizer *g in card.gestureRecognizers)
+                if (g.state == UIGestureRecognizerStateChanged || g.state == UIGestureRecognizerStateBegan) {
+                    EKLog(@"switcher: local cards, gesture active, guest result cached");
+                    return;
+                }
+        }
+        view->_deck = deck;
+        EKLog(@"switcher: native deck geometry, local snapshots count=%lu", (unsigned long)count);
+        if (view.window) [UIView animateWithDuration:0.18 animations:^{ [view layoutCards]; }];
+    }];
+}
+
 - (void)layoutCards
 {
     CGFloat f = self.focus;
@@ -229,9 +258,6 @@ static const CGFloat kHeaderHeight = 36;     // icon and name above the card
 {
     [self layoutIfNeeded];
     [self layoutCards];
-    // Keep the guard until UIKit has had a chance to display the pages.
-    EKNativeDeck *deck = _deck;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [deck finish]; });
     _backdrop.alpha = 0;
     _backdropDim.alpha = 0;
     EKSwitcherCard *first = _cards.firstObject;
@@ -387,6 +413,7 @@ static const CGFloat kHeaderHeight = 36;     // icon and name above the card
         [self.delegate switcherWantsDismiss:self];
         return;
     }
+    [self requestGeometry];
     // the deck closes the gap
     if (index < focus || focus > _cards.count - 1) focus = MAX(focus - 1, 0);
     [UIView animateWithDuration:0.4 delay:0 usingSpringWithDamping:0.88 initialSpringVelocity:0 options:UIViewAnimationOptionAllowUserInteraction animations:^{

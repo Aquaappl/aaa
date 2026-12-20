@@ -1941,6 +1941,8 @@ static NSString *EKFindInPath(NSString *name)
             return;
         }
         proc = p;
+        if (argv.count == 5 && [argv[1] isEqual:@"--deck-samples"])
+            EKLog(@"switcher: guest started pid=%d", p.pid);
         [self whenExited:p run:^(EKProcess *q) {
             status = q.waitStatus;
             exited = YES;

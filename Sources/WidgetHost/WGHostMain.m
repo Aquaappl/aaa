@@ -827,7 +827,22 @@ static int WGProbeFramework(int argc, char *argv[]) {
     return 0;
 }
 
+extern int WGDeckSamples(int argc, char **argv);
+
 int main(int argc, char *argv[]) {
+    if (argc >= 2 && !strcmp(argv[1], "--deck-samples")) {
+        @autoreleasepool {
+            setvbuf(stdout, NULL, _IONBF, 0);
+            void (*wrap)(void (^)(void)) = (void (*)(void (^)(void)))dlsym(RTLD_DEFAULT, "bypass_os_variant_has_internal_content");
+            if (!wrap) { puts("deck-error: loader unavailable"); return 7; }
+            __block void *handle = NULL;
+            wrap(^{ handle = dlopen("/System/Library/PrivateFrameworks/SpringBoard.framework/SpringBoard", RTLD_NOW | RTLD_GLOBAL); });
+            if (!handle) { printf("deck-error: %s\n", dlerror() ?: "framework unavailable"); return 8; }
+            int result = WGDeckSamples(argc, argv);
+            fflush(stdout);
+            return result;
+        }
+    }
     if (argc >= 2 && strcmp(argv[1], "--probe-framework") == 0) {
         @autoreleasepool { return WGProbeFramework(argc, argv); }
     }

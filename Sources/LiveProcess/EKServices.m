@@ -59,6 +59,8 @@ static int ek_svc_register(const char *name, mach_port_t sendRight)
 /// A send right for a service the kernel knows, or MACH_PORT_NULL.
 static mach_port_t ek_svc_lookup(const char *name)
 {
+    // Deck math has no service dependencies. Never resolve an external name.
+    if (ek_proc.deckWorker) return MACH_PORT_NULL;
     CFMutableDictionaryRef d = ek_dict_new();
     ek_dict_set_string(d, "name", name);
     mach_port_t *ports = NULL;
@@ -95,6 +97,7 @@ static mach_port_t ek_svc_lookup(const char *name)
 /// through the Customize picker, its widgets). Such a lookup fails as for a service that does not exist.
 static bool ek_svc_kept_from_ios(const char *name)
 {
+    if (ek_proc.deckWorker) return true;
     if (name == NULL || strcmp(ek_proc.bundleID, EK_SPRINGBOARD_ID) != 0) return false;
     bool kept = strncmp(name, "com.apple.springboard", 21) == 0 || strncmp(name, "com.apple.chrono", 16) == 0;
     if (kept) {
@@ -114,6 +117,8 @@ static bool ek_svc_kept_from_ios(const char *name)
 static __attribute__((ns_returns_retained)) xpc_connection_t ek_xpc_create_mach_service(const char *name, dispatch_queue_t q, uint64_t flags)
 {
     if (name == NULL) return pCreateMachService(name, q, flags);
+    if (ek_proc.deckWorker && (flags & XPC_CONNECTION_MACH_SERVICE_LISTENER))
+        return xpc_connection_create(NULL, q);
     if (flags & XPC_CONNECTION_MACH_SERVICE_LISTENER) {
         xpc_connection_t listener = xpc_connection_create(NULL, q);
         xpc_endpoint_t ep = xpc_endpoint_create(listener);
@@ -145,6 +150,7 @@ static kern_return_t ek_bootstrap_look_up(mach_port_t bp, const char *name, mach
 
 static kern_return_t ek_bootstrap_check_in(mach_port_t bp, const char *name, mach_port_t *sp)
 {
+    if (ek_proc.deckWorker) return 1102;
     mach_port_t recv = MACH_PORT_NULL;
     if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &recv) != KERN_SUCCESS) return bootstrap_check_in(bp, name, sp);
     mach_port_insert_right(mach_task_self(), recv, recv, MACH_MSG_TYPE_MAKE_SEND);
@@ -158,6 +164,7 @@ static kern_return_t ek_bootstrap_check_in(mach_port_t bp, const char *name, mac
 
 static kern_return_t ek_bootstrap_register(mach_port_t bp, const char *name, mach_port_t sp)
 {
+    if (ek_proc.deckWorker) return 1102;
     mach_port_mod_refs(mach_task_self(), sp, MACH_PORT_RIGHT_SEND, 1);
     if (ek_svc_register(name, sp) == 0) return KERN_SUCCESS;
     return bootstrap_register(bp, name, sp);
@@ -167,6 +174,7 @@ static kern_return_t ek_bootstrap_register(mach_port_t bp, const char *name, mac
 - (instancetype)ek_initWithMachServiceName:(NSString *)name
 {
     NSXPCListener *anon = [NSXPCListener anonymousListener];
+    if (ek_proc.deckWorker) return anon;
     xpc_endpoint_t ep = [anon.endpoint _endpoint];
     mach_port_t port = ep ? xpc_endpoint_copy_listener_port_4sim(ep) : MACH_PORT_NULL;
     if (MACH_PORT_VALID(port) && ek_svc_register(name.UTF8String, port) == 0) return anon;

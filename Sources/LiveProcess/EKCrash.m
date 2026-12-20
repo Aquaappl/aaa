@@ -213,12 +213,17 @@ static void ek_crash_info(void)
     }
 }
 
+// Extension loss alone has no reliable signal. Mirror the fatal signal into
+// this worker's command pipe before attempting a backtrace.
+static volatile sig_atomic_t deckWorker;
+
 static void ek_crash_signal(int sig, siginfo_t *info, void *uctx)
 {
     char line[256];
     const char *name = strrchr(ek_proc.path, '/');
     snprintf(line, sizeof(line), "\n*** [%d %s] crashed: signal %d (%s), address %p\n", ek_id.pid, name ? name + 1 : ek_proc.path,
              sig, strsignal(sig), info ? info->si_addr : NULL);
+    if (deckWorker) write(STDERR_FILENO, line, strlen(line));
     ek_write_str(line);
     if (sig == SIGABRT || sig == SIGTRAP || sig == SIGILL) {
         ek_crash_info();
@@ -254,6 +259,7 @@ static NSUncaughtExceptionHandler *ek_get_uncaught_handler(void)
 
 void ek_crash_install(void)
 {
+    deckWorker = ek_proc.deckWorker;
     static uint8_t altstack[64 * 1024];
     stack_t ss = { .ss_sp = altstack, .ss_size = sizeof(altstack), .ss_flags = 0 };
     sigaltstack(&ss, NULL);

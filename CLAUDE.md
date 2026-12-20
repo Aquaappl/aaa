@@ -220,11 +220,14 @@ Escapist.app（ホスト）
   アイコン矩形を基準に UIKit で拡縮する。矩形がない場合は中央で拡縮。「視差効果を減らす」では拡縮しない。
 - 下に 52pt のナビゲーションバー。アプリはバーの上で終わる。◀ は前面アプリに `EK_NOTE_BACK`（シート／アラートを閉じるか 1 画面戻る。
   0.4 秒答えが無ければホーム）、● ホーム、▢ スイッチャー。
-- スイッチャーはホストの `EKNativeDeck` が SpringBoard.framework を遅延ロードする。ゲスト側の同名クラスとの衝突を避ける。
-  `SBDeckSwitcherModifier` のサブクラスにコンテナの大きさ・枚数・スクロール進捗を渡し、カード位置と倍率、タイトルの濃さを得る。
-  `SBAppSwitcherScrollView` と `SBAppSwitcherPageView` に Escapist の画面の写しを載せる。シーン管理が要る
-  `SBFluidSwitcherViewController` は起動せず、タップ・スワイプ・アプリ切替と終了は `EKSwitcherView` が担当する。
-  利用できない部品は個別に従来の表示へ戻す。初回表示中に落ちた場合は起動マーカーを残し、同じ iOS バージョンでは読み込まない。
+- スイッチャーの SpringBoard.framework は別ゲストの `EscapistWidgetHost --deck-samples` だけで読み込む。
+  Logs の調査と同じ os_variant 対応を使う。ホストと自前の SpringBoard には読み込まない。計算用ゲストでは
+  EKServices のサービス検索・登録で実機側へ転送しない。SBFluidSwitcherViewController は起動しない。
+  `SBDeckSwitcherModifier` にサイズと枚数を渡し、カード間を8分割して中心・倍率・タイトルの透明度を返す。
+  ホストの EKNativeDeck は全件を検証し、サイズと枚数ごとにキャッシュしてスクロール中は補間する。
+  スナップショット・表示・操作は EKSwitcherView。起動待ち・失敗・17枚以上は従来の配置を使う。
+  旧 DeckStarting の印は参照しない。致命的シグナルが確認できた場合だけビルドと OS ごとに停止する。
+  通常終了・SIGKILL・SIGTERM・タイムアウト・終了理由不明では停止しない。更新後は再試行する。
 - ローダー（ホーム画面の Escapist アイコン）は Dopamine の UI そのもの。トップのメニュー: 設定 / ホームとアプリ別設定 / SpringBoard を再起動 / Userspace を
   再起動 / .deb / .ipa / .tipa をインストール / クレジット。下のボタンは「証明書を取り込む」→「インストール」→「インストール済み」。
   段階の見出しは `DOJailbreaker.m` の `EKInstallPhaseFor` が EKInstaller の行の先頭で決める（文言を変えたらここも直す）。Dopamine の
@@ -235,14 +238,14 @@ Escapist.app（ホスト）
 - `home zoom open/close` はアニメーターの呼び出し結果、`icon mask` はマスク取得元、
   `wallpaper:` は描画クラスとぼかしの取得元、視差設定メソッドの有無。実際の見え方は実機で確かめる。
 - 純正カスタマイズシートの表示中はホームの下端ボタンとジェスチャーを止める。開閉は SBHIconManager の通知で追う。
-- ゲストの初期化中の印は回数と起動ごとの EK_SB_RUN を記録。同じ起動内の再読み込みは加算しない。exit(0) とホストが明示して送った SIGKILL・SIGTERM の終了時は一致する起動分だけ戻す。原因不明の切断も SIGKILL になるため、シグナル番号だけで印を消さない。ホストのデッキは別管理。
+- ゲストの初期化中の印は回数と起動ごとの EK_SB_RUN を記録。同じ起動内の再読み込みは加算しない。exit(0) とホストが明示して送った SIGKILL・SIGTERM の終了時は一致する起動分だけ戻す。原因不明の切断も SIGKILL になるため、シグナル番号だけで印を消さない。別ゲストのデッキは §4.6 参照。
 - `icon pixels` はアプリ・外観ごとに元絵、使用画像、ガラス分離の成否、描画先を記録。
   `Today:`、`pages:`、`quick actions:`、`launch`、`tweaks: per-app exclusions` で接続と適用対象を確認する。
 - `Library/Escapist/Logs/`: `kernel.log`、`guest.log`（全ゲストの ek_log・os_log/NSLog/syslog の写し・クラッシュ）、`app-<id>.log`・`daemon-*.log`。
   ウィジェットは `rootfs/var/mobile/Library/Caches/Widgets/`。起動時に 4MB を超えたら最後の 512KB に縮める。
 - Logs を開くと `EKDiagnostics` が全部を `diagnostics.txt` にまとめる: 先頭に problems、storage、パスは `$JB`・`$E`・`~` に置き換え、
   jbroot の中のチェック（`EK_LOG_QUIET=1`）、純正のフレームワークの読み込みの調べ（§5）。
-- `switcher:` は読み込んだクラスと表示できたページ数、`icon style:` は選択画面・画像分離・保存の結果を見る。
+- `switcher:` は計算ゲストの起動・終了・クラッシュシグナル・配置経路と見送り理由、`icon style:` は選択画面・画像分離・保存の結果を見る。
 - WidgetHost は診断とホームの両方で stat して通常ファイルならゲストとして起動する。コンテナ内の X_OK は拒否されるので使わない。
   見つからないときはパス・errno・有無・mode を見る。
 - `status bar:` は UIKit のメソッド、選んだ経路と中身、失敗時はホストの変換直後・シーン・ゲストの current/aggregate の text と各項目の有無を比較する。
@@ -266,11 +269,11 @@ tiann/iDroid のような書き換えない iOS は iPhone では動かせない
 ## 6. 状態
 
 **実機で動いている**: 純正フレームワーク 4 本の読み込み調査、インストール、Zebra・Sileo（root の dpkg）、.ipa のサイドロード（YouTube・Spotify など）、ホーム画面・フォルダ・
-編集・カスタマイズ、ウィジェット（表示・タップ・純正の追加画面）、スイッチャー、roothide Patcher、Patcher で変換した Cylinder
+編集・カスタマイズ、ウィジェット（表示・タップ・純正の追加画面）、スイッチャーの自前カード、roothide Patcher、Patcher で変換した Cylinder
 （設定とアニメーション）、rootless パッケージのスイッチ（Cylinder・Felicity Pro）、LumenBoard の respring、アップデート後の起動。
 
 **実機未確認**: ホームの純正ズーム、IconServices のマスク、PaperBoardUI の描画と tweak の反映、Today の表示と保存、ページ編集後の復元、下スワイプ検索、開閉と下端操作、画像選択、壁紙効果、クイックアクション、アプリ別 tweak 除外、
-純正デッキ・ページ、純正のカスタマイズとガラス用の画像分離、XPC 無効化待ちによる dash の SIGTRAP 対策、子シェル異常の検出、ステータスバーの時刻表示、Move and Scale、root の権限の越え方（`ek_unlock`）、テーマのアイコン、
+別ゲストの純正デッキ計算・スワイプ時の補間・異常終了時の自前配置継続と更新後の再試行、純正のカスタマイズとガラス用の画像分離、XPC 無効化待ちによる dash の SIGTRAP 対策、子シェル異常の検出、ステータスバーの時刻表示、Move and Scale、root の権限の越え方（`ek_unlock`）、テーマのアイコン、
 NSTask、バッジ、バックグラウンド再生、Delete App、SpringBoard の入れ替えと自動再起動の止め方。
 
 **未解決**:

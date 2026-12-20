@@ -466,6 +466,8 @@ static int ek_guest_main(void)
     signal(SIGPIPE, SIG_DFL);
 
     // the runtime
+    ek_proc.deckWorker = argc == 5 && !strcmp(argv[1], "--deck-samples") &&
+                         !strcmp(strrchr(ek_proc.path, '/') ? strrchr(ek_proc.path, '/') + 1 : ek_proc.path, "EscapistWidgetHost");
     ek_crash_install();
     ek_proc_install();
     ek_fork_install();

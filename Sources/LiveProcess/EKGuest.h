@@ -39,6 +39,7 @@ typedef struct {
     pid_t realPid;
     mach_port_t kport;
     bool isApp;
+    bool deckWorker;                // geometry only, no system service fallback
     bool tweaks;
     char path[PATH_MAX];             // executable (real path)
     char jbroot[PATH_MAX];
