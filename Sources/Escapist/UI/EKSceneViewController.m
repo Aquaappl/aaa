@@ -110,6 +110,8 @@ NSNotificationName const EKSceneStatusBarDidChange = @"EKSceneStatusBarDidChange
     [self readStatusBar];
 }
 
+- (BOOL)hosted { return !_invalidated && _pid > 0 && _content.superview != nil; }
+
 #pragma mark Status bar
 
 // The app's requests reach the scene's client settings (UIApplicationSceneClientSettings: statusBarStyle,

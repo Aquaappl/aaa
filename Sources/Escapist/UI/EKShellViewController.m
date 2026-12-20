@@ -53,7 +53,9 @@ static const CGFloat kNavBarHeight = EK_NAV_BAR_HEIGHT;
     NSMutableDictionary<NSString *, NSValue *> *_iconRects;
     BOOL _styleSheetVisible;
     UIPanGestureRecognizer *_homePan;
-    NSUInteger _panToken, _transitionToken;
+    NSUInteger _panToken, _transitionToken, _launchToken;
+    NSString *_pendingApp;
+    NSMutableSet<NSString *> *_iconLaunches;
     BOOL _panSwitched;
     CGFloat _pauseAnchor;
     UIView *_sbBar;
@@ -409,6 +411,35 @@ static const CGFloat kNavBarHeight = EK_NAV_BAR_HEIGHT;
 
 #pragma mark Processes
 
+- (void)cancelOpening
+{
+    ++_launchToken;
+    UIViewController *waiting = _pendingApp ? self.apps[_pendingApp] : nil;
+    if ([waiting isKindOfClass:EKSceneViewController.class] && ![_pendingApp isEqual:self.front])
+        ((EKSceneViewController *)waiting).sceneForeground = NO;
+    _pendingApp = nil;
+}
+
+- (void)awaitWindow:(EKSceneViewController *)vc token:(NSUInteger)token deadline:(NSTimeInterval)deadline
+{
+    if (token != _launchToken || self.apps[vc.bundleID] != vc || vc.process.state == EKProcZombie) return;
+    BOOL expired = NSProcessInfo.processInfo.systemUptime >= deadline;
+    if (vc.hosted && vc.process.firstWindowReady) {
+        EKLog(@"launch: %@ pid=%d first window ready", vc.bundleID, vc.process.pid);
+        _pendingApp = nil;
+        [self bringToFront:vc.bundleID];
+        return;
+    }
+    if (expired) {
+        EKLog(@"launch: %@ timeout hosted=%d ready=%d, staying on current screen", vc.bundleID, vc.hosted, vc.process.firstWindowReady);
+        [self cancelOpening];
+        return;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 32*NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        [self awaitWindow:vc token:token deadline:deadline];
+    });
+}
+
 - (void)processLaunched:(EKProcess *)p
 {
     if ([p.bundleID isEqualToString:@EK_SPRINGBOARD_ID]) {
@@ -434,20 +465,25 @@ static const CGFloat kNavBarHeight = EK_NAV_BAR_HEIGHT;
         return;
     }
     if (p.bundleID == nil) return;
-    EKSceneViewController *existing = (EKSceneViewController *)self.apps[p.bundleID];
-    if ([existing isKindOfClass:EKSceneViewController.class] && existing.process == p) {
-        [self bringToFront:p.bundleID];
-        return;
+    BOOL superseded = [_iconLaunches containsObject:p.bundleID] && ![_pendingApp isEqual:p.bundleID];
+    [_iconLaunches removeObject:p.bundleID];
+    EKSceneViewController *vc = (EKSceneViewController *)self.apps[p.bundleID];
+    if (![vc isKindOfClass:EKSceneViewController.class] || vc.process != p) {
+        if (vc) [self removeApp:p.bundleID];
+        vc = [[EKSceneViewController alloc] initWithProcess:p];
+        self.apps[p.bundleID] = vc;
+        vc.sceneForeground = !superseded;
+        [self addChildViewController:vc];
+        vc.view.hidden = YES;
+        vc.view.frame = _appLayer.bounds;
+        [_appLayer addSubview:vc.view];
+        [vc didMoveToParentViewController:self];
     }
-    if (existing) [self removeApp:p.bundleID];
-    EKSceneViewController *vc = [[EKSceneViewController alloc] initWithProcess:p];
+    if (superseded) return;
+    if (![_pendingApp isEqual:p.bundleID]) [self cancelOpening];
+    _pendingApp = p.bundleID;
     vc.sceneForeground = YES;
-    self.apps[p.bundleID] = vc;
-    [self addChildViewController:vc];
-    vc.view.frame = _appLayer.bounds;
-    [_appLayer addSubview:vc.view];
-    [vc didMoveToParentViewController:self];
-    [self bringToFront:p.bundleID];
+    [self awaitWindow:vc token:++_launchToken deadline:NSProcessInfo.processInfo.systemUptime + 12];
 }
 
 - (void)processExited:(EKProcess *)p
@@ -484,7 +520,10 @@ static const CGFloat kNavBarHeight = EK_NAV_BAR_HEIGHT;
         return;
     }
     EKSceneViewController *vc = (EKSceneViewController *)self.apps[p.bundleID];
-    if ([vc isKindOfClass:EKSceneViewController.class] && vc.process == p) [self removeApp:p.bundleID];
+    if ([vc isKindOfClass:EKSceneViewController.class] && vc.process == p) {
+        if ([_pendingApp isEqual:p.bundleID]) [self cancelOpening];
+        [self removeApp:p.bundleID];
+    }
 }
 
 - (void)removeApp:(NSString *)bundleID
@@ -510,6 +549,7 @@ static const CGFloat kNavBarHeight = EK_NAV_BAR_HEIGHT;
 {
     UIViewController *vc = self.apps[bundleID];
     if (vc == nil) return;
+    [self cancelOpening];
     [self hideSwitcher];
     if (self.front && ![self.front isEqualToString:bundleID]) [self keepSnapshotOf:self.front];
     for (NSString *other in self.apps) {
@@ -535,7 +575,6 @@ static const CGFloat kNavBarHeight = EK_NAV_BAR_HEIGHT;
         _appLayer.transform = CGAffineTransformIdentity;
         _appLayer.alpha = 1;
     } else if (wasHidden) {
-        notify_post([@EK_NOTE_HOME_OPEN stringByAppendingString:bundleID].UTF8String);
         _appLayer.transform = [self transformForIcon:bundleID];
         _appLayer.alpha = 0;
         [UIView animateWithDuration:UIAccessibilityIsReduceMotionEnabled() ? 0.15 : 0.4 delay:0 usingSpringWithDamping:0.9 initialSpringVelocity:0 options:UIViewAnimationOptionBeginFromCurrentState animations:^{
@@ -547,6 +586,7 @@ static const CGFloat kNavBarHeight = EK_NAV_BAR_HEIGHT;
 
 - (void)showHomeAnimated:(BOOL)animated
 {
+    [self cancelOpening];
     [self hideSwitcher];
     NSString *front = self.front;
     if (animated && front.length && !_appLayer.hidden) notify_post([@EK_NOTE_HOME_ZOOM stringByAppendingString:front].UTF8String);
@@ -597,6 +637,7 @@ static const CGFloat kNavBarHeight = EK_NAV_BAR_HEIGHT;
 // nothing to go back from, or no answer, it goes to the background and the home screen shows.
 - (void)backTapped
 {
+    [self cancelOpening];
     if (_switcher) { [self leaveSwitcherBack]; return; }
     NSString *front = self.front;
     if (front == nil) return;
@@ -626,6 +667,7 @@ static const CGFloat kNavBarHeight = EK_NAV_BAR_HEIGHT;
 // ●: home; the app keeps running in the background.
 - (void)homeTapped
 {
+    [self cancelOpening];
     if (_switcher) [self hideSwitcher];
     if (self.front) [self showHomeAnimated:YES];
 }
@@ -690,6 +732,7 @@ static UIImage *EKAppIcon(NSString *bundleID)
 
 - (void)showSwitcher
 {
+    [self cancelOpening];
     if (_switcher) return;
     NSString *front = self.front;
     if (front) [self keepSnapshotOf:front];
@@ -779,6 +822,12 @@ static UIImage *EKAppIcon(NSString *bundleID)
     if ([action isEqualToString:@"origin"] && [request[@"caller"] isEqual:@EK_SPRINGBOARD_ID]) {
         NSString *bid = request[@"app"];
         if (!bid.length) return;
+        if (![bid isEqual:@EK_LOADER_BUNDLE_ID]) {
+            if (![_pendingApp isEqual:bid]) [self cancelOpening];
+            _pendingApp = bid;
+            if (!_iconLaunches) _iconLaunches = [NSMutableSet set];
+            [_iconLaunches addObject:bid];
+        }
         CGRect r = CGRectFromString(request[@"rect"] ?: @"");
         if (!CGRectIsEmpty(r) && CGRectContainsRect(self.view.bounds, r)) _iconRects[bid] = [NSValue valueWithCGRect:r];
         else [_iconRects removeObjectForKey:bid];
@@ -856,6 +905,7 @@ static UIImage *EKAppIcon(NSString *bundleID)
 
 - (void)respring
 {
+    [self cancelOpening];
     EKProcess *sb = self.home.process;
     self.springBoardCrashes = 0;
     self.homeStatusBarHidden = NO;

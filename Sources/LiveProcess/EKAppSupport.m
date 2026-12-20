@@ -266,6 +266,46 @@ static void ek_schedule_url_delivery(void)
     }
 }
 
+static NSArray<UIWindow *> *ek_app_windows(void);
+
+// Process check-in precedes UIApplicationMain. Wait for a visible app window,
+// including legacy apps that attach it after activation.
+static void ek_first_window(void)
+{
+    static BOOL sent, queued;
+    static NSUInteger retries;
+    if (sent || queued) return;
+    queued = YES;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        queued = NO;
+        for (UIWindow *window in ek_app_windows()) {
+            if (window.hidden || window.alpha <= 0 || window.windowLevel != UIWindowLevelNormal ||
+                CGRectIsEmpty(window.bounds) || (!window.rootViewController && !window.subviews.count)) continue;
+            if (window.windowScene && window.windowScene.activationState != UISceneActivationStateForegroundActive) continue;
+            sent = YES;
+            [CATransaction begin];
+            [CATransaction setCompletionBlock:^{
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                    CFMutableDictionaryRef d = ek_dict_new();
+                    ek_dict_set_string(d, "action", "first-window");
+                    ek_call0(EK_OP_SHELL, d, NULL);
+                    CFRelease(d);
+                });
+            }];
+            [window setNeedsLayout];
+            [CATransaction commit];
+            return;
+        }
+        if (retries++ < 40) {
+            queued = YES;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100*NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                queued = NO;
+                ek_first_window();
+            });
+        }
+    });
+}
+
 static void ek_open_url_install(void)
 {
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
@@ -391,6 +431,10 @@ void ek_app_install(void)
             ek_swap(UIApplication.class, @selector(shortcutItems), @selector(ek_shortcutItems));
         if (class_getInstanceMethod(UIApplication.class, @selector(setShortcutItems:)))
             ek_swap(UIApplication.class, @selector(setShortcutItems:), @selector(ek_setShortcutItems:));
+        for (NSString *name in @[UIApplicationDidBecomeActiveNotification, UISceneDidActivateNotification,
+                                 UIWindowDidBecomeVisibleNotification, UIWindowDidBecomeKeyNotification])
+            [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:NSOperationQueue.mainQueue
+                usingBlock:^(NSNotification *note) { ek_first_window(); }];
         ek_open_url_install();
         ek_schedule_url_delivery();
         ek_back_install();

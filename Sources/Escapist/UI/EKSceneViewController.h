@@ -12,6 +12,7 @@ FOUNDATION_EXPORT NSNotificationName const EKSceneStatusBarDidChange;
 @property (nonatomic, readonly) pid_t pid;               // real pid of the extension process
 @property (nonatomic, readonly, copy) NSString *bundleID;
 @property (nonatomic) BOOL sceneForeground;
+@property (nonatomic, readonly) BOOL hosted;
 @property (nonatomic) CGFloat bottomInset;               // the navigation bar the app should keep clear of
 /// What the app asks of the status bar (its scene's client settings): Escapist's status bar follows
 /// the app in front, as iOS's does. Posts EKSceneStatusBarDidChange when it changes.

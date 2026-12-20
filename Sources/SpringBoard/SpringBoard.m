@@ -1053,7 +1053,6 @@ void SBStageEnd(NSString *stage)
 @property (nonatomic, weak) id icon;
 @property (nonatomic, copy) NSString *bundleID;
 @property (nonatomic) int token;
-@property (nonatomic) int openToken;
 @end
 
 @implementation EKHomeZoom
@@ -1076,7 +1075,7 @@ void SBStageEnd(NSString *stage)
     self.folder.alpha = 1;
     SBStageEnd(@"homeZoom");
 }
-- (void)runOpening:(BOOL)opening {
+- (void)runClosing {
     [self finish:self.animator];
     if (!self.source.window || !self.icon || !self.folder.window || UIAccessibilityIsReduceMotionEnabled()) {
         SBLog(@"home zoom: skipped source=%d icon=%d folder=%d reduceMotion=%d", self.source.window != nil, self.icon != nil, self.folder.window != nil, UIAccessibilityIsReduceMotionEnabled());
@@ -1089,7 +1088,7 @@ void SBStageEnd(NSString *stage)
     }
     Class cls = NSClassFromString(@"SBScaleIconZoomAnimator");
     SEL validate = NSSelectorFromString(@"validateAnimationContainer:targetIcon:");
-    static BOOL logged[2];
+    static BOOL logged;
     NSString *result = @"unavailable";
     SBStageBegin(@"homeZoom");
     @try {
@@ -1112,9 +1111,9 @@ void SBStageEnd(NSString *stage)
             [self finish:a];
             return;
         }
-        [a setFraction:opening ? 0 : 1];
+        [a setFraction:1];
         __weak id weakAnimator = a;
-        [a animateToFraction:opening ? 1 : 0 afterDelay:0 withCompletion:^(BOOL finished) {
+        [a animateToFraction:0 afterDelay:0 withCompletion:^(BOOL finished) {
             dispatch_async(dispatch_get_main_queue(), ^{ [self finish:weakAnimator]; });
         }];
         result = NSStringFromClass(cls);
@@ -1126,13 +1125,12 @@ void SBStageEnd(NSString *stage)
         [self finish:self.animator];
     } @finally {
         if (!self.animator) SBStageEnd(@"homeZoom");
-        if (!logged[opening]) { logged[opening] = YES; SBLog(@"home zoom %@: %@ (%@)", opening ? @"open" : @"close", result, self.folder.class); }
+        if (!logged) { logged = YES; SBLog(@"home zoom close: %@ (%@)", result, self.folder.class); }
     }
 }
 - (void)start:(UIView *)source icon:(id)icon bundle:(NSString *)bid {
     [self finish:self.animator];
     if (_token) { notify_cancel(_token); _token = 0; }
-    if (_openToken) { notify_cancel(_openToken); _openToken = 0; }
     self.source = source;
     self.icon = icon;
     self.bundleID = bid;
@@ -1144,13 +1142,10 @@ void SBStageEnd(NSString *stage)
         if (!missing) { missing = YES; SBLog(@"home zoom: no visible root for %@ source=%@", bid, source.class); }
         return;
     }
-    int openStatus = notify_register_dispatch([@EK_NOTE_HOME_OPEN stringByAppendingString:bid].UTF8String, &_openToken, dispatch_get_main_queue(), ^(int token) {
-        if (self.openToken == token && [self.bundleID isEqual:bid]) [self runOpening:YES];
-    });
     int closeStatus = notify_register_dispatch([@EK_NOTE_HOME_ZOOM stringByAppendingString:bid].UTF8String, &_token, dispatch_get_main_queue(), ^(int token) {
-        if (self.token == token && [self.bundleID isEqual:bid]) [self runOpening:NO];
+        if (self.token == token && [self.bundleID isEqual:bid]) [self runClosing];
     });
-    SBLog(@"home zoom: %@ registration open=%d close=%d", bid, openStatus, closeStatus);
+    SBLog(@"home zoom: %@ registration close=%d", bid, closeStatus);
 }
 @end
 

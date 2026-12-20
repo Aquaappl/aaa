@@ -38,6 +38,7 @@ typedef void (^EKAppLaunchHandler)(EKProcess *process);
 @property (copy, nullable) NSString *bundlePath;
 @property (copy, nullable) NSString *home;
 @property BOOL isApp;
+@property (atomic) BOOL firstWindowReady;
 @property BOOL tweaks;
 @property BOOL linkeditBypass;
 @property EKProcState state;

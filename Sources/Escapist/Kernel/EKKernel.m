@@ -214,6 +214,7 @@ static char kEKKernelQueueKey;
     xpc_connection_t _listener;
     NSXPCListenerEndpoint *_endpoint;
     NSMutableDictionary<NSNumber *, EKProcess *> *_procs;
+    NSMutableSet<NSString *> *_openingApps;
     NSMutableDictionary<NSNumber *, EKProcess *> *_byReal;
     NSMutableDictionary<NSString *, EKProcess *> *_byToken;
     NSMutableDictionary<NSNumber *, NSMutableArray<EKWait *> *> *_waits;     // parent pid → waits
@@ -244,6 +245,7 @@ static char kEKKernelQueueKey;
         _queue = dispatch_queue_create("escapist.kernel", DISPATCH_QUEUE_SERIAL);
         _work = dispatch_queue_create("escapist.kernel.work", DISPATCH_QUEUE_CONCURRENT);
         _procs = [NSMutableDictionary dictionary];
+        _openingApps = [NSMutableSet set];
         _byReal = [NSMutableDictionary dictionary];
         _byToken = [NSMutableDictionary dictionary];
         _waits = [NSMutableDictionary dictionary];
@@ -1759,6 +1761,11 @@ static NSDictionary *EKHostStatusData(void)
 - (void)opShell:(EKRequest *)req
 {
     NSString *action = [self stringArg:req key:"action"] ?: @"";
+    if ([action isEqualToString:@"first-window"]) {
+        if (req.caller.isApp) req.caller.firstWindowReady = YES;
+        [req reply:nil];
+        return;
+    }
     if ([action isEqualToString:@"statusbar-data"]) {
         if (![req.caller.bundleID isEqualToString:@EK_SPRINGBOARD_ID]) { [req fail:EPERM]; return; }
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -1859,6 +1866,10 @@ static NSDictionary *EKHostStatusData(void)
         notify_post([@EK_NOTE_OPEN_URL stringByAppendingString:bundleID].UTF8String);
     }
     dispatch_async(_queue, ^{
+        if ([self->_openingApps containsObject:bundleID]) {
+            EKLog(@"launch: coalesced %@", bundleID);
+            return;
+        }
         EKProcess *running = nil;
         for (EKProcess *p in self->_procs.allValues) {
             if (p.isApp && p.state != EKProcZombie && [p.bundleID isEqualToString:bundleID]) { running = p; break; }
@@ -1899,7 +1910,10 @@ static NSDictionary *EKHostStatusData(void)
         r.uid = uid;
         r.gid = uid;
         r.setsid = YES;
+        // Signing can take longer than the interval between two taps.
+        if (![bundleID isEqual:@EK_SPRINGBOARD_ID]) [self->_openingApps addObject:bundleID];
         [self spawn:r parent:self->_init completion:^(EKProcess *p, int error) {
+            [self->_openingApps removeObject:bundleID];
             if (error) {
                 EKLog(@"kernel: cannot open %@: %d", bundleID, error);
                 if (failure) dispatch_async(dispatch_get_main_queue(), ^{ failure(error); });

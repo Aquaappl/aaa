@@ -106,7 +106,6 @@ enum {
 #define EK_NAV_BAR_HEIGHT    52
 #define EK_NOTE_OPEN_URL     "org.aquaappl.escapist.openurl."
 // The home screen's wallpaper picture (rootfs/var/mobile/Library/SpringBoard/Wallpaper.jpg) changed.
-#define EK_NOTE_HOME_OPEN "org.aquaappl.escapist.home-open."
 #define EK_NOTE_HOME_ZOOM "org.aquaappl.escapist.home-zoom."
 #define EK_NOTE_WALLPAPER    "org.aquaappl.escapist.wallpaper"
 #define EK_NOTE_BACK         "org.aquaappl.escapist.back."
