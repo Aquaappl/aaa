@@ -239,18 +239,44 @@ static size_t SBPixels(UIImage *image)
     return cg ? MIN(CGImageGetWidth(cg), CGImageGetHeight(cg)) : 0;
 }
 
+// UIKit can throw while it reads an app's asset catalog ("Need an imageRef": an icon it has no flat
+// image for, such as an Icon Composer icon). Thrown here it took SpringBoard down at every start, so
+// one app's icon kept the home screen from coming up. A name that threw once is not asked again.
+static UIImage *SBImageNamedSafely(NSBundle *b, NSString *name, UITraitCollection *traits)
+{
+    static NSMutableSet<NSString *> *failed;
+    if (!failed) failed = [NSMutableSet set];
+    NSString *key = [NSString stringWithFormat:@"%@/%@/%ld", b.bundlePath, name, (long)traits.userInterfaceStyle];
+    if ([failed containsObject:key]) return nil;
+    @try {
+        return [UIImage imageNamed:name inBundle:b compatibleWithTraitCollection:traits];
+    } @catch (NSException *e) {
+        [failed addObject:key];
+        SBLog(@"icon: %@ in %@ could not be read from the asset catalog (%@: %@); using the bundle's files",
+              name, b.bundlePath.lastPathComponent, e.name, e.reason);
+        return nil;
+    }
+}
+
+static UIImage *SBImageFileSafely(NSString *path)
+{
+    BOOL dir = NO;
+    if (![NSFileManager.defaultManager fileExistsAtPath:path isDirectory:&dir] || dir) return nil;
+    @try { return [UIImage imageWithContentsOfFile:path]; }
+    @catch (NSException *e) { SBLog(@"icon: %@ could not be read (%@)", path.lastPathComponent, e.reason); return nil; }
+}
+
 static UIImage *SBLoadImageForTraits(NSBundle *b, NSString *name, UITraitCollection *traits)
 {
     if (![name isKindOfClass:NSString.class] || !name.length || ![name.lastPathComponent isEqual:name]) return nil;
     UITraitCollection *requested = [UITraitCollection traitCollectionWithTraitsFromCollections:@[
         traits ?: [UITraitCollection traitCollectionWithUserInterfaceStyle:UIUserInterfaceStyleLight],
         [UITraitCollection traitCollectionWithDisplayScale:UIScreen.mainScreen.scale]]];
-    UIImage *best = [UIImage imageNamed:name inBundle:b compatibleWithTraitCollection:requested];
+    UIImage *best = SBImageNamedSafely(b, name, requested);
     if (traits && best) return best;
     NSString *stem = [name.pathExtension.lowercaseString isEqual:@"png"] ? name.stringByDeletingPathExtension : name;
     for (NSString *suffix in @[ @"@3x~iphone.png", @"@3x.png", @"@2x~iphone.png", @"@2x.png", @".png", @"" ]) {
-        NSString *p = [b.bundlePath stringByAppendingPathComponent:[stem stringByAppendingString:suffix]];
-        UIImage *img = [UIImage imageWithContentsOfFile:p];
+        UIImage *img = SBImageFileSafely([b.bundlePath stringByAppendingPathComponent:[stem stringByAppendingString:suffix]]);
         if (SBPixels(img) > SBPixels(best)) best = img;
     }
     return best;

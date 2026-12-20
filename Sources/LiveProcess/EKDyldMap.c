@@ -230,6 +230,8 @@ static void ek_thread_hook(unsigned int event, pthread_t thread, void *addr, siz
     if (gPreviousHook) gPreviousHook(event, thread, addr, size);
 }
 
+uint64_t ek_dyld_map_stub(void) { return gStub; }
+
 int ek_dyld_map_stats(int *failed)
 {
     if (failed) *failed = gFailed;

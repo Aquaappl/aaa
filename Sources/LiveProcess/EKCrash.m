@@ -5,6 +5,7 @@
 // exception) is written there too, with a backtrace, before the process dies as it would have.
 #include <mach/mach.h>
 #include <mach-o/dyld.h>
+#include <mach-o/dyld_images.h>
 #include <mach-o/getsect.h>
 #include <sys/ucontext.h>
 #import <Foundation/Foundation.h>
@@ -189,28 +190,70 @@ static void ek_crash_read_string(uint64_t addr, char *out, size_t size)
     out[got] = 0;
 }
 
+// Only text: a stale or non-string pointer gave lines like "crash info (CoreUI): g~\xee".
+static bool ek_crash_printable(const char *msg)
+{
+    size_t n = 0;
+    for (; msg[n]; n++) if ((unsigned char)msg[n] < 0x20 && msg[n] != '\n' && msg[n] != '\t') return false;
+    return n >= 4;
+}
+
+static void ek_crash_image_info(const struct mach_header_64 *mh, const char *path)
+{
+    for (int s = 0; s < 2; s++) {
+        unsigned long size = 0;
+        const struct ek_crash_annotations *a = (const void *)getsectiondata(mh, s ? "__DATA_DIRTY" : "__DATA", "__crash_info", &size);
+        if (a == NULL || size < sizeof(*a)) continue;
+        uint64_t ptrs[2] = { a->message, a->message2 };
+        for (int k = 0; k < 2; k++) {
+            char msg[400];
+            ek_crash_read_string(ptrs[k], msg, sizeof(msg));
+            if (msg[0] == 0 || !ek_crash_printable(msg)) continue;
+            const char *name = strrchr(path ?: "", '/');
+            char line[520];
+            snprintf(line, sizeof(line), "    crash info (%s): %s\n", name ? name + 1 : "?", msg);
+            ek_write_str(line);
+        }
+    }
+}
+
+// dyld is not among the images _dyld_get_image_header lists, and it says why it stopped (a library
+// it could not load, a symbol it could not find) in dyld_all_image_infos, not in a log. YouTube and
+// Edge stopped in dyld while iOS's FramePacing dlopen()ed a library of the OS cryptex
+// (libMetalMetricsInterpose.dylib) and the reason was nowhere.
+static void ek_crash_dyld_info(void)
+{
+    struct task_dyld_info info;
+    mach_msg_type_number_t count = TASK_DYLD_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_DYLD_INFO, (task_info_t)&info, &count) != KERN_SUCCESS || info.all_image_info_addr == 0) return;
+    const struct dyld_all_image_infos *all = (const void *)info.all_image_info_addr;
+    if (all->dyldImageLoadAddress) ek_crash_image_info((const void *)all->dyldImageLoadAddress, "dyld");
+    char text[400], line[520];
+    if (all->version >= 1 && all->errorMessage) {
+        ek_crash_read_string((uint64_t)(uintptr_t)all->errorMessage, text, sizeof(text));
+        if (text[0] && ek_crash_printable(text)) { snprintf(line, sizeof(line), "    dyld error: %s\n", text); ek_write_str(line); }
+    }
+    if (all->version >= 11) {
+        const char *fields[3] = { all->errorClientOfDylibPath, all->errorTargetDylibPath, all->errorSymbol };
+        const char *names[3] = { "client", "target", "symbol" };
+        for (int i = 0; i < 3; i++) {
+            if (!fields[i]) continue;
+            ek_crash_read_string((uint64_t)(uintptr_t)fields[i], text, sizeof(text));
+            if (!text[0] || !ek_crash_printable(text)) continue;
+            snprintf(line, sizeof(line), "    dyld error %s: %s (kind %llu)\n", names[i], text, (unsigned long long)all->errorKind);
+            ek_write_str(line);
+        }
+    }
+}
+
 static void ek_crash_info(void)
 {
     uint32_t n = _dyld_image_count();
     for (uint32_t i = 0; i < n; i++) {
         const struct mach_header_64 *mh = (const void *)_dyld_get_image_header(i);
-        if (mh == NULL) continue;
-        for (int s = 0; s < 2; s++) {
-            unsigned long size = 0;
-            const struct ek_crash_annotations *a = (const void *)getsectiondata(mh, s ? "__DATA_DIRTY" : "__DATA", "__crash_info", &size);
-            if (a == NULL || size < sizeof(*a)) continue;
-            uint64_t ptrs[2] = { a->message, a->message2 };
-            for (int k = 0; k < 2; k++) {
-                char msg[400];
-                ek_crash_read_string(ptrs[k], msg, sizeof(msg));
-                if (msg[0] == 0) continue;
-                const char *name = strrchr(_dyld_get_image_name(i) ?: "", '/');
-                char line[520];
-                snprintf(line, sizeof(line), "    crash info (%s): %s\n", name ? name + 1 : "?", msg);
-                ek_write_str(line);
-            }
-        }
+        if (mh != NULL) ek_crash_image_info(mh, _dyld_get_image_name(i));
     }
+    ek_crash_dyld_info();
 }
 
 // Extension loss alone has no reliable signal. Mirror the fatal signal into
@@ -225,6 +268,10 @@ static void ek_crash_signal(int sig, siginfo_t *info, void *uctx)
              sig, strsignal(sig), info ? info->si_addr : NULL);
     if (deckWorker) write(STDERR_FILENO, line, strlen(line));
     ek_write_str(line);
+    if (sig == SIGTRAP && info && ek_dyld_map_stub() && (uint64_t)(uintptr_t)info->si_addr == ek_dyld_map_stub()) {
+        // the breakpoint Escapist puts on dyld's mmap reached the process: the handler did not take it
+        ek_write_str("    this is the breakpoint on dyld's mmap (EKDyldMap): its handler did not take it\n");
+    }
     if (sig == SIGABRT || sig == SIGTRAP || sig == SIGILL) {
         ek_crash_info();
         ek_crash_strings(uctx);

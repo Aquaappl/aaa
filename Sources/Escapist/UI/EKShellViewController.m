@@ -724,7 +724,11 @@ static UIImage *EKAppIcon(NSString *bundleID)
     for (id n in [info[@"CFBundleIconFiles"] reverseObjectEnumerator]) if ([n isKindOfClass:NSString.class]) [names addObject:n];
     [names addObjectsFromArray:@[ @"AppIcon60x60", @"AppIcon", @"Icon" ]];
     for (NSString *n in names) {
-        UIImage *i = [UIImage imageNamed:n inBundle:bundle compatibleWithTraitCollection:nil];
+        // UIKit can throw on an app's asset catalog ("Need an imageRef", e.g. an Icon Composer icon);
+        // here that would take Escapist itself down, with every guest
+        UIImage *i = nil;
+        @try { i = [UIImage imageNamed:n inBundle:bundle compatibleWithTraitCollection:nil]; }
+        @catch (NSException *e) { EKLog(@"switcher: icon %@ of %@ could not be read (%@)", n, bundleID, e.reason); break; }
         if (i) return i;
     }
     return nil;

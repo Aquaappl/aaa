@@ -80,7 +80,9 @@ UIImage *WGAppIcon(WGExtension *ext) {
         NSMutableArray *names = [NSMutableArray array];
         if ([icons[@"CFBundleIconFiles"] isKindOfClass:[NSArray class]]) [names addObjectsFromArray:[icons[@"CFBundleIconFiles"] reverseObjectEnumerator].allObjects];
         if ([icons[@"CFBundleIconName"] isKindOfClass:[NSString class]]) [names addObject:icons[@"CFBundleIconName"]];
-        for (NSString *n in names) if ((img = [UIImage imageNamed:n inBundle:bundle compatibleWithTraitCollection:nil])) break;
+        // UIKit can throw on an app's asset catalog ("Need an imageRef"); fall back to the generic icon
+        @try { for (NSString *n in names) if ((img = [UIImage imageNamed:n inBundle:bundle compatibleWithTraitCollection:nil])) break; }
+        @catch (NSException *e) { img = nil; }
     }
     if (!img) img = [UIImage systemImageNamed:@"app.fill"];
     [cache setObject:img forKey:ext.appID];

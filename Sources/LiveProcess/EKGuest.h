@@ -95,6 +95,8 @@ void ek_dyld_map_install(const char *home);
 /// Once per kernel boot: removes the code clones made before it (EKDyldMap.c).
 void ek_dyld_prune_clones(double bootTime);
 int ek_dyld_map_stats(int *failed);
+// where the breakpoint on dyld's mmap sits (0 when not installed), for the crash report
+uint64_t ek_dyld_map_stub(void);
 void ek_fork_install(void);
 void ek_spawn_install(void);
 void ek_files_install(void);

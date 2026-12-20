@@ -173,6 +173,9 @@ Escapist.app（ホスト）
   実装していない SpringBoardHome の delegate メッセージも 0/nil（`EKSBAnswering`）。
 - 配置は `~/Library/SpringBoard/IconState.plist`。アイコンはアプリ自身の画像（ダークのアセットがあればそれ）。システムのアイコンエージェントに
   ゲストの ID を渡すと空白になる。LumenBoard の `var/mobile/Library/LumenBoard/IconMap.plist` にあればその画像。
+- アプリのアセットカタログは UIKit が例外（`Need an imageRef`。平らな画像の無い Icon Composer のアイコンなど）を出すことがある。
+  アイコンを読む所（SpringBoard の `SBLoadImageForTraits`、ホストの `EKAppIcon`、`WGGallery`）は全部 `@try` で受け、一度失敗した名前は
+  聞き直さない（受けないと、そのアプリ 1 つで SpringBoard が起動のたびに落ち、ホストなら Escapist ごと落ちる）。
 - 編集 › カスタマイズは SpringBoardHome のアクションをそのまま使う。選択画面に返す PosterUIFoundation の
   `PUIStylePickerHomeScreenConfiguration` と描画用の `SBHIconImageStyleConfiguration` は別々に保存する。
   後者を選択画面に渡すと layoutInsets がなく落ちる。選択画面のメソッドがない場合のみ UIKit の簡易メニューを使う。
@@ -254,7 +257,8 @@ Escapist.app（ホスト）
 - `status bar:` は UIKit のメソッド、選んだ経路と中身、失敗時はホストの変換直後・シーン・ゲストの current/aggregate の text と各項目の有無を比較する。
 - `fork: child … receive/set` は子の前後の受信権・ポート集合の数と、消失・追加した名前（16進、各先頭 8 件）。
   同じ種類の変化は初回だけ。負数は取得エラー。クラッシュの pid と照合する。拡張の終了理由が不明なら SIGKILL 扱いになる。
-- SIGABRT・SIGTRAP・SIGILL では全イメージの `__crash_info` を出す。
+- SIGABRT・SIGTRAP・SIGILL では全イメージと dyld の `__crash_info`、dyld が止まった理由（`dyld_all_image_infos` の errorMessage など、
+  `dyld error: …`）を出す（文字でない値は出さない）。SIGTRAP が dyld の mmap に掛けたブレークポイントなら、そう書く（ハンドラが受け損ねた）。
 - カーネルは起動時に、残った .deb（apt・取り込み・rootless の変換）・Patcher の作業フォルダ・インストール済みなら Downloads を消す。
 - ログを足すときは「1 回の確認で原因まで分かる」ように: 状態を 1 行で、繰り返す処理は 1 回だけ。
 
