@@ -54,6 +54,15 @@
       },
       "versions": [
         {
+          "version": "0.1.44",
+          "buildVersion": "44",
+          "date": "2026-12-20T00:12:39Z",
+          "localizedDescription": "Build 31e118a2c705 of the slop branch.",
+          "downloadURL": "https://github.com/Aquaappl/aaa/releases/download/build-31e118a2c705/Escapist.ipa",
+          "size": 4655524,
+          "minOSVersion": "18.0"
+        },
+        {
           "version": "0.1.43",
           "buildVersion": "43",
           "date": "2026-12-19T13:17:29Z",
@@ -223,25 +232,16 @@
           "downloadURL": "https://github.com/Aquaappl/aaa/releases/download/build-2872c5e39854/Escapist.ipa",
           "size": 4583203,
           "minOSVersion": "18.0"
-        },
-        {
-          "version": "0.1.13",
-          "buildVersion": "13",
-          "date": "2026-12-06T08:27:16Z",
-          "localizedDescription": "Build a8bfdd74c783 of the slop branch.",
-          "downloadURL": "https://github.com/Aquaappl/aaa/releases/download/build-a8bfdd74c783/Escapist.ipa",
-          "size": 4582324,
-          "minOSVersion": "18.0"
         }
       ],
-      "version": "0.1.43",
-      "date": "2026-12-19T13:17:29Z",
-      "downloadURL": "https://github.com/Aquaappl/aaa/releases/download/build-e2944afb1528/Escapist.ipa",
-      "size": 4654861,
-      "versionDescription": "Build e2944afb1528 of the slop branch.",
-      "iconURL": "https://raw.githubusercontent.com/Aquaappl/aaa/e2944afb1528eb89911b9457d1a99e7a26f0b349/Sources/Escapist/Assets.xcassets/AppIcon.appiconset/AppIcon.png"
+      "version": "0.1.44",
+      "date": "2026-12-20T00:12:39Z",
+      "downloadURL": "https://github.com/Aquaappl/aaa/releases/download/build-31e118a2c705/Escapist.ipa",
+      "size": 4655524,
+      "versionDescription": "Build 31e118a2c705 of the slop branch.",
+      "iconURL": "https://raw.githubusercontent.com/Aquaappl/aaa/31e118a2c705c2328bf867990959094963fe4139/Sources/Escapist/Assets.xcassets/AppIcon.appiconset/AppIcon.png"
     }
   ],
   "news": [],
-  "iconURL": "https://raw.githubusercontent.com/Aquaappl/aaa/e2944afb1528eb89911b9457d1a99e7a26f0b349/Sources/Escapist/Assets.xcassets/AppIcon.appiconset/AppIcon.png"
+  "iconURL": "https://raw.githubusercontent.com/Aquaappl/aaa/31e118a2c705c2328bf867990959094963fe4139/Sources/Escapist/Assets.xcassets/AppIcon.appiconset/AppIcon.png"
 }
